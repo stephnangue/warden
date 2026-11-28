@@ -27,6 +27,10 @@ type Config struct {
 	Audits    []AuditBlock    `hcl:"audit,block"`
 	Signer    *SignerBlock    `hcl:"signer,block"`
 
+	// Bootstrap is the bootstrap block, nil when the config has none. It is
+	// decoded apart from the rest (decodeConfig), and strictly.
+	Bootstrap *BootstrapBlock
+
 	// APIAddr is the address advertised to clients for API requests.
 	// In HA mode, standby nodes redirect clients to this address on the active node.
 	APIAddr string `hcl:"api_addr,optional"`
@@ -431,6 +435,25 @@ func (s *StorageBlock) Config() map[string]string {
 	return config
 }
 
+// ResolvedConfig is Config with connection_url resolved when it is a
+// reference ("env://X" or "file:///path"), so the database password need not
+// be written in the file. Any other value reaches the backend exactly as it
+// is written. An error names storage.connection_url and the variable or the
+// file, never the URL.
+func (s *StorageBlock) ResolvedConfig() (map[string]string, error) {
+	conf := s.Config()
+	if v, ok := conf["connection_url"]; ok {
+		resolved, isRef, err := ResolveValue("storage.connection_url", v)
+		if err != nil {
+			return nil, err
+		}
+		if isRef {
+			conf["connection_url"] = resolved
+		}
+	}
+	return conf, nil
+}
+
 type AuditBlock struct {
 	Type        string            `hcl:"type,label"`
 	Path        string            `hcl:"path,label"`
@@ -560,6 +583,12 @@ func LoadConfigDirWithLogger(dir string, warner Warner) (*Config, error) {
 		cfg, err := loadConfigFile(f, warner)
 		if err != nil {
 			return nil, err
+		}
+		// Unlike every other block, a second bootstrap block does not replace
+		// the first: a later file must never silently drop an admin grant.
+		if cfg.Bootstrap != nil && merged.Bootstrap != nil {
+			return nil, fmt.Errorf("%s: a second bootstrap block; a config directory holds one, and the first is at %s",
+				cfg.Bootstrap.DefRange, merged.Bootstrap.DefRange)
 		}
 		mergeConfig(merged, cfg)
 	}

@@ -44,6 +44,9 @@ func mergeConfig(dst, src *Config) {
 	if src.Signer != nil {
 		dst.Signer = src.Signer
 	}
+	if src.Bootstrap != nil {
+		dst.Bootstrap = src.Bootstrap
+	}
 	if src.APIAddr != "" {
 		dst.APIAddr = src.APIAddr
 	}

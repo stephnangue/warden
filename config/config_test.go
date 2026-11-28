@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -485,4 +486,255 @@ listener "tcp" {
 		require.NoError(t, err)
 		assert.Equal(t, "enforce", cfg.KeylessEnforcementLevel)
 	})
+}
+
+// A reference is resolved, trimmed; a missing or empty one is an error naming
+// the field, the scheme and the variable or the file, and never a value or an
+// error text of the operating system. A value that is not exactly a
+// reference is returned untouched.
+func TestResolveValue(t *testing.T) {
+	dir := t.TempDir()
+	secret := writeFile(t, dir, "secret", "  s3cr3t-value\n")
+	blank := writeFile(t, dir, "blank", " \n\t\n")
+	t.Setenv("WARDEN_TEST_REF", "\tenv-value \n")
+	t.Setenv("WARDEN_TEST_EMPTY", "")
+
+	for value, want := range map[string]string{
+		"file://" + secret:      "s3cr3t-value",
+		"env://WARDEN_TEST_REF": "env-value",
+	} {
+		got, ok, err := ResolveValue("f", value)
+		require.NoError(t, err, value)
+		assert.True(t, ok, value)
+		assert.Equal(t, want, got, value)
+	}
+
+	for value, want := range map[string]string{
+		"env://WARDEN_TEST_UNSET":    "bootstrap: auth \"operators\": client_secret: env WARDEN_TEST_UNSET: not set",
+		"env://WARDEN_TEST_EMPTY":    "bootstrap: auth \"operators\": client_secret: env WARDEN_TEST_EMPTY: empty",
+		"file://" + dir + "/missing": "bootstrap: auth \"operators\": client_secret: file " + dir + "/missing: no such file",
+		"file://" + blank:            "bootstrap: auth \"operators\": client_secret: file " + blank + ": empty",
+		"file://" + dir:              "bootstrap: auth \"operators\": client_secret: file " + dir + ": can't be read",
+	} {
+		got, ok, err := ResolveValue(`bootstrap: auth "operators": client_secret`, value)
+		require.Error(t, err, value)
+		assert.True(t, ok, value)
+		assert.Empty(t, got, value)
+		assert.Equal(t, want, err.Error(), "the whole message: no value, no library text")
+	}
+
+	for _, value := range []string{"env:WARDEN_TEST_REF", "ENV://WARDEN_TEST_REF", "string://x", "file://", "env://",
+		"postgres://u:p%zz@db/w", "  file://" + secret} {
+		got, ok, err := ResolveValue("f", value)
+		require.NoError(t, err, value)
+		assert.False(t, ok, "%q is not a reference", value)
+		assert.Equal(t, value, got, "returned untouched")
+		assert.False(t, IsReference(value), value)
+	}
+	assert.True(t, IsBareReference("file://"))
+	assert.True(t, IsBareReference("env://"))
+	assert.False(t, IsBareReference("env://X"))
+}
+
+const bootstrapBase = `
+storage "postgres" {
+  connection_url = "postgres://x/db"
+}
+
+listener "tcp" {
+  address     = ":8400"
+  tls_disable = true
+}
+`
+
+func loadBootstrap(t *testing.T, block string) (*Config, error) {
+	t.Helper()
+	return LoadConfig(writeFile(t, t.TempDir(), "warden.hcl", bootstrapBase+block))
+}
+
+// The block decodes: root's auto_auth_path, an auth block's config in the
+// shapes a handler takes from a JSON body, and a group block's attributes. A
+// config without the block has none; an empty block is an empty block.
+func TestLoadConfig_Bootstrap(t *testing.T) {
+	cfg, err := loadBootstrap(t, `
+bootstrap {
+  auto_auth_path = "auth/terraform/"
+
+  auth "oidc" "operators" {
+    config = {
+      oidc_discovery_url = "https://login.example.com"
+      scopes             = ["openid", "groups"]
+      dpop_enabled       = true
+      session_ttl        = 3600
+      facts              = { groups = "idp_groups" }
+      mfa_options        = {}
+      template           = "$${literal}"
+      client_secret      = "env://WARDEN_OIDC_SECRET"
+    }
+  }
+
+  auth "cert" "terraform" {
+    config = {
+      trusted_ca_pem = "file:///etc/warden/tls/ca.pem"
+    }
+  }
+
+  group "platform-admins" {
+    description = "The platform team"
+    roles       = ["warden-admin"]
+    rules       = [{ mount = ["auth/operators/"], idp_groups = ["platform"] }]
+    valid_until = "2026-12-01T00:00:00Z"
+    metadata    = { team = "platform" }
+  }
+}
+`)
+	require.NoError(t, err)
+	b := cfg.Bootstrap
+	require.NotNil(t, b)
+	assert.Equal(t, "auth/terraform/", b.AutoAuthPath)
+	require.Len(t, b.Auths, 2)
+	assert.Equal(t, "oidc", b.Auths[0].Type)
+	assert.Equal(t, "operators", b.Auths[0].Path)
+	assert.Equal(t, map[string]any{
+		"oidc_discovery_url": "https://login.example.com",
+		"scopes":             []any{"openid", "groups"},
+		"dpop_enabled":       true,
+		"session_ttl":        float64(3600),
+		"facts":              map[string]any{"groups": "idp_groups"},
+		"mfa_options":        map[string]any{},
+		"template":           "${literal}",
+		"client_secret":      "env://WARDEN_OIDC_SECRET",
+	}, b.Auths[0].Config, "references are kept as written")
+	assert.Equal(t, "cert", b.Auths[1].Type)
+	require.Len(t, b.Groups, 1)
+	g := b.Groups[0]
+	assert.Equal(t, "platform-admins", g.Name)
+	assert.Equal(t, "The platform team", g.Description)
+	assert.Equal(t, []string{"warden-admin"}, g.Roles)
+	assert.Equal(t, []map[string][]string{{"mount": {"auth/operators/"}, "idp_groups": {"platform"}}}, g.Rules)
+	assert.Equal(t, "2026-12-01T00:00:00Z", g.ValidUntil)
+	assert.Equal(t, map[string]string{"team": "platform"}, g.Metadata)
+	assert.Contains(t, b.DefRange.String(), "warden.hcl:", "positions are kept for findings")
+	assert.Contains(t, b.Auths[0].Attrs, "config")
+
+	cfg, err = loadBootstrap(t, `
+bootstrap {
+  group "g" {
+    roles = ["warden-viewer"]
+    rules = [{ mount = ["auth/operators/"], idp_groups = ["x"] }]
+  }
+}
+`)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Bootstrap.AutoAuthPath, "a block without auto_auth_path differs from one that sets it")
+
+	cfg, err = loadBootstrap(t, "")
+	require.NoError(t, err)
+	assert.Nil(t, cfg.Bootstrap, "no block")
+
+	cfg, err = loadBootstrap(t, "bootstrap {}\n")
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Bootstrap, "an empty block")
+	assert.Empty(t, cfg.Bootstrap.Auths)
+	assert.Empty(t, cfg.Bootstrap.Groups)
+}
+
+// The block is strict where the rest of the config only warns: an unknown
+// attribute or block, a missing label or required attribute, a second block,
+// a null, a template expression and a value of the wrong shape are errors.
+func TestLoadConfig_BootstrapStrict(t *testing.T) {
+	for name, tc := range map[string]struct{ block, want string }{
+		"an unknown attribute":       {"bootstrap {\n  root_token = true\n}\n", `An argument named "root_token" is not expected here`},
+		"an unknown block":           {"bootstrap {\n  policy \"x\" {}\n}\n", `Blocks of type "policy" are not expected here`},
+		"description in an auth":     {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = {}\n    description = \"x\"\n  }\n}\n", `An argument named "description" is not expected here`},
+		"an auth without config":     {"bootstrap {\n  auth \"oidc\" \"o\" {}\n}\n", `The argument "config" is required`},
+		"an auth with one label":     {"bootstrap {\n  auth \"oidc\" {\n    config = {}\n  }\n}\n", `Missing path for auth`},
+		"a group without a label":    {"bootstrap {\n  group {\n    roles = []\n    rules = []\n  }\n}\n", `Missing name for group`},
+		"a label on the block":       {"bootstrap \"x\" {}\n", "A bootstrap block takes no label"},
+		"two blocks in one file":     {"bootstrap {}\nbootstrap {}\n", "A config holds one bootstrap block; the first is at"},
+		"a null in a config":         {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = { client_id = null }\n  }\n}\n", `bootstrap: auth "o": config.client_id: want a value: null is not allowed; an empty list or map clears a field.`},
+		"a null in a list":           {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = { scopes = [\"openid\", null] }\n  }\n}\n", `config.scopes[1]: want a value: null is not allowed`},
+		"a template expression":      {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = { client_id = \"${x}\" }\n  }\n}\n", "Variables not allowed"},
+		"a function call":            {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = { client_id = upper(\"x\") }\n  }\n}\n", "Functions may not be called here"},
+		"a config that isn't a map":  {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = [\"x\"]\n  }\n}\n", `bootstrap: auth "o": config: want an object of the mount's config fields.`},
+		"a role that isn't a string": {"bootstrap {\n  group \"g\" {\n    roles = [1]\n    rules = []\n  }\n}\n", `bootstrap: group "g": roles: want a list of strings.`},
+		"a selector that is a string": {"bootstrap {\n  group \"g\" {\n    roles = [\"warden-viewer\"]\n    rules = [{ mount = \"auth/o/\" }]\n  }\n}\n",
+			`bootstrap: group "g": rules[0].mount: want a list of strings.`},
+		"a metadata value that isn't a string": {"bootstrap {\n  group \"g\" {\n    roles = []\n    rules = []\n    metadata = { n = 1 }\n  }\n}\n",
+			`bootstrap: group "g": metadata.n: want a string.`},
+		"auto_auth_path that isn't a string": {"bootstrap {\n  auto_auth_path = [\"auth/x/\"]\n}\n", "bootstrap: auto_auth_path: want a string."},
+	} {
+		_, err := loadBootstrap(t, tc.block)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), tc.want, name)
+	}
+
+	// The same unknown attribute outside the block is still only a warning.
+	w := &collectingWarner{}
+	_, err := LoadConfigWithLogger(writeFile(t, t.TempDir(), "warden.hcl", bootstrapBase+"root_token = true\n"), w)
+	require.NoError(t, err)
+	assert.Contains(t, strings.Join(w.msgs, "\n"), `unknown attribute "root_token"`)
+}
+
+// A near-miss of the block's name is an error, where any other unknown block
+// is dropped with a warning.
+func TestLoadConfig_BootstrapNearMiss(t *testing.T) {
+	for _, name := range []string{"bootstap", "boostrap", "Bootstrap", "bootstrapp"} {
+		_, err := loadBootstrap(t, name+" {}\n")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), fmt.Sprintf(`Unknown block %q`, name), name)
+		assert.Contains(t, err.Error(), `Did you mean "bootstrap"?`, name)
+	}
+	w := &collectingWarner{}
+	_, err := LoadConfigWithLogger(writeFile(t, t.TempDir(), "warden.hcl", bootstrapBase+"telemetry {}\n"), w)
+	require.NoError(t, err)
+	assert.Contains(t, strings.Join(w.msgs, "\n"), `unknown block "telemetry"`)
+}
+
+// In a config directory a second bootstrap block, in another file, is an
+// error: unlike other blocks, it does not replace the first. One block in
+// one file of the directory is kept.
+func TestLoadConfigDir_Bootstrap(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "00-base.hcl", bootstrapBase)
+	writeFile(t, dir, "10-bootstrap.hcl", "bootstrap {\n  auto_auth_path = \"auth/terraform/\"\n}\n")
+	cfg, err := LoadConfigDir(dir)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Bootstrap)
+	assert.Equal(t, "auth/terraform/", cfg.Bootstrap.AutoAuthPath)
+
+	writeFile(t, dir, "20-more.hcl", "bootstrap {}\n")
+	_, err = LoadConfigDir(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "20-more.hcl:1")
+	assert.Contains(t, err.Error(), "a second bootstrap block; a config directory holds one, and the first is at")
+	assert.Contains(t, err.Error(), "10-bootstrap.hcl:1")
+}
+
+// The storage URL may be a reference, resolved when the backend's config is
+// built; any other value reaches the backend byte for byte, and no error
+// holds the URL.
+func TestStorageBlock_ResolvedConfig(t *testing.T) {
+	t.Setenv("WARDEN_TEST_PG_URL", " postgres://u:pw@db:5432/warden \n")
+	s := &StorageBlock{Type: "postgres", ConnectionUrl: "env://WARDEN_TEST_PG_URL", Table: "kv"}
+	conf, err := s.ResolvedConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://u:pw@db:5432/warden", conf["connection_url"])
+	assert.Equal(t, "kv", conf["table"])
+
+	for _, literal := range []string{
+		"postgres://u:p%zz@db/warden",               // a raw %
+		"postgres://u:p w@db/warden",                // a space
+		"host=db user=u password=p:w dbname=warden", // a keyword DSN, a colon in the password
+	} {
+		s.ConnectionUrl = literal
+		conf, err := s.ResolvedConfig()
+		require.NoError(t, err, literal)
+		assert.Equal(t, literal, conf["connection_url"])
+	}
+
+	s.ConnectionUrl = "env://WARDEN_TEST_PG_UNSET"
+	_, err = s.ResolvedConfig()
+	require.Error(t, err)
+	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
 }

@@ -421,6 +421,11 @@ func run(cmd *cobra.Command, args []string) error {
 	// construct the logger with gate closed during initialization
 	logger := buildGatedLogger(conf)
 
+	// The block is decoded and checked for its form, and nothing more yet.
+	if conf.Bootstrap != nil {
+		logger.Warn("the bootstrap block is not applied by this build")
+	}
+
 	// craft the storage
 	storage, err := buildStorage(conf, logger)
 	if err != nil {
@@ -781,9 +786,16 @@ func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, 
 		return nil, fmt.Errorf("unknown storage type %s", config.Storage.Type)
 	}
 
+	// Resolved before the backend is built: a reference that doesn't resolve
+	// stops the start before any connection.
+	storageConfig, err := config.Storage.ResolvedConfig()
+	if err != nil {
+		return nil, err
+	}
+
 	hclogLogger := log.NewHCLogAdapter(logger.WithSubsystem("storage." + config.Storage.Type))
 
-	storage, err := factory(config.Storage.Config(), hclogLogger)
+	storage, err := factory(storageConfig, hclogLogger)
 
 	if err != nil {
 		return nil, fmt.Errorf("error initializing storage of type %s: %w", config.Storage.Type, err)
