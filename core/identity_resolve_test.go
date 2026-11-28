@@ -546,6 +546,23 @@ func mountRawCredentialBackend(t *testing.T, c *Core, ctx context.Context, typ, 
 	return b
 }
 
+// setAutoAuthPath sets the auto_auth_path of the namespace in ctx to the mount
+// at path ("auth/jwt/"), stored as an identity/config write stores it: by the
+// mount's accessor and its path. It skips the write's checks, so a stub mount
+// does. "" clears it.
+func setAutoAuthPath(t *testing.T, c *Core, ctx context.Context, path string) {
+	t.Helper()
+	cfg, err := c.identityStore.IdentityConfig(ctx)
+	require.NoError(t, err)
+	cfg.AutoAuthMount, cfg.AutoAuthPath = "", ""
+	if path != "" {
+		e := c.router.MatchingMountEntry(ctx, path)
+		require.NotNil(t, e, "no mount at %s", path)
+		cfg.AutoAuthMount, cfg.AutoAuthPath = e.Accessor, path
+	}
+	require.NoError(t, c.identityStore.SetIdentityConfig(ctx, cfg))
+}
+
 // auto_auth_path: written by path, slash normalized, stored by accessor and
 // path, read back with its accessor, kept by a write that leaves it out and by
 // a reload, cleared by "" and by a reset. Refused for a mount that is missing,
@@ -615,6 +632,43 @@ func TestIdentityConfig_AutoAuthPath(t *testing.T) {
 	assert.NotEqual(t, acc, cfgReq(logical.ReadOperation, nil).Data["auto_auth_mount_accessor"], "a mount enabled again is a new accessor")
 	resp = cfgReq(logical.DeleteOperation, nil)
 	assert.Equal(t, "", resp.Data["auto_auth_path"], "a reset clears it")
+}
+
+// Until the key is moved into the config, a namespace whose config names no
+// auto_auth_path falls back to the key in its custom_metadata, resolved alike:
+// an auth mount at exactly that path. A config that names one wins over the
+// key, and a config that can't be read names none: the key isn't read.
+func TestNamespaceAuthMount_MetadataFallback(t *testing.T) {
+	c := setupEntityMounts(t)
+	ctx := rootCtx()
+	ns := &namespace.Namespace{ID: namespace.RootNamespaceID, CustomMetadata: map[string]string{"auto_auth_path": "auth/jwt/"}}
+
+	e, named := c.namespaceAuthMount(ctx, ns)
+	require.NotNil(t, e)
+	assert.Equal(t, "jwt/", e.Path)
+	assert.Equal(t, "auth/jwt/", named)
+
+	for _, path := range []string{"auth/jwt", "auth/nope/", "sys/"} {
+		ns.CustomMetadata["auto_auth_path"] = path
+		e, named = c.namespaceAuthMount(ctx, ns)
+		assert.Nil(t, e, path)
+		assert.Equal(t, path, named, "named, so the operations path refuses it")
+	}
+
+	ns.CustomMetadata["auto_auth_path"] = "auth/jwt/"
+	setAutoAuthPath(t, c, ctx, "auth/k8s/")
+	e, _ = c.namespaceAuthMount(ctx, ns)
+	require.NotNil(t, e)
+	assert.Equal(t, "k8s/", e.Path, "the config wins")
+
+	require.NoError(t, c.identityStore.storage.Put(ctx, &sdklogical.StorageEntry{
+		Key: identityConfigKey(namespace.RootNamespaceUUID), Value: []byte(`{not json`),
+	}))
+	c.identityStore.Unload()
+	require.NoError(t, c.identityStore.Load(ctx))
+	e, named = c.namespaceAuthMount(ctx, ns)
+	assert.Nil(t, e)
+	assert.Empty(t, named)
 }
 
 // A namespace that only has a config is published, and keeps it across group

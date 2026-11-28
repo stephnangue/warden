@@ -146,25 +146,25 @@ func (b *admitStubBackend) admit(_ context.Context, req *logical.Request, _ time
 
 // discEnv is a core with admitStub auth mounts in one namespace.
 type discEnv struct {
-	t    *testing.T
-	c    *Core
-	ns   *namespace.Namespace
-	ctx  context.Context
-	stub *admitStub
-	srv  *httptest.Server // the discovery server, started on first use
+	t        *testing.T
+	c        *Core
+	ns       *namespace.Namespace
+	ctx      context.Context
+	stub     *admitStub
+	srv      *httptest.Server // the discovery server, started on first use
+	autoAuth string           // the auto_auth_path mountAuth sets
 }
 
 // newDiscEnv returns an env in the root namespace, or in a new namespace at
-// nsPath with auto_auth_path set to autoAuthPath when nsPath is set.
+// nsPath when it is set. The namespace's auto_auth_path is set to
+// autoAuthPath when mountAuth enables the mount there: the config names only
+// a mount that exists.
 func newDiscEnv(t *testing.T, nsPath, autoAuthPath string) *discEnv {
 	t.Helper()
 	c := createTestCore(t)
-	e := &discEnv{t: t, c: c, ns: namespace.RootNamespace, ctx: rootCtx(), stub: newAdmitStub()}
+	e := &discEnv{t: t, c: c, ns: namespace.RootNamespace, ctx: rootCtx(), stub: newAdmitStub(), autoAuth: autoAuthPath}
 	if nsPath != "" {
 		ns := &namespace.Namespace{Path: nsPath}
-		if autoAuthPath != "" {
-			ns.CustomMetadata = map[string]string{"auto_auth_path": autoAuthPath}
-		}
 		require.NoError(t, c.namespaceStore.SetNamespace(rootCtx(), ns))
 		e.ns = ns
 		e.ctx = namespace.ContextWithNamespace(context.Background(), ns)
@@ -186,11 +186,15 @@ func (e *discEnv) sibling(nsPath string) *discEnv {
 	return s
 }
 
-// mountAuth mounts an admitStub auth mount at path ("jwt/") and returns it.
+// mountAuth mounts an admitStub auth mount at path ("jwt/") and returns it,
+// and names it the namespace's auto_auth_path when the env says so.
 func (e *discEnv) mountAuth(path string) *admitStubMount {
 	e.t.Helper()
 	m := e.stub.at(e.t, e.ns.Path+authRoutePrefix+path)
 	require.NoError(e.t, e.c.mount(e.ctx, &MountEntry{Class: mountClassAuth, Type: "jwt", Path: path}))
+	if authRoutePrefix+path == e.autoAuth {
+		setAutoAuthPath(e.t, e.c, e.ctx, e.autoAuth)
+	}
 	return m
 }
 
@@ -632,11 +636,39 @@ func TestDiscoveryAdmit_RolesWithoutProvider(t *testing.T) {
 		assert.Equal(t, int64(1), nsMount.calls.Load())
 	})
 
-	t.Run("namespace auto_auth_path names no auth mount", func(t *testing.T) {
-		e := newDiscEnv(t, "team/", "auth/nowhere/")
+	t.Run("namespace auto_auth_path names a disabled mount", func(t *testing.T) {
+		e := newDiscEnv(t, "team/", "auth/gone/")
 		setup(e)
+		e.mountAuth("gone/")
+		require.NoError(t, e.c.unmount(e.ctx, "gone/", mountClassAuth))
 		assert.Equal(t, []string{"deploy"}, roleNames(e.introspectRoles()))
 	})
+
+	t.Run("namespace auto_auth_path names a mount enabled again", func(t *testing.T) {
+		e := newDiscEnv(t, "team/", "auth/jwt/")
+		setup(e)
+		require.NoError(t, e.c.unmount(e.ctx, "jwt/", mountClassAuth))
+		e.autoAuth = ""
+		e.mountAuth("jwt/")
+		// The provider names its mount by path and reaches the new one; the
+		// namespace named the old accessor, and the new one isn't adopted.
+		assert.Equal(t, []string{"deploy"}, roleNames(e.introspectRoles()))
+	})
+}
+
+// An agent in root is offered the built-in roles it is granted once root names
+// an auto_auth_path: they have no provider, so they are found there only.
+func TestDiscoveryAdmit_BuiltinRolesInRoot(t *testing.T) {
+	e := newDiscEnv(t, "", "auth/jwt/")
+	e.mountAuth("jwt/")
+	e.provider("vault", "vault/", "auth/jwt/")
+	e.role("deploy", "vault/", "")
+	e.group("operators", []string{"deploy", "warden-admin", "warden-viewer"}, time.Time{}, discRule([]string{"auth/jwt/"}))
+
+	assert.Equal(t, []string{"deploy", "warden-admin", "warden-viewer"}, roleNames(e.introspectRoles()))
+
+	setAutoAuthPath(t, e.c, e.ctx, "")
+	assert.Equal(t, []string{"deploy"}, roleNames(e.introspectRoles()), "found at the provider's mount only")
 }
 
 // list_roles gives a role a URL only when it was granted at its own provider's
@@ -1016,15 +1048,17 @@ func TestDiscoveryAdmit_OneAdmissionPerTargetPerRequest(t *testing.T) {
 	})
 }
 
-// Concurrent discovery while groups are published: every call sees one
-// snapshot, and no admission's membership cache is ever written (compute, never
-// membership). Run with -race.
+// Concurrent discovery while groups and the namespace's auto_auth_path are
+// published: every call sees one snapshot, and no admission's membership cache
+// is ever written (compute, never membership). Run with -race.
 func TestDiscoveryAdmit_ConcurrentWithPublish(t *testing.T) {
 	e := newDiscEnv(t, "", "")
 	m := e.mountAuth("jwt/")
 	e.provider("vault", "vault/", "auth/jwt/")
 	e.role("deploy", "vault/", "")
-	e.group("deployers", []string{"deploy"}, time.Time{}, discRule([]string{"auth/jwt/"}, "acme/*"))
+	e.role("recipe", "", "")
+	e.group("deployers", []string{"deploy", "recipe"}, time.Time{}, discRule([]string{"auth/jwt/"}, "acme/*"))
+	jwt := accessorOf(t, e.c, "jwt/")
 
 	stop := make(chan struct{})
 	var publisher sync.WaitGroup
@@ -1042,10 +1076,15 @@ func TestDiscoveryAdmit_ConcurrentWithPublish(t *testing.T) {
 				repo = "other/*"
 			}
 			_, err := e.c.identityStore.UpdateGroup(e.ctx, &logical.Group{
-				Name: "deployers", Type: logical.GroupTypeVirtual, Roles: []string{"deploy"},
+				Name: "deployers", Type: logical.GroupTypeVirtual, Roles: []string{"deploy", "recipe"},
 				Rules: []logical.GroupRule{discRule([]string{"auth/jwt/"}, repo)},
 			}, "")
 			assert.NoError(t, err)
+			cfg := &identityConfig{}
+			if i%3 == 0 {
+				cfg.AutoAuthMount, cfg.AutoAuthPath = jwt, "auth/jwt/"
+			}
+			assert.NoError(t, e.c.identityStore.SetIdentityConfig(e.ctx, cfg))
 		}
 	}()
 
@@ -1059,8 +1098,10 @@ func TestDiscoveryAdmit_ConcurrentWithPublish(t *testing.T) {
 				if !assert.NoError(t, err) {
 					return
 				}
+				// recipe has no provider: listed only while root names its mount.
 				got := roleNames(resp.Data["roles"].([]admittedRole))
-				assert.True(t, len(got) == 0 || reflect.DeepEqual(got, []string{"deploy"}), "%v", got)
+				assert.True(t, len(got) == 0 || reflect.DeepEqual(got, []string{"deploy"}) ||
+					reflect.DeepEqual(got, []string{"deploy", "recipe"}), "%v", got)
 			}
 		}()
 	}

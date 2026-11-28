@@ -2504,6 +2504,17 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 	jwtMount := mountStubAuthMethod(t, core, "jwt/", "jwt")
 	_ = mountStubAuthMethod(t, core, "cert/", "cert")
 
+	// withAutoAuth returns a context in a namespace at path, with a stub auth
+	// mount of type typ at auth/<typ>/ that the namespace names its
+	// auto_auth_path, and the mount.
+	withAutoAuth := func(t *testing.T, id, path, typ string) (context.Context, *MountEntry) {
+		ns := &namespace.Namespace{ID: id, UUID: id, Path: path}
+		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
+		m := mountStubAuthMethodInNamespace(t, core, typ+"/", typ, ns)
+		setAutoAuthPath(t, core, nsCtx, authRoutePrefix+typ+"/")
+		return nsCtx, m
+	}
+
 	t.Run("X-Warden-Token skips transparent ops", func(t *testing.T) {
 		// When X-Warden-Token is set, transparent ops should be skipped entirely,
 		// even if namespace has auto_auth_path configured.
@@ -2549,18 +2560,11 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 
 	t.Run("JWT transparent ops with namespace auto_auth_path triggers implicit auth", func(t *testing.T) {
 		// Sends Authorization: Bearer <JWT> with namespace auto_auth_path configured.
-		// Since the auth backend isn't actually mounted, this will fail — but it
-		// proves transparent ops was triggered (req.Transparent is set).
+		// The stub mount handles no login, so this fails — but it proves
+		// transparent ops was triggered (req.Transparent is set).
 		sampleJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.test-sig-ops"
 
-		ns := &namespace.Namespace{
-			ID:   "test-ns-trigger",
-			Path: "trigger/",
-			CustomMetadata: map[string]string{
-				"auto_auth_path": "auth/jwt/",
-			},
-		}
-		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
+		nsCtx, _ := withAutoAuth(t, "test-ns-trigger", "trigger/", "jwt")
 
 		httpReq := httptest.NewRequest(http.MethodGet, "/v1/sys/cred/sources", nil)
 		httpReq.Header.Set("Authorization", "Bearer "+sampleJWT)
@@ -2572,7 +2576,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		}
 
 		resp, _, _ := core.handleNonLoginRequest(nsCtx, req)
-		// Should fail because auth backend is not mounted, but transparent flag is set
+		// Should fail because the stub mount handles no login, but transparent flag is set
 		require.NotNil(t, resp)
 		assert.True(t, req.Transparent, "request should be marked as transparent")
 	})
@@ -2592,15 +2596,9 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, te)
 
-		// Use root namespace with auto_auth_path to trigger transparent ops
-		rootWithAuth := &namespace.Namespace{
-			ID:   namespace.RootNamespaceID,
-			Path: "",
-			CustomMetadata: map[string]string{
-				"auto_auth_path": "auth/jwt/",
-			},
-		}
-		nsCtx := namespace.ContextWithNamespace(context.Background(), rootWithAuth)
+		// The root namespace names its auto_auth_path to trigger transparent ops.
+		setAutoAuthPath(t, core, ctx, "auth/jwt/")
+		t.Cleanup(func() { setAutoAuthPath(t, core, ctx, "") })
 
 		httpReq := httptest.NewRequest(http.MethodGet, "/v1/sys/cred/sources", nil)
 		httpReq.Header.Set("Authorization", "Bearer "+sampleJWT)
@@ -2611,7 +2609,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 			HTTPRequest: httpReq,
 		}
 
-		_, _, _ = core.handleNonLoginRequest(nsCtx, req)
+		_, _, _ = core.handleNonLoginRequest(ctx, req)
 		assert.True(t, req.Transparent)
 		assert.NotNil(t, req.TokenEntry())
 		assert.Equal(t, te.ID, req.TokenEntry().ID)
@@ -2621,15 +2619,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		// No JWT, no cert — namespace points at a mounted cert auth method
 		// but no client cert was forwarded, so transparent-auth bails with
 		// the credential-mismatch error from the mount-type-keyed dispatch.
-		ns := &namespace.Namespace{
-			ID:   "test-ns-nocred",
-			Path: "nocred/",
-			CustomMetadata: map[string]string{
-				"auto_auth_path": "auth/cert/",
-			},
-		}
-		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
-		_ = mountStubAuthMethodInNamespace(t, core, "cert/", "cert", ns)
+		nsCtx, _ := withAutoAuth(t, "test-ns-nocred", "nocred/", "cert")
 
 		httpReq := httptest.NewRequest(http.MethodGet, "/v1/sys/cred/sources", nil)
 		httpReq.Header.Set("X-Warden-Role", "agent")
@@ -2647,15 +2637,8 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 	})
 
 	t.Run("namespace auto_auth_path triggers transparent ops", func(t *testing.T) {
-		// Create a namespace with auto_auth_path in custom_metadata
-		ns := &namespace.Namespace{
-			ID:   "test-ns-id",
-			Path: "team-a/",
-			CustomMetadata: map[string]string{
-				"auto_auth_path": "auth/jwt/",
-			},
-		}
-		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
+		// A namespace whose identity config names its auto_auth_path.
+		nsCtx, _ := withAutoAuth(t, "test-ns-id", "team-a/", "jwt")
 
 		sampleJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJucy11c2VyIn0.ns-sig"
 
@@ -2675,17 +2658,8 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 	t.Run("role query param takes precedence over X-Warden-Role header", func(t *testing.T) {
 		sampleJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJwcmVjLXVzZXIifQ.prec-sig"
 
-		// Use a non-root namespace with auto_auth_path metadata + mount the
-		// jwt auth method in that namespace so the router resolves it.
-		ns := &namespace.Namespace{
-			ID:   "test-ns-prec",
-			Path: "prec/",
-			CustomMetadata: map[string]string{
-				"auto_auth_path": "auth/jwt/",
-			},
-		}
-		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
-		precMount := mountStubAuthMethodInNamespace(t, core, "jwt/", "jwt", ns)
+		// A non-root namespace naming the jwt auth method mounted there.
+		nsCtx, precMount := withAutoAuth(t, "test-ns-prec", "prec/", "jwt")
 
 		// Pre-create the cached admission token: one for the credential at
 		// the mount, whatever role a request asks for. Token namespace is root
@@ -2718,15 +2692,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 	t.Run("X-Warden-Role header used when no role query param", func(t *testing.T) {
 		sampleJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJmYWxsYmFjay11c2VyIn0.fallback-sig"
 
-		ns := &namespace.Namespace{
-			ID:   "test-ns-fallback",
-			Path: "fallback/",
-			CustomMetadata: map[string]string{
-				"auto_auth_path": "auth/jwt/",
-			},
-		}
-		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
-		fallbackMount := mountStubAuthMethodInNamespace(t, core, "jwt/", "jwt", ns)
+		nsCtx, fallbackMount := withAutoAuth(t, "test-ns-fallback", "fallback/", "jwt")
 
 		authData := &AuthData{
 			TokenValue:    sampleJWT,
@@ -2752,6 +2718,73 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		assert.True(t, req.Transparent)
 		require.NotNil(t, req.TokenEntry())
 		assert.Equal(t, "from-header", req.RequestedRole)
+	})
+
+	// operate sends a control-plane request in root with bearer and role.
+	operate := func(t *testing.T, bearer, role string) (*logical.Request, *logical.Response) {
+		httpReq := httptest.NewRequest(http.MethodGet, "/v1/sys/cred/sources", nil)
+		if bearer != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if role != "" {
+			httpReq.Header.Set("X-Warden-Role", role)
+		}
+		req := &logical.Request{Path: "sys/cred/sources", Operation: logical.ReadOperation, HTTPRequest: httpReq}
+		resp, _, _ := core.handleNonLoginRequest(ctx, req)
+		require.NotNil(t, resp)
+		require.Error(t, resp.Err)
+		return req, resp
+	}
+
+	// A mount enabled again at the named path is another accessor: it isn't
+	// adopted by its path, and the request is refused saying why. With no
+	// role, or no credential, the request is refused as before.
+	t.Run("a mount disabled and enabled again is refused", func(t *testing.T) {
+		mountRawCredentialBackend(t, core, ctx, "ci-fake", "ci/", "")
+		setAutoAuthPath(t, core, ctx, "auth/ci/")
+		t.Cleanup(func() { setAutoAuthPath(t, core, ctx, "") })
+		require.NoError(t, core.unmount(ctx, "ci/", mountClassAuth))
+		mountRawCredentialBackend(t, core, ctx, "ci-fake", "ci/", "")
+		sampleJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZ2Fpbi11c2VyIn0.again-sig"
+
+		req, resp := operate(t, sampleJWT, "operator")
+		assert.False(t, req.Transparent, "no mount is called")
+		assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+		assert.Contains(t, resp.Err.Error(), `the namespace's auto_auth_path "auth/ci/" names no auth mount now`)
+
+		_, resp = operate(t, sampleJWT, "")
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+		assert.Contains(t, resp.Err.Error(), noRoleSelectedOperations)
+
+		_, resp = operate(t, "", "")
+		assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+		assert.Contains(t, resp.Err.Error(), errNoImplicitCredential.Error())
+	})
+
+	// The identity config names an auth mount; one that names a provider
+	// mount, written past the API's check, admits nothing.
+	t.Run("a provider mount is refused", func(t *testing.T) {
+		mountGateway(t, core, "gw/", &gwProvider{mockTransparentModeProvider{transparentMode: true}})
+		gw := core.router.MatchingMountEntry(ctx, "gw/")
+		require.NotNil(t, gw)
+		require.NoError(t, core.identityStore.SetIdentityConfig(ctx, &identityConfig{AutoAuthMount: gw.Accessor, AutoAuthPath: "gw/"}))
+		t.Cleanup(func() { setAutoAuthPath(t, core, ctx, "") })
+
+		e, named := core.namespaceAuthMount(ctx, namespace.RootNamespace)
+		assert.Nil(t, e)
+		assert.Equal(t, "gw/", named)
+		req, resp := operate(t, "eyJ.any.token", "operator")
+		assert.False(t, req.Transparent)
+		assert.Contains(t, resp.Err.Error(), `auto_auth_path "gw/" names no auth mount now`)
+	})
+
+	t.Run("the lookup allocates nothing in root", func(t *testing.T) {
+		setAutoAuthPath(t, core, ctx, "auth/jwt/")
+		t.Cleanup(func() { setAutoAuthPath(t, core, ctx, "") })
+		e, _ := core.namespaceAuthMount(ctx, namespace.RootNamespace)
+		require.NotNil(t, e)
+		assert.Equal(t, jwtMount.Accessor, e.Accessor)
+		assert.Zero(t, testing.AllocsPerRun(1000, func() { core.namespaceAuthMount(ctx, namespace.RootNamespace) }))
 	})
 }
 

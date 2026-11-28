@@ -1105,17 +1105,24 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		// request selecting neither is refused before its credential is
 		// admitted.
 		if !providerAuth && !identityPath && req.TokenEntry() == nil && req.HTTPRequest != nil && req.HTTPRequest.Header.Get("X-Warden-Token") == "" {
-			var authPath string
+			var mount *MountEntry
+			var named string
 			if ns, _ := namespace.FromContext(ctx); ns != nil {
-				authPath = ns.CustomMetadata["auto_auth_path"]
+				mount, named = c.namespaceAuthMount(ctx, ns)
 			}
-			if authPath != "" {
+			if named != "" {
 				authRole := operationsRole(req)
-				if err := c.performImplicitAuth(ctx, req, authPath, authRole); err != nil {
+				var err error
+				if mount == nil {
+					err = autoAuthUnresolvable(req, authRole, named)
+				} else {
+					err = c.performImplicitAuth(ctx, req, authRoutePrefix+mount.Path, authRole)
+				}
+				if err != nil {
 					c.logger.Warn("transparent operations auth failed",
 						logger.Err(err),
 						logger.String("path", req.Path),
-						logger.String("auth_path", authPath),
+						logger.String("auth_path", named),
 					)
 					return implicitAuthFailure(err, noRoleSelectedOperations), nil, nil
 				}
@@ -3204,6 +3211,30 @@ func (c *Core) userLegConfigWarnings(ctx context.Context, entry *MountEntry) []s
 		"protected-resource metadata; until then every user credential is refused", authPath)}
 }
 
+// noRoleRefusal refuses implicit auth for a request that selects no role:
+// errNoImplicitCredential when it carries no credential at all (the client
+// must authenticate first), else errNoRoleSelected. Presence only, from the
+// request alone: a token or a client certificate the listener already parsed.
+// Nothing is verified.
+func noRoleRefusal(req *logical.Request) error {
+	if req.ClientToken == "" && extractTransparentClientCert(req) == nil {
+		return errNoImplicitCredential
+	}
+	return errNoRoleSelected
+}
+
+// autoAuthUnresolvable refuses a request on a namespace whose auto_auth_path
+// names a mount that isn't there any more: disabled, or replaced by a mount of
+// another accessor at the same path, which is never adopted by its path. A
+// request that selects no role is refused first, as performImplicitAuth
+// refuses it.
+func autoAuthUnresolvable(req *logical.Request, authRole, named string) error {
+	if authRole == "" {
+		return noRoleRefusal(req)
+	}
+	return fmt.Errorf("the namespace's auto_auth_path %q names no auth mount now (disabled, or enabled again as another mount); set it again", named)
+}
+
 // performImplicitAuth performs implicit authentication for the PRIMARY principal
 // (the agent) by routing the request's own credential through the auth mount the
 // caller's namespace/provider points at. It delegates the credential→TokenEntry
@@ -3222,12 +3253,7 @@ func (c *Core) userLegConfigWarnings(ctx context.Context, entry *MountEntry) []s
 // agent leg.
 func (c *Core) performImplicitAuth(ctx context.Context, req *logical.Request, autoAuthPath, authRole string) error {
 	if authRole == "" {
-		// Presence only, from the request alone: a token or a client
-		// certificate the listener already parsed. Nothing is verified.
-		if req.ClientToken == "" && extractTransparentClientCert(req) == nil {
-			return errNoImplicitCredential
-		}
-		return errNoRoleSelected
+		return noRoleRefusal(req)
 	}
 
 	// Mark request as implicit auth
