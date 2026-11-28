@@ -741,7 +741,13 @@ func (c *Sys) SetEntityStateWithContext(ctx context.Context, name, state, expect
 type IdentityConfig struct {
 	UnknownAliases string        `json:"unknown_aliases"`
 	ExemptMounts   []ExemptMount `json:"exempt_mounts"`
-	Warnings       []string      `json:"warnings,omitempty"`
+	// AutoAuthPath is the auth mount, by path, that admits a raw credential on
+	// the namespace's paths off any provider's surface; empty for none.
+	// AutoAuthMountAccessor is that mount's accessor, which still names it
+	// when it was disabled since.
+	AutoAuthPath          string   `json:"auto_auth_path"`
+	AutoAuthMountAccessor string   `json:"auto_auth_mount_accessor"`
+	Warnings              []string `json:"warnings,omitempty"`
 }
 
 // ExemptMount is an exempt auth mount: by its current path (Mount; empty when
@@ -752,12 +758,14 @@ type ExemptMount struct {
 }
 
 // IdentityConfigInput is the body of an identity config write. An empty
-// UnknownAliases and a nil ExemptMounts keep the stored value; an empty,
-// non-nil ExemptMounts clears it. ExemptMounts names mounts by path. Force
-// writes a config that would refuse the writer's own requests.
+// UnknownAliases, a nil ExemptMounts and a nil AutoAuthPath keep the stored
+// value; an empty, non-nil ExemptMounts clears it, and so does an
+// AutoAuthPath pointing at "". ExemptMounts and AutoAuthPath name mounts by
+// path. Force writes a config that would refuse the writer's own requests.
 type IdentityConfigInput struct {
 	UnknownAliases string
 	ExemptMounts   []string
+	AutoAuthPath   *string
 	Force          bool
 }
 
@@ -771,6 +779,9 @@ func (in *IdentityConfigInput) body() map[string]any {
 	}
 	if in.ExemptMounts != nil {
 		out["exempt_mounts"] = in.ExemptMounts
+	}
+	if in.AutoAuthPath != nil {
+		out["auto_auth_path"] = *in.AutoAuthPath
 	}
 	if in.Force {
 		out["force"] = true

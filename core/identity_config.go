@@ -36,6 +36,16 @@ type identityConfig struct {
 	// without repeats.
 	ExemptMounts []string `json:"exempt_mounts"`
 
+	// AutoAuthMount is the accessor of the auth mount that admits a raw
+	// credential on the namespace's paths off any provider's surface (the
+	// namespace's auto_auth_path), "" for none. AutoAuthPath is that mount's
+	// path, "auth/<path>/", as it was named: an accessor is one mount for
+	// life and a mount never moves, so the path stays true while the mount
+	// exists. The accessor decides: a mount enabled again at the same path is
+	// a new accessor, and is not adopted.
+	AutoAuthMount string `json:"auto_auth_mount,omitempty"`
+	AutoAuthPath  string `json:"auto_auth_path,omitempty"`
+
 	// unreadable marks the config a namespace runs under because its stored
 	// one could not be read (deny, nothing exempt). Never stored; a write or a
 	// reset replaces it.
@@ -70,7 +80,7 @@ func (c *identityConfig) exempt(accessor string) bool {
 // isDefault reports whether c changes nothing from the defaults, so a write of
 // it removes the stored config.
 func (c *identityConfig) isDefault() bool {
-	return c.mode() == unknownAliasesObserve && len(c.ExemptMounts) == 0
+	return c.mode() == unknownAliasesObserve && len(c.ExemptMounts) == 0 && c.AutoAuthMount == ""
 }
 
 // clone returns a copy of c that shares nothing with it, the defaults for nil.
@@ -78,7 +88,8 @@ func (c *identityConfig) clone() *identityConfig {
 	if c == nil {
 		return &identityConfig{UnknownAliases: unknownAliasesObserve}
 	}
-	return &identityConfig{UnknownAliases: c.mode(), ExemptMounts: slices.Clone(c.ExemptMounts), unreadable: c.unreadable}
+	return &identityConfig{UnknownAliases: c.mode(), ExemptMounts: slices.Clone(c.ExemptMounts),
+		AutoAuthMount: c.AutoAuthMount, AutoAuthPath: c.AutoAuthPath, unreadable: c.unreadable}
 }
 
 // parseUnknownAliases checks a mode.
@@ -142,6 +153,10 @@ func (s *IdentityStore) SetIdentityConfig(ctx context.Context, cfg *identityConf
 			return logical.ErrBadRequest("every exempt mount names an auth mount")
 		}
 	}
+	// A mount by accessor and its path, or neither.
+	if (cfg.AutoAuthMount == "") != (cfg.AutoAuthPath == "") || (cfg.AutoAuthMount != "" && !validAccessor(cfg.AutoAuthMount)) {
+		return logical.ErrBadRequest("auto_auth_path names an auth mount by its accessor and its path")
+	}
 
 	err = func() error {
 		s.mu.Lock()
@@ -174,7 +189,8 @@ func (s *IdentityStore) SetIdentityConfig(ctx context.Context, cfg *identityConf
 	s.logger.Info("set identity config",
 		logger.String("namespace", ns.Path),
 		logger.String("unknown_aliases", cfg.mode()),
-		logger.Int("exempt_mounts", len(cfg.ExemptMounts)))
+		logger.Int("exempt_mounts", len(cfg.ExemptMounts)),
+		logger.String("auto_auth_path", cfg.AutoAuthPath))
 	return nil
 }
 
@@ -220,6 +236,9 @@ func (s *IdentityStore) loadConfigLocked(ctx context.Context, ns *namespace.Name
 	}
 	if err == nil {
 		_, err = parseUnknownAliases(stored.Config.mode())
+	}
+	if err == nil && (stored.Config.AutoAuthMount == "") != (stored.Config.AutoAuthPath == "") {
+		err = fmt.Errorf("auto_auth_path holds a mount accessor without its path, or a path without its accessor")
 	}
 	if err != nil {
 		s.logger.Error("the stored identity config cannot be loaded; the namespace runs under unknown_aliases=deny "+

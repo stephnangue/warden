@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -527,6 +528,95 @@ func TestIdentityConfig_Paths(t *testing.T) {
 	assert.True(t, c.router.RootPath(ctx, "sys/identity/config"), "sudo")
 }
 
+// rawCredentialBackend is a factsBackend that takes a raw credential (a JWT),
+// as a jwt, kubernetes, cert or spiffe mount does and an oidc mount doesn't.
+type rawCredentialBackend struct{ *factsBackend }
+
+func (b *rawCredentialBackend) CredentialFormat() logical.CredentialFormat {
+	return logical.CredentialFormatJWT
+}
+
+// mountRawCredentialBackend mounts a rawCredentialBackend of type typ at
+// auth/<path> in ctx's namespace, admitting kind ("" for agents).
+func mountRawCredentialBackend(t *testing.T, c *Core, ctx context.Context, typ, path, kind string) *rawCredentialBackend {
+	t.Helper()
+	b := &rawCredentialBackend{&factsBackend{typ: typ, names: []string{"sub"}, kind: kind, aliasSource: "sub"}}
+	c.authMethods[typ] = func(context.Context, *logical.BackendConfig) (logical.Backend, error) { return b, nil }
+	require.NoError(t, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: typ, Path: path}))
+	return b
+}
+
+// auto_auth_path: written by path, slash normalized, stored by accessor and
+// path, read back with its accessor, kept by a write that leaves it out and by
+// a reload, cleared by "" and by a reset. Refused for a mount that is missing,
+// not an auth mount, another namespace's, one that takes no raw credential (an
+// oidc mount), or one that admits humans. A read warns of a mount turned to
+// admit humans since, and of one disabled since.
+func TestIdentityConfig_AutoAuthPath(t *testing.T) {
+	c := setupEntityMounts(t)
+	ctx := rootCtx()
+	ci := mountRawCredentialBackend(t, c, ctx, "ci-fake", "ci/", "")
+	mountRawCredentialBackend(t, c, ctx, "staff-fake", "staff/", logical.EntityKindHuman)
+	cfgReq := func(op logical.Operation, data map[string]any) *logical.Response {
+		return tokenRequest(t, c, ctx, rootEntry, op, "identity/config", data)
+	}
+
+	resp := cfgReq(logical.ReadOperation, nil)
+	assert.Equal(t, "", resp.Data["auto_auth_path"], "none by default")
+
+	resp = cfgReq(logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	acc := accessorOf(t, c, "ci/")
+	assert.Equal(t, "auth/ci/", resp.Data["auto_auth_path"], "the slash is normalized")
+	assert.Equal(t, acc, resp.Data["auto_auth_mount_accessor"])
+	assert.Empty(t, respWarnings(resp))
+
+	resp = cfgReq(logical.UpdateOperation, map[string]any{"unknown_aliases": "deny"})
+	assert.Equal(t, "auth/ci/", resp.Data["auto_auth_path"], "a write that leaves it out keeps it")
+	c.identityStore.Unload()
+	require.NoError(t, c.identityStore.Load(ctx))
+	cfg, err := c.identityStore.IdentityConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, acc, cfg.AutoAuthMount, "stored by accessor")
+	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
+
+	for name, tc := range map[string]struct{ path, want string }{
+		"no such mount":       {"auth/nope/", "no auth mount"},
+		"not an auth mount":   {"sys/", "no auth mount"},
+		"another namespace's": {"acme/auth/ci/", "no auth mount"},
+		"no raw credential":   {"auth/jwt/", "takes no raw credential"},
+		"admits humans":       {"auth/staff/", "admits humans"},
+	} {
+		resp := cfgReq(logical.UpdateOperation, map[string]any{"auto_auth_path": tc.path})
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, name)
+		require.NotNil(t, resp.Err, name)
+		assert.Contains(t, resp.Err.Error(), tc.want, name)
+	}
+	assert.Equal(t, "auth/ci/", cfgReq(logical.ReadOperation, nil).Data["auto_auth_path"], "a refused write changes nothing")
+
+	ci.kind = logical.EntityKindHuman
+	assert.Contains(t, respWarnings(cfgReq(logical.ReadOperation, nil)), "auto_auth_path auth/ci/ admits humans now; implicit auth admits agents only, so nothing is admitted through it")
+	ci.kind = ""
+
+	require.Equal(t, http.StatusOK, roleRequest(t, c, ctx, logical.DeleteOperation, "auth/ci", nil).StatusCode)
+	resp = cfgReq(logical.ReadOperation, nil)
+	assert.Equal(t, "auth/ci/", resp.Data["auto_auth_path"], "still named, by the accessor it was set with")
+	assert.Equal(t, acc, resp.Data["auto_auth_mount_accessor"])
+	assert.Contains(t, respWarnings(resp), "auto_auth_path auth/ci/ names no auth mount any more (it was disabled); "+
+		"no raw credential is admitted through it until it is set again")
+
+	resp = cfgReq(logical.UpdateOperation, map[string]any{"auto_auth_path": ""})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Equal(t, "", resp.Data["auto_auth_path"], "cleared")
+	assert.Equal(t, "", resp.Data["auto_auth_mount_accessor"])
+
+	mountRawCredentialBackend(t, c, ctx, "ci-fake-2", "ci/", "")
+	require.Equal(t, http.StatusOK, cfgReq(logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/"}).StatusCode)
+	assert.NotEqual(t, acc, cfgReq(logical.ReadOperation, nil).Data["auto_auth_mount_accessor"], "a mount enabled again is a new accessor")
+	resp = cfgReq(logical.DeleteOperation, nil)
+	assert.Equal(t, "", resp.Data["auto_auth_path"], "a reset clears it")
+}
+
 // A namespace that only has a config is published, and keeps it across group
 // and entity publishes.
 func TestIdentityConfig_SurvivesPublishes(t *testing.T) {
@@ -534,6 +624,13 @@ func TestIdentityConfig_SurvivesPublishes(t *testing.T) {
 	ctx := rootCtx()
 	require.NoError(t, c.identityStore.SetIdentityConfig(ctx, &identityConfig{UnknownAliases: unknownAliasesDeny}))
 	assert.Equal(t, unknownAliasesDeny, c.identityStore.namespaceIndex(namespace.RootNamespaceID).config.mode())
+
+	// An auto_auth_path alone is no default: it is stored and published.
+	jwt := accessorOf(t, c, "jwt/")
+	require.NoError(t, c.identityStore.SetIdentityConfig(ctx, &identityConfig{AutoAuthMount: jwt, AutoAuthPath: "auth/jwt/"}))
+	assert.Equal(t, jwt, c.identityStore.namespaceIndex(namespace.RootNamespaceID).config.AutoAuthMount)
+	require.NoError(t, c.identityStore.SetIdentityConfig(ctx, &identityConfig{UnknownAliases: unknownAliasesDeny,
+		AutoAuthMount: jwt, AutoAuthPath: "auth/jwt/"}))
 	_, err := c.identityStore.CreateGroup(ctx, humanGroup("g"))
 	require.NoError(t, err)
 	require.NoError(t, c.identityStore.CreateEntity(ctx, &logical.Entity{Name: "a"}))
@@ -543,6 +640,12 @@ func TestIdentityConfig_SurvivesPublishes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unknownAliasesDeny, c.identityStore.namespaceIndex(namespace.RootNamespaceID).config.mode(),
 		"the config outlives every group and entity")
+	assert.Equal(t, jwt, c.identityStore.namespaceIndex(namespace.RootNamespaceID).config.AutoAuthMount,
+		"auto_auth_path too")
+
+	// Half of the pair is refused.
+	assert.Error(t, c.identityStore.SetIdentityConfig(ctx, &identityConfig{AutoAuthMount: jwt}))
+	assert.Error(t, c.identityStore.SetIdentityConfig(ctx, &identityConfig{AutoAuthPath: "auth/jwt/"}))
 }
 
 // A stored config that cannot be read loads as deny with nothing exempt, and a
@@ -552,6 +655,8 @@ func TestIdentityConfig_UnreadableFailsClosed(t *testing.T) {
 		"garbage":        `{not json`,
 		"future version": `{"version": 2, "config": {"unknown_aliases": "observe"}}`,
 		"unknown mode":   `{"version": 1, "config": {"unknown_aliases": "allow-all"}}`,
+		"half an auto_auth_path": `{"version": 1, "config": {"unknown_aliases": "observe", ` +
+			`"auto_auth_mount": "auth_jwt_1a2b3c4d"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := setupEntityMounts(t)
@@ -567,6 +672,7 @@ func TestIdentityConfig_UnreadableFailsClosed(t *testing.T) {
 			cfg := c.identityStore.namespaceIndex(namespace.RootNamespaceID).config
 			assert.Equal(t, unknownAliasesDeny, cfg.mode())
 			assert.False(t, cfg.exempt(jwt), "nothing is exempt")
+			assert.Empty(t, cfg.AutoAuthMount, "no mount admits a raw credential")
 
 			resp := tokenRequest(t, c, ctx, rootEntry, logical.ReadOperation, "identity/config", nil)
 			require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)

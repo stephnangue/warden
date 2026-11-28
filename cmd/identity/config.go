@@ -13,6 +13,7 @@ import (
 var (
 	configUnknownAliases string
 	configExemptMounts   []string
+	configAutoAuthPath   string
 	configForce          bool
 	configJSON           string
 
@@ -32,6 +33,11 @@ Usage: warden identity config <subcommand> [options]
                      exempt.
     exempt_mounts    auth mounts deny never applies to, e.g. a CI
                      mount whose callers are anonymous by design.
+    auto_auth_path   the auth mount that admits a raw credential (a JWT,
+                     a certificate) on the namespace's paths off any
+                     provider's surface, e.g. auth/ci/ for a pipeline
+                     that operates Warden. It must take a raw credential
+                     (not oidc) and admit agents.
 
   A claimed caller whose entity is suspended or retired is refused in
   every mode. People signed in with 'warden login' are never refused for
@@ -67,15 +73,18 @@ Usage: warden identity config write [options]
 
   Write the fields you name; the others keep their value. -exempt-mount
   replaces the whole list (repeat it, or pass -exempt-mount="" to clear
-  it). A config that would refuse your own requests is refused unless you
-  pass -force. Requires a token with sudo on sys/identity/config.
+  it); -auto-auth-path="" clears the auto-auth mount. A config that would
+  refuse your own requests is refused unless you pass -force. Requires a
+  token with sudo on sys/identity/config.
 
       $ warden identity config write -json '{
           "unknown_aliases": "deny",
-          "exempt_mounts": ["auth/github-oidc/"]
+          "exempt_mounts": ["auth/github-oidc/"],
+          "auto_auth_path": "auth/ci/"
         }'
 
       $ warden identity config write -unknown-aliases=deny -exempt-mount=auth/github-oidc/
+      $ warden identity config write -auto-auth-path=auth/ci/
       $ warden identity config write -unknown-aliases=observe
 `,
 		Args: cobra.NoArgs,
@@ -97,6 +106,8 @@ func init() {
 	fs.StringVar(&configUnknownAliases, "unknown-aliases", "", `"observe" or "deny"`)
 	fs.StringSliceVar(&configExemptMounts, "exempt-mount", nil,
 		"An auth mount deny never applies to, by path (repeatable; replaces the list)")
+	fs.StringVar(&configAutoAuthPath, "auto-auth-path", "",
+		`The auth mount, by path, that admits a raw credential off any provider's surface ("" clears it)`)
 	fs.BoolVar(&configForce, "force", false, "Write a config that would refuse your own requests")
 	fs.StringVarP(&configJSON, "json", "j", "",
 		"Full JSON payload — '<json>', '@file.json', or '-' for stdin (mutually exclusive with the typed flags)")
@@ -107,7 +118,7 @@ func init() {
 }
 
 // configKeys are the fields of a config write's -json payload.
-var configKeys = []string{"unknown_aliases", "exempt_mounts", "force"}
+var configKeys = []string{"unknown_aliases", "exempt_mounts", "auto_auth_path", "force"}
 
 func runConfigRead(cmd *cobra.Command, args []string) error {
 	c, err := helpers.Client()
@@ -129,7 +140,7 @@ func runConfigWrite(cmd *cobra.Command, args []string) error {
 	}
 	if payload != nil {
 		changed := map[string]bool{}
-		for _, flag := range []string{"unknown-aliases", "exempt-mount", "force"} {
+		for _, flag := range []string{"unknown-aliases", "exempt-mount", "auto-auth-path", "force"} {
 			changed["-"+flag] = cmd.Flags().Changed(flag)
 		}
 		if err := helpers.RejectFlagsWithJSON(true, changed); err != nil {
@@ -156,6 +167,12 @@ func runConfigWrite(cmd *cobra.Command, args []string) error {
 					}
 					input.ExemptMounts = append(input.ExemptMounts, s)
 				}
+			case "auto_auth_path":
+				s, ok := v.(string)
+				if !ok {
+					return fmt.Errorf("%q must be a mount path, or \"\" to clear it: %w", k, helpers.ErrUsage)
+				}
+				input.AutoAuthPath = &s
 			case "force":
 				b, ok := v.(bool)
 				if !ok {
@@ -171,9 +188,13 @@ func runConfigWrite(cmd *cobra.Command, args []string) error {
 		if cmd.Flags().Changed("exempt-mount") {
 			input.ExemptMounts = slices.DeleteFunc(slices.Clone(configExemptMounts), func(s string) bool { return s == "" })
 		}
+		if cmd.Flags().Changed("auto-auth-path") {
+			path := configAutoAuthPath
+			input.AutoAuthPath = &path
+		}
 	}
-	if input.UnknownAliases == "" && input.ExemptMounts == nil {
-		return fmt.Errorf("nothing to write: set unknown_aliases or exempt_mounts: %w", helpers.ErrUsage)
+	if input.UnknownAliases == "" && input.ExemptMounts == nil && input.AutoAuthPath == nil {
+		return fmt.Errorf("nothing to write: set unknown_aliases, exempt_mounts or auto_auth_path: %w", helpers.ErrUsage)
 	}
 
 	c, err := helpers.Client()
@@ -187,6 +208,9 @@ func runConfigWrite(cmd *cobra.Command, args []string) error {
 		}
 		if input.ExemptMounts != nil {
 			payload["exempt_mounts"] = stringsToAny(input.ExemptMounts)
+		}
+		if input.AutoAuthPath != nil {
+			payload["auto_auth_path"] = *input.AutoAuthPath
 		}
 		if input.Force {
 			payload["force"] = true
@@ -222,12 +246,16 @@ func renderConfig(cfg *api.IdentityConfig) error {
 	for _, m := range cfg.ExemptMounts {
 		exempt = append(exempt, map[string]any{"mount": m.Mount, "mount_accessor": m.MountAccessor})
 	}
-	out := map[string]any{"unknown_aliases": cfg.UnknownAliases, "exempt_mounts": exempt}
+	out := map[string]any{"unknown_aliases": cfg.UnknownAliases, "exempt_mounts": exempt,
+		"auto_auth_path": cfg.AutoAuthPath, "auto_auth_mount_accessor": cfg.AutoAuthMountAccessor}
 	if len(cfg.Warnings) > 0 {
 		out["warnings"] = cfg.Warnings
 	}
 	return helpers.RenderMap(out, func() {
 		rows := [][]any{{"Unknown Aliases", cfg.UnknownAliases}}
+		if cfg.AutoAuthPath != "" {
+			rows = append(rows, []any{"Auto Auth Path", cfg.AutoAuthPath + " (" + cfg.AutoAuthMountAccessor + ")"})
+		}
 		for i, m := range cfg.ExemptMounts {
 			label := ""
 			if i == 0 {
