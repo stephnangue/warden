@@ -91,7 +91,7 @@ func TestHandleConfigWrite_BasicWriteThenReadRoundTrip(t *testing.T) {
 		},
 		Schema: b.pathConfig().Fields,
 	}
-	resp, err := b.handleConfigWrite(ctx, nil, d)
+	resp, err := b.handleConfigWrite(ctx, &logical.Request{}, d)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Nil(t, resp.Err, "unexpected validation error: %v", resp.Err)
@@ -113,7 +113,7 @@ func TestHandleConfigWrite_RejectsMissingKubernetesHost(t *testing.T) {
 		Raw:    map[string]any{"kubernetes_ca_cert": "PEM"},
 		Schema: b.pathConfig().Fields,
 	}
-	resp, err := b.handleConfigWrite(ctx, nil, d)
+	resp, err := b.handleConfigWrite(ctx, &logical.Request{}, d)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
@@ -133,7 +133,7 @@ func TestHandleConfigWrite_PartialUpdate_PreservesUnsetFields(t *testing.T) {
 		},
 		Schema: b.pathConfig().Fields,
 	}
-	resp, err := b.handleConfigWrite(ctx, nil, d)
+	resp, err := b.handleConfigWrite(ctx, &logical.Request{}, d)
 	require.NoError(t, err)
 	require.Nil(t, resp.Err, "unexpected validation error on initial write: %v", resp.Err)
 
@@ -142,7 +142,7 @@ func TestHandleConfigWrite_PartialUpdate_PreservesUnsetFields(t *testing.T) {
 		Raw:    map[string]any{"kubernetes_host": "https://updated"},
 		Schema: b.pathConfig().Fields,
 	}
-	resp2, err := b.handleConfigWrite(ctx, nil, d2)
+	resp2, err := b.handleConfigWrite(ctx, &logical.Request{}, d2)
 	require.NoError(t, err)
 	require.Nil(t, resp2.Err, "unexpected validation error on partial update: %v", resp2.Err)
 

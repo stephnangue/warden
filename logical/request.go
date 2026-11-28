@@ -194,6 +194,13 @@ type Request struct {
 	// never does, and it is not decoded from JSON.
 	Internal bool `json:"-"`
 
+	// Replace makes an auth method's config write start from an empty config
+	// rather than the stored one, so a field the write leaves out takes the
+	// method's own default, as on a fresh mount. Only core sets it, on the
+	// writes the bootstrap block makes; no HTTP input does, and it is not
+	// decoded from JSON.
+	Replace bool `json:"-"`
+
 	// StreamUnauthenticated marks this streaming request for upstream
 	// pass-through without Warden authentication. Set by core when a
 	// TransparentModeProvider's IsUnauthenticatedPath returns true —

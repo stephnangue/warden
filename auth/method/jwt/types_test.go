@@ -43,7 +43,3 @@ func TestMapToJWTAuthConfig_TTLTypes(t *testing.T) {
 		assert.Equal(t, "sub", config.UserClaim)
 	})
 }
-
-// =============================================================================
-// verifyURLReachable Tests
-// =============================================================================

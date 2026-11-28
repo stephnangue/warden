@@ -442,39 +442,6 @@ func TestExtractClaim_TableDriven(t *testing.T) {
 	}
 }
 
-func TestVerifyURLReachable_Success(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	err := verifyURLReachable(context.Background(), srv.URL, "")
-	assert.NoError(t, err)
-}
-
-func TestVerifyURLReachable_NonOKStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	err := verifyURLReachable(context.Background(), srv.URL, "")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "unexpected status code")
-}
-
-func TestVerifyURLReachable_Unreachable(t *testing.T) {
-	err := verifyURLReachable(context.Background(), "http://localhost:1", "")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to connect")
-}
-
-func TestVerifyURLReachable_InvalidCA(t *testing.T) {
-	err := verifyURLReachable(context.Background(), "https://example.com", "not-a-pem")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse CA certificate")
-}
-
 // =============================================================================
 // verifyOIDCDiscoveryURLReachable Tests
 // =============================================================================

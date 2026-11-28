@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"maps"
 	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/hashicorp/go-hclog"
@@ -46,6 +48,26 @@ func TestBuildStorage_ConnectionURLReference(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
 	assert.Len(t, got, 2, "the backend is not built")
+}
+
+// Every registered auth method describes itself, and nothing else does. Only
+// oidc admits people only, and takes no raw credential. A credential proves
+// its holder's key only when it is a ticket bound to a key or a certificate
+// from the TLS handshake.
+func TestAuthMethodDescriptions(t *testing.T) {
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(authMethods)), slices.Collect(maps.Keys(authMethodDescriptions)))
+	provesKey := map[string]bool{"oidc": true, "cert": true, "spiffe": true, "jwt": false, "kubernetes": false}
+	for typ, describe := range authMethodDescriptions {
+		d := describe()
+		assert.NotEmpty(t, d.ConfigFields, typ)
+		assert.Equal(t, "config", d.StoredConfigKey, typ)
+		assert.Equal(t, typ == "oidc", d.PeopleOnly, "%s: people only", typ)
+		assert.Equal(t, typ != "oidc", d.TakesRawCredential, "%s: takes a raw credential", typ)
+		assert.Equal(t, provesKey[typ], d.ProvesKey, "%s: proves a key", typ)
+		for _, f := range append(slices.Clone(d.SensitiveFields), d.PinFields...) {
+			assert.Contains(t, d.ConfigFields, f, typ)
+		}
+	}
 }
 
 func TestResolveDevSpiffeTLS(t *testing.T) {

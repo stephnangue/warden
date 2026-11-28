@@ -305,7 +305,7 @@ func TestConfigWrite_WarnsWithoutBoundAudiences(t *testing.T) {
 	b, ctx := newTestBackend(t)
 	write := func(raw map[string]any) *logical.Response {
 		t.Helper()
-		resp, err := b.handleConfigWrite(ctx, nil, &framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
+		resp, err := b.handleConfigWrite(ctx, &logical.Request{}, &framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
 		require.NoError(t, err)
 		require.NoError(t, resp.Err)
 		assert.Equal(t, "configuration updated", resp.Data["message"])

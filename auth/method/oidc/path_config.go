@@ -2,9 +2,11 @@ package oidc
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
@@ -14,7 +16,53 @@ import (
 	"github.com/stephnangue/warden/logical"
 )
 
+// Description is what the oidc method says about itself without a backend
+// (helper.Description). It admits people only, through tickets it issues at
+// sign-in, never a raw credential presented on a request; a ticket bound to
+// a key (DPoP, on by default) proves it.
+func Description() helper.Description {
+	return helper.Description{
+		ConfigFields:           configFields(),
+		SensitiveFields:        sensitiveConfigFields(),
+		StoredConfigKey:        "config",
+		PeopleOnly:             true,
+		ConfigDecidesAdmission: true,
+		BuiltinFacts:           builtinFacts(),
+		ProvesKey:              true,
+		AliasPolicy:            aliasPolicy,
+	}
+}
+
+// sensitiveConfigFields are the oidc config fields holding a secret: the
+// client secret and the private key the client signs its assertions with.
+// Neither is ever read back.
+func sensitiveConfigFields() []string { return []string{"client_secret", "private_key"} }
+
+// SensitiveConfigFields returns the config fields masked in output: the
+// description's list (see Description).
+func (b *oidcAuthBackend) SensitiveConfigFields() []string { return sensitiveConfigFields() }
+
 func (b *oidcAuthBackend) pathConfig() *framework.Path {
+	return &framework.Path{
+		Pattern: "config",
+		Fields:  configFields(),
+		Operations: map[logical.Operation]framework.OperationHandler{
+			logical.ReadOperation: &framework.PathOperation{
+				Callback: b.handleConfigRead,
+				Summary:  "Read the oidc auth configuration",
+			},
+			logical.UpdateOperation: &framework.PathOperation{
+				Callback: b.handleConfigWrite,
+				Summary:  "Configure the oidc auth method",
+			},
+		},
+		HelpSynopsis:    "Configure the oidc auth method",
+		HelpDescription: configHelp,
+	}
+}
+
+// configFields are the fields of the config path, fresh on each call.
+func configFields() map[string]*framework.FieldSchema {
 	fields := map[string]*framework.FieldSchema{
 		"oidc_discovery_url": {
 			Type:        framework.TypeString,
@@ -82,22 +130,10 @@ func (b *oidcAuthBackend) pathConfig() *framework.Path {
 		},
 	}
 	maps.Copy(fields, helper.FactsFieldSchemas("an ID token claim name, or a JSON Pointer with a leading / into nested claims", aliasSources))
+	return fields
+}
 
-	return &framework.Path{
-		Pattern: "config",
-		Fields:  fields,
-		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.ReadOperation: &framework.PathOperation{
-				Callback: b.handleConfigRead,
-				Summary:  "Read the oidc auth configuration",
-			},
-			logical.UpdateOperation: &framework.PathOperation{
-				Callback: b.handleConfigWrite,
-				Summary:  "Configure the oidc auth method",
-			},
-		},
-		HelpSynopsis: "Configure the oidc auth method",
-		HelpDescription: `Configures the identity provider people sign in with.
+const configHelp = `Configures the identity provider people sign in with.
 
 Discovery runs at oidc_discovery_url when the configuration is written, and the
 issuer the provider publishes must equal it. 'facts' maps ID token claims to
@@ -105,9 +141,7 @@ the fact names virtual groups match, beyond the built-in sub, iss and aud;
 'alias_name_source' names the fact a person's identity is taken from.
 'mfa_options' holds every sign-in to a floor over those facts ('require') and
 ends sessions a set time after the person signed in ('reauthenticate_after').
-client_secret and private_key are never read back.`,
-	}
-}
+client_secret and private_key are never read back.`
 
 func (b *oidcAuthBackend) handleConfigRead(_ context.Context, _ *logical.Request, _ *framework.FieldData) (*logical.Response, error) {
 	b.configMu.RLock()
@@ -163,10 +197,13 @@ func mfaOptionsData(o *helper.MFAOptions) map[string]any {
 // invalid stored config replaces it. A sent mfa_options replaces the stored
 // block whole, and an empty object clears it; a write that drops a stored part
 // (require, reauthenticate_after) succeeds with a warning saying so.
-func (b *oidcAuthBackend) handleConfigWrite(ctx context.Context, _ *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+func (b *oidcAuthBackend) handleConfigWrite(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	b.configWriteMu.Lock()
 	defer b.configWriteMu.Unlock()
 
+	// A replace write starts from an empty config, so a field it leaves out
+	// takes its default, as on a fresh mount: dpop_enabled reads true, and
+	// mfa_options is gone. The stored config still decides the warnings.
 	var next oidcConfig
 	wasBinding := false
 	var hadMFA *helper.MFAOptions
@@ -174,6 +211,8 @@ func (b *oidcAuthBackend) handleConfigWrite(ctx context.Context, _ *logical.Requ
 	if b.config != nil {
 		wasBinding = b.config.dpop()
 		hadMFA = b.config.MFAOptions
+	}
+	if b.config != nil && !req.Replace {
 		// The stored mfa_options are shared, not copied: a config never
 		// modifies them, and a write that sends the key replaces them whole.
 		next = *b.config
@@ -252,9 +291,16 @@ func (b *oidcAuthBackend) handleConfigWrite(ctx context.Context, _ *logical.Requ
 	if err := helper.FactsWriteError(&next.FactsConfig, factsSent || kindSent || aliasSent); err != nil {
 		return badRequest(err), nil
 	}
+	// A provider that can't be reached is a 502, which a caller retries; a
+	// configuration that is wrong, or that the provider rejects, a 400.
+	wellKnown := strings.TrimSuffix(next.OIDCDiscoveryURL, "/") + "/.well-known/openid-configuration"
+	if err := helper.ProbeURL(ctx, wellKnown, next.OIDCDiscoveryCA); err != nil {
+		err = fmt.Errorf("discovery at %s: %w", next.OIDCDiscoveryURL, err)
+		return &logical.Response{StatusCode: helper.IdPWriteStatus(err), Err: err}, nil
+	}
 	p, err := next.newProvider(ctx)
 	if err != nil {
-		return badRequest(err), nil
+		return &logical.Response{StatusCode: helper.IdPWriteStatus(err), Err: err}, nil
 	}
 
 	if b.storageView != nil {

@@ -3,7 +3,9 @@ package kubernetes
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +29,75 @@ func writeConfig(b *kubernetesAuthBackend, raw map[string]any) *logical.Response
 	resp, _ := b.handleConfigWrite(context.Background(), &logical.Request{},
 		&framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
 	return resp
+}
+
+// replaceConfig is writeConfig with Replace set, as the bootstrap's writes are.
+func replaceConfig(b *kubernetesAuthBackend, raw map[string]any) *logical.Response {
+	resp, _ := b.handleConfigWrite(context.Background(), &logical.Request{Replace: true},
+		&framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
+	return resp
+}
+
+func readConfig(t *testing.T, b *kubernetesAuthBackend) map[string]any {
+	t.Helper()
+	resp, err := b.handleConfigRead(context.Background(), &logical.Request{},
+		&framework.FieldData{Raw: map[string]any{}, Schema: b.pathConfig().Fields})
+	require.NoError(t, err)
+	return resp.Data
+}
+
+// A replace write starts from an empty config: the mount reads as a fresh
+// mount given the same write, whatever the earlier write set. A write without
+// Replace still merges onto the stored config.
+func TestConfigWrite_Replace(t *testing.T) {
+	all := map[string]any{
+		"kubernetes_host": "https://10.0.0.1:6443", "tls_skip_verify": true, "token_reviewer_jwt": "reviewer",
+		"issuer": "https://kubernetes.default.svc", "disable_iss_validation": true, "token_ttl": "30m",
+		"bound_audiences": "warden", "max_age": "10m", "alias_name_source": "service_account_uid",
+	}
+	subset := map[string]any{"kubernetes_host": "https://10.0.0.2:6443", "tls_skip_verify": true, "bound_audiences": "warden"}
+
+	b, _ := newTestBackend(t)
+	require.Equal(t, http.StatusOK, writeConfig(b, all).StatusCode)
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"token_ttl": "20m"}).StatusCode)
+	assert.Equal(t, "https://kubernetes.default.svc", readConfig(t, b)["issuer"], "a write without Replace merges")
+
+	require.Equal(t, http.StatusOK, replaceConfig(b, subset).StatusCode)
+	fresh, _ := newTestBackend(t)
+	require.Equal(t, http.StatusOK, writeConfig(fresh, subset).StatusCode)
+	assert.Equal(t, readConfig(t, fresh), readConfig(t, b))
+}
+
+// The description agrees with the backend: its config fields are the live
+// config path's, its sensitive fields what the backend masks, its alias
+// policy and built-in facts the ones its facts compile under, its pin fields
+// fields of its config, and its stored config key where a write stores it.
+func TestDescription(t *testing.T) {
+	b, ctx := newTestBackend(t)
+	d := Description()
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(b.pathConfig().Fields)), slices.Collect(maps.Keys(d.ConfigFields)))
+	assert.Equal(t, []string{"token_reviewer_jwt"}, d.SensitiveFields)
+	assert.Equal(t, d.SensitiveFields, b.SensitiveConfigFields())
+	assert.Equal(t, kubernetesAliasPolicy, d.AliasPolicy)
+	assert.Equal(t, kubernetesBuiltinFacts(), d.BuiltinFacts)
+	_, raw := any(b).(logical.CredentialFormatProvider)
+	assert.True(t, raw)
+	assert.Equal(t, raw, d.TakesRawCredential)
+	assert.ElementsMatch(t, []string{"bound_audiences", "max_age", "token_ttl"}, d.PinFields)
+	for _, f := range d.PinFields {
+		assert.Contains(t, d.ConfigFields, f)
+	}
+	assert.Equal(t, []string{"username", "service_account_uid"}, d.SingleWorkloadAliases)
+	assert.False(t, d.PeopleOnly)
+	assert.True(t, d.ConfigDecidesAdmission)
+	assert.False(t, d.ProvesKey, "a service-account token is a bearer")
+
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{
+		"kubernetes_host": "https://10.0.0.1:6443", "tls_skip_verify": true, "bound_audiences": "warden",
+	}).StatusCode)
+	entry, err := b.storageView.Get(ctx, d.StoredConfigKey)
+	require.NoError(t, err)
+	assert.NotNil(t, entry, "the config write stores its config at StoredConfigKey")
 }
 
 // alias_name_source on a kubernetes mount is the service account's username by

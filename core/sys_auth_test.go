@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
+	certmethod "github.com/stephnangue/warden/auth/method/cert"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -162,6 +164,38 @@ func TestSystemBackend_HandleAuthDelete(t *testing.T) {
 	cfg, err := core.identityStore.IdentityConfig(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
+}
+
+// sensitiveAuth is an auth backend that lists client_secret as sensitive.
+type sensitiveAuth struct{ *mockAuthMethod }
+
+func (sensitiveAuth) SensitiveConfigFields() []string { return []string{"client_secret"} }
+
+// A sys/auth read masks, in the config the mount was created with, the fields
+// its method lists as sensitive, and only those. A cert mount's
+// trusted_ca_pem holds public certificates and reads in clear.
+func TestSystemBackend_HandleAuthRead_MasksSensitiveConfig(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["secretive"] = func(context.Context, *logical.BackendConfig) (logical.Backend, error) {
+		return sensitiveAuth{newMockAuthMethod()}, nil
+	}
+	core.authMethods["cert"] = certmethod.Factory
+	_, _, caPEM := spiffeMintCA(t)
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "secretive", Path: "idp/",
+		Config: map[string]any{"client_secret": "s3cret", "client_id": "warden"}}))
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "cert", Path: "pki/",
+		Config: map[string]any{"trusted_ca_pem": caPEM}}))
+
+	read := func(path string) map[string]any {
+		raw := map[string]any{"path": path}
+		resp, err := backend.handleAuthRead(ctx, createTestRequest(logical.ReadOperation, "auth/"+path, raw),
+			createFieldData(backend.pathAuth()[0].Fields, raw))
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		return resp.Data["config"].(map[string]any)
+	}
+	assert.Equal(t, map[string]any{"client_secret": maskMountConfigValue, "client_id": "warden"}, read("idp"))
+	assert.Equal(t, map[string]any{"trusted_ca_pem": caPEM}, read("pki"))
 }
 
 func TestSystemBackend_HandleAuthList(t *testing.T) {

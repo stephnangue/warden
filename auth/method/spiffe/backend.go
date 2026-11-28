@@ -230,7 +230,7 @@ func (b *spiffeAuthBackend) Initialize(ctx context.Context) error {
 
 // SensitiveConfigFields returns the config fields to mask. Trust-domain bundles
 // live in the substrate store, not in config, so nothing here is masked.
-func (b *spiffeAuthBackend) SensitiveConfigFields() []string { return nil }
+func (b *spiffeAuthBackend) SensitiveConfigFields() []string { return sensitiveConfigFields() }
 
 const spiffeAuthHelp = `
 The SPIFFE auth method authenticates workloads that present a SPIFFE SVID.
