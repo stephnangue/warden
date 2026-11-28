@@ -2,6 +2,7 @@ package core
 
 import (
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/stephnangue/warden/framework"
@@ -198,6 +199,52 @@ func TestSystemBackend_HandleProviderDelete(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Contains(t, resp.Data["message"], "Successfully unmounted")
+}
+
+// A provider delete disables a provider and nothing else: on a path that holds
+// only an auth method it is 404 and the auth method stays. It used to fall
+// through to the auth method, so warden-provider-admin could disable any auth
+// method, and a delete repeated for a provider already gone disabled the auth
+// method of the same name.
+func TestSystemBackend_HandleProviderDelete_NeverAnAuthMethod(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	core.providers["mock"] = MockProviderFactory
+	core.authMethods["mock"] = MockProviderFactory
+
+	auth := &MountEntry{Class: mountClassAuth, Type: "mock", Path: "agents/"}
+	require.NoError(t, core.mount(ctx, auth))
+	provider := &MountEntry{Class: mountClassProvider, Type: "mock", Path: "kubernetes/"}
+	require.NoError(t, core.mount(ctx, provider))
+	sameName := &MountEntry{Class: mountClassAuth, Type: "mock", Path: "kubernetes/"}
+	require.NoError(t, core.mount(ctx, sameName))
+
+	deleteProvider := func(path string) *logical.Response {
+		t.Helper()
+		raw := map[string]interface{}{"path": path}
+		resp, err := backend.handleProviderDelete(ctx,
+			createTestRequest(logical.DeleteOperation, "providers/"+path, raw),
+			createFieldData(backend.pathProviders()[1].Fields, raw))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		return resp
+	}
+	authExists := func(uuid string) bool {
+		core.authLock.RLock()
+		defer core.authLock.RUnlock()
+		return slices.ContainsFunc(core.auth.Entries, func(e *MountEntry) bool { return e.UUID == uuid })
+	}
+
+	resp := deleteProvider("agents")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "an auth method alone at the path")
+	assert.True(t, authExists(auth.UUID), "the auth method stays")
+
+	resp = deleteProvider("kubernetes")
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "the provider of the shared name")
+	assert.True(t, authExists(sameName.UUID), "the auth method of the same name stays")
+
+	resp = deleteProvider("kubernetes")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "the provider is already gone")
+	assert.True(t, authExists(sameName.UUID), "a repeated provider delete never reaches the auth method")
 }
 
 func TestSystemBackend_HandleProviderList(t *testing.T) {

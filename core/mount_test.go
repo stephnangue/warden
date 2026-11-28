@@ -461,7 +461,7 @@ func TestCore_Unmount(t *testing.T) {
 	require.NoError(t, err)
 
 	// Unmount
-	err = core.unmount(ctx, "test/")
+	err = core.unmount(ctx, "test/", mountClassProvider)
 	require.NoError(t, err)
 
 	// Verify it's gone
@@ -475,7 +475,7 @@ func TestCore_Unmount_ProtectedPath(t *testing.T) {
 	core := createTestCore(t)
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 
-	err := core.unmount(ctx, "sys/")
+	err := core.unmount(ctx, "sys/", mountClassProvider)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot unmount")
 }
@@ -485,8 +485,9 @@ func TestCore_Unmount_NotFound(t *testing.T) {
 	core := createTestCore(t)
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 
-	err := core.unmount(ctx, "nonexistent/")
+	err := core.unmount(ctx, "nonexistent/", mountClassProvider)
 	require.Error(t, err)
+	assert.True(t, logical.IsNotFound(err), "want not found, got %v", err)
 }
 
 // TestCore_GenerateMountAccessor pins the accessor shape per class: an auth
@@ -1053,9 +1054,9 @@ func TestCore_Unmount_AuthClass_DispatchesToAuthTable(t *testing.T) {
 	mountsLenBefore := len(core.mounts.Entries)
 	core.mountsLock.RUnlock()
 
-	// User passes the path WITHOUT the auth/ prefix (handleAuthDelete sends
-	// "to-unmount/" — unmountInternal detects auth via the checkMatch fallback).
-	require.NoError(t, core.unmount(ctx, "to-unmount/"))
+	// The path is relative to auth/, as handleAuthDelete sends it; the class
+	// names the table.
+	require.NoError(t, core.unmount(ctx, "to-unmount/", mountClassAuth))
 
 	// Entry gone from c.auth.
 	core.authLock.RLock()
@@ -1084,7 +1085,7 @@ func TestCore_Unmount_ProviderClass_DispatchesToMountsTable(t *testing.T) {
 	authLenBefore := len(core.auth.Entries)
 	core.authLock.RUnlock()
 
-	require.NoError(t, core.unmount(ctx, "to-unmount/"))
+	require.NoError(t, core.unmount(ctx, "to-unmount/", mountClassProvider))
 
 	core.mountsLock.RLock()
 	for _, e := range core.mounts.Entries {
@@ -1098,43 +1099,73 @@ func TestCore_Unmount_ProviderClass_DispatchesToMountsTable(t *testing.T) {
 	assert.Equal(t, authLenBefore, authLenAfter, "unmount of provider entry must not modify c.auth")
 }
 
-// TestCore_Unmount_PrecedenceIsProviderFirst regresses against a future
-// refactor accidentally swapping the unmountInternal checkMatch order. The
-// rule: if both a provider mount at "jwt/" and an auth mount at "jwt/" exist
-// (which they can — different router prefixes: "jwt/" vs "auth/jwt/"), a bare
-// `c.unmount(ctx, "jwt/")` MUST hit the provider, not the auth mount.
-func TestCore_Unmount_PrecedenceIsProviderFirst(t *testing.T) {
-	core := createTestCore(t)
-	core.providers["mock"] = MockProviderFactory
-	core.authMethods["mock"] = MockProviderFactory
-	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+// TestCore_Unmount_ClassNamesTheTable pins that the caller's class, never the
+// routes that exist, decides which table an unmount touches. A provider and an
+// auth method may share a name ("jwt/" and "auth/jwt/"), and an unmount of one
+// class must leave the other alone, whichever is removed first. A provider
+// unmount on a path that holds only an auth method is not found: it used to
+// fall through to the auth method.
+func TestCore_Unmount_ClassNamesTheTable(t *testing.T) {
+	setup := func(t *testing.T) (*Core, context.Context, *MountEntry, *MountEntry) {
+		t.Helper()
+		core := createTestCore(t)
+		core.providers["mock"] = MockProviderFactory
+		core.authMethods["mock"] = MockProviderFactory
+		ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 
-	provider := &MountEntry{Path: "jwt", Type: "mock", Class: mountClassProvider}
-	require.NoError(t, core.mount(ctx, provider))
-
-	auth := &MountEntry{Path: "jwt", Type: "mock", Class: mountClassAuth}
-	require.NoError(t, core.mount(ctx, auth))
-
-	require.NoError(t, core.unmount(ctx, "jwt/"))
-
-	// Provider should be gone from c.mounts.
-	core.mountsLock.RLock()
-	for _, e := range core.mounts.Entries {
-		assert.NotEqual(t, provider.UUID, e.UUID, "provider 'jwt/' must be removed (precedence is provider-first)")
+		provider := &MountEntry{Path: "jwt", Type: "mock", Class: mountClassProvider}
+		require.NoError(t, core.mount(ctx, provider))
+		auth := &MountEntry{Path: "jwt", Type: "mock", Class: mountClassAuth}
+		require.NoError(t, core.mount(ctx, auth))
+		return core, ctx, provider, auth
 	}
-	core.mountsLock.RUnlock()
-
-	// Auth should still be present in c.auth — precedence rule says
-	// the auth mount is NOT touched by a bare 'jwt/' unmount when a
-	// provider at the same name exists.
-	core.authLock.RLock()
-	found := false
-	for _, e := range core.auth.Entries {
-		if e.UUID == auth.UUID {
-			found = true
-			break
-		}
+	inMounts := func(core *Core, uuid string) bool {
+		core.mountsLock.RLock()
+		defer core.mountsLock.RUnlock()
+		return slices.ContainsFunc(core.mounts.Entries, func(e *MountEntry) bool { return e.UUID == uuid })
 	}
-	core.authLock.RUnlock()
-	assert.True(t, found, "auth 'jwt/' must still exist after unmount('jwt/') hit the provider first")
+	inAuth := func(core *Core, uuid string) bool {
+		core.authLock.RLock()
+		defer core.authLock.RUnlock()
+		return slices.ContainsFunc(core.auth.Entries, func(e *MountEntry) bool { return e.UUID == uuid })
+	}
+
+	t.Run("provider first", func(t *testing.T) {
+		core, ctx, provider, auth := setup(t)
+		require.NoError(t, core.unmount(ctx, "jwt/", mountClassProvider))
+		assert.False(t, inMounts(core, provider.UUID), "the provider is removed")
+		assert.True(t, inAuth(core, auth.UUID), "the auth method of the same name is untouched")
+
+		require.NoError(t, core.unmount(ctx, "jwt/", mountClassAuth))
+		assert.False(t, inAuth(core, auth.UUID), "the auth method is removed by its own class")
+	})
+
+	t.Run("auth method first", func(t *testing.T) {
+		core, ctx, provider, auth := setup(t)
+		require.NoError(t, core.unmount(ctx, "jwt/", mountClassAuth))
+		assert.False(t, inAuth(core, auth.UUID), "the auth method is removed")
+		assert.True(t, inMounts(core, provider.UUID), "the provider of the same name is untouched")
+	})
+
+	t.Run("a provider unmount never reaches an auth method", func(t *testing.T) {
+		core, ctx, provider, auth := setup(t)
+		require.NoError(t, core.unmount(ctx, "jwt/", mountClassProvider))
+		require.False(t, inMounts(core, provider.UUID))
+
+		err := core.unmount(ctx, "jwt/", mountClassProvider)
+		require.Error(t, err)
+		assert.True(t, logical.IsNotFound(err), "want not found, got %v", err)
+		assert.True(t, inAuth(core, auth.UUID), "the auth method survives a provider unmount of its name")
+	})
+
+	t.Run("an auth unmount never reaches a provider", func(t *testing.T) {
+		core, ctx, provider, auth := setup(t)
+		require.NoError(t, core.unmount(ctx, "jwt/", mountClassAuth))
+		require.False(t, inAuth(core, auth.UUID))
+
+		err := core.unmount(ctx, "jwt/", mountClassAuth)
+		require.Error(t, err)
+		assert.True(t, logical.IsNotFound(err), "want not found, got %v", err)
+		assert.True(t, inMounts(core, provider.UUID), "the provider survives an auth unmount of its name")
+	})
 }

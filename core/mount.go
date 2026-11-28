@@ -673,8 +673,12 @@ func (c *Core) newLogicalBackend(ctx context.Context, entry *MountEntry, view sd
 	return backend, nil
 }
 
-// unmount is used to unmount a path.
-func (c *Core) unmount(ctx context.Context, path string) error {
+// unmount disables the mount of class at path: an auth method for
+// mountClassAuth, with path relative to auth/, or a provider for
+// mountClassProvider. A mount of another class at path is not found, so a
+// provider delete never reaches an auth method and an auth delete never
+// reaches a provider.
+func (c *Core) unmount(ctx context.Context, path, class string) error {
 	// Ensure we end the path in a slash
 	if !strings.HasSuffix(path, "/") {
 		path += "/"
@@ -688,37 +692,37 @@ func (c *Core) unmount(ctx context.Context, path string) error {
 	}
 
 	// Unmount mount internally
-	if err := c.unmountInternal(ctx, path, MountTableUpdateStorage); err != nil {
+	if err := c.unmountInternal(ctx, path, class, MountTableUpdateStorage); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func (c *Core) unmountInternal(ctx context.Context, path string, updateStorage bool) error {
+// unmountInternal disables the mount of class at path, path being the entry's
+// own path: relative to auth/ for an auth method. It looks in that class's
+// table only (the auth table for mountClassAuth, the mount table for every
+// other class) and answers not found when the mount there is of another class.
+func (c *Core) unmountInternal(ctx context.Context, path, class string, updateStorage bool) error {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
 		return err
 	}
 
-	// Verify exact match of the route
-	checkMatch := func(p string) bool {
-		match := c.router.MatchingMount(ctx, p)
-		return match != "" && ns.Path+p == match
-	}
-
-	// First try the path as-is (provider/system). If that misses, retry under
-	// the auth/ prefix (auth mount). Record which one matched so we can
-	// dispatch the table mutations to the correct (table, lock) pair below —
-	// by the time we call taint/remove the auth prefix is stripped again and
-	// intra-function path-prefix detection would be impossible.
-	isAuth := false
-	if !checkMatch(path) {
+	// The table is the caller's to name, never inferred from which route
+	// happens to exist: a provider and an auth method may share a name, and a
+	// provider delete must not fall through to an auth method.
+	isAuth := class == mountClassAuth
+	mountPath := path
+	if isAuth {
 		path = authRoutePrefix + path
-		if !checkMatch(path) {
-			return logical.ErrNotFoundf("no mount found at path %q", strings.TrimPrefix(path, authRoutePrefix))
-		}
-		isAuth = true
+	}
+	var entry *MountEntry
+	if match := c.router.MatchingMount(ctx, path); match != "" && ns.Path+path == match {
+		entry = c.router.MatchingMountEntry(ctx, path)
+	}
+	if entry == nil || entry.Class != class {
+		return logical.ErrNotFoundf("no %s mount found at path %q", class, mountPath)
 	}
 
 	// Get the view for this backend
@@ -727,16 +731,12 @@ func (c *Core) unmountInternal(ctx context.Context, path string, updateStorage b
 		return fmt.Errorf("no matching storage %q", path)
 	}
 
-	// Get the backend/mount entry for this path
+	// Get the backend for this path
 	backend := c.router.MatchingBackend(ctx, path)
 	var authAccessor string
 	if isAuth {
-		if entry := c.router.MatchingMountEntry(ctx, path); entry != nil {
-			authAccessor = entry.Accessor
-		}
+		authAccessor = entry.Accessor
 	}
-
-	mountPath := strings.TrimPrefix(path, authRoutePrefix)
 
 	// Mark the entry as tainted in the correct table.
 	if isAuth {

@@ -668,7 +668,7 @@ func TestTicket_MountDisableKillsTickets(t *testing.T) {
 	_, err := e.c.LookupToken(e.ctx, value)
 	require.NoError(t, err)
 
-	require.NoError(t, e.c.unmount(e.ctx, "oidc/"))
+	require.NoError(t, e.c.unmount(e.ctx, "oidc/", mountClassAuth))
 	_, err = e.c.LookupToken(e.ctx, value)
 	assert.ErrorIs(t, err, ErrTokenNotFound, "cached")
 

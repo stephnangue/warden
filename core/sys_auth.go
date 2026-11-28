@@ -217,8 +217,9 @@ func (b *SystemBackend) handleAuthDelete(ctx context.Context, req *logical.Reque
 	// Counted before the unmount, from the identity snapshot it does not touch.
 	listed := b.core.groupsListingAuthMount(ctx, path)
 
-	// Unmount via Core
-	if err := b.core.unmount(ctx, path); err != nil {
+	// An auth method, and only an auth method: a provider at the same path is
+	// not this route's to disable.
+	if err := b.core.unmount(ctx, path, mountClassAuth); err != nil {
 		return logical.ErrorResponse(err), nil
 	}
 

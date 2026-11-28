@@ -1091,6 +1091,64 @@ func TestNamespaceStore_ClearNamespaceResources_NilManagers(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestNamespaceStore_CleanupRemovesEveryMountByClass asserts that both namespace
+// cleanups, the delete (clearNamespaceResources) and the rollback of a failed
+// create (undoCreateMounts), remove a provider and an auth method, whether they
+// share a name or not. Each entry is unmounted by its own class: an auth
+// method is never found by its provider path any more.
+func TestNamespaceStore_CleanupRemovesEveryMountByClass(t *testing.T) {
+	cleanups := map[string]func(core *Core, nsCtx context.Context, ns *namespace.Namespace){
+		"delete": func(core *Core, nsCtx context.Context, ns *namespace.Namespace) {
+			require.NoError(t, core.namespaceStore.clearNamespaceResources(nsCtx, ns))
+		},
+		"undo create": func(core *Core, nsCtx context.Context, ns *namespace.Namespace) {
+			require.True(t, core.namespaceStore.undoCreateMounts(nsCtx, ns))
+		},
+	}
+	names := map[string][2]string{
+		"one name":        {"jwt", "jwt"},
+		"different names": {"openai", "agents"},
+	}
+
+	for cleanupName, cleanup := range cleanups {
+		for namesName, pair := range names {
+			t.Run(cleanupName+", "+namesName, func(t *testing.T) {
+				core := createTestCore(t)
+				core.providers["mock"] = MockProviderFactory
+				core.authMethods["mock"] = MockProviderFactory
+				ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+				require.NoError(t, core.namespaceStore.SetNamespace(ctx, &namespace.Namespace{Path: "mounts-ns/"}))
+				ns, err := core.namespaceStore.GetNamespaceByPath(ctx, "mounts-ns/")
+				require.NoError(t, err)
+				require.NotNil(t, ns)
+				nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
+
+				provider := &MountEntry{Path: pair[0], Type: "mock", Class: mountClassProvider}
+				require.NoError(t, core.mount(nsCtx, provider))
+				auth := &MountEntry{Path: pair[1], Type: "mock", Class: mountClassAuth}
+				require.NoError(t, core.mount(nsCtx, auth))
+				require.NotNil(t, core.router.MatchingMountEntry(nsCtx, provider.Path), "the provider is mounted")
+				require.NotNil(t, core.router.MatchingMountEntry(nsCtx, authRoutePrefix+auth.Path), "the auth method is mounted")
+
+				cleanup(core, nsCtx, ns)
+
+				core.mountsLock.RLock()
+				providers, err := core.mounts.findAllNamespaceMounts(nsCtx)
+				core.mountsLock.RUnlock()
+				require.NoError(t, err)
+				assert.Empty(t, providers, "no entry of the namespace is left in the mount table")
+
+				core.authLock.RLock()
+				auths, err := core.auth.findAllNamespaceMounts(nsCtx)
+				core.authLock.RUnlock()
+				require.NoError(t, err)
+				assert.Empty(t, auths, "no entry of the namespace is left in the auth table")
+			})
+		}
+	}
+}
+
 // TestNamespaceStore_ClearNamespaceResourcesClosesDrivers asserts that deleting a
 // namespace releases the credential drivers its sources left behind.
 //

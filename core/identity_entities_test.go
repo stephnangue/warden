@@ -576,6 +576,14 @@ func TestEntities_MountDisableGuard(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, resp.StatusCode)
 	assert.Contains(t, resp.Err.Error(), "cannot be disabled while 1 native identities are claimed")
 
+	// The provider route never reaches an auth method, so it can't skip the
+	// guard: a provider delete of the mount's name is 404, and nothing is
+	// orphaned.
+	resp = roleRequest(t, c, rootCtx(), logical.DeleteOperation, "providers/jwt", nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "%v", resp.Err)
+	resp = entityRequest(t, c, logical.ListOperation, "entity", map[string]any{"orphaned": true})
+	assert.Empty(t, resp.Data["keys"], "the claimed mount is still there")
+
 	resp = roleRequest(t, c, rootCtx(), logical.DeleteOperation, "auth/k8s", nil)
 	assert.Equal(t, http.StatusOK, resp.StatusCode, "nothing claimed on it")
 	resp = roleRequest(t, c, rootCtx(), logical.DeleteOperation, "auth/jwt", map[string]any{"force": true})
