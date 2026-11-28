@@ -777,6 +777,14 @@ func DoLBRequest(t *testing.T, method, rawURL string, headers map[string]string,
 	return status, respBody
 }
 
+// ClientTLSCert is the client certificate certPEM with its key keyPEM, for
+// DoMTLSRequest to present in the TLS handshake: a certificate whose key the
+// handshake proves.
+func ClientTLSCert(t *testing.T, certPEM, keyPEM string) tls.Certificate {
+	t.Helper()
+	return parseTLSCert(t, certPEM, keyPEM)
+}
+
 // parseTLSCert parses PEM-encoded cert+key into a tls.Certificate.
 func parseTLSCert(t *testing.T, certPEM, keyPEM string) tls.Certificate {
 	t.Helper()

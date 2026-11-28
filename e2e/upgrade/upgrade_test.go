@@ -200,6 +200,36 @@ func writeProviderConfig(t *testing.T, port int, p, userAuth string) {
 	h.MustNS(t, port, "", "POST", p+"/config", string(b))
 }
 
+// seedLegacyAutoAuthPath writes value as the auto_auth_path key of namespace
+// ns's custom_metadata, beside a label, in the record root's storage holds
+// for it: where the earlier release kept it, which the API refuses now.
+func seedLegacyAutoAuthPath(t *testing.T, s *h.ClusterStorage, port int, ns, value string) {
+	t.Helper()
+	var read struct {
+		Data struct {
+			UUID string `json:"uuid"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(h.MustNS(t, port, "", "GET", "sys/namespaces/"+ns, ""), &read); err != nil || read.Data.UUID == "" {
+		t.Fatalf("read namespace %s: %v", ns, err)
+	}
+	key := "core/namespaces/" + read.Data.UUID
+	var record map[string]any
+	if err := json.Unmarshal(s.Get(t, key), &record); err != nil {
+		t.Fatalf("decode the stored record of %s: %v", ns, err)
+	}
+	record["custom_metadata"] = map[string]string{"auto_auth_path": value, "team": "platform"}
+	s.PutJSON(t, key, record)
+}
+
+// operateIn lists the providers of namespace ns with the suites' Hydra JWT
+// as a raw credential, under role.
+func operateIn(t *testing.T, port int, ns, role string) (int, []byte) {
+	t.Helper()
+	return h.DoRequest(t, "GET", fmt.Sprintf("%s/v1/%s/sys/providers?warden-list=true", h.NodeURL(port), ns),
+		map[string]string{"Authorization": "Bearer " + h.GetDefaultJWT(t), "X-Warden-Role": role}, "")
+}
+
 func gateway(t *testing.T, port int, p, role string, headers map[string]string) (int, []byte) {
 	t.Helper()
 	return h.DoRequest(t, "GET", fmt.Sprintf("%s/v1/%s/role/%s/gateway/%s", h.NodeURL(port), p, role, secretPath), headers, "")
@@ -216,7 +246,12 @@ func gateway(t *testing.T, port int, p, role string, headers map[string]string) 
 //     it;
 //   - a root token in the old cws. format: it survives the restart, is
 //     recognised as the root token at load, and authorizes; the root token
-//     this release issued at init has the wds. format and keeps working.
+//     this release issued at init has the wds. format and keeps working;
+//   - a namespace's auto_auth_path in its custom_metadata: read by nothing
+//     before the restart, moved into the namespace's identity config at it
+//     when it names an auth mount, so the agent is admitted again and the
+//     record keeps only its other labels; one naming no mount is left, and
+//     the namespace's read says why.
 func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	setupMounts(t, port)
@@ -238,6 +273,26 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 	}
 	stored["user_auth_role"] = "legacy-user"
 	storage.PutJSON(t, providerConfigKey, stored)
+
+	// Two namespaces whose records name their auto_auth_path the old way: one
+	// an agent jwt mount granting a role, one no mount at all.
+	movedNS, leftNS := h.UniqueMount("e2e-upgrade-ns"), h.UniqueMount("e2e-upgrade-ns-left")
+	const nsMount, nsRole, nsPolicy = "auth/jwt/", "ns-reader", "ns-reader"
+	for _, ns := range []string{movedNS, leftNS} {
+		h.MustNS(t, port, "", "POST", "sys/namespaces/"+ns, "")
+		t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/namespaces/"+ns) })
+	}
+	h.EnableAuth(t, port, movedNS, nsMount, "jwt", h.HydraJWTConfig(nil))
+	h.MustNS(t, port, movedNS, "POST", "sys/policies/cbp/"+nsPolicy,
+		`{"policy":"path \"sys/*\" {\n  capabilities = [\"read\", \"list\"]\n}"}`)
+	h.WriteRoleInNS(t, port, movedNS, nsRole, h.Role{Policies: []string{nsPolicy}})
+	h.WriteGroupInNS(t, port, movedNS, nsRole, h.Group{Roles: []string{nsRole},
+		Rules: []map[string][]string{{"mount": {nsMount}, "sub": {"e2e-agent"}}}})
+	seedLegacyAutoAuthPath(t, storage, port, movedNS, nsMount)
+	seedLegacyAutoAuthPath(t, storage, port, leftNS, "auth/nope/")
+	if status, body := operateIn(t, port, movedNS, nsRole); status != http.StatusForbidden {
+		t.Fatalf("before the restart, this release reads no auto_auth_path in custom_metadata: status %d, want 403: %s", status, body)
+	}
 
 	root := newLegacyRoot()
 	root.seed(t, storage)
@@ -345,6 +400,41 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 			map[string]string{"X-Warden-Token": root.value}, "")
 		if status != 200 {
 			t.Errorf("cws. root token through a standby: status %d: %s", status, body)
+		}
+	})
+
+	t.Run("auto_auth_path left in a namespace's custom_metadata", func(t *testing.T) {
+		if logLine(lines, "moved the namespace's auto_auth_path from its custom_metadata into its identity config", movedNS) == "" {
+			t.Errorf("the active node did not log the move of %s's auto_auth_path", movedNS)
+		}
+		if logLine(lines, "is not moved into its identity config", leftNS) == "" {
+			t.Errorf("the active node did not warn that %s's auto_auth_path is not moved", leftNS)
+		}
+
+		status, body := h.NSAPIRequest(t, "GET", "sys/identity/config", movedNS, port, "")
+		if status != 200 || !strings.Contains(string(body), `"auto_auth_path":"`+nsMount+`"`) {
+			t.Errorf("%s's identity config after the restart: status %d, want auto_auth_path %s: %s", movedNS, status, nsMount, body)
+		}
+		var read struct {
+			Data struct {
+				CustomMetadata map[string]string `json:"custom_metadata"`
+			} `json:"data"`
+		}
+		status, body = h.APIRequest(t, "GET", "sys/namespaces/"+movedNS, port, "")
+		if err := json.Unmarshal(body, &read); err != nil || status != 200 {
+			t.Fatalf("read %s: status %d: %v", movedNS, status, err)
+		}
+		if len(read.Data.CustomMetadata) != 1 || read.Data.CustomMetadata["team"] != "platform" || len(warningsOf(t, body)) != 0 {
+			t.Errorf("%s's record after the move: %s, want only its label and no warning", movedNS, body)
+		}
+		if status, body := operateIn(t, port, movedNS, nsRole); status != 200 {
+			t.Errorf("the agent in %s after the restart: status %d: %s", movedNS, status, body)
+		}
+
+		status, body = h.APIRequest(t, "GET", "sys/namespaces/"+leftNS, port, "")
+		const left = `custom_metadata.auto_auth_path "auth/nope/" has no effect`
+		if status != 200 || !containsWarning(warningsOf(t, body), left) || !containsWarning(warningsOf(t, body), "could not be moved") {
+			t.Errorf("%s's read: status %d, want the warning %q with the reason: %s", leftNS, status, left, body)
 		}
 	})
 }
