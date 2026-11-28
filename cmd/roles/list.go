@@ -163,16 +163,17 @@ func projectInventory(roles []*api.Role, grants map[string][]string) []map[strin
 			metadata[k] = v
 		}
 		item := map[string]any{
-			"name":           r.Name,
-			"description":    r.Description,
-			"policies":       policies,
-			"cred_spec_name": r.CredSpecName,
-			"provider_path":  r.ProviderPath,
-			"skill":          r.Skill,
-			"metadata":       metadata,
-			"governed_only":  r.GovernedOnly,
-			"key_proof_only": r.KeyProofOnly,
-			"builtin":        r.Builtin,
+			"name":             r.Name,
+			"description":      r.Description,
+			"policies":         policies,
+			"cred_spec_name":   r.CredSpecName,
+			"provider_path":    r.ProviderPath,
+			"skill":            r.Skill,
+			"metadata":         metadata,
+			"governed_only":    r.GovernedOnly,
+			"key_proof_only":   r.KeyProofOnly,
+			"ticket_key_proof": r.TicketKeyProof,
+			"builtin":          r.Builtin,
 		}
 		if grants != nil {
 			item["granted_by"] = stringsToAny(grants[r.Name])

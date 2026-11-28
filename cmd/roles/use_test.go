@@ -20,9 +20,22 @@ import (
 // for it in namespace ns.
 func useEnv(t *testing.T, ns string, ttl time.Duration, roles ...string) (addr string, seen *http.Header) {
 	t.Helper()
+	return useEnvAnswering(t, ns, ttl, http.StatusOK, roles...)
+}
+
+// useEnvAnswering is useEnv whose sys/introspect/roles answers status: the
+// roles on 200, a refusal otherwise.
+func useEnvAnswering(t *testing.T, ns string, ttl time.Duration, status int, roles ...string) (addr string, seen *http.Header) {
+	t.Helper()
 	seen = &http.Header{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		*seen = r.Header.Clone()
+		if status != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"errors": []string{"permission denied"}})
+			return
+		}
 		list := make([]map[string]any, len(roles))
 		for i, n := range roles {
 			list[i] = map[string]any{"name": n, "description": "the " + n + " role"}
@@ -95,6 +108,37 @@ func TestRoleUse_NoName(t *testing.T) {
 	out, err := runUseCmd(t)
 	require.NoError(t, err)
 	assert.Contains(t, out, "several roles", "no terminal: the roles are listed")
+}
+
+// A role asked for by name is kept when listing the roles is refused (403),
+// as a deny in the built-in policies refuses it to everyone: the break-glass
+// sign-in must still end with warden-root in force. With no role asked for,
+// or with another refusal, the error stands and no role is saved.
+func TestRoleUse_KeepsARoleItCannotCheck(t *testing.T) {
+	addr, _ := useEnvAnswering(t, "", time.Hour, http.StatusForbidden)
+	out, err := runUseCmd(t, "warden-root")
+	require.NoError(t, err)
+	assert.Contains(t, out, `could not check role "warden-root"`)
+	assert.Contains(t, out, `Using role "warden-root"`)
+	s, err := helpers.LoadSession(addr, "")
+	require.NoError(t, err)
+	assert.Equal(t, "warden-root", s.Role)
+
+	addr, _ = useEnvAnswering(t, "", time.Hour, http.StatusForbidden)
+	_, err = runUseCmd(t)
+	assert.ErrorContains(t, err, "failed to list the roles you can assume", "no role asked for")
+	s, _ = helpers.LoadSession(addr, "")
+	assert.Equal(t, "operator", s.Role, "unchanged")
+
+	addr, _ = useEnvAnswering(t, "", time.Hour, http.StatusInternalServerError)
+	_, err = runUseCmd(t, "warden-root")
+	assert.ErrorContains(t, err, "failed to list the roles you can assume", "only a 403 keeps the role")
+	s, _ = helpers.LoadSession(addr, "")
+	assert.Equal(t, "operator", s.Role, "unchanged")
+
+	useEnv(t, "", time.Hour, "operator")
+	_, err = runUseCmd(t, "warden-root")
+	assert.ErrorContains(t, err, `role "warden-root" is not one you can assume here`, "a 200 without the role still refuses it")
 }
 
 func TestRoleUse_NoSession(t *testing.T) {

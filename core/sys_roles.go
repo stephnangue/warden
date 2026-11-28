@@ -133,8 +133,10 @@ func roleToMap(r *logical.Role) map[string]any {
 		"metadata":       metadata,
 		"governed_only":  r.GovernedOnly,
 		"key_proof_only": r.KeyProofOnly,
-		"created_at":     r.CreatedAt,
-		"updated_at":     r.UpdatedAt,
+		// Set on built-in roles only; shown on every role, false elsewhere.
+		"ticket_key_proof": r.TicketKeyProof,
+		"created_at":       r.CreatedAt,
+		"updated_at":       r.UpdatedAt,
 	}
 }
 
@@ -267,7 +269,7 @@ func (b *SystemBackend) handleRoleRead(ctx context.Context, req *logical.Request
 	// A built-in, where the namespace has them, wins over a role stored under
 	// its name by an earlier release, as it does at grant time.
 	if i := builtinRoleIndex(name); i >= 0 {
-		if ns, err := namespace.FromContext(ctx); err == nil && builtinRolesEnabled(ns.ID, ns) {
+		if ns, err := namespace.FromContext(ctx); err == nil && builtinRoleResolves(i, ns.ID, ns) {
 			return b.respondSuccess(builtinRoleData(i)), nil
 		}
 	}
@@ -290,13 +292,17 @@ func legacyReservedRolesWarning(names ...string) string {
 }
 
 // builtinRoleData is the read of the built-in at index i: roleToMap, marked
-// built-in, with the body it grants and its hash.
+// built-in, with the body it grants and its hash. warden-root has no body: its
+// grant is the root policy, and a note says so.
 func builtinRoleData(i int) map[string]any {
 	r := builtinRoles[i]
 	data := roleToMap(r.role)
 	data["builtin"] = true
 	data["policy_document"] = strings.TrimLeft(r.body, "\n")
 	data["hash"] = r.role.Hash()
+	if r.role.Name == builtinRootRole {
+		data["note"] = builtinRootRoleNote
+	}
 	return data
 }
 
@@ -385,7 +391,7 @@ func (b *SystemBackend) handleRoleDelete(ctx context.Context, req *logical.Reque
 		// is deleted above; the built-in itself cannot be. Where the
 		// namespace has no built-ins, there is nothing by that name.
 		if errors.Is(err, ErrRoleNotFound) && isBuiltinRoleName(name) {
-			if ns, nsErr := namespace.FromContext(ctx); nsErr == nil && builtinRolesEnabled(ns.ID, ns) {
+			if ns, nsErr := namespace.FromContext(ctx); nsErr == nil && builtinRoleResolves(builtinRoleIndex(name), ns.ID, ns) {
 				return logical.ErrorResponse(errReservedRoleName(name)), nil
 			}
 		}
@@ -446,7 +452,11 @@ func (b *SystemBackend) handleRoleList(ctx context.Context, req *logical.Request
 		all = append(all, listed{r.Name, roleToMap(r)})
 	}
 	if builtins {
+		ns, _ := namespace.FromContext(ctx)
 		for i := range builtinRoles {
+			if !builtinRoleResolves(i, ns.ID, ns) {
+				continue
+			}
 			item := roleToMap(builtinRoles[i].role)
 			item["builtin"] = true
 			all = append(all, listed{builtinRoles[i].role.Name, item})

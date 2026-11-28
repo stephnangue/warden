@@ -667,6 +667,33 @@ func TestConfigWrite_FactsRefused(t *testing.T) {
 	}
 }
 
+// PinningGaps names what a cert mount's config leaves unpinned for holding an
+// operator role with no key proof: aliases from a field that names one holder
+// (cn, uri_san or serial), and, with cn aliases, a single anchor. With more
+// than one anchor, every rule must pin the one it trusts ("ca").
+func TestPinningGaps(t *testing.T) {
+	unconfigured, _ := createTestBackend(t)
+	assert.Equal(t, []string{"the mount is not configured"}, unconfigured.PinningGaps())
+
+	root := issueCA(t, "Root", newFixtureKey(t), nil)
+	other := issueCA(t, "Other", newFixtureKey(t), nil)
+	b := factsBackend(t, root, nil)
+	assert.Empty(t, b.PinningGaps(), "one anchor, cn aliases")
+	assert.Nil(t, b.PinnedRuleFacts())
+
+	b = factsBackend(t, root, map[string]any{"alias_name_source": "dns_san"})
+	assert.Equal(t, []string{`alias_name_source "dns_san" can name more than one workload; use one of ["cn" "uri_san" "serial"]`},
+		b.PinningGaps())
+
+	two := &authority{pem: root.pem + other.pem}
+	b = factsBackend(t, two, map[string]any{"alias_name_source": "uri_san"})
+	assert.Empty(t, b.PinningGaps(), "uri_san aliases don't collide across anchors")
+	assert.Equal(t, []string{factCA}, b.PinnedRuleFacts(), "each rule pins its anchor")
+
+	b = factsBackend(t, two, nil)
+	assert.Equal(t, []string{fmt.Sprintf(cnAliasSpansAnchors, 2)}, b.PinningGaps())
+}
+
 // alias_name_source names the certificate field a native identity is taken
 // from: cn by default, or another identity field; it is stored, reloaded,
 // kept by a write that leaves it out, and refused when it names a field that

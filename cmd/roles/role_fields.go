@@ -137,6 +137,11 @@ func printRoleTable(data map[string]any) {
 		// granted the role is what an operator reads it for.
 		rows = append(rows, []any{"Key Proof Only", cell(data["key_proof_only"])})
 	}
+	if tp, _ := data["ticket_key_proof"].(bool); tp {
+		// Set on built-in roles only, so shown only when set.
+		rows = append(rows, []any{"Ticket Key Proof", "true (a ticket must prove its key; a workload credential needs none)"})
+	}
+	add("Note", data["note"])
 	add("Hash", data["hash"])
 	add("Created At", data["created_at"])
 	add("Updated At", data["updated_at"])

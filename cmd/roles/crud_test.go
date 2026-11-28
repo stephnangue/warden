@@ -515,4 +515,31 @@ func TestPrintRoleTable(t *testing.T) {
 	assert.NotContains(t, out, "Description")
 	assert.NotContains(t, out, "Skill")
 	assert.True(t, strings.Contains(out, "Cred Spec"))
+	assert.NotContains(t, out, "Ticket Key Proof", "shown only when set")
+	assert.NotContains(t, out, "Note")
+}
+
+// A built-in that needs a key proof from a ticket says so, and warden-root's
+// note is shown.
+func TestPrintRoleTable_Builtins(t *testing.T) {
+	capture := func(data map[string]any) string {
+		t.Helper()
+		orig := os.Stdout
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = w
+		printRoleTable(data)
+		_ = w.Close()
+		os.Stdout = orig
+		raw, _ := io.ReadAll(r)
+		return string(raw)
+	}
+	out := capture(map[string]any{"name": "warden-admin", "builtin": true, "key_proof_only": false, "ticket_key_proof": true})
+	assert.Contains(t, out, "Ticket Key Proof")
+	assert.Contains(t, out, "a workload credential needs none")
+
+	out = capture(map[string]any{"name": "warden-root", "builtin": true, "key_proof_only": true, "ticket_key_proof": false,
+		"note": "grants the root policy: every check is skipped. It can't be copied to a role of your own."})
+	assert.NotContains(t, out, "Ticket Key Proof")
+	assert.Contains(t, out, "grants the root policy")
 }

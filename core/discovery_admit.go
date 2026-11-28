@@ -248,13 +248,15 @@ func (c *Core) discoverFromAdmissions(ctx context.Context, req *logical.Request)
 	slices.SortFunc(admitted, func(a, b discoveryAdmitted) int { return strings.Compare(a.mount, b.mount) })
 
 	// A role the next request would refuse is not listed: a governed_only
-	// role a virtual group grants, or a key_proof_only role whose target would
-	// not take a certificate the handshake proved. Each is judged at its own
-	// target, since the credential a request presents depends on the mount.
+	// role a virtual group grants, or a role needing a key proof from this raw
+	// credential (key_proof_only) whose target would not take a certificate
+	// the handshake proved. A ticket-only key proof doesn't apply: the
+	// credential is not a ticket. Each is judged at its own target, since the
+	// credential a request presents depends on the mount.
 	var granted []*logical.Role
 	for i, r := range roles {
 		if t := targetOf[i]; t != "" {
-			if g, ok := grants[t][r.Name]; ok && r.GrantedThrough(g.Type) && (!r.KeyProofOnly || c.certProvenAt(ctx, req, t)) {
+			if g, ok := grants[t][r.Name]; ok && r.GrantedThrough(g.Type) && (!r.KeyProofRequired(false) || c.certProvenAt(ctx, req, t)) {
 				granted = append(granted, r)
 			}
 		}

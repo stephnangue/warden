@@ -37,6 +37,34 @@ func ParseMaxAge(raw any) (time.Duration, error) {
 	return d, nil
 }
 
+// AgePinningGaps returns what a workload mount's max_age and token_ttl leave
+// unpinned: max_age unset, or token_ttl longer than max_age. A token is
+// checked against max_age when it is first presented, and the admission is
+// then reused until token_ttl, so the window a copied token works in is at
+// most max_age plus token_ttl.
+func AgePinningGaps(maxAge, tokenTTL time.Duration) []string {
+	if maxAge <= 0 {
+		return []string{"max_age is not set"}
+	}
+	if tokenTTL > maxAge {
+		return []string{fmt.Sprintf("token_ttl (%s) is longer than max_age (%s)", tokenTTL, maxAge)}
+	}
+	return nil
+}
+
+// AliasPinningGaps returns the gap of a workload mount whose aliases come from
+// source, the fact its naming takes them from, when source is none of single,
+// the sources that name one workload: an alias of a shared claim (a
+// repository, a namespace) makes an exact rule name a whole class.
+func AliasPinningGaps(source string, single ...string) []string {
+	for _, s := range single {
+		if s == source {
+			return nil
+		}
+	}
+	return []string{fmt.Sprintf("alias_name_source %q can name more than one workload; use one of %q", source, single)}
+}
+
 // ErrNoIssueTime is CheckMaxAge's refusal of a credential that does not say
 // when it was issued while a max_age is set.
 var ErrNoIssueTime = errors.New("credential has no issue time")

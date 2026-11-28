@@ -79,22 +79,30 @@ func TestBuiltinSurfaces_RoleReadList(t *testing.T) {
 }
 
 // Discovery lists the built-ins a ticket is granted, and list_roles says why
-// they have no url and no skill. A ticket of acme/ asking from
-// acme/dev/ lists the built-ins of acme/, where its roles resolve.
+// they have no url and no skill. A ticket lists warden-admin only once it
+// proves its key: the next request would refuse it otherwise. A ticket of
+// acme/ asking from acme/dev/ lists the built-ins of acme/, where its roles
+// resolve.
 func TestBuiltinSurfaces_Discovery(t *testing.T) {
 	e := newTicketRequestEnv(t)
 	_, err := e.c.identityStore.CreateGroup(e.ctx, &logical.Group{
-		Name: "operators", Type: logical.GroupTypeVirtual, Roles: []string{"warden-admin"},
+		Name: "operators", Type: logical.GroupTypeVirtual, Roles: []string{"warden-admin", "warden-viewer"},
 		Rules: []logical.GroupRule{{"mount": {"auth/oidc/"}, "kind": {"human"}, "roles": {"Warden.Operator"}}},
 	})
 	require.NoError(t, err)
 
-	resp, _, err := e.do("sys/introspect/roles", wardenToken(e.value))
+	resp, _, err := e.doProved("sys/introspect/roles", nil)
 	require.NoError(t, err)
 	roles := resp.Data["roles"].([]admittedRole)
-	require.Len(t, roles, 2)
+	require.Len(t, roles, 3)
 	assert.Equal(t, admittedRole{Name: "operator", Description: "day-to-day operations"}, roles[0])
 	assert.Equal(t, admittedRole{Name: "warden-admin", Description: builtinRoleValue("warden-admin").Description}, roles[1])
+	assert.Equal(t, admittedRole{Name: "warden-viewer", Description: builtinRoleValue("warden-viewer").Description}, roles[2])
+
+	resp, _, err = e.do("sys/introspect/roles", wardenToken(e.value))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"operator", "warden-viewer"}, roleNames(resp.Data["roles"].([]admittedRole)),
+		"an unbound ticket is not offered warden-admin")
 
 	srv := startMCPTestServer(t, e.c, nil)
 	session := connectMCPWithHeaders(t, srv, wardenToken(e.value))
@@ -102,11 +110,11 @@ func TestBuiltinSurfaces_Discovery(t *testing.T) {
 	require.NoError(t, err)
 	out := decodeListRoles(t, res)
 	require.Len(t, out.Roles, 2)
-	admin := out.Roles[1]
-	assert.Equal(t, "warden-admin", admin.Name)
-	assert.Empty(t, admin.URL)
-	assert.Empty(t, admin.Skill)
-	assert.Contains(t, out.Warnings, `role "warden-admin": built-in operator role; it is used on Warden's own API with ?role= or X-Warden-Role, not through a provider`)
+	viewer := out.Roles[1]
+	assert.Equal(t, "warden-viewer", viewer.Name)
+	assert.Empty(t, viewer.URL)
+	assert.Empty(t, viewer.Skill)
+	assert.Contains(t, out.Warnings, `role "warden-viewer": built-in operator role; it is used on Warden's own API with ?role= or X-Warden-Role, not through a provider`)
 
 	// A parent's ticket, in a child: the parent's built-ins.
 	b := newBuiltinEnv(t)
@@ -163,6 +171,75 @@ func TestBuiltinSurfaces_GroupWarnings(t *testing.T) {
 	require.NoError(t, err)
 	w = write(namespace.ContextWithNamespace(context.Background(), beta), &logical.Group{Name: "later", Type: logical.GroupTypeStatic, Roles: []string{"warden-viewer"}})
 	assert.Contains(t, w, `role "warden-viewer" is a built-in role and built-in roles are not enabled in this namespace (enable_builtin_roles=false); the group grants it once they are`)
+}
+
+// pinnedFactsBackend is a factsBackend for workloads that reports its
+// pinning: the gaps its config leaves, and aliases taken from sub.
+type pinnedFactsBackend struct {
+	*factsBackend
+	mf   *logical.MountFacts
+	gaps []string
+}
+
+var _ logical.WorkloadPinning = (*pinnedFactsBackend)(nil)
+
+func (b *pinnedFactsBackend) MountFacts() *logical.MountFacts { return b.mf }
+func (b *pinnedFactsBackend) PinningGaps() []string           { return b.gaps }
+func (b *pinnedFactsBackend) PinnedRuleFacts() []string       { return nil }
+
+// mountPinnedBackend mounts a pinnedFactsBackend of type typ at auth/<path>,
+// whose config leaves gaps.
+func mountPinnedBackend(t *testing.T, c *Core, typ, path string, gaps []string) {
+	t.Helper()
+	naming := testNaming(t, "", nil)
+	naming.AliasSource = "sub"
+	mf := &logical.MountFacts{}
+	mf.Publish(naming)
+	b := &pinnedFactsBackend{factsBackend: &factsBackend{typ: typ, names: []string{"sub"}}, mf: mf, gaps: gaps}
+	c.authMethods[typ] = func(context.Context, *logical.BackendConfig) (logical.Backend, error) { return b, nil }
+	require.NoError(t, c.mount(rootCtx(), &MountEntry{Class: mountClassAuth, Type: typ, Path: path}))
+}
+
+// A group granting operator built-ins through a workload mount warns, once,
+// of every pin the mount's config and the rule lack, beside the B19 warning:
+// pinning stands in for the key proof a ticket gives. A pinned mount and an
+// exact rule draw the B19 warning alone; warden-viewer, which needs no key
+// proof, and a static group draw no pinning warning.
+func TestBuiltinSurfaces_PinningWarnings(t *testing.T) {
+	c := createTestCore(t)
+	mountPinnedBackend(t, c, "ci-fake", "ci/", []string{"bound_issuer is not set", "max_age is not set"})
+	mountPinnedBackend(t, c, "pinned-fake", "pinned/", nil)
+	write := func(g *logical.Group) []string {
+		t.Helper()
+		w, err := c.identityStore.CreateGroup(rootCtx(), g)
+		require.NoError(t, err)
+		return w
+	}
+	notPinned := func(w []string) []string {
+		var out []string
+		for _, s := range w {
+			if strings.Contains(s, "is not pinned") {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+
+	w := write(&logical.Group{Name: "ci-admins", Type: logical.GroupTypeVirtual,
+		Roles: []string{"warden-admin", "warden-provider-admin", "warden-viewer"},
+		Rules: []logical.GroupRule{{"mount": {"auth/ci/"}, "sub": {"repo:acme/*"}}}})
+	assert.Equal(t, []string{`rules[0]: mount "auth/ci/" holds "warden-admin", "warden-provider-admin" with no key proof and is not pinned: ` +
+		`bound_issuer is not set; max_age is not set; the rule does not select sub with exact values`}, notPinned(w), "once, naming every gap")
+	assert.Contains(t, w, `rules[0]: mount "auth/ci/" admits agents; an unclaimed agent would hold the operator role "warden-admin" through this rule — list a governed entity in a static group instead`)
+
+	w = write(&logical.Group{Name: "prod-admins", Type: logical.GroupTypeVirtual, Roles: []string{"warden-admin"},
+		Rules: []logical.GroupRule{{"mount": {"auth/pinned/"}, "sub": {"repo:acme/infra:environment:production"}}}})
+	assert.Empty(t, notPinned(w), "a pinned mount and an exact sub")
+	assert.Contains(t, w, `rules[0]: mount "auth/pinned/" admits agents; an unclaimed agent would hold the operator role "warden-admin" through this rule — list a governed entity in a static group instead`)
+
+	w = write(&logical.Group{Name: "readers", Type: logical.GroupTypeVirtual, Roles: []string{"warden-viewer"},
+		Rules: []logical.GroupRule{{"mount": {"auth/ci/"}}}})
+	assert.Empty(t, notPinned(w), "warden-viewer needs no key proof")
 }
 
 // A locked namespace's read and list carry no unlock key: warden-viewer reads

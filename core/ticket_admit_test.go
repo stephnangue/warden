@@ -395,6 +395,30 @@ func (e *ticketRequestEnv) do(path string, headers map[string]string) (*logical.
 	return resp, req, err
 }
 
+// doProved is do with e's bound ticket on X-Warden-Token and a proof of its
+// key, signed over headers as the CLI signs one. On a provider's surface a
+// bound ticket names its role in X-Warden-Role, which the proof signs.
+func (e *ticketRequestEnv) doProved(path string, headers map[string]string) (*logical.Response, *logical.Request, error) {
+	e.t.Helper()
+	hr := httptest.NewRequest(http.MethodGet, "/v1/"+path, nil)
+	for k, v := range headers {
+		hr.Header.Set(k, v)
+	}
+	hr.Header.Set(logical.HeaderWardenToken, e.bound)
+	hr.Header.Set(dpop.HeaderName, signProof(e.t, e.key, e.bound, hr, "", time.Now()))
+	reqPath, query, _ := strings.Cut(path, "?")
+	op := logical.ReadOperation
+	if strings.HasSuffix(reqPath, "sys/providers") {
+		op = logical.ListOperation
+	}
+	req := &logical.Request{Path: reqPath, Operation: op, HTTPRequest: hr, RequestID: "req-ticket"}
+	if role, ok := strings.CutPrefix(query, "role="); ok {
+		req.Data = map[string]any{"role": role}
+	}
+	resp, err := e.c.HandleRequest(context.Background(), req)
+	return resp, req, err
+}
+
 func wardenToken(v string) map[string]string { return map[string]string{logical.HeaderWardenToken: v} }
 
 func with(h map[string]string, k, v string) map[string]string {

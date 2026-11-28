@@ -2,6 +2,7 @@ package cert
 
 import (
 	"crypto/x509"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -80,6 +81,42 @@ func (b *certAuthBackend) AliasChange(data map[string]any) (from, to string) {
 	return helper.AliasChange(b.mountFacts, cur, data, func(c *helper.FactsConfig) {
 		c.CompileFields(certBuiltinFacts(), certAliasPolicy)
 	})
+}
+
+var _ logical.WorkloadPinning = (*certAuthBackend)(nil)
+
+// PinningGaps implements logical.WorkloadPinning: a cert mount is pinned by
+// aliases taken from a field that names one certificate holder (cn, uri_san
+// or serial), and, when they are common names, by a single anchor: two CAs
+// can issue the same cn.
+func (b *certAuthBackend) PinningGaps() []string {
+	b.configMu.RLock()
+	cfg := b.config
+	b.configMu.RUnlock()
+	if cfg == nil {
+		return []string{"the mount is not configured"}
+	}
+	n := b.mountFacts.Load()
+	if n == nil {
+		return nil
+	}
+	gaps := helper.AliasPinningGaps(n.AliasSource, factCommonName, factURISAN, factSerial)
+	if anchors := countPEMCertificates(cfg.TrustedCAPEM); n.AliasSource == factCommonName && anchors > 1 {
+		gaps = append(gaps, fmt.Sprintf(cnAliasSpansAnchors, anchors))
+	}
+	return gaps
+}
+
+// PinnedRuleFacts implements logical.WorkloadPinning: with more than one
+// anchor, every rule pins the one it trusts ("ca").
+func (b *certAuthBackend) PinnedRuleFacts() []string {
+	b.configMu.RLock()
+	cfg := b.config
+	b.configMu.RUnlock()
+	if cfg == nil || countPEMCertificates(cfg.TrustedCAPEM) <= 1 {
+		return nil
+	}
+	return []string{factCA}
 }
 
 var _ logical.CredentialFormatProvider = (*certAuthBackend)(nil)

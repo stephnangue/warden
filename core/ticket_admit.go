@@ -224,11 +224,12 @@ func (c *Core) discoveryFromTicket(ctx context.Context, te *logical.TokenEntry, 
 	m := compute(adm, n, c.grantIndex(issuing.ID), now)
 
 	// A human's grants are all virtual (humans are never claimed), so a
-	// governed_only role is never listed, and a key_proof_only role is listed
-	// only once the key is proved: the next request would refuse either.
+	// governed_only role is never listed, and a role that needs a key proof
+	// from a ticket is listed only once the key is proved: the next request
+	// would refuse either.
 	var granted []*logical.Role
 	for _, r := range c.namespaceRoles(issuing) {
-		if g, ok := m.Roles[r.Name]; ok && r.GrantedThrough(g.Type) && (!r.KeyProofOnly || proven) {
+		if g, ok := m.Roles[r.Name]; ok && r.GrantedThrough(g.Type) && (!r.KeyProofRequired(true) || proven) {
 			granted = append(granted, r)
 		}
 	}
