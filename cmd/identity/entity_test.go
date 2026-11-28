@@ -559,6 +559,20 @@ func TestIdentityConfig_AutoAuthPath(t *testing.T) {
 	assert.Equal(t, sent, f.count(), "a dry run sends nothing")
 }
 
+// reset -force sends force, and a reset without it doesn't.
+func TestIdentityConfig_ResetForce(t *testing.T) {
+	f, _, _ := setupFake(t, http.StatusOK, `{"data":{"unknown_aliases":"observe","exempt_mounts":[]}}`)
+	t.Cleanup(func() { configResetForce = false })
+
+	require.NoError(t, runConfigReset(ConfigResetCmd, nil))
+	assert.Equal(t, http.MethodDelete, f.last(t).method)
+	assert.Empty(t, f.last(t).query.Get("force"))
+
+	require.NoError(t, ConfigResetCmd.Flags().Set("force", "true"))
+	require.NoError(t, runConfigReset(ConfigResetCmd, nil))
+	assert.Equal(t, "true", f.last(t).query.Get("force"))
+}
+
 // -dry-run validates the payload against the server's schema of the path
 // and sends nothing; a field the path does not take is flagged.
 func TestEntity_DryRun(t *testing.T) {

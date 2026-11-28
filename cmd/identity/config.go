@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ var (
 	configAutoAuthPath   string
 	configForce          bool
 	configJSON           string
+	configResetForce     bool
 
 	ConfigCmd = &cobra.Command{
 		Use:   "config",
@@ -96,8 +98,18 @@ Usage: warden identity config write [options]
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Short:         "Restore the defaults of the namespace's identity config (sudo)",
-		Args:          cobra.NoArgs,
-		RunE:          runConfigReset,
+		Long: `
+Usage: warden identity config reset [options]
+
+  Restore the defaults: unknown_aliases observe, no exempt mount, no
+  auto_auth_path. A reset that would refuse your own requests (they are
+  admitted through the auto_auth_path it clears) is refused unless you
+  pass -force. Requires a token with sudo on sys/identity/config.
+
+      $ warden identity config reset
+`,
+		Args: cobra.NoArgs,
+		RunE: runConfigReset,
 	}
 )
 
@@ -111,6 +123,8 @@ func init() {
 	fs.BoolVar(&configForce, "force", false, "Write a config that would refuse your own requests")
 	fs.StringVarP(&configJSON, "json", "j", "",
 		"Full JSON payload — '<json>', '@file.json', or '-' for stdin (mutually exclusive with the typed flags)")
+
+	ConfigResetCmd.Flags().BoolVar(&configResetForce, "force", false, "Reset even if it would refuse your own requests")
 
 	ConfigCmd.AddCommand(ConfigReadCmd)
 	ConfigCmd.AddCommand(ConfigWriteCmd)
@@ -232,7 +246,7 @@ func runConfigReset(cmd *cobra.Command, args []string) error {
 	if helpers.ResolveDryRun() {
 		return helpers.DryRun(c, "DELETE", "sys/identity/config", nil)
 	}
-	cfg, err := c.Sys().ResetIdentityConfig()
+	cfg, err := c.Sys().ResetIdentityConfigWithOptions(context.Background(), &api.ResetIdentityConfigOptions{Force: configResetForce})
 	if err != nil {
 		return fmt.Errorf("error resetting the identity config: %w", err)
 	}

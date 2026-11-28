@@ -144,10 +144,11 @@ func (b *SystemBackend) handleIdentityConfigRead(ctx context.Context, req *logic
 // fields present replace the stored ones, the others are kept. A config that
 // would refuse the writer's own requests is refused unless force.
 func (b *SystemBackend) handleIdentityConfigWrite(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	cfg, err := b.core.identityStore.IdentityConfig(ctx)
+	prev, err := b.core.identityStore.IdentityConfig(ctx)
 	if err != nil {
 		return b.entityErrorResponse("", err), nil
 	}
+	cfg := prev.clone()
 	if v, ok := d.GetOk("unknown_aliases"); ok {
 		mode, err := parseUnknownAliases(v.(string))
 		if err != nil {
@@ -179,26 +180,32 @@ func (b *SystemBackend) handleIdentityConfigWrite(ctx context.Context, req *logi
 		}
 	}
 
-	var warnings []string
-	if reason := writerVerdict(ctx, cfg, req.TokenEntry()); reason != "" {
-		if !d.Get("force").(bool) {
-			return logical.ErrorResponse(logical.ErrConflictf(
-				"this config would refuse the writer's own requests (%s); pass force=true to write it anyway", reason)), nil
-		}
-		warnings = append(warnings, fmt.Sprintf("forced: this config refuses the writer's own requests (%s)", reason))
+	forced, err := forceLockout("this config", writerLockout(ctx, prev, cfg, req.TokenEntry()), d.Get("force").(bool))
+	if err != nil {
+		return logical.ErrorResponse(err), nil
 	}
 	if err := b.core.identityStore.SetIdentityConfig(ctx, cfg); err != nil {
 		return b.entityErrorResponse("", err), nil
 	}
 	data := b.identityConfigToMap(cfg)
-	appendWarnings(data, warnings...)
+	appendWarnings(data, forced...)
 	appendWarnings(data, b.identityConfigWarnings(ctx, cfg)...)
 	return b.respondSuccess(data), nil
 }
 
 // handleIdentityConfigDelete handles DELETE sys/identity/config: the defaults,
-// which refuse no one but the suspended and retired.
+// which refuse no one but the suspended and retired, and name no
+// auto_auth_path. A reset that would refuse the writer's own requests is
+// refused unless force.
 func (b *SystemBackend) handleIdentityConfigDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	prev, err := b.core.identityStore.IdentityConfig(ctx)
+	if err != nil {
+		return b.entityErrorResponse("", err), nil
+	}
+	forced, err := forceLockout("the defaults", writerLockout(ctx, prev, &identityConfig{}, req.TokenEntry()), d.Get("force").(bool))
+	if err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 	if err := b.core.identityStore.SetIdentityConfig(ctx, nil); err != nil {
 		return b.entityErrorResponse("", err), nil
 	}
@@ -206,24 +213,46 @@ func (b *SystemBackend) handleIdentityConfigDelete(ctx context.Context, req *log
 	if err != nil {
 		return b.entityErrorResponse("", err), nil
 	}
-	return b.respondSuccess(b.identityConfigToMap(cfg)), nil
+	data := b.identityConfigToMap(cfg)
+	appendWarnings(data, forced...)
+	return b.respondSuccess(data), nil
 }
 
-// writerVerdict returns the identity verdict cfg, the config of the namespace
-// in ctx, would give the writer te: an agent, with the native identity and
-// entity its own request resolved. A token no mount issued (root) and a
-// human's ticket are never judged, so they are never locked out, and root
-// stays the way back. A writer of another namespace (a parent's token writing
-// a child's config) is judged by its own namespace's config, not this one.
-func writerVerdict(ctx context.Context, cfg *identityConfig, te *logical.TokenEntry) string {
+// forceLockout refuses with 409 a write of what (the config it writes) for
+// reason, why what would refuse the writer's own requests, unless force.
+// Forced, it returns the warning for the write's response. No reason, no
+// refusal and no warning.
+func forceLockout(what, reason string, force bool) ([]string, error) {
+	if reason == "" {
+		return nil, nil
+	}
+	if !force {
+		return nil, logical.ErrConflictf("%s would refuse the writer's own requests (%s); pass force=true to write it anyway", what, reason)
+	}
+	return []string{fmt.Sprintf("forced: %s refuses the writer's own requests (%s)", what, reason)}, nil
+}
+
+// writerLockout returns why next, the config about to replace prev in the
+// namespace in ctx, would refuse the requests of the writer te, or "": the
+// identity verdict next gives it, an agent with the native identity and
+// entity its own request resolved; or te was admitted through the mount
+// prev's auto_auth_path names, and next names another or none. A token no
+// mount issued (root) and a human's ticket are never caught, so they are
+// never locked out, and root stays the way back. A writer of another
+// namespace (a parent's token writing a child's config) is judged by its own
+// namespace's config, not this one.
+func writerLockout(ctx context.Context, prev, next *identityConfig, te *logical.TokenEntry) string {
 	if te == nil || te.Admission == nil || te.MountAccessor == "" {
 		return ""
 	}
 	if ns, err := namespace.FromContext(ctx); err != nil || ns.ID != te.NamespaceID {
 		return ""
 	}
-	if reason, refused := identityVerdict(cfg, te.Admission, &logical.Membership{Naming: te.Admission.Mount.Load(), Entity: te.Entity}); refused {
+	if reason, refused := identityVerdict(next, te.Admission, &logical.Membership{Naming: te.Admission.Mount.Load(), Entity: te.Entity}); refused {
 		return reason
+	}
+	if prev.AutoAuthMount == te.MountAccessor && next.AutoAuthMount != te.MountAccessor {
+		return fmt.Sprintf("they are admitted through auto_auth_path %s, which it no longer names", prev.AutoAuthPath)
 	}
 	return ""
 }

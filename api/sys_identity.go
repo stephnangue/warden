@@ -796,7 +796,7 @@ func (c *Sys) ReadIdentityConfig() (*IdentityConfig, error) {
 
 // ReadIdentityConfigWithContext reads the identity config with context.
 func (c *Sys) ReadIdentityConfigWithContext(ctx context.Context) (*IdentityConfig, error) {
-	return c.identityConfigRequest(ctx, http.MethodGet, nil)
+	return c.identityConfigRequest(ctx, http.MethodGet, nil, false)
 }
 
 // WriteIdentityConfig writes the fields input sets to the identity config of
@@ -807,7 +807,7 @@ func (c *Sys) WriteIdentityConfig(input *IdentityConfigInput) (*IdentityConfig, 
 
 // WriteIdentityConfigWithContext writes the identity config with context.
 func (c *Sys) WriteIdentityConfigWithContext(ctx context.Context, input *IdentityConfigInput) (*IdentityConfig, error) {
-	return c.identityConfigRequest(ctx, http.MethodPost, input.body())
+	return c.identityConfigRequest(ctx, http.MethodPost, input.body(), false)
 }
 
 // ResetIdentityConfig restores the defaults of the identity config of the
@@ -818,14 +818,34 @@ func (c *Sys) ResetIdentityConfig() (*IdentityConfig, error) {
 
 // ResetIdentityConfigWithContext resets the identity config with context.
 func (c *Sys) ResetIdentityConfigWithContext(ctx context.Context) (*IdentityConfig, error) {
-	return c.identityConfigRequest(ctx, http.MethodDelete, nil)
+	return c.ResetIdentityConfigWithOptions(ctx, nil)
 }
 
-func (c *Sys) identityConfigRequest(ctx context.Context, method string, body map[string]any) (*IdentityConfig, error) {
+// ResetIdentityConfigOptions are the options of
+// ResetIdentityConfigWithOptions.
+type ResetIdentityConfigOptions struct {
+	// Force resets a config whose auto_auth_path names the mount the
+	// caller's own requests are admitted through: they are refused once it
+	// is reset.
+	Force bool
+}
+
+// ResetIdentityConfigWithOptions is ResetIdentityConfigWithContext with
+// options; nil opts is the zero options.
+func (c *Sys) ResetIdentityConfigWithOptions(ctx context.Context, opts *ResetIdentityConfigOptions) (*IdentityConfig, error) {
+	return c.identityConfigRequest(ctx, http.MethodDelete, nil, opts != nil && opts.Force)
+}
+
+// identityConfigRequest sends method to sys/identity/config with body, and
+// force as a query parameter when set (a write sends its force in body).
+func (c *Sys) identityConfigRequest(ctx context.Context, method string, body map[string]any, force bool) (*IdentityConfig, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
 	r := c.c.NewRequest(method, "/v1/sys/identity/config")
+	if force {
+		r.Params.Set("force", "true")
+	}
 	if body != nil {
 		if err := r.SetJSONBody(body); err != nil {
 			return nil, err

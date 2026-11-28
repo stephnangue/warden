@@ -874,6 +874,82 @@ func TestIdentityConfig_ParentWriterNotJudgedByChild(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, resp.StatusCode)
 }
 
+// An agent admitted through the namespace's auto_auth_path is refused, with
+// 409, a write that names another mount or none, and a reset, unless force:
+// its own requests would be refused after. A write that keeps the mount is
+// not caught, nor is an agent of another mount, a person, the root token, or
+// a parent's writer.
+func TestIdentityConfig_AutoAuthPathWriterLockout(t *testing.T) {
+	c := setupEntityMounts(t)
+	ctx := rootCtx()
+	mountRawCredentialBackend(t, c, ctx, "ci-fake", "ci/", "")
+	mountRawCredentialBackend(t, c, ctx, "ci2-fake", "ci2/", "")
+	ci := accessorOf(t, c, "ci/")
+	mf := &logical.MountFacts{}
+	mf.Publish(testNaming(t, "", nil))
+	agentAt := func(acc, nsID string) *logical.TokenEntry {
+		return &logical.TokenEntry{ID: "w", PrincipalID: "ops", MountAccessor: acc, NamespaceID: nsID,
+			Admission: &logical.Admission{MountAccessor: acc, AliasName: "ops", Mount: mf}}
+	}
+	agent := agentAt(ci, namespace.RootNamespaceID)
+	cfgReq := func(ctx context.Context, te *logical.TokenEntry, op logical.Operation, data map[string]any) *logical.Response {
+		return tokenRequest(t, c, ctx, te, op, "identity/config", data)
+	}
+	path := func() string {
+		return cfgReq(ctx, rootEntry, logical.ReadOperation, nil).Data["auto_auth_path"].(string)
+	}
+	require.Equal(t, http.StatusOK, cfgReq(ctx, rootEntry, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/"}).StatusCode)
+
+	const reason = "(they are admitted through auto_auth_path auth/ci/, which it no longer names)"
+	for name, tc := range map[string]struct {
+		op   logical.Operation
+		data map[string]any
+		what string
+	}{
+		"another mount": {logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci2/"}, "this config"},
+		"none":          {logical.UpdateOperation, map[string]any{"auto_auth_path": ""}, "this config"},
+		"a reset":       {logical.DeleteOperation, map[string]any{}, "the defaults"},
+	} {
+		resp := cfgReq(ctx, agent, tc.op, tc.data)
+		assert.Equal(t, http.StatusConflict, resp.StatusCode, name)
+		require.Error(t, resp.Err, name)
+		assert.Equal(t, tc.what+" would refuse the writer's own requests "+reason+"; pass force=true to write it anyway", resp.Err.Error(), name)
+		assert.Equal(t, "auth/ci/", path(), "%s: nothing written", name)
+
+		tc.data["force"] = true
+		resp = cfgReq(ctx, agent, tc.op, tc.data)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%s: %v", name, resp.Err)
+		assert.Contains(t, respWarnings(resp), "forced: "+tc.what+" refuses the writer's own requests "+reason, name)
+		require.Equal(t, http.StatusOK, cfgReq(ctx, rootEntry, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/"}).StatusCode)
+	}
+
+	resp := cfgReq(ctx, agent, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/", "unknown_aliases": "observe"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "the same mount: %v", resp.Err)
+	assert.Empty(t, respWarnings(resp))
+
+	for name, te := range map[string]*logical.TokenEntry{
+		"an agent of another mount": agentAt(accessorOf(t, c, "jwt/"), namespace.RootNamespaceID),
+		"a person":                  {ID: "p", PrincipalID: "ada", MountAccessor: accessorOf(t, c, "humans/"), NamespaceID: namespace.RootNamespaceID},
+		"the root token":            rootEntry,
+	} {
+		resp := cfgReq(ctx, te, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci2/"})
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%s: %v", name, resp.Err)
+		assert.Empty(t, respWarnings(resp), name)
+		require.Equal(t, http.StatusOK, cfgReq(ctx, rootEntry, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/"}).StatusCode)
+	}
+
+	// A parent's writer clearing a child's auto_auth_path is judged by the
+	// parent's config, where it is admitted elsewhere.
+	child := &namespace.Namespace{Path: "team-a/"}
+	require.NoError(t, c.namespaceStore.SetNamespace(ctx, child))
+	cctx := namespace.ContextWithNamespace(rootCtx(), child)
+	mountRawCredentialBackend(t, c, cctx, "ci-fake", "ci/", "")
+	require.Equal(t, http.StatusOK, cfgReq(cctx, rootEntry, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/"}).StatusCode)
+	resp = cfgReq(cctx, agent, logical.DeleteOperation, map[string]any{})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Empty(t, respWarnings(resp))
+}
+
 // Under deny, an exempt mount's unclaimed caller still meets the role row: the
 // exemption is from the identity verdict, never from the role.
 func TestIdentityResolution_RoleRowOnExemptMount(t *testing.T) {
