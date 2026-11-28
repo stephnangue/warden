@@ -41,6 +41,7 @@ const (
 	EnvHTTPProxy           = "WARDEN_HTTP_PROXY"
 	EnvWardenProxyAddr     = "WARDEN_PROXY_ADDR"
 	EnvWardenRole          = "WARDEN_ROLE"
+	EnvWardenAuthNamespace = "WARDEN_AUTH_NAMESPACE"
 
 	// TokenHeaderName is the header name the client token is sent in
 	TokenHeaderName = "X-Warden-Token"
@@ -50,6 +51,12 @@ const (
 
 	// RoleHeaderName is the header name used to specify the role
 	RoleHeaderName = "X-Warden-Role"
+
+	// AuthNamespaceHeaderName is the header name used to name the namespace
+	// a raw credential (a client certificate or a JWT) is checked in: the
+	// request's own namespace or one of its ancestors, "/" for the root
+	// namespace.
+	AuthNamespaceHeaderName = "X-Warden-Auth-Namespace"
 
 	// ProviderHeaderName is the header name used to specify the provider mount.
 	// When set, the server treats the request URL as a literal upstream API path
@@ -582,6 +589,10 @@ func NewClient(c *Config) (*Client, error) {
 		client.setRole(role)
 	}
 
+	if ns := ReadWardenVariable(EnvWardenAuthNamespace); ns != "" {
+		client.setAuthNamespace(ns)
+	}
+
 	return client, nil
 }
 
@@ -1028,6 +1039,47 @@ func (c *Client) Role() string {
 		return ""
 	}
 	return c.headers.Get(RoleHeaderName)
+}
+
+// SetAuthNamespace names the namespace a raw credential is checked in: the
+// request's own namespace or one of its ancestors, "/" for the root
+// namespace. Its auto_auth_path admits the credential and its groups grant
+// the role. It is refused next to a Warden token or a ticket, and on a
+// provider's gateway or access paths.
+func (c *Client) SetAuthNamespace(namespace string) {
+	c.modifyLock.Lock()
+	defer c.modifyLock.Unlock()
+	c.setAuthNamespace(namespace)
+}
+
+// setAuthNamespace sets the auth namespace in the client headers. This
+// method requires that the caller hold the client's modifyLock.
+func (c *Client) setAuthNamespace(namespace string) {
+	if c.headers == nil {
+		c.headers = make(http.Header)
+	}
+	c.headers.Set(AuthNamespaceHeaderName, namespace)
+}
+
+// ClearAuthNamespace removes the auth namespace header from the client if
+// it exists: the credential is checked in the request's own namespace.
+func (c *Client) ClearAuthNamespace() {
+	c.modifyLock.Lock()
+	defer c.modifyLock.Unlock()
+	if c.headers != nil {
+		c.headers.Del(AuthNamespaceHeaderName)
+	}
+}
+
+// AuthNamespace returns the auth namespace currently set in this client, or
+// an empty string if there is none.
+func (c *Client) AuthNamespace() string {
+	c.modifyLock.Lock()
+	defer c.modifyLock.Unlock()
+	if c.headers == nil {
+		return ""
+	}
+	return c.headers.Get(AuthNamespaceHeaderName)
 }
 
 // WithRole makes a shallow copy of Client, modifies it to use

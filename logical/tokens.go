@@ -23,6 +23,12 @@ const (
 	// instead — that already frees Authorization for the user (rule 1) and is
 	// the only header the explicit-auth path recognises.
 	HeaderWardenAgentToken = "X-Warden-Agent-Token"
+
+	// HeaderWardenAuthNamespace names the namespace a raw credential is
+	// checked in, by path ("/" for the root namespace): the request's own
+	// namespace or one of its ancestors, whose auto_auth_path admits the
+	// credential and whose groups grant its role.
+	HeaderWardenAuthNamespace = "X-Warden-Auth-Namespace"
 )
 
 // WardenRequestHeaders returns every header a client sends to Warden for
@@ -40,6 +46,7 @@ func WardenRequestHeaders() []string {
 		"X-Warden-Role",
 		"X-Warden-Provider",
 		"X-Warden-Namespace",
+		HeaderWardenAuthNamespace,
 		// Token-exchange inputs: internal only, never forwarded.
 		"X-Warden-Subject-Token",
 		"X-Warden-Actor-Token",

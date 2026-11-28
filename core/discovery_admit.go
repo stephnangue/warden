@@ -286,6 +286,44 @@ func (c *Core) certProvenAt(ctx context.Context, req *logical.Request, mount str
 	return err == nil && tc.cert
 }
 
+// authNamespace returns the namespace X-Warden-Auth-Namespace names for
+// checking req's raw credential, or nil without the header: the request's own
+// namespace or one of its ancestors (ownOrAncestorNamespace). That
+// namespace's auto_auth_path admits the credential, its identity config
+// judges it and its groups grant the role, as for a ticket it issued. ctx
+// carries the request's namespace.
+//
+// The header is refused with 400 on a provider's data plane (dataPlane),
+// where the provider's own auto_auth_path decides, and next to a Warden token
+// or a ticket, which name their namespace themselves. Without the header it
+// reads one header and allocates nothing.
+func (c *Core) authNamespace(ctx context.Context, req *logical.Request, dataPlane bool) (*namespace.Namespace, error) {
+	if req.HTTPRequest == nil {
+		return nil, nil
+	}
+	h := req.HTTPRequest.Header
+	name := h.Get(logical.HeaderWardenAuthNamespace)
+	if name == "" {
+		return nil, nil
+	}
+	switch {
+	case dataPlane:
+		return nil, logical.ErrBadRequest(logical.HeaderWardenAuthNamespace +
+			" is not taken on a provider's gateway or access paths: the provider's auto_auth_path decides there")
+	case h.Get(logical.HeaderWardenToken) != "" || isTicketValue(logical.StripBearer(h.Get("Authorization"))):
+		return nil, logical.ErrBadRequest(logical.HeaderWardenAuthNamespace +
+			" is not taken with a Warden token or a ticket: they name their own namespace")
+	}
+	ns, err := c.ownOrAncestorNamespace(ctx, name)
+	if err != nil {
+		if logical.GetErrorCode(err) == http.StatusBadRequest {
+			return nil, logical.ErrBadRequestf("%s: %s", logical.HeaderWardenAuthNamespace, err.Error())
+		}
+		return nil, err
+	}
+	return ns, nil
+}
+
 // namespaceAuthTarget returns the auth mount namespaceAuthMount resolves, by
 // its path relative to the namespace and without "auth/", or "".
 func (c *Core) namespaceAuthTarget(ctx context.Context, ns *namespace.Namespace) string {
@@ -370,6 +408,11 @@ type discoveryMemo struct {
 	once sync.Once
 	d    *admissionDiscovery
 	err  error
+
+	// authNS is the namespace the credential is checked in when the request
+	// names one with X-Warden-Auth-Namespace, nil for the request's own. Set
+	// before any discovery runs, then only read.
+	authNS *namespace.Namespace
 }
 
 // errDiscoveryFailed is the error of a discovery that panicked or returned
@@ -415,10 +458,10 @@ type discoveryRequestKey struct{}
 
 // withDiscoveryRequest stashes r in ctx, with an empty discovery memo: every
 // handler serving r, and the role-less leg that admits it, share one
-// discovery (requestDiscovery).
-func withDiscoveryRequest(ctx context.Context, r *http.Request) context.Context {
+// discovery (requestDiscovery), made in authNS (authNamespace) when it is set.
+func withDiscoveryRequest(ctx context.Context, r *http.Request, authNS *namespace.Namespace) context.Context {
 	ctx = context.WithValue(ctx, discoveryRequestKey{}, r)
-	return context.WithValue(ctx, discoveryMemoKey{}, &discoveryMemo{})
+	return context.WithValue(ctx, discoveryMemoKey{}, &discoveryMemo{authNS: authNS})
 }
 
 // discoveryRequestFromContext recovers the inbound *http.Request stashed by
@@ -439,6 +482,9 @@ func (c *Core) requestDiscovery(ctx context.Context) (*admissionDiscovery, error
 	memo, _ := ctx.Value(discoveryMemoKey{}).(*discoveryMemo)
 	if memo == nil {
 		memo = &discoveryMemo{}
+	}
+	if memo.authNS != nil {
+		ctx = namespace.ContextWithNamespace(ctx, memo.authNS)
 	}
 	return memo.get(c.logger, func() (*admissionDiscovery, error) {
 		return c.discoverFromAdmissions(ctx, &logical.Request{

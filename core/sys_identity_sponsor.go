@@ -246,7 +246,7 @@ func (b *SystemBackend) handleSponsorHandover(ctx context.Context, req *logical.
 	if groupName == "" {
 		return logical.ErrorResponse(logical.ErrBadRequest("group is required, or cancel")), nil
 	}
-	ns, err := b.core.sponsorNamespace(ctx, d.Get("namespace").(string))
+	ns, err := b.core.ownOrAncestorNamespace(ctx, d.Get("namespace").(string))
 	if err != nil {
 		return logical.ErrorResponse(err), nil
 	}

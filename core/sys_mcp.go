@@ -89,7 +89,7 @@ const jsonRPCCodeInvalidRequest = -32600
 func discoveryRequestContext(r *http.Request, ns *namespace.Namespace) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(r.Context(), sysMCPTimeout)
 	ctx = namespace.ContextWithNamespace(ctx, ns)
-	ctx = withDiscoveryRequest(ctx, r)
+	ctx = withDiscoveryRequest(ctx, r, nil)
 	return ctx, cancel
 }
 
