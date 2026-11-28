@@ -99,6 +99,9 @@ func (b *SystemBackend) handleNamespaceCreate(ctx context.Context, req *logical.
 	path := d.Get("path").(string)
 	customMetadata, _ := d.Get("custom_metadata").(map[string]any)
 	enableBuiltinRoles, setBuiltinRoles := d.GetOk("enable_builtin_roles")
+	if err := refuseLegacyAutoAuthPath(customMetadata); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 
 	b.logger.Info("creating namespace", logger.String("path", path))
 
@@ -170,7 +173,7 @@ func (b *SystemBackend) handleNamespaceRead(ctx context.Context, req *logical.Re
 		return logical.ErrorResponse(logical.ErrNotFound("namespace not found")), nil
 	}
 
-	return b.respondSuccess(map[string]any{
+	data := map[string]any{
 		"id":                   ns.ID,
 		"path":                 ns.Path,
 		"custom_metadata":      ns.CustomMetadata,
@@ -178,18 +181,40 @@ func (b *SystemBackend) handleNamespaceRead(ctx context.Context, req *logical.Re
 		"locked":               ns.Locked,
 		"uuid":                 ns.UUID,
 		"enable_builtin_roles": ns.EnableBuiltinRoles,
-	}), nil
+	}
+	if value, ok := ns.CustomMetadata[legacyAutoAuthPathKey]; ok {
+		warning := fmt.Sprintf("custom_metadata.auto_auth_path %q has no effect: auto_auth_path is set with "+
+			"sys/identity/config inside the namespace; set it there, then remove the key", value)
+		if _, err := b.core.legacyAutoAuthPathMount(namespace.ContextWithNamespace(ctx, ns), value); err != nil {
+			warning += fmt.Sprintf(" (it could not be moved: %v)", err)
+		}
+		appendWarnings(data, warning)
+	}
+	return b.respondSuccess(data), nil
+}
+
+// refuseLegacyAutoAuthPath refuses custom_metadata that sets auto_auth_path:
+// it moved into the namespace's identity config.
+func refuseLegacyAutoAuthPath(metadata map[string]any) error {
+	if _, ok := metadata[legacyAutoAuthPathKey]; ok {
+		return logical.ErrBadRequest("custom_metadata.auto_auth_path was moved: set auto_auth_path with " +
+			"sys/identity/config inside the namespace, once its auth mount is enabled")
+	}
+	return nil
 }
 
 // handleNamespaceUpdate handles PUT /sys/namespaces/{path}
 func (b *SystemBackend) handleNamespaceUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	path := d.Get("path").(string)
 	// An absent custom_metadata reads as an empty map, which would wipe the
-	// namespace's metadata (auto_auth_path included); only a sent one replaces
-	// it, an empty one or null clearing it.
+	// namespace's metadata; only a sent one replaces it, an empty one or null
+	// clearing it.
 	rawMetadata, setMetadata := d.GetOk("custom_metadata")
 	customMetadata, _ := rawMetadata.(map[string]any)
 	enableBuiltinRoles, setBuiltinRoles := d.GetOk("enable_builtin_roles")
+	if err := refuseLegacyAutoAuthPath(customMetadata); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 
 	b.logger.Info("updating namespace", logger.String("path", path))
 

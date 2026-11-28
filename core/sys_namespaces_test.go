@@ -264,14 +264,14 @@ func TestSystemBackend_NamespaceEnableBuiltinRoles(t *testing.T) {
 	assert.True(t, acme.EnableBuiltinRoles, "after a reload from storage")
 }
 
-// An update that does not send custom_metadata keeps it, auto_auth_path
-// included; only a sent one replaces it, and an empty one clears it.
+// An update that does not send custom_metadata keeps it; only a sent one
+// replaces it, and an empty one clears it.
 func TestSystemBackend_NamespaceUpdate_KeepsMetadataUnlessSent(t *testing.T) {
 	b, ctx, c := setupTestSystemBackend(t)
 
-	metadata := map[string]string{"auto_auth_path": "auth/jwt/", "env": "prod"}
+	metadata := map[string]string{"owner": "platform", "env": "prod"}
 	nsWrite(t, b, ctx, logical.CreateOperation, "acme", map[string]any{
-		"custom_metadata": map[string]any{"auto_auth_path": "auth/jwt/", "env": "prod"},
+		"custom_metadata": map[string]any{"owner": "platform", "env": "prod"},
 	})
 
 	nsWrite(t, b, ctx, logical.UpdateOperation, "acme", map[string]any{"enable_builtin_roles": true})
@@ -285,6 +285,55 @@ func TestSystemBackend_NamespaceUpdate_KeepsMetadataUnlessSent(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, acme.CustomMetadata, "an empty custom_metadata clears it")
 	assert.True(t, acme.EnableBuiltinRoles, "and leaves the flag")
+}
+
+// custom_metadata is labels only: a create or update that sets auto_auth_path
+// is refused, pointing at the namespace's identity config, and changes
+// nothing. A key an earlier version left behind is named by the namespace's
+// read with why it wasn't moved, and an update that sends custom_metadata
+// without it removes it.
+func TestSystemBackend_NamespaceLegacyAutoAuthPath(t *testing.T) {
+	b, ctx, c := setupTestSystemBackend(t)
+	const moved = "custom_metadata.auto_auth_path was moved: set auto_auth_path with sys/identity/config inside the namespace"
+
+	resp := nsWrite(t, b, ctx, logical.CreateOperation, "acme", map[string]any{
+		"custom_metadata": map[string]any{"auto_auth_path": "auth/jwt/"},
+	})
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.Error(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), moved)
+	acme, err := c.namespaceStore.GetNamespaceByPath(ctx, "acme")
+	require.NoError(t, err)
+	assert.Nil(t, acme, "not created")
+
+	nsWrite(t, b, ctx, logical.CreateOperation, "acme", map[string]any{"custom_metadata": map[string]any{"env": "prod"}})
+	resp = nsWrite(t, b, ctx, logical.UpdateOperation, "acme", map[string]any{
+		"custom_metadata": map[string]any{"auto_auth_path": "", "env": "dev"},
+	})
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "an empty value too")
+	assert.Contains(t, resp.Err.Error(), moved)
+	acme, err = c.namespaceStore.GetNamespaceByPath(ctx, "acme")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"env": "prod"}, acme.CustomMetadata, "unchanged")
+
+	read := func() *logical.Response {
+		raw := map[string]any{"path": "acme"}
+		resp, err := b.handleNamespaceRead(ctx, createTestRequest(logical.ReadOperation, "namespaces/acme", raw),
+			createFieldData(b.pathNamespaces()[0].Fields, raw))
+		require.NoError(t, err)
+		return resp
+	}
+	assert.Empty(t, respWarnings(read()))
+
+	acme.CustomMetadata[legacyAutoAuthPathKey] = "auth/jwt/"
+	require.NoError(t, c.namespaceStore.SetNamespace(ctx, acme))
+	assert.Equal(t, []string{`custom_metadata.auto_auth_path "auth/jwt/" has no effect: auto_auth_path is set with ` +
+		`sys/identity/config inside the namespace; set it there, then remove the key ` +
+		`(it could not be moved: no auth mount at "auth/jwt/" in this namespace)`},
+		respWarnings(read()))
+
+	nsWrite(t, b, ctx, logical.UpdateOperation, "acme", map[string]any{"custom_metadata": map[string]any{"env": "prod"}})
+	assert.Empty(t, respWarnings(read()), "removed by an update that sends custom_metadata")
 }
 
 // Turning the flag off is refused while a group of the namespace, virtual or

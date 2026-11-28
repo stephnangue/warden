@@ -53,11 +53,11 @@ func TestBuiltinRoles_EndToEnd(t *testing.T) {
 		}
 	}
 
-	// The tenant, created from root with built-in roles on and the jwt mount
-	// as its auto_auth_path, and a child created from the tenant.
+	// The tenant, created from root with built-in roles on, and a child
+	// created from the tenant. The jwt mount is the tenant's auto_auth_path,
+	// set once it is enabled.
 	cli(t, port, "namespace", "create", ns, "-json", h.JSON(t, map[string]any{
 		"enable_builtin_roles": true,
-		"custom_metadata":      map[string]string{"auto_auth_path": h.AuthMountPath(jwt)},
 	}))
 	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/namespaces/"+ns) })
 	cli(t, port, "-n", ns, "namespace", "create", "dev")
@@ -69,6 +69,7 @@ func TestBuiltinRoles_EndToEnd(t *testing.T) {
 	})
 	h.EnableAuth(t, port, ns, oidc, "oidc", h.OIDCMountConfig(idp, nil))
 	h.EnableAuth(t, port, ns, jwt, "jwt", h.HydraJWTConfig(nil))
+	h.SetAutoAuthPath(t, port, ns, jwt)
 	h.VaultProvider(t, port, ns, vault, jwt)
 	for name, g := range map[string]h.Group{
 		"platform-admins": {Roles: []string{"warden-admin"}, Rules: []map[string][]string{

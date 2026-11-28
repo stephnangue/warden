@@ -3125,8 +3125,8 @@ func userMetadata(adm *logical.Admission) map[string]string {
 // not configured on this mount, and refusal, the provider's reason to refuse
 // every user credential, when it has one.
 //
-// Deliberately mount-only, unlike auto_auth_path, which also falls back to the
-// namespace's custom metadata. Agent identity genuinely is namespace-scoped —
+// Deliberately mount-only, unlike auto_auth_path, which the namespace's
+// identity config also sets. Agent identity genuinely is namespace-scoped —
 // every workload in a namespace authenticates the same way — but user_auth_path
 // marks THIS mount as a protected resource: it decides whether Authorization
 // carries the user rather than the agent, and it binds one resource to one
@@ -3330,7 +3330,7 @@ func (c *Core) performImplicitAuth(ctx context.Context, req *logical.Request, au
 //
 //	Auth path (config only, no per-request override — resolved before calling):
 //	  - Gateway and access paths: provider auto_auth_path config
-//	  - Operations: namespace auto_auth_path metadata
+//	  - Operations: the namespace's auto_auth_path, from its identity config
 //
 //	Inside this function:
 //	  1. Resolve the mount and its backend at autoAuthPath, in one router
