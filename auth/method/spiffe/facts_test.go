@@ -216,6 +216,23 @@ func TestFactNames(t *testing.T) {
 	assert.NotContains(t, desc, "Pointer")
 }
 
+// PinningGaps names what a spiffe mount's config leaves unpinned for holding
+// an operator role through a JWT-SVID, a bearer: the audiences, and a max_age
+// with token_ttl inside it. Its alias is the SPIFFE ID, which names one
+// workload, and a rule pins it alone.
+func TestPinningGaps(t *testing.T) {
+	b, _ := createTestBackend(t)
+	assert.Equal(t, []string{"the mount is not configured"}, b.PinningGaps())
+
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"bound_audiences": "warden"}).StatusCode)
+	assert.Equal(t, []string{"max_age is not set"}, b.PinningGaps())
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"max_age": "10m"}).StatusCode)
+	assert.Equal(t, []string{"token_ttl (1h0m0s) is longer than max_age (10m0s)"}, b.PinningGaps())
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"token_ttl": "10m"}).StatusCode)
+	assert.Empty(t, b.PinningGaps(), "pinned")
+	assert.Nil(t, b.PinnedRuleFacts())
+}
+
 // =============================================================================
 // Login carries the admission alongside today's role logic
 // =============================================================================
