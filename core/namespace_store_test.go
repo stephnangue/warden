@@ -85,6 +85,19 @@ func TestNamespaceStore_RoutingSegmentsReserved(t *testing.T) {
 		assert.NoError(t, core.namespaceStore.SetNamespace(ctx, &namespace.Namespace{Path: path}), path)
 	}
 
+	// "auth" and "sys" are where the namespace above routes its auth mounts
+	// and its system paths: a child of that name would shadow them, and
+	// make every auth mount a bootstrap block declares a conflict.
+	for _, path := range []string{"auth/", "sys/", "team/auth/", "team/sys/"} {
+		err := core.namespaceStore.SetNamespace(ctx, &namespace.Namespace{Path: path})
+		require.Error(t, err, path)
+		assert.Equal(t, http.StatusBadRequest, wlogical.GetErrorCode(err), path)
+		assert.ErrorContains(t, err, "the namespace above it routes", path)
+	}
+	for _, path := range []string{"authors/", "system/", "team/oauth/"} {
+		assert.NoError(t, core.namespaceStore.SetNamespace(ctx, &namespace.Namespace{Path: path}), path)
+	}
+
 	legacy := &namespace.Namespace{Path: "gateway/", ID: "Lgcy01", UUID: "00000000-0000-4000-8000-0000000000a1"}
 	require.NoError(t, core.namespaceStore.writeNamespace(ctx, core.barrier, namespace.RootNamespace, legacy))
 	reloaded := nsReload(t, core)

@@ -831,6 +831,22 @@ func TestGroups_Ownership(t *testing.T) {
 	released := virtualGroup("released", "deploy")
 	released.Declared = &logical.DeclaredMark{Hash: "h", ReleasedAt: time.Now().UTC()}
 	storeGroupUnchecked(t, c, ctx, released)
+
+	// While this server's block declares it, its run takes it back: refused
+	// by the handler and the store, update and delete; in another namespace
+	// the name is another object.
+	noBlock := c.bootstrap
+	c.bootstrap = newBootstrapper(c, &config.BootstrapBlock{Groups: []*config.BootstrapGroup{{Name: "released"}}}, nil)
+	const takenBack = `group "released" is declared by the server's bootstrap block, whose run takes it back from its release`
+	resp = groupRequest(t, c, logical.UpdateOperation, "group/released", map[string]any{"type": "virtual", "description": "mine now"})
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.ErrorContains(t, resp.Err, takenBack)
+	_, err = c.identityStore.UpdateGroup(ctx, released, "")
+	assert.ErrorContains(t, err, takenBack)
+	_, err = c.identityStore.DeleteGroup(ctx, "released", "", "", false)
+	assert.ErrorContains(t, err, takenBack)
+	c.bootstrap = noBlock
+
 	resp = groupRequest(t, c, logical.UpdateOperation, "group/released", map[string]any{"type": "virtual", "description": "mine now"})
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
 	stored, _, err = c.identityStore.GetGroup(ctx, "released")

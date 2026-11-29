@@ -498,7 +498,7 @@ func (b *SystemBackend) handleGroupUpdate(ctx context.Context, req *logical.Requ
 		}
 		// Before the merge and its checks, so an owned group is refused for
 		// what it is. The store checks again.
-		if err := refuseOwnedGroup(ctx, g); err != nil {
+		if err := refuseOwnedGroup(ctx, g, b.core.declaredNames()); err != nil {
 			return logical.ErrorResponse(err), nil
 		}
 		if expected != "" && expected != hash {

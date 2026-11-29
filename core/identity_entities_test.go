@@ -688,6 +688,17 @@ func TestEntities_ClaimEndsBlockGrant(t *testing.T) {
 	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot2", map[string]any{"aliases": alias("pipeline"), "force": true})
 	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
 	assert.Contains(t, respWarnings(resp), `forced: native identity (auth/ci/, pipeline) is claimed, and the bootstrap group "terraform-apply" grants it nothing while it is`)
+
+	// A rule's value is read as the claim guard reads it: an escaped one is
+	// the literal it stands for.
+	escaped := adminGroup("escaped-group", "ci")
+	escaped.Rules[0]["sub"] = []string{`a\\b`}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{pipeline, later, escaped}})
+	_, _ = e.apply()
+	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot3", map[string]any{"aliases": alias(`a\b`), "force": true})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	assert.Contains(t, respWarnings(resp), `forced: native identity (auth/ci/, a\b) is claimed, and the bootstrap group "escaped-group" grants it nothing while it is`)
+	assert.Equal(t, `grants nothing to (auth/ci/, a\b): claimed by entity "bot3"`, note("escaped-group"))
 }
 
 // An auth mount with claimed native identities cannot be disabled, unless

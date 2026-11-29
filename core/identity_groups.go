@@ -222,7 +222,7 @@ func (s *IdentityStore) UpdateGroup(ctx context.Context, g *logical.Group, expec
 		if old == nil {
 			return ErrGroupNotFound
 		}
-		if err := refuseOwnedGroup(ctx, old.Group); err != nil {
+		if err := refuseOwnedGroup(ctx, old.Group, s.core.declaredNames()); err != nil {
 			return err
 		}
 		if expectedHash != "" && old.hash != expectedHash {
@@ -361,7 +361,7 @@ func (s *IdentityStore) DeleteGroup(ctx context.Context, name string, t logical.
 		if old == nil {
 			return ErrGroupNotFound
 		}
-		if err := refuseOwnedGroup(ctx, old.Group); err != nil {
+		if err := refuseOwnedGroup(ctx, old.Group, s.core.declaredNames()); err != nil {
 			return err
 		}
 		if t != "" && old.Type != t {

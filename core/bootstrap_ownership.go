@@ -87,9 +87,10 @@ func newBootstrapNames(b *config.BootstrapBlock) *bootstrapNames {
 }
 
 // declaredNames returns the names the bootstrap block declares, nil without a
-// block: a pointer load, and nothing more for a server without one.
+// block (or a core, as an identity store's tests have none): a pointer load,
+// and nothing more for a server without one.
 func (c *Core) declaredNames() *bootstrapNames {
-	if c.bootstrap == nil {
+	if c == nil || c.bootstrap == nil {
 		return nil
 	}
 	return c.bootstrap.names
@@ -235,7 +236,17 @@ func (c *Core) bootstrapClaimNotes(ctx context.Context) map[string]string {
 				if err != nil {
 					continue
 				}
-				for _, alias := range rule[fact] {
+				for _, value := range rule[fact] {
+					// As the claim guard reads a rule (selectorValuesMatch): a
+					// pattern pins no identity, and an escaped value is its
+					// literal.
+					if selector.IsPattern(value) {
+						continue
+					}
+					alias, err := selector.Unescape(value)
+					if err != nil {
+						continue
+					}
 					if en := ents.byAlias(accessor, alias); en != nil {
 						parts = append(parts, fmt.Sprintf("grants nothing to (%s, %s): claimed by entity %q", path, alias, en.Name))
 					}
@@ -382,6 +393,12 @@ func (c *Core) authMountWrite(ctx context.Context, entry *MountEntry, op logical
 	if state == mountOwned {
 		return ownedRefusal(fmt.Sprintf("auth mount %q", authRoutePrefix+entry.Path))
 	}
+	// Released, and this server's block declares it: its run takes it back,
+	// and a write first would make it a conflict for good. A declared name
+	// is refused to the API whether its object exists yet or not.
+	if n := c.declaredNames(); n != nil && entry.NamespaceID == namespace.RootNamespaceID && slices.Contains(n.mounts, entry.Path) {
+		return releasedRefusal(fmt.Sprintf("auth mount %q", authRoutePrefix+entry.Path))
+	}
 	return c.dropReleasedAuthMark(ctx, entry)
 }
 
@@ -433,11 +450,15 @@ func stampGroupOwnership(ctx context.Context, g *logical.Group) {
 	}
 }
 
-// refuseOwnedGroup decides a write to g, the stored group. Through the API it
-// is refused while the bootstrap block owns g. The bootstrap's own write is
-// refused unless the block owns g or released it untouched: the block never
-// takes a group it didn't create, nor one written through the API since.
-func refuseOwnedGroup(ctx context.Context, g *logical.Group) error {
+// refuseOwnedGroup decides a write to g, the stored group of the namespace in
+// ctx. Through the API it is refused while the bootstrap block owns g, and
+// while the block released g and this server's block, names, declares it in
+// root: the run takes it back, and a write first would drop its mark and keep
+// it a conflict for good, so it is refused as a create of a declared name is.
+// The bootstrap's own write is refused unless the block owns g or released it
+// untouched: the block never takes a group it didn't create, nor one written
+// through the API since.
+func refuseOwnedGroup(ctx context.Context, g *logical.Group, names *bootstrapNames) error {
 	if g == nil {
 		return nil
 	}
@@ -450,7 +471,30 @@ func refuseOwnedGroup(ctx context.Context, g *logical.Group) error {
 	if g.Declarative {
 		return ownedRefusal(fmt.Sprintf("group %q", g.Name))
 	}
+	if g.Declared != nil && names.declaresRootGroup(ctx, g.Name) {
+		return releasedRefusal(fmt.Sprintf("group %q", g.Name))
+	}
 	return nil
+}
+
+// declaresRootGroup reports whether n declares a group named name and ctx is
+// the root namespace; a nil n declares nothing.
+func (n *bootstrapNames) declaresRootGroup(ctx context.Context, name string) bool {
+	if n == nil {
+		return false
+	}
+	if ns, err := namespace.FromContext(ctx); err != nil || ns.ID != namespace.RootNamespaceID {
+		return false
+	}
+	_, ok := n.groups[name]
+	return ok
+}
+
+// releasedRefusal is the refusal of an API write to what, which a bootstrap
+// block released and this server's block declares: its run takes it back.
+func releasedRefusal(what string) error {
+	return logical.ErrBadRequestf("%s is declared by the server's bootstrap block, whose run takes it back from its release; "+
+		"edit the server config and restart instead", what)
 }
 
 // checkRootGrantWindow refuses g, a group the bootstrap block declares that
