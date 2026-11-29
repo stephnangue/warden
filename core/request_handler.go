@@ -1517,30 +1517,32 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		}
 	}
 
-	// A change to how an auth mount derives aliases is refused while native
-	// identities are claimed on the mount; the backend cannot know. Only a
-	// write to an auth path can be one: gateway and streaming traffic skips
-	// it on the first test. It runs after CheckToken, so only an authorized
-	// writer learns that identities are claimed on the mount.
-	var forcedWarning string
+	// A config write the backend can't judge alone is guarded here: a change
+	// to how an auth mount derives aliases while native identities are
+	// claimed on it, or turning off its tickets' key binding while groups
+	// grant through it roles that need one. Only a write to an auth path can
+	// be one: gateway and streaming traffic skips it on the first test. It
+	// runs after CheckToken, so only an authorized writer learns what the
+	// guards read.
+	var forcedWarnings []string
 	if !req.Streamed && strings.HasPrefix(req.Path, authRoutePrefix) {
-		w, err := c.refuseAliasChange(ctx, req)
+		ws, err := c.guardAuthConfigWrite(ctx, req)
 		if err != nil {
 			return logical.ErrorResponse(err), auth, nil
 		}
-		forcedWarning = w
+		forcedWarnings = ws
 	}
 
 	// Route the request
 	resp, routeErr := c.doRouting(ctx, req)
 
-	// A forced alias change says so on the write's response, when the write
-	// went through.
-	if forcedWarning != "" && routeErr == nil && resp != nil && !resp.IsError() {
+	// A forced guard says so on the write's response, when the write went
+	// through.
+	if len(forcedWarnings) > 0 && routeErr == nil && resp != nil && !resp.IsError() {
 		if resp.Data == nil {
 			resp.Data = map[string]any{}
 		}
-		appendWarnings(resp.Data, forcedWarning)
+		appendWarnings(resp.Data, forcedWarnings...)
 	}
 
 	// A provider's config read also says, ahead of time, when its user leg

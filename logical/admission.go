@@ -401,6 +401,21 @@ type FactsProvider interface {
 	MountFacts() *MountFacts
 }
 
+// KeyProofProvider is implemented by an auth backend whose config decides
+// whether the tickets it issues are bound to a key (an oidc mount's
+// dpop_enabled). A ticket bound to none proves no key, so it never holds a
+// role that needs one: core warns of such grants, and guards a write that
+// would turn the binding off, which the backend can't judge alone.
+type KeyProofProvider interface {
+	// BindsKey reports whether the tickets the mount issues under its
+	// current configuration are bound to a key. A mount not yet configured
+	// binds by default.
+	BindsKey() bool
+	// KeyProofTurnedOff reports whether a config write carrying data would
+	// turn that binding off.
+	KeyProofTurnedOff(data map[string]any) bool
+}
+
 // WorkloadPinning is implemented by an auth method whose credential is a raw
 // workload token or certificate, presented on the request, rather than a
 // ticket. A built-in operator role is held through such a mount with no key

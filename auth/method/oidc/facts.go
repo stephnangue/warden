@@ -1,6 +1,8 @@
 package oidc
 
 import (
+	"github.com/hashicorp/go-secure-stdlib/parseutil"
+
 	"github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/logical"
 )
@@ -45,6 +47,27 @@ func (b *oidcAuthBackend) AliasChange(data map[string]any) (from, to string) {
 		}
 		c.Compile(builtinFacts(), aliasPolicy)
 	})
+}
+
+var _ logical.KeyProofProvider = (*oidcAuthBackend)(nil)
+
+// BindsKey implements logical.KeyProofProvider: dpop_enabled, on by default.
+func (b *oidcAuthBackend) BindsKey() bool {
+	b.configMu.RLock()
+	defer b.configMu.RUnlock()
+	return b.config == nil || b.config.dpop()
+}
+
+// KeyProofTurnedOff implements logical.KeyProofProvider: data sets
+// dpop_enabled false on a mount whose tickets are bound now. A value that
+// doesn't parse is the config path's to refuse.
+func (b *oidcAuthBackend) KeyProofTurnedOff(data map[string]any) bool {
+	raw, ok := data["dpop_enabled"]
+	if !ok {
+		return false
+	}
+	on, err := parseutil.ParseBool(raw)
+	return err == nil && !on && b.BindsKey()
 }
 
 // keptClaims returns the claims a ticket keeps: the top-level claim each

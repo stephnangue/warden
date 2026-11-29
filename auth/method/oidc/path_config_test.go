@@ -272,6 +272,25 @@ func TestConfigWrite_Merge(t *testing.T) {
 	assert.Equal(t, "sub", e.b.mountFacts.Load().AliasSource)
 }
 
+// What core reads before a config write (logical.KeyProofProvider): the mount
+// binds its tickets to a key until dpop_enabled is set false, unconfigured
+// included, and a write turns that off only when it sends false, in any
+// spelling, while the mount binds.
+func TestKeyProofProvider(t *testing.T) {
+	e := newEnv(t)
+	assert.True(t, e.b.BindsKey(), "not configured: on by default")
+	for _, off := range []any{false, "false", "0"} {
+		assert.True(t, e.b.KeyProofTurnedOff(map[string]any{"dpop_enabled": off}), "%v", off)
+	}
+	assert.False(t, e.b.KeyProofTurnedOff(map[string]any{"dpop_enabled": true}))
+	assert.False(t, e.b.KeyProofTurnedOff(map[string]any{"session_ttl": "2h"}), "not sent")
+	assert.False(t, e.b.KeyProofTurnedOff(map[string]any{"dpop_enabled": "maybe"}), "the config path refuses it")
+
+	require.NoError(t, e.configure(map[string]any{"dpop_enabled": false}).Err)
+	assert.False(t, e.b.BindsKey())
+	assert.False(t, e.b.KeyProofTurnedOff(map[string]any{"dpop_enabled": false}), "already off")
+}
+
 // dpop_enabled is on unless set false: by default, for a configuration stored
 // before the key existed, and across a write that does not send it. Turning
 // it off warns that sessions already issued stay bound; nothing else does.

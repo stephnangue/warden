@@ -67,6 +67,21 @@ func (b *factsBackend) ExtractTokens(*http.Request, bool) (string, string) {
 	return "", ""
 }
 
+// keyProofBackend is a factsBackend whose config binds its tickets to a key
+// while binds is set, as an oidc mount's dpop_enabled does.
+type keyProofBackend struct {
+	*factsBackend
+	binds bool
+}
+
+var _ logical.KeyProofProvider = (*keyProofBackend)(nil)
+
+func (b *keyProofBackend) BindsKey() bool { return b.binds }
+func (b *keyProofBackend) KeyProofTurnedOff(data map[string]any) bool {
+	on, sent := data["dpop_enabled"].(bool)
+	return sent && !on && b.binds
+}
+
 // mountFactsBackend enables an auth mount of method typ at path (relative to
 // auth/) whose backend answers names.
 func mountFactsBackend(t *testing.T, c *Core, typ, path string, names ...string) {

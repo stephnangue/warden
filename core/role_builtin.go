@@ -356,5 +356,17 @@ func builtinRoleGroupWarnings(ns *namespace.Namespace, g *logical.Group, role st
 			}
 		}
 	}
+	// A role that needs a key proof from a ticket, through a mount whose
+	// tickets are bound to no key: nobody signing in there ever holds it.
+	if v := builtinRoleValue(role); v != nil && (v.TicketKeyProof || v.KeyProofOnly) {
+		for i, rule := range g.Rules {
+			for _, m := range mounts {
+				if m.keyless && ruleTrustsMount(rule, m.path) {
+					out = append(out, fmt.Sprintf("rules[%d]: the tickets mount %q issues are bound to no key, so they prove "+
+						"none, and nobody signing in there holds %q through this rule", i, m.path, role))
+				}
+			}
+		}
+	}
 	return out
 }

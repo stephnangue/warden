@@ -816,6 +816,11 @@ type authMountFacts struct {
 	kind  string   // the kind of entity the mount admits; "" when it publishes no facts
 	alias string   // the fact its aliases are taken from; "" when it names none
 
+	// keyless is set for a mount whose config binds the tickets it issues to
+	// no key (logical.KeyProofProvider): they never hold a role that needs a
+	// key proof.
+	keyless bool
+
 	// workload is set for a mount whose credential is a raw workload token or
 	// certificate rather than a ticket (logical.WorkloadPinning: jwt,
 	// kubernetes, cert). An operator built-in is held through it with no key
@@ -857,6 +862,9 @@ func (c *Core) namespaceAuthMountFacts(ctx context.Context) []authMountFacts {
 				if n := fp.MountFacts().Load(); n != nil {
 					m.alias = n.AliasSource
 				}
+			}
+			if kp, ok := backend.(logical.KeyProofProvider); ok {
+				m.keyless = !kp.BindsKey()
 			}
 			if wp, ok := backend.(logical.WorkloadPinning); ok {
 				m.workload = true
