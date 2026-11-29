@@ -380,6 +380,17 @@ func (p *preflight) auth(a *config.BootstrapAuth) *config.BootstrapAuth {
 		p.errorf(rng, "%s: config.entity_kind: \"human\" on a %s mount removes its controls, and implicit auth never admits through it",
 			where, a.Type)
 	}
+	if one := desc.ExactlyOneOf; len(one) > 0 && pa.resolved(one...) {
+		n := 0
+		for _, f := range one {
+			if pa.set(f) {
+				n++
+			}
+		}
+		if n != 1 {
+			p.errorf(rng, "%s: config: set exactly one of %s, its key source (%d set)", where, strings.Join(one, ", "), n)
+		}
+	}
 	pa.facts = slices.Clone(desc.BuiltinFacts)
 	if facts, ok := check["facts"].(map[string]any); ok {
 		for _, name := range facts {
@@ -597,16 +608,23 @@ func (p *preflight) validUntil(g *config.BootstrapGroup, where, v string, ok, ro
 // rule checks one rule of a group granting roles: the mounts it trusts, its
 // selectors, and the key proof its roles need.
 func (p *preflight) rule(rng hcl.Range, where string, rule map[string][]string, roles []string) {
-	// An empty value, as an unset {{ env }} renders, is refused by the
-	// selectors' own check (compileGroup).
-	selectsOnly := true
-	for k := range rule {
-		if k != selector.NameMount && k != selector.NameKind {
-			selectsOnly = false
+	// A rule must narrow its mounts' callers. mount and kind don't; iss and
+	// aud are the same for every caller of one mount (an oidc mount's issuer
+	// and client, a jwt mount's bound ones); a selector one of whose values is
+	// made of wildcards alone matches anyone. An empty value, as an unset
+	// {{ env }} renders, is refused by the selectors' own check (compileGroup).
+	narrows := false
+	for k, values := range rule {
+		if k == selector.NameMount || k == selector.NameKind || k == "iss" || k == "aud" {
+			continue
+		}
+		if len(values) > 0 && !slices.ContainsFunc(values, matchesAnyone) {
+			narrows = true
 		}
 	}
-	if selectsOnly {
-		p.errorf(rng, "%s: a rule selecting only mount and kind grants its roles to everyone the mount admits", where)
+	if !narrows {
+		p.errorf(rng, "%s: the rule grants its roles to everyone the mount admits: it selects on nothing but mount, kind, iss "+
+			"and aud, or only with a value made of wildcards; select who, with sub or another fact", where)
 	}
 
 	var trusted []*preflightAuth
@@ -697,6 +715,10 @@ func (p *preflight) dpop(pa *preflightAuth) bool {
 
 func hasGlob(v string) bool { return strings.ContainsAny(v, "*?") }
 
+// matchesAnyone reports whether a selector value is made of wildcards alone:
+// "*", "**", "?*".
+func matchesAnyone(v string) bool { return v != "" && strings.Trim(v, "*?") == "" }
+
 // groupWarnings are the warnings a group write through the API gives for a
 // built-in granted through a mount admitting agents, in the same words.
 func (p *preflight) groupWarnings(rng hcl.Range, where string, g *logical.Group) {
@@ -746,11 +768,15 @@ func (pa *preflightAuth) set(field string) bool {
 // then checks how a certificate reaches the auto_auth_path cert mount.
 func (p *preflight) mounts() {
 	for _, pa := range p.order {
-		if !pa.trusted || !pa.workload() {
+		if !pa.trusted || !pa.known {
 			continue
 		}
 		where := fmt.Sprintf("bootstrap: auth %q", pa.block.Path)
 		rng := attrRange(pa.block.Attrs, "config", pa.block.DefRange)
+		p.keyChannel(pa, where, rng)
+		if !pa.workload() {
+			continue
+		}
 		if pa.resolved("alias_name_source") && !slices.Contains(pa.desc.SingleWorkloadAliases, pa.alias) {
 			p.errorf(rng, "%s: config.alias_name_source: %q can name more than one workload; a group trusts a mount whose alias is one of %q",
 				where, pa.alias, pa.desc.SingleWorkloadAliases)
@@ -772,6 +798,32 @@ func (p *preflight) mounts() {
 	}
 	if pa := p.autoAuth; pa != nil && pa.block.Type == "cert" && pa.resolved("trusted_ca_pem") {
 		p.handshake(pa)
+	}
+}
+
+// keyChannel refuses a trusted mount whose key channel isn't authenticated:
+// a URL it fetches keys or verdicts from that is plain http to a host other
+// than loopback, or the servers' certificate checks turned off. The pins
+// (issuer, audience, age, alias) assume what that server answers is its own.
+func (p *preflight) keyChannel(pa *preflightAuth, where string, rng hcl.Range) {
+	ch := pa.desc.KeyChannel
+	urls := map[string]string{}
+	for _, f := range ch.URLFields {
+		if !pa.resolved(f) || !pa.set(f) {
+			continue
+		}
+		if s, ok := pa.data.Get(f).(string); ok {
+			urls[f] = s
+		}
+	}
+	skip := false
+	if f := ch.SkipVerifyField; f != "" && pa.resolved(f) {
+		if v, ok, err := pa.data.GetOkErr(f); err == nil && ok {
+			skip, _ = v.(bool)
+		}
+	}
+	for _, gap := range authhelper.ChannelPinningGaps(urls, ch.SkipVerifyField, skip) {
+		p.errorf(rng, "%s: a group trusts this mount, and %s: whoever answers in that server's place is admitted as anyone", where, gap)
 	}
 }
 

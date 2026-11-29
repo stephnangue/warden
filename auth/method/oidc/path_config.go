@@ -30,6 +30,7 @@ func Description() helper.Description {
 		BuiltinFacts:           builtinFacts(),
 		ProvesKey:              true,
 		AliasPolicy:            aliasPolicy,
+		KeyChannel:             helper.KeyChannel{URLFields: []string{"oidc_discovery_url"}},
 	}
 }
 

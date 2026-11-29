@@ -89,6 +89,8 @@ func (b *kubernetesAuthBackend) PinningGaps() []string {
 	if n := b.mountFacts.Load(); n != nil {
 		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, kubernetesSingleWorkloadAliases()...)...)
 	}
+	gaps = append(gaps, helper.ChannelPinningGaps(map[string]string{"kubernetes_host": cfg.KubernetesHost},
+		"tls_skip_verify", cfg.TLSSkipVerify)...)
 	return gaps
 }
 

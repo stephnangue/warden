@@ -82,7 +82,7 @@ func TestDescription(t *testing.T) {
 	_, raw := any(b).(logical.CredentialFormatProvider)
 	assert.True(t, raw)
 	assert.Equal(t, raw, d.TakesRawCredential)
-	assert.Empty(t, d.PinFields)
+	assert.Equal(t, []string{"trusted_ca_pem"}, d.PinFields, "without anchors a mount admits nobody")
 	assert.Equal(t, []string{"cn", "uri_san", "serial"}, d.SingleWorkloadAliases)
 	assert.False(t, d.PeopleOnly)
 	assert.True(t, d.ConfigDecidesAdmission)

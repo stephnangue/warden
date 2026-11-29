@@ -28,6 +28,7 @@ func Description() helper.Description {
 		AliasPolicy:            kubernetesAliasPolicy,
 		PinFields:              []string{"bound_audiences", "max_age", "token_ttl"},
 		SingleWorkloadAliases:  kubernetesSingleWorkloadAliases(),
+		KeyChannel:             helper.KeyChannel{URLFields: []string{"kubernetes_host"}, SkipVerifyField: "tls_skip_verify"},
 	}
 }
 

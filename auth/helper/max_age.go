@@ -3,6 +3,11 @@ package helper
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"net"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-secure-stdlib/parseutil"
@@ -63,6 +68,37 @@ func AliasPinningGaps(source string, single ...string) []string {
 		}
 	}
 	return []string{fmt.Sprintf("alias_name_source %q can name more than one workload; use one of %q", source, single)}
+}
+
+// ChannelPinningGaps returns what leaves a mount's key channel
+// unauthenticated: a URL that is plain http to a host other than loopback,
+// named by its field in urls, and skipVerify, the certificate checks turned
+// off by the field skipVerifyField. Whoever can answer in that server's place
+// is admitted as anyone it likes. An empty URL is skipped; a sidecar on
+// loopback, and a test's IdP, are not a network.
+func ChannelPinningGaps(urls map[string]string, skipVerifyField string, skipVerify bool) []string {
+	var gaps []string
+	for _, field := range slices.Sorted(maps.Keys(urls)) {
+		u, err := url.Parse(urls[field])
+		if err != nil || !strings.EqualFold(u.Scheme, "http") || loopback(u.Hostname()) {
+			continue
+		}
+		gaps = append(gaps, field+" is plain http to a host that isn't loopback")
+	}
+	if skipVerify {
+		gaps = append(gaps, skipVerifyField+" is on")
+	}
+	return gaps
+}
+
+// loopback reports whether host names this machine: localhost, or a loopback
+// address.
+func loopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ErrNoIssueTime is CheckMaxAge's refusal of a credential that does not say
