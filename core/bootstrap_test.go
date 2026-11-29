@@ -1089,6 +1089,110 @@ func TestBootstrap_StopWaitsForTheRun(t *testing.T) {
 	assert.Nil(t, e.c.bootstrap.term)
 }
 
+// A final failure is tried again, with the transient backoff, while no group
+// grants warden-admin or warden-root, since nobody can call sys/bootstrap/apply then:
+// a first boot whose IdP sits behind an ingress answering 404 until the IdP is
+// up ends applied with no restart. Once a group grants warden-admin, someone
+// can call apply, and a final failure waits for it.
+func TestBootstrap_FinalRetriedWhileNobodyCanApply(t *testing.T) {
+	e := newBootstrapEnv(t)
+	var up atomic.Bool
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			w.WriteHeader(http.StatusNotFound) // the ingress, before the IdP
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	t.Cleanup(idp.Close)
+	auth := &config.BootstrapAuth{Type: "jwt", Path: "ci", Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{auth}, Groups: []*config.BootstrapGroup{adminGroup("deployers", "ci")}})
+	objects, retry := e.apply()
+	require.Equal(t, bootstrapFailed, objects[objKey("auth", "ci")].Status)
+	require.False(t, objects[objKey("auth", "ci")].transient, "a 404 is final")
+	require.False(t, retry)
+	require.False(t, e.c.operatorGranted(e.ctx))
+
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	time.Sleep(50 * time.Millisecond)
+	up.Store(true)
+	require.Eventually(t, func() bool {
+		r := e.c.bootstrap.last.Load()
+		return r != nil && reportStatus(r, "group", "deployers") == bootstrapApplied
+	}, 5*time.Second, 10*time.Millisecond, "tried again with no apply")
+	assert.True(t, e.c.operatorGranted(e.ctx))
+	e.c.stopBootstrap()
+
+	up.Store(false)
+	bad := &config.BootstrapAuth{Type: "jwt", Path: "other", Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{auth, bad},
+		Groups: []*config.BootstrapGroup{adminGroup("deployers", "ci")}})
+	e.c.startBootstrap(context.Background())
+	require.Eventually(t, func() bool { return e.c.bootstrap.last.Load() != nil }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, bootstrapFailed, reportStatus(e.c.bootstrap.last.Load(), "auth", "other"))
+	e.writes()
+	time.Sleep(200 * time.Millisecond) // five times retryMax
+	assert.Empty(t, e.writes(), "a group grants warden-admin: the failure waits for apply")
+}
+
+// A run whose term ends stops at the next object and reports nothing: what
+// it didn't send would fail for that reason alone. A term starts with no
+// report of this node's from an earlier term, which the status cache, another
+// node's maybe, may have outdated.
+func TestBootstrap_RunStoppedWithTheTerm(t *testing.T) {
+	e := newBootstrapEnv(t)
+	entered := make(chan struct{}, 1)
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(idp.Close)
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{
+		{Type: "jwt", Path: "slow", Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}},
+		e.jwtAuth("next"),
+	}})
+	e.c.bootstrap.last.Store(&bootstrapReport{Hash: "an earlier term's"})
+	e.c.startBootstrap(context.Background())
+	assert.Nil(t, e.c.bootstrap.last.Load(), "a new term shows the status cache, not an earlier term's report")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run never reached the IdP")
+	}
+	e.c.stopBootstrap()
+	assert.Nil(t, e.c.bootstrap.last.Load(), "no report")
+	assert.Nil(t, e.c.readBootstrapStatus(e.ctx), "nothing cached")
+	entry, _, _ := e.c.rootAuthMount("next/")
+	assert.Nil(t, entry, "the next object was never tried")
+}
+
+// A run that panics is logged and tried again with backoff: the worker, and
+// the term's retries, go on.
+func TestBootstrap_PanicTriedAgain(t *testing.T) {
+	e := newBootstrapEnv(t)
+	logs := &lockedBuffer{}
+	e.c.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.ErrorLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	e.declare(&config.BootstrapBlock{})
+	e.c.bootstrap.block.Auths = []*config.BootstrapAuth{nil} // r.auth(nil) panics
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	term := e.c.bootstrap.term
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "bootstrap: the run stopped on a panic; it is tried again") >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+	select {
+	case <-term.done:
+		t.Fatal("the worker stopped")
+	default:
+	}
+}
+
 // storedConfigString is the stored config entry of root's auth mount at path.
 func storedConfigString(t *testing.T, c *Core, path string) string {
 	t.Helper()

@@ -268,13 +268,14 @@ func (c *Core) becomeActive(leaderUUID string, leaderLostCh <-chan struct{}, man
 	c.activeTime = time.Now().UTC()
 	metrics.SetGauge([]string{"core", "active"}, 1)
 
+	// The node serves requests now: the bootstrap block applies, on a
+	// goroutine of its own, which preSeal stops. Started before the state
+	// lock is let go: a seal taking it next then finds the worker to stop.
+	c.startBootstrap(activeCtx)
+
 	c.stateLock.Unlock()
 
 	c.logger.Info("node is now active", logger.String("redirect_addr", c.redirectAddr))
-
-	// The node serves requests now: the bootstrap block applies, on a
-	// goroutine of its own. preSeal stops it.
-	c.startBootstrap(activeCtx)
 
 	// Start key upgrade checker for when this node is active.
 	keyUpgradeDone := make(chan struct{})

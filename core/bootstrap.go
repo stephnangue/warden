@@ -233,6 +233,10 @@ func (c *Core) startBootstrap(activeCtx context.Context) {
 	t := &bootstrapTerm{ctx: ctx, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
 	t.running.Store(true)
 	b.term = t
+	// A report of this node's from an earlier term is older than the status
+	// cache, which another node's run may have written since: until this
+	// term's first run ends, sys/bootstrap shows the cache.
+	b.last.Store(nil)
 	go b.work(t)
 }
 
@@ -308,14 +312,20 @@ func (c *Core) stopBootstrap() {
 // objects, and nothing else. With one, a run, then, for the rest of the term,
 // a retry with backoff while an object waits on a transient failure, and a
 // run of everything at each kick of sys/bootstrap/apply, which also cuts a
-// retry's wait short.
+// retry's wait short. While an object ended final and nobody holds an
+// operator role, so that nobody can call apply, everything is tried again,
+// with the same backoff: on a first boot, an IdP behind an ingress that
+// answers 404 until the IdP is up would otherwise leave the cluster with no
+// operator until a restart.
 func (b *bootstrapper) work(t *bootstrapTerm) {
-	defer close(t.done)
 	defer func() {
-		t.running.Store(false)
 		if r := recover(); r != nil {
-			b.c.logger.Error("bootstrap: the run stopped on a panic", logger.Any("panic", r))
+			b.c.logger.Error("bootstrap: the worker stopped on a panic", logger.Any("panic", r))
 		}
+		// done first: an apply that finds running cleared then finds the
+		// worker gone, and starts another, rather than kicking this one.
+		close(t.done)
+		t.running.Store(false)
 	}()
 	ctx := namespace.ContextWithNamespace(t.ctx, namespace.RootNamespace)
 	if b.block == nil {
@@ -325,16 +335,22 @@ func (b *bootstrapper) work(t *bootstrapTerm) {
 	var prev *bootstrapReport
 	wait := b.retryBase
 	for {
-		report, retry := b.run(ctx, prev)
+		report, retry := b.runOnce(ctx, prev)
 		t.running.Store(false)
 		if ctx.Err() != nil {
 			return
 		}
+		retryAll := report.hasFinal() && !b.c.operatorGranted(ctx)
 		var retryC <-chan time.Time
 		var timer *time.Timer
-		if retry {
+		if retry || retryAll {
 			d := jitter(wait, bootstrapRetryJitter)
-			b.c.logger.Info("bootstrap: a transient failure is retried", logger.Duration("in", d))
+			if retryAll {
+				b.c.logger.Warn("bootstrap: no group grants warden-admin or warden-root, so nobody can call "+
+					"sys/bootstrap/apply: everything is tried again", logger.Duration("in", d))
+			} else {
+				b.c.logger.Info("bootstrap: a transient failure is retried", logger.Duration("in", d))
+			}
 			timer = time.NewTimer(d)
 			retryC = timer.C
 		}
@@ -348,14 +364,72 @@ func (b *bootstrapper) work(t *bootstrapTerm) {
 			// A kick that set running first runs next; this one runs anyway.
 			t.running.Store(true)
 			prev, wait = report, min(2*wait, b.retryMax)
+			if retryAll {
+				prev = nil // what apply would do, since nobody can call it
+			}
 		case <-t.kick:
-			// apply: everything tried again, final failures included.
+			// apply: everything tried again, final failures included. The
+			// kick may outlive the run it was sent for, which cleared running.
+			t.running.Store(true)
 			if timer != nil {
 				timer.Stop()
 			}
 			prev, wait = nil, b.retryBase
 		}
 	}
+}
+
+// runOnce is run with a panic recovered: logged, and treated as a transient
+// failure of the whole run, tried again with backoff. A panic no longer ends
+// the term's retries.
+func (b *bootstrapper) runOnce(ctx context.Context, prev *bootstrapReport) (report *bootstrapReport, retry bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			b.c.logger.Error("bootstrap: the run stopped on a panic; it is tried again", logger.Any("panic", r))
+			report, retry = prev, true
+		}
+	}()
+	return b.run(ctx, prev)
+}
+
+// hasFinal reports whether an object of r ended final. A nil report has none.
+func (r *bootstrapReport) hasFinal() bool {
+	if r == nil {
+		return false
+	}
+	for _, o := range r.Objects {
+		if o.final() {
+			return true
+		}
+	}
+	return false
+}
+
+// operatorGranted reports whether anyone can call sys/bootstrap/apply: a root
+// token exists, or a group of root, owned or not, grants warden-admin or
+// warden-root and hasn't passed its valid_until. Whether its members exist is
+// not known; a group that grants the role is enough to stop the retries.
+func (c *Core) operatorGranted(ctx context.Context) bool {
+	if c.tokenStore != nil && c.tokenStore.rootTokenManager.HasRootToken() {
+		return true
+	}
+	if c.identityStore == nil {
+		return false
+	}
+	groups, _, err := c.identityStore.ListGroups(ctx, "")
+	if err != nil {
+		return true // unknown: no retries on a guess
+	}
+	now := time.Now()
+	for _, g := range groups {
+		if !g.ValidUntil.IsZero() && now.After(g.ValidUntil) {
+			continue
+		}
+		if slices.Contains(g.Roles, "warden-admin") || slices.Contains(g.Roles, builtinRootRole) {
+			return true
+		}
+	}
+	return false
 }
 
 // jitter returns d spread by up to frac either way.
@@ -425,13 +499,18 @@ type bootstrapRun struct {
 // transient failure. prev is the last run's report in this term, nil for the
 // first. An object it ended final is carried over untried, since retrying it
 // would call the IdP and write an audit entry at every retry;
-// sys/bootstrap/apply tries everything again. A removal it reported stays in
-// the report: it is done, and the retry finds nothing left to remove.
+// sys/bootstrap/apply tries everything again, and so does the worker while
+// nobody can call it (work). A removal it reported stays in the report: it is
+// done, and the retry finds nothing left to remove.
 //
 // The order: revoke the owned groups the block no longer declares, so a
 // removed grant is gone first; the auth mounts; root's auto_auth_path; the
 // groups; then release the owned mounts, and auto_auth_path, the block no
 // longer declares.
+//
+// A run whose context ends stops at the next object and reports nothing, a
+// nil report: what it didn't send would fail for that reason alone, and a
+// report of those failures would outlive the term.
 func (b *bootstrapper) run(ctx context.Context, prev *bootstrapReport) (*bootstrapReport, bool) {
 	r := &bootstrapRun{b: b, c: b.c, ctx: ctx, id: randomHex(3), prev: map[string]*bootstrapObject{}, mounts: map[string]*bootstrapObject{}}
 	if prev != nil {
@@ -452,13 +531,27 @@ func (b *bootstrapper) run(ctx context.Context, prev *bootstrapReport) (*bootstr
 	}
 	r.revokeGroups(declaredGroups)
 	for _, a := range b.block.Auths {
+		if ctx.Err() != nil {
+			break
+		}
 		r.auth(a)
 	}
-	r.autoAuthPath()
+	if ctx.Err() == nil {
+		r.autoAuthPath()
+	}
 	for _, g := range b.block.Groups {
+		if ctx.Err() != nil {
+			break
+		}
 		r.group(g)
 	}
-	r.releaseMounts()
+	if ctx.Err() == nil {
+		r.releaseMounts()
+	}
+	if ctx.Err() != nil {
+		b.c.logger.Info("bootstrap: the run stopped with the term", logger.Int("writes", r.seq))
+		return nil, false
+	}
 	if prev != nil {
 		seen := make(map[string]bool, len(r.objects))
 		for _, o := range r.objects {
@@ -958,6 +1051,9 @@ func (r *bootstrapRun) revokeGroups(declared map[string]bool) {
 		return
 	}
 	for _, g := range groups {
+		if r.ctx.Err() != nil {
+			return
+		}
 		if !g.Declarative || declared[g.Name] {
 			continue
 		}
@@ -1042,6 +1138,9 @@ func (r *bootstrapRun) releaseMounts() {
 		users = r.mountUsers()
 	}
 	for _, e := range release {
+		if r.ctx.Err() != nil {
+			return
+		}
 		o := &bootstrapObject{Kind: bootstrapKindAuth, Name: strings.TrimSuffix(e.Path, "/"), Type: e.Type}
 		if u := users[e.Path]; u != nil {
 			o.Status, o.BlockedOn, o.transient = bootstrapBlocked, u.Kind+" "+u.Name, u.transient
