@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -48,10 +50,23 @@ func splitReference(value string) (scheme, target string, ok bool) {
 	return "", "", false
 }
 
+// maxReferencedFile bounds a file a "file://" reference names: a secret, a
+// CA bundle, a URL, never more.
+const maxReferencedFile = 1 << 20
+
+// utf8BOM is the byte order mark some editors put at the start of a file,
+// which would otherwise become part of the value.
+const utf8BOM = "\xef\xbb\xbf"
+
 // ResolveValue returns value with its reference resolved: the contents of the
 // file a "file://" reference names, or the value of the variable an "env://"
-// one names, with surrounding whitespace trimmed. ok is false when value is
-// not a reference, and value is then returned untouched, byte for byte.
+// one names, with surrounding whitespace and a leading UTF-8 byte order mark
+// trimmed. ok is false when value is not a reference, and value is then
+// returned untouched, byte for byte.
+//
+// A file is named by an absolute path, read the same wherever the server is
+// started from, and is a regular file of at most 1 MiB: a device or a FIFO
+// would never end, or block the start.
 //
 // field names the value in errors, which name the scheme and the file or the
 // variable, and never hold the value, resolved or not, nor an error text
@@ -65,11 +80,11 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 	var raw string
 	switch scheme {
 	case "file":
-		b, err := os.ReadFile(target)
+		b, err := readReferencedFile(target)
 		if err != nil {
-			return "", true, fmt.Errorf("%s: file %s: %s", field, target, fileErrorReason(err))
+			return "", true, fmt.Errorf("%s: file %s: %s", field, target, err)
 		}
-		raw = string(b)
+		raw = strings.TrimPrefix(string(b), utf8BOM)
 	case "env":
 		v, set := os.LookupEnv(target)
 		if !set {
@@ -82,6 +97,35 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 		return "", true, fmt.Errorf("%s: %s %s: %w", field, scheme, target, ErrReferenceEmpty)
 	}
 	return resolved, true, nil
+}
+
+// readReferencedFile reads the file at path, checked first: an absolute
+// path, a regular file (checked before it is opened, since opening a FIFO
+// blocks), at most maxReferencedFile bytes. Its error is the reason alone.
+func readReferencedFile(path string) ([]byte, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("not an absolute path")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, errors.New(fileErrorReason(err))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New(fileErrorReason(err))
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxReferencedFile+1))
+	if err != nil {
+		return nil, errors.New(fileErrorReason(err))
+	}
+	if len(b) > maxReferencedFile {
+		return nil, errors.New("larger than 1 MiB")
+	}
+	return b, nil
 }
 
 // fileErrorReason words why a file can't be read without the operating

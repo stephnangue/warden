@@ -496,11 +496,14 @@ func TestResolveValue(t *testing.T) {
 	dir := t.TempDir()
 	secret := writeFile(t, dir, "secret", "  s3cr3t-value\n")
 	blank := writeFile(t, dir, "blank", " \n\t\n")
+	bom := writeFile(t, dir, "bom", "\xef\xbb\xbfbom-value\n")
+	large := writeFile(t, dir, "large", strings.Repeat("x", 1<<20+1))
 	t.Setenv("WARDEN_TEST_REF", "\tenv-value \n")
 	t.Setenv("WARDEN_TEST_EMPTY", "")
 
 	for value, want := range map[string]string{
 		"file://" + secret:      "s3cr3t-value",
+		"file://" + bom:         "bom-value",
 		"env://WARDEN_TEST_REF": "env-value",
 	} {
 		got, ok, err := ResolveValue("f", value)
@@ -514,7 +517,9 @@ func TestResolveValue(t *testing.T) {
 		"env://WARDEN_TEST_EMPTY":    "bootstrap: auth \"operators\": client_secret: env WARDEN_TEST_EMPTY: empty",
 		"file://" + dir + "/missing": "bootstrap: auth \"operators\": client_secret: file " + dir + "/missing: no such file",
 		"file://" + blank:            "bootstrap: auth \"operators\": client_secret: file " + blank + ": empty",
-		"file://" + dir:              "bootstrap: auth \"operators\": client_secret: file " + dir + ": can't be read",
+		"file://" + dir:              "bootstrap: auth \"operators\": client_secret: file " + dir + ": not a regular file",
+		"file://" + large:            "bootstrap: auth \"operators\": client_secret: file " + large + ": larger than 1 MiB",
+		"file://run/secrets/x":       "bootstrap: auth \"operators\": client_secret: file run/secrets/x: not an absolute path",
 	} {
 		got, ok, err := ResolveValue(`bootstrap: auth "operators": client_secret`, value)
 		require.Error(t, err, value)
@@ -663,6 +668,10 @@ func TestLoadConfig_BootstrapStrict(t *testing.T) {
 		"a metadata value that isn't a string": {"bootstrap {\n  group \"g\" {\n    roles = []\n    rules = []\n    metadata = { n = 1 }\n  }\n}\n",
 			`bootstrap: group "g": metadata.n: want a string.`},
 		"auto_auth_path that isn't a string": {"bootstrap {\n  auto_auth_path = [\"auth/x/\"]\n}\n", "bootstrap: auto_auth_path: want a string."},
+		"a config key given twice": {"bootstrap {\n  auth \"oidc\" \"o\" {\n    config = { dpop_enabled = true, \"dpop_enabled\" = false }\n  }\n}\n",
+			`bootstrap: auth "o": config: the key "dpop_enabled" is given twice in one object`},
+		"a selector given twice in a rule": {"bootstrap {\n  group \"g\" {\n    roles = [\"warden-viewer\"]\n    rules = [{ mount = [\"auth/a/\"], mount = [\"auth/b/\"] }]\n  }\n}\n",
+			`the key "mount" is given twice in one object`},
 	} {
 		_, err := loadBootstrap(t, tc.block)
 		require.Error(t, err, name)
@@ -684,6 +693,13 @@ func TestLoadConfig_BootstrapNearMiss(t *testing.T) {
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), fmt.Sprintf(`Unknown block %q`, name), name)
 		assert.Contains(t, err.Error(), `Did you mean "bootstrap"?`, name)
+	}
+	// Written as an attribute, the block would be dropped as well.
+	for _, name := range []string{"bootstrap", "bootstap"} {
+		_, err := loadBootstrap(t, name+" = { auto_auth_path = \"auth/ci/\" }\n")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), fmt.Sprintf(`Unknown attribute %q`, name), name)
+		assert.Contains(t, err.Error(), `Did you mean the block bootstrap { ... }, with no "="?`, name)
 	}
 	w := &collectingWarner{}
 	_, err := LoadConfigWithLogger(writeFile(t, t.TempDir(), "warden.hcl", bootstrapBase+"telemetry {}\n"), w)

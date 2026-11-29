@@ -199,11 +199,45 @@ func decodeBootstrapGroup(blk *hcl.Block) (*BootstrapGroup, hcl.Diagnostics) {
 // string starts a template only "$${" escapes, and converts it to the shapes
 // a handler takes from a JSON body. at names it in findings.
 func attrJSON(attr *hcl.Attribute, at string) (any, hcl.Diagnostics) {
+	if diags := duplicateKeyDiags(attr.Expr, at); diags.HasErrors() {
+		return nil, diags
+	}
 	v, diags := attr.Expr.Value(nil)
 	if diags.HasErrors() {
 		return nil, diags
 	}
 	return jsonValue(v, at, attr)
+}
+
+// duplicateKeyDiags refuses an object, at any depth of expr, that gives one
+// key twice: evaluated, the last would win in silence, and a second
+// dpop_enabled, or a second mount in a rule, would replace the first.
+func duplicateKeyDiags(expr hcl.Expression, at string) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	switch e := expr.(type) {
+	case *hclsyntax.ObjectConsExpr:
+		seen := make(map[string]bool, len(e.Items))
+		for _, item := range e.Items {
+			if k, d := item.KeyExpr.Value(nil); !d.HasErrors() && k.Type() == cty.String && k.IsKnown() && !k.IsNull() {
+				key := k.AsString()
+				if seen[key] {
+					diags = append(diags, &hcl.Diagnostic{
+						Severity: hcl.DiagError,
+						Summary:  "Duplicate key",
+						Detail:   fmt.Sprintf("%s: the key %q is given twice in one object; give it once.", at, key),
+						Subject:  item.KeyExpr.Range().Ptr(),
+					})
+				}
+				seen[key] = true
+			}
+			diags = append(diags, duplicateKeyDiags(item.ValueExpr, at)...)
+		}
+	case *hclsyntax.TupleConsExpr:
+		for _, x := range e.Exprs {
+			diags = append(diags, duplicateKeyDiags(x, at)...)
+		}
+	}
+	return diags
 }
 
 // jsonValue converts v to string, float64, bool, []any or map[string]any. A
