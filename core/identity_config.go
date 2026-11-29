@@ -145,7 +145,8 @@ func (s *IdentityStore) IdentityConfig(ctx context.Context) (*identityConfig, er
 //
 // While the bootstrap block declares auto_auth_path, a write through the API
 // that changes or clears it, and a reset, are refused; every other write keeps
-// the mark. The bootstrap's own write marks the value it writes.
+// the mark. The bootstrap's own write marks the value it writes, and its
+// release drops the mark and keeps the value.
 func (s *IdentityStore) SetIdentityConfig(ctx context.Context, cfg *identityConfig) error {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
@@ -155,9 +156,9 @@ func (s *IdentityStore) SetIdentityConfig(ctx context.Context, cfg *identityConf
 	if reset {
 		cfg = &identityConfig{}
 	}
-	_, declaring := bootstrapWrite(ctx)
+	marker, declaring := bootstrapWrite(ctx)
 	if declaring {
-		cfg.AutoAuthDeclared = cfg.AutoAuthMount != ""
+		cfg.AutoAuthDeclared = !marker.release && cfg.AutoAuthMount != ""
 	}
 	// What is written is read back, whatever the namespace ran under before.
 	cfg.unreadable = false

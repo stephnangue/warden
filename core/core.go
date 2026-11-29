@@ -24,6 +24,7 @@ import (
 	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/audit"
+	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core/seal"
 	"github.com/stephnangue/warden/credential"
@@ -324,6 +325,10 @@ type Core struct {
 	// these against persisted entries on every unseal.
 	auditConfigDeclarations []*MountEntry
 
+	// bootstrap applies the server config's bootstrap block on the active
+	// node. Never nil once the core is built.
+	bootstrap *bootstrapper
+
 	authMethods map[string]logical.Factory
 
 	providers map[string]logical.Factory
@@ -465,6 +470,16 @@ type CoreConfig struct {
 	// reconciled in loadAudits on every unseal; the operator updates them
 	// by editing HCL and restarting.
 	DeclarativeAuditDevices []*MountEntry
+
+	// Bootstrap is the server config's bootstrap block as preflight checked
+	// it (BootstrapPreflight.Checked): what every run applies. Nil when the
+	// config has none, which is not an empty block.
+	Bootstrap *config.BootstrapBlock
+
+	// AuthMethodDescriptions describe the auth methods by type: which config
+	// fields are secret and where a method stores its config, which the
+	// bootstrap run reads.
+	AuthMethodDescriptions map[string]authhelper.Description
 
 	AuthMethods map[string]logical.Factory
 
@@ -808,6 +823,8 @@ func NewCore(conf *CoreConfig) (*Core, error) {
 	// Audit backends
 	c.configureAuditDevices(conf.AuditDevices)
 	c.auditConfigDeclarations = conf.DeclarativeAuditDevices
+
+	c.bootstrap = newBootstrapper(c, conf.Bootstrap, conf.AuthMethodDescriptions)
 
 	err = c.adjustForSealMigration(conf.UnwrapSeal)
 	if err != nil {
@@ -1901,6 +1918,14 @@ func (c *Core) unsealInternal(ctx context.Context, rootKey []byte) error {
 
 	c.logger.Info("warden is unsealed")
 
+	// Without HA this node is active now and serves requests: the bootstrap
+	// block applies. Not from postUnseal, which init runs and then seals
+	// again; nor before sealed is cleared, or the first write would race
+	// HandleRequest's check.
+	if c.ha == nil {
+		c.startBootstrap(c.activeContext)
+	}
+
 	return nil
 }
 
@@ -2021,6 +2046,10 @@ func (c *Core) postUnseal(ctx context.Context, ctxCancelFunc context.CancelFunc,
 func (c *Core) preSeal() error {
 	//defer metrics.MeasureSince([]string{"core", "pre_seal"}, time.Now())
 	c.logger.Info("pre-seal teardown starting")
+
+	// First of all: a bootstrap write still in flight once the audit devices
+	// are gone would go unaudited.
+	c.stopBootstrap()
 
 	if seal, ok := c.seal.(*autoSeal); ok {
 		seal.StopHealthCheck()

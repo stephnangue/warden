@@ -323,6 +323,25 @@ func TestMountEntry_OwnershipConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
+// A write that saw a released mount, which the block re-adopts before the
+// write takes the table's lock to drop the mark, is refused: the mount is
+// owned again by then.
+func TestDropReleasedAuthMark_ReadoptedMeanwhile(t *testing.T) {
+	c := createTestCore(t)
+	c.authMethods["mock"] = MockProviderFactory
+	ctx := rootCtx()
+	require.NoError(t, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "operators/"}))
+	entry := ownAuthMount(t, c, ctx, "operators/", false, &logical.DeclaredMark{Hash: "h", ReleasedAt: time.Now().UTC()})
+	readopted, err := c.readoptAuthMount(ctx, entry, "h")
+	require.NoError(t, err)
+	require.True(t, readopted)
+
+	err = c.dropReleasedAuthMark(ctx, entry)
+	assert.ErrorContains(t, err, `auth mount "auth/operators/" is owned by the server's bootstrap block`)
+	assert.Equal(t, mountOwned, entry.ownershipState())
+	require.NotNil(t, entry.Declared, "the mark stays")
+}
+
 // TestMountEntry_Namespace tests getting namespace from mount entry
 func TestMountEntry_Namespace(t *testing.T) {
 	entry := &MountEntry{

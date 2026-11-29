@@ -480,7 +480,9 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	// The bootstrap block is checked against the seal just built, before
-	// storage is touched or a listener starts. Nothing applies it yet.
+	// storage is touched or a listener starts. The active node applies the
+	// block as checked: its non-sensitive references resolved, once.
+	var bootstrap *config.BootstrapBlock
 	if conf.Bootstrap != nil {
 		pf := preflightBootstrap(conf, barrierSeal.BarrierType() == wardenseal.WrapperTypeShamir, false)
 		for _, f := range pf.Findings {
@@ -491,7 +493,7 @@ func run(cmd *cobra.Command, args []string) error {
 		if err := pf.Err(); err != nil {
 			return err
 		}
-		logger.Warn("the bootstrap block is not applied by this build")
+		bootstrap = pf.Checked
 	}
 
 	// craft the storage
@@ -542,6 +544,7 @@ func run(cmd *cobra.Command, args []string) error {
 	if pg != nil {
 		coreConfig.DevPlayground = pg
 	}
+	coreConfig.Bootstrap = bootstrap
 
 	newCore, newCoreError := core.NewCore(&coreConfig)
 	if newCoreError != nil {
@@ -813,18 +816,25 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 // validateOnly is -validate-config, where a reference that doesn't resolve is
 // a warning.
 func preflightBootstrap(conf *config.Config, sealShamir, validateOnly bool) *core.BootstrapPreflight {
-	methods := make(map[string]authhelper.Description, len(authMethodDescriptions))
-	for typ, describe := range authMethodDescriptions {
-		methods[typ] = describe()
-	}
 	return core.PreflightBootstrap(core.BootstrapPreflightInput{
 		Block:        conf.Bootstrap,
-		Methods:      methods,
+		Methods:      describeAuthMethods(),
 		Listeners:    conf.Listeners,
 		Audits:       len(conf.Audits),
 		SealShamir:   sealShamir,
 		ValidateOnly: validateOnly,
 	})
+}
+
+// describeAuthMethods returns the description of every registered auth
+// method, by type: what preflight checks a block against, and what the run
+// reads to tell a method's secrets and stored config.
+func describeAuthMethods() map[string]authhelper.Description {
+	methods := make(map[string]authhelper.Description, len(authMethodDescriptions))
+	for typ, describe := range authMethodDescriptions {
+		methods[typ] = describe()
+	}
+	return methods
 }
 
 // configSealShamir reports whether the seal setSeal would build from conf is
@@ -1186,6 +1196,7 @@ func createCoreConfig(logger *log.GatedLogger, conf *config.Config, backend phy.
 		Providers:               providers,
 		ProviderSkills:          providerSkills,
 		AuthMethods:             authMethods,
+		AuthMethodDescriptions:  describeAuthMethods(),
 		Logger:                  logger,
 		SecureRandomReader:      secureRandomReader,
 	}
