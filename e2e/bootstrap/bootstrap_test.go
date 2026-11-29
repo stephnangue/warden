@@ -447,10 +447,11 @@ func certBlock(idp *h.HumanIdP, caPEM string) *h.BootstrapBlock {
 }
 
 // asCert makes a request to the node at port under role, presenting cert in
-// the TLS handshake.
+// the TLS handshake on its listener without trusted_proxies, where the
+// handshake proves the key.
 func asCert(t *testing.T, port int, cert tls.Certificate, role, method, path, body string) (int, []byte) {
 	t.Helper()
-	return h.DoMTLSRequest(t, method, fmt.Sprintf("%s/v1/%s", h.NodeURL(port), path),
+	return h.DoMTLSRequest(t, method, fmt.Sprintf("%s/v1/%s", h.NodeURL(h.BootstrapDirectPort(port)), path),
 		map[string]string{"X-Warden-Role": role, "Content-Type": "application/json"}, body, cert)
 }
 
@@ -459,8 +460,10 @@ func asCert(t *testing.T, port int, cert tls.Certificate, role, method, path, bo
 // incident. Under unknown_aliases = deny the certificate's identity is
 // unclaimed: while the mount isn't exempt the group grants nobody, and its
 // status says why. With the mount exempt, the certificate repairs a deny on
-// sys/* in default-cbp over mTLS, through a standby too. The same certificate
-// forwarded by a proxy proves no key, and is refused warden-root.
+// sys/* in default-cbp over mTLS, on a listener without trusted_proxies,
+// through a standby too. The same certificate forwarded by a proxy proves no
+// key, and is refused warden-root; so is its handshake on a listener that
+// trusts the client's address as a proxy's.
 // (TestBootstrapCluster_BreakGlass rolls the group out after the lockout.)
 func TestBootstrapCluster_CertBreakGlass(t *testing.T) {
 	idp := h.StartHumanIdP(t, map[string]map[string]any{alice: {}})
@@ -506,6 +509,13 @@ func TestBootstrapCluster_CertBreakGlass(t *testing.T) {
 
 	status, body = h.CertTransparentOpsRequest(t, http.MethodGet, "sys/bootstrap", leader, certPEM, "warden-root")
 	assert.Equal(t, http.StatusForbidden, status, "a forwarded certificate proves no key: %s", body)
+	assert.Contains(t, string(body), "requires proof of key possession")
+
+	// Nor does the handshake on the listener that trusts 127.0.0.1 as a
+	// proxy: a proxy's connection may carry the proxy's own certificate.
+	status, body = h.DoMTLSRequest(t, http.MethodGet, h.NodeURL(leader)+"/v1/sys/bootstrap",
+		map[string]string{"X-Warden-Role": "warden-root"}, "", cert)
+	assert.Equal(t, http.StatusForbidden, status, "a handshake from a trusted proxy's address: %s", body)
 	assert.Contains(t, string(body), "requires proof of key possession")
 }
 

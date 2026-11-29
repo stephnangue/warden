@@ -49,9 +49,12 @@ func TestMTLSCertTransparentGatewayViaStandby(t *testing.T) {
 }
 
 // TestMTLSKeyProofOnly verifies a key_proof_only role on every node: a client
-// certificate from a TLS handshake is granted it and finds it on its menu, a
-// standby passing on that a handshake happened; the same certificate in a
-// header proves nothing, is refused, and does not find it.
+// certificate from a TLS handshake on a listener with no trusted_proxies is
+// granted it and finds it on its menu, a standby passing on that a handshake
+// happened; the same certificate in a header proves nothing, is refused, and
+// does not find it; and so does the handshake on a listener that trusts the
+// client's address as a proxy's, whose connection may carry its own
+// certificate.
 func TestMTLSKeyProofOnly(t *testing.T) {
 	leaderPort := h.GetLeaderPort(t)
 	standbyPort := h.GetStandbyPort(t)
@@ -64,13 +67,18 @@ func TestMTLSKeyProofOnly(t *testing.T) {
 	clientCertPEM, clientKeyPEM := h.GenerateClientCert(t, caCertPEM, caKey, "agent-key-proof")
 
 	for _, port := range []int{leaderPort, standbyPort} {
-		status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", h.CertReaderRole, port, clientCertPEM, clientKeyPEM)
+		status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", h.CertReaderRole, h.DirectPort(port), clientCertPEM, clientKeyPEM)
 		if status != 200 {
 			t.Fatalf("node %d: handshake certificate refused (status %d): %s", port, status, string(body))
 		}
-		status, body = h.IntrospectRolesViaMTLS(t, port, clientCertPEM, clientKeyPEM)
+		status, body = h.IntrospectRolesViaMTLS(t, h.DirectPort(port), clientCertPEM, clientKeyPEM)
 		if status != 200 || !strings.Contains(string(body), h.CertReaderRole) {
 			t.Fatalf("node %d: handshake certificate does not find the role (status %d): %s", port, status, string(body))
+		}
+
+		status, body = h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", h.CertReaderRole, port, clientCertPEM, clientKeyPEM)
+		if status != 403 || !strings.Contains(h.ErrorText(body), "requires proof of key possession") {
+			t.Fatalf("node %d: handshake from a trusted proxy's address not refused for its proof (status %d): %s", port, status, string(body))
 		}
 
 		status, body = h.VaultCertTransparentRequest(t, "GET", "secret/data/e2e/app-config", h.CertReaderRole, port, clientCertPEM)

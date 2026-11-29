@@ -34,8 +34,16 @@ import (
 // tables in the suite's schema can't be created.
 
 // BootstrapPorts are the API ports of the bootstrap cluster's nodes; each
-// node's cluster port is the next one.
+// node's cluster port is the next one, and its second API listener's
+// (BootstrapDirectPort) the one after.
 var BootstrapPorts = []int{8600, 8610, 8620}
+
+// BootstrapDirectPort is the port of the second API listener of the node
+// whose API port is port. The first trusts 127.0.0.1 as a proxy, as a
+// listener behind a load balancer does, so a certificate from the handshake
+// only names the client there; the second has no trusted_proxies, so it
+// proves the client's key.
+func BootstrapDirectPort(port int) int { return port + 2 }
 
 const bootstrapDatabase = "warden_bootstrap"
 
@@ -219,10 +227,11 @@ func (c *BootstrapCluster) ConfigPath(n int) string {
 	return filepath.Join(c.dir, fmt.Sprintf("node%d.hcl", n))
 }
 
-// writeConfig writes node n's config: the bootstrap cluster's storage, seal
-// and listener, the suite's TLS files (whose client CA lets a certificate made
-// from it reach a cert mount through the handshake), a file audit device, and
-// the node's bootstrap block.
+// writeConfig writes node n's config: the bootstrap cluster's storage and
+// seal; two listeners on the suite's TLS files (whose client CA lets a
+// certificate made from it reach a cert mount through the handshake), one
+// trusting 127.0.0.1 as a proxy and one not (BootstrapDirectPort); a file
+// audit device; and the node's bootstrap block.
 func (c *BootstrapCluster) writeConfig(n int) {
 	port := c.Port(n)
 	certs := filepath.Join(E2EDir(), ".certs")
@@ -243,21 +252,29 @@ storage "postgres" {
 }
 
 listener "tcp" {
-  address                 = "127.0.0.1:%d"
-  tls_cert_file           = %q
-  tls_key_file            = %q
-  tls_client_ca_file      = %q
+  address                 = "127.0.0.1:%[1]d"
+  tls_cert_file           = %[5]q
+  tls_key_file            = %[6]q
+  tls_client_ca_file      = %[7]q
   tls_require_client_cert = false
   trusted_proxies         = ["127.0.0.1/32"]
 }
 
-audit "file" "default" {
-  options = { file_path = %q }
+listener "tcp" {
+  address                 = "127.0.0.1:%[10]d"
+  tls_cert_file           = %[5]q
+  tls_key_file            = %[6]q
+  tls_client_ca_file      = %[7]q
+  tls_require_client_cert = false
 }
 
-%s`, port, port+1, strconv.Quote("file://"+filepath.Join(c.dir, "seal.key")), bootstrapDatabase,
-		port, filepath.Join(certs, "server.crt"), filepath.Join(certs, "server.key"), filepath.Join(certs, "client-ca.crt"),
-		c.AuditPath(n), c.blocks[n-1].HCL())
+audit "file" "default" {
+  options = { file_path = %[8]q }
+}
+
+%[9]s`, port, port+1, strconv.Quote("file://"+filepath.Join(c.dir, "seal.key")), bootstrapDatabase,
+		filepath.Join(certs, "server.crt"), filepath.Join(certs, "server.key"), filepath.Join(certs, "client-ca.crt"),
+		c.AuditPath(n), c.blocks[n-1].HCL(), BootstrapDirectPort(port))
 	require.NoError(c.t, os.WriteFile(c.ConfigPath(n), []byte(cfg), 0o600))
 }
 
