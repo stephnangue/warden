@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/go-uuid"
 	"github.com/openbao/openbao/sdk/v2/helper/shamir"
+	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stephnangue/warden/core/seal"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/internal/pgpkeys"
@@ -185,35 +186,28 @@ func (c *Core) initializeInternal(ctx context.Context, initParams *InitParams) (
 	// multiple writers, such as PostgreSQL, with declarative initialization
 	// if multiple nodes come up at the same exact time.
 	if c.ha != nil {
-		// Create a lock
-		uuid, err := uuid.GenerateUUID()
-		if err != nil {
-			return nil, fmt.Errorf("failed to generate uuid: %w", err)
-		}
-		lock, err := c.ha.LockWith(CoreInitLockPath, uuid)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create initialization lock: %w", err)
-		}
-
-		stopCh := make(chan struct{})
-		go func() {
-			// Add a timeout for lock acquisition: if multiple nodes race to
-			// acquire this lock, we wish to stop the losing nodes rather than
-			// hang indefinitely. One initialization is sufficient in this
-			// case.
-			time.Sleep(5 * time.Second)
-			stopCh <- struct{}{}
-		}()
-
-		// This lock should not be held long enough to trigger a loss of
-		// leadership so ignore the loss channel.
-		_, err = lock.Lock(stopCh)
+		lock, err := c.acquireInitLock()
 		if err != nil {
 			c.logger.Error("got error acquiring lock",
 				logger.Err(err),
 			)
 			return nil, ErrParallelInit
 		}
+		if lock == nil {
+			// Another node holds it: one initialization is enough.
+			return nil, ErrParallelInit
+		}
+		// Released on every return from here, the "already initialized"
+		// one included: while a node keeps it, every node's unseal is
+		// refused, as for an initialization that is running
+		// (refuseWhileInitializing).
+		defer func() {
+			if err := lock.Unlock(); err != nil {
+				c.logger.Error("failed to unlock initialization lock",
+					logger.Err(err),
+				)
+			}
+		}()
 
 		// Check if we are initialized again after acquiring this lock.
 		init, err = c.InitializedLocally(ctx)
@@ -225,14 +219,6 @@ func (c *Core) initializeInternal(ctx context.Context, initParams *InitParams) (
 		}
 
 		c.logger.Info("acquired HA initialization lock")
-
-		defer func() {
-			if err := lock.Unlock(); err != nil {
-				c.logger.Error("failed to unlock initialization lock",
-					logger.Err(err),
-				)
-			}
-		}()
 	}
 
 	err = c.seal.Init(ctx)
@@ -247,8 +233,13 @@ func (c *Core) initializeInternal(ctx context.Context, initParams *InitParams) (
 	// are written before the seal encrypts the stored key, so a seal that
 	// failed only then would leave a keyring nobody can open; one that fails
 	// here leaves storage uninitialized, and the next attempt starts over.
+	// Bounded: the probe runs under the node's state lock and the cluster's
+	// init lock, and a seal whose KMS doesn't answer would hold both.
 	if as, ok := c.seal.(*autoSeal); ok {
-		if _, err := as.Encrypt(ctx, []byte("a"), nil); err != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, sealProbeTimeout)
+		_, err := as.Encrypt(probeCtx, []byte("a"), nil)
+		cancel()
+		if err != nil {
 			c.logger.Error("the seal can't encrypt; nothing was written", logger.Err(err))
 			return nil, fmt.Errorf("the seal can't encrypt, so nothing was written: %w", err)
 		}
@@ -473,6 +464,71 @@ func (c *Core) generateShares(sc *SealConfig) ([]byte, [][]byte, error) {
 	return rootKey, unsealKeys, nil
 }
 
+const (
+	// sealProbeTimeout bounds the seal's encrypt probe before the first
+	// write of an initialization.
+	sealProbeTimeout = 30 * time.Second
+)
+
+// initLockWait is how long a node waits for the HA init lock before it gives
+// up for this attempt. A variable for the tests.
+var initLockWait = 5 * time.Second
+
+// acquireInitLock takes the HA init lock, waiting at most initLockWait. It
+// returns a nil lock and no error when the wait ran out: another node holds
+// it. The lock is held only for the length of an initialization, too short to
+// lose it, so its loss channel is not watched.
+func (c *Core) acquireInitLock() (physical.Lock, error) {
+	id, err := uuid.GenerateUUID()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate uuid: %w", err)
+	}
+	lock, err := c.ha.LockWith(CoreInitLockPath, id)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create initialization lock: %w", err)
+	}
+	// Closed rather than sent on, so nothing is left blocked once the lock
+	// is held. A lock interrupted by it answers no channel and no error.
+	stop := make(chan struct{})
+	timer := time.AfterFunc(initLockWait, func() { close(stop) })
+	defer timer.Stop()
+	held, err := lock.Lock(stop)
+	if err != nil {
+		return nil, err
+	}
+	if held == nil {
+		return nil, nil
+	}
+	return lock, nil
+}
+
+// refuseWhileInitializing refuses an unseal while another node may be
+// initializing the storage. Storage looks initialized as soon as that node has
+// written its stored key, while its init still writes the first mount tables;
+// a node unsealed then could become active beside it, and both would write
+// them. The init lock is held until that init returns, so a lock someone holds
+// is the refusal, and the caller's next attempt tries again. The lock is read,
+// not taken: taking one waits for the backend's retry interval even when it is
+// free (a second on Postgres), which every node's start would pay. No HA
+// backend, no other node.
+func (c *Core) refuseWhileInitializing() error {
+	if c.ha == nil {
+		return nil
+	}
+	lock, err := c.ha.LockWith(CoreInitLockPath, "")
+	if err != nil {
+		return fmt.Errorf("the initialization lock: %w", err)
+	}
+	held, _, err := lock.Value()
+	if err != nil {
+		return fmt.Errorf("the initialization lock can't be read: %w", err)
+	}
+	if held {
+		return errors.New("another node is initializing the storage")
+	}
+	return nil
+}
+
 // UnsealWithStoredKeys performs auto-unseal using stored keys. An error
 // return value of "nil" implies the Warden instance is unsealed.
 //
@@ -490,6 +546,10 @@ func (c *Core) UnsealWithStoredKeys(ctx context.Context) error {
 	// if c.IsInSealMigrationMode(true) && !c.IsSealMigrated(true) {
 	// 	return NewNonFatalError(errors.New("cannot auto-unseal during seal migration"))
 	// }
+
+	if err := c.refuseWhileInitializing(); err != nil {
+		return NewNonFatalError(err)
+	}
 
 	c.stateLock.Lock()
 	defer c.stateLock.Unlock()
@@ -559,7 +619,8 @@ func (c *Core) NewAutoInit() *AutoInit {
 // node is unsealed. Every error means "try again on the next pass", never
 // "give up": another node initializing at the same moment, a seal or an IdP
 // that isn't reachable yet. Storage left half-initialized by a first boot
-// that stopped between the keyring and the stored key is reported once, as an
+// that stopped or failed between the keyring and the stored key (a crash, or
+// a storage or seal error in between) is reported once, as an
 // error, and never unseals: repairing it is not automatic.
 func (a *AutoInit) Pass(ctx context.Context) error {
 	c := a.c
@@ -615,7 +676,7 @@ func (a *AutoInit) half() {
 	}
 	if !a.reported && now.Sub(a.halfSince) >= a.halfAfter {
 		a.reported = true
-		a.c.logger.Error("storage is half-initialized: an earlier first boot stopped between writing the keyring and " +
+		a.c.logger.Error("storage is half-initialized: an earlier first boot stopped or failed between writing the keyring and " +
 			"the unseal key. Nothing else was written. Wipe the storage and start again.")
 	}
 }
