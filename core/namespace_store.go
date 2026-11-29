@@ -659,9 +659,8 @@ func (ns *NamespaceStore) undoCreateMounts(nsCtx context.Context, namespaceToDel
 
 	// Snapshot entries from BOTH tables under the canonical lock order
 	// (mountsLock before authLock) so we can release the locks before
-	// calling unmountInternal — unmountInternal re-acquires the appropriate
-	// per-table lock internally based on whether the path is auth- or
-	// provider-classed.
+	// calling unmountInternal — it re-acquires the lock of the table each
+	// entry's class names.
 	ns.core.mountsLock.Lock()
 	mountEntries, mErr := ns.core.mounts.findAllNamespaceMounts(nsCtx)
 	ns.core.mountsLock.Unlock()
@@ -685,7 +684,7 @@ func (ns *NamespaceStore) undoCreateMounts(nsCtx context.Context, namespaceToDel
 
 	allEntries := append(mountEntries, authEntries...)
 	for _, me := range allEntries {
-		err := ns.core.unmountInternal(nsCtx, me.Path, false)
+		err := ns.core.unmountInternal(nsCtx, me.Path, me.Class, false)
 		if err != nil {
 			if errors.Is(err, errNoMatchingMount) {
 				continue
@@ -1094,8 +1093,8 @@ func (ns *NamespaceStore) clearNamespaceResources(nsCtx context.Context, namespa
 
 	// Snapshot entries from BOTH tables under the canonical lock order
 	// (mountsLock before authLock), then release before calling
-	// unmountInternal — it re-acquires the per-table lock internally based
-	// on the path-class detection.
+	// unmountInternal — it re-acquires the lock of the table each entry's
+	// class names.
 	ns.core.mountsLock.Lock()
 	mountEntries, err := ns.core.mounts.findAllNamespaceMounts(nsCtx)
 	ns.core.mountsLock.Unlock()
@@ -1112,7 +1111,7 @@ func (ns *NamespaceStore) clearNamespaceResources(nsCtx context.Context, namespa
 
 	allEntries := append(mountEntries, authEntries...)
 	for _, me := range allEntries {
-		err := ns.core.unmountInternal(nsCtx, me.Path, true)
+		err := ns.core.unmountInternal(nsCtx, me.Path, me.Class, true)
 		if err != nil {
 			if wlogical.IsNotFound(err) {
 				continue

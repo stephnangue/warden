@@ -277,8 +277,9 @@ func (b *SystemBackend) handleProviderTune(ctx context.Context, req *logical.Req
 func (b *SystemBackend) handleProviderDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	path := d.Get("path").(string)
 
-	// Unmount via Core
-	if err := b.core.unmount(ctx, path); err != nil {
+	// A provider, and only a provider: an auth method at the same path is not
+	// this route's to disable.
+	if err := b.core.unmount(ctx, path, mountClassProvider); err != nil {
 		return logical.ErrorResponse(err), nil
 	}
 
