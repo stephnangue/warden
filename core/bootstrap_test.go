@@ -326,6 +326,92 @@ func TestBootstrap_Conflicts(t *testing.T) {
 	assert.Equal(t, bootstrapConflict, objects[objKey("group", "deployers")].Status)
 }
 
+// A group moved onto a mount the API holds keeps what it stores while that
+// mount is a conflict: it still grants through the mount the block owns, and
+// that mount stays owned, blocked by it. Here a rename, operators to sso, is
+// rolled back after an API write made the released operators the API's: the
+// admin group keeps warden-admin through sso, and rolled forward again, it is
+// applied through sso. Moved straight onto an API mount, the same.
+func TestBootstrap_GroupMovedOntoConflict(t *testing.T) {
+	e := newBootstrapEnv(t)
+	file := func(path string) *config.BootstrapBlock {
+		return &config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth(path)},
+			Groups: []*config.BootstrapGroup{adminGroup("admins", path)}}
+	}
+	keeps := func(step, path string) {
+		t.Helper()
+		g, _, err := e.c.identityStore.GetGroup(e.ctx, "admins")
+		require.NoError(t, err, step)
+		assert.Equal(t, []string{"warden-admin"}, g.Roles, step)
+		assert.Equal(t, []string{"auth/" + path + "/"}, g.Rules[0]["mount"], step)
+		_, state, _ := e.c.rootAuthMount(path + "/")
+		assert.Equal(t, mountOwned, state, "%s: the mount it grants through stays owned", step)
+	}
+
+	e.declare(file("operators"))
+	e.apply()
+	e.declare(file("sso"))
+	objects, _ := e.apply()
+	require.Equal(t, bootstrapApplied, objects[objKey("group", "admins")].Status)
+	ownAuthMount(t, e.c, e.ctx, "operators/", false, nil) // an API write to the released mount
+
+	e.declare(file("operators"))
+	objects, retry := e.apply()
+	assert.False(t, retry)
+	assert.Equal(t, bootstrapConflict, objects[objKey("auth", "operators")].Status)
+	admins := objects[objKey("group", "admins")]
+	assert.Equal(t, bootstrapBlocked, admins.Status)
+	assert.Equal(t, "auth/operators/", admins.BlockedOn)
+	assert.Empty(t, admins.Note)
+	assert.Equal(t, bootstrapBlocked, objects[objKey("auth", "sso")].Status)
+	assert.Equal(t, "group admins", objects[objKey("auth", "sso")].BlockedOn)
+	keeps("rolled back", "sso")
+
+	e.declare(file("sso"))
+	objects, _ = e.apply()
+	assert.Equal(t, bootstrapApplied, objects[objKey("group", "admins")].Status)
+	keeps("rolled forward", "sso")
+
+	require.NoError(t, e.c.mount(e.ctx, &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "elsewhere/"}))
+	e.declare(file("elsewhere"))
+	objects, _ = e.apply()
+	assert.Equal(t, bootstrapConflict, objects[objKey("auth", "elsewhere")].Status)
+	assert.Equal(t, bootstrapBlocked, objects[objKey("group", "admins")].Status)
+	keeps("moved onto an API mount", "sso")
+}
+
+// A group the file narrows while its mount's new config fails: the roles the
+// file removed go at once, its rules stay as stored until the mount is
+// applied, since a rule the file loosened may count on the mount's new config.
+func TestBootstrap_BlockedGroupNarrowed(t *testing.T) {
+	e := newBootstrapEnv(t)
+	group := &config.BootstrapGroup{Name: "deployers", Roles: []string{"warden-admin", "warden-viewer"},
+		Rules: []map[string][]string{{"mount": {"auth/ci/"}, "sub": {"deployer"}}}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{group}})
+	e.apply()
+
+	bad := &config.BootstrapAuth{Type: "jwt", Path: "ci", Config: map[string]any{"jwt_validation_pubkeys": []any{"not a key"}}}
+	narrowed := &config.BootstrapGroup{Name: "deployers", Roles: []string{"warden-viewer"},
+		Rules: []map[string][]string{{"mount": {"auth/ci/"}, "sub": {"deployer", "someone-else"}}}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{bad}, Groups: []*config.BootstrapGroup{narrowed}})
+	objects, _ := e.apply()
+	require.Equal(t, bootstrapFailed, objects[objKey("auth", "ci")].Status)
+	deployers := objects[objKey("group", "deployers")]
+	assert.Equal(t, bootstrapBlocked, deployers.Status)
+	assert.Equal(t, "roles the file removed are removed; its rules change once its mount is applied", deployers.Note)
+	g, _, err := e.c.identityStore.GetGroup(e.ctx, "deployers")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"warden-viewer"}, g.Roles)
+	assert.Equal(t, []string{"deployer"}, g.Rules[0]["sub"], "the rules as stored")
+
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{narrowed}})
+	objects, _ = e.apply()
+	assert.Equal(t, bootstrapApplied, objects[objKey("group", "deployers")].Status)
+	g, _, err = e.c.identityStore.GetGroup(e.ctx, "deployers")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"deployer", "someone-else"}, g.Rules[0]["sub"], "the mount applied, the declared rules")
+}
+
 // storeGroupRaw stores g in root as it is, marks included or not, past the
 // store's checks and its ownership stamp: what a write while no refusal was
 // in force leaves, by an older binary for one.

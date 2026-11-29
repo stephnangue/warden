@@ -26,6 +26,7 @@ import (
 
 	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -781,10 +782,8 @@ func (r *bootstrapRun) autoAuthPath() {
 // group applies one declared group, a virtual group of the root namespace:
 // created owned, compared by content hash, updated in full with the hash it
 // was compared against, re-adopted when the block released it untouched. A
-// group is blocked while a mount it trusts isn't applied: one that exists is
-// left as it is when the mount failed, or keeps its old type, and loses its
-// roles when the mount is a conflict the block doesn't own, since the API
-// controls that mount's config.
+// group is blocked while a mount it trusts isn't applied; the declared group
+// isn't written then, and what is stored is judged instead (keepBlocked).
 func (r *bootstrapRun) group(g *config.BootstrapGroup) {
 	o := &bootstrapObject{Kind: bootstrapKindGroup, Name: g.Name}
 	if p := r.carried(o); p != nil {
@@ -798,43 +797,86 @@ func (r *bootstrapRun) group(g *config.BootstrapGroup) {
 		return
 	}
 
-	// notOwned is a trusted mount in conflict that the block doesn't own: the
-	// API controls its config. One still owned (its type changed in the file)
-	// keeps its old config, and its groups are left as for a failed mount.
-	notOwned := false
+	// A trusted mount in conflict that the block doesn't own is not retried:
+	// the API controls its config until the file or the mount changes. One
+	// still owned (its type changed in the file) keeps its old config.
+	lost := false
 	for _, rule := range g.Rules {
-		for _, m := range rule["mount"] {
-			mo := r.mounts[strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/")+"/"]
+		for _, m := range rule[selector.NameMount] {
+			mo := r.mounts[ruleMountPath(m)]
 			if mo == nil || mo.Status == bootstrapApplied {
 				continue
 			}
-			lost := mo.Status == bootstrapConflict && !mo.ownedMount
-			if o.BlockedOn == "" || lost {
-				o.BlockedOn = authRoutePrefix + strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/") + "/"
+			conflict := mo.Status == bootstrapConflict && !mo.ownedMount
+			if o.BlockedOn == "" || conflict {
+				o.BlockedOn = authRoutePrefix + ruleMountPath(m)
 			}
 			o.transient = o.transient || mo.transient
-			notOwned = notOwned || lost
+			lost = lost || conflict
 		}
 	}
-	if notOwned {
-		// An owned group must not grant through a mount whose config the API
-		// controls: it is kept without its roles until the mount is applied.
+	if o.BlockedOn == "" {
+		r.writeGroup(o, want, bootstrapHash(bootstrapKindGroup, groupBody(want)), "")
+		return
+	}
+	o.Status = bootstrapBlocked
+	if lost {
 		o.transient = false
-		want.Roles = nil
 	}
-	// The mark holds the hash of what is written: emptied of roles, the
-	// group's return to its roles is no drift.
-	hash := bootstrapHash(bootstrapKindGroup, groupBody(want))
-	if o.BlockedOn != "" {
-		o.Status = bootstrapBlocked
-		if existing, _, err := r.c.identityStore.GetGroup(r.ctx, g.Name); notOwned && err == nil && existing.Declarative {
-			r.writeGroup(o, want, hash, "roles removed: its mount is not owned")
-			return
-		}
+	r.keepBlocked(o, want)
+}
+
+// keepBlocked judges what is stored of a group whose declared form can't be
+// written yet, since a mount it trusts isn't applied. Only an owned group is
+// touched, and only ever narrowed. One whose stored rules name a mount the
+// block doesn't own loses its roles, its rules kept: the API controls that
+// mount's config. One that grants through owned mounts only keeps its rules,
+// and those of its roles the file still declares: a role the file removed goes
+// at once. Its rules change once its mount is applied, since a rule the file
+// loosened may count on that mount's new config. The mounts its stored rules
+// name stay owned meanwhile (mountUsers).
+func (r *bootstrapRun) keepBlocked(o *bootstrapObject, want *logical.Group) {
+	existing, _, err := r.c.identityStore.GetGroup(r.ctx, want.Name)
+	if err != nil || !existing.Declarative {
 		r.record(o)
 		return
 	}
-	r.writeGroup(o, want, hash, "")
+	kept := existing.Clone()
+	var note string
+	if r.ownsRuleMounts(existing) {
+		kept.Roles = slices.DeleteFunc(slices.Clone(existing.Roles), func(role string) bool {
+			return !slices.Contains(want.Roles, role)
+		})
+		if len(kept.Roles) == len(existing.Roles) {
+			r.record(o)
+			return
+		}
+		note = "roles the file removed are removed; its rules change once its mount is applied"
+	} else {
+		kept.Roles, note = nil, "roles removed: its mount is not owned"
+	}
+	// The mark holds the hash of what is written: emptied of roles, the
+	// group's return to its roles is no drift.
+	r.writeGroup(o, kept, bootstrapHash(bootstrapKindGroup, groupBody(kept)), note)
+}
+
+// ownsRuleMounts reports whether every mount g's rules name is an auth mount
+// of root the block owns.
+func (r *bootstrapRun) ownsRuleMounts(g *logical.Group) bool {
+	for _, rule := range g.Rules {
+		for _, m := range rule[selector.NameMount] {
+			if _, state, _ := r.c.rootAuthMount(ruleMountPath(m)); state != mountOwned {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ruleMountPath is the mount a rule's mount value names, as a path of the
+// auth table: "auth/ci/" and "auth/ci" are "ci/".
+func ruleMountPath(m string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/") + "/"
 }
 
 // writeGroup makes the group stored as want, comparing first; status is
@@ -1064,7 +1106,7 @@ func (r *bootstrapRun) mountUsers() map[string]*bootstrapObject {
 		}
 		for _, rule := range g.Rules {
 			for _, m := range rule["mount"] {
-				if path := strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/") + "/"; out[path] == nil {
+				if path := ruleMountPath(m); out[path] == nil {
 					out[path] = reported(bootstrapKindGroup, g.Name)
 				}
 			}
