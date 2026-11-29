@@ -84,7 +84,8 @@ func (c *Core) refuseAliasChange(ctx context.Context, req *logical.Request) (war
 // auth/) while native identities are claimed on it: enabling it again makes a
 // new accessor, so every claim on it would be left on a mount that no longer
 // exists. Refused unless force is set, which is logged and returns a warning
-// for the disable's response.
+// for the disable's response. A mount the server's bootstrap block owns is
+// refused first, as unmountInternal refuses it: no force gets past that.
 func (c *Core) refuseAuthMountDisable(ctx context.Context, path string, force bool) (warning string, err error) {
 	if !strings.HasSuffix(path, "/") {
 		path += "/"
@@ -92,6 +93,9 @@ func (c *Core) refuseAuthMountDisable(ctx context.Context, path string, force bo
 	entry := c.router.MatchingMountEntry(ctx, authRoutePrefix+path)
 	if entry == nil || entry.Class != mountClassAuth || entry.Path != path {
 		return "", nil
+	}
+	if err := refuseOwnedAuthMount(ctx, entry); err != nil {
+		return "", err
 	}
 	bound := c.identityStore.AliasesBoundTo(entry.Accessor)
 	if bound == 0 {

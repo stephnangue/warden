@@ -699,6 +699,128 @@ func TestGroups_Caps(t *testing.T) {
 	assert.Contains(t, err.Error(), "this write would make 8/7 virtual selectors (currently 5;")
 	_, err = c.identityStore.CreateGroup(other, virtualGroup("e"))
 	require.NoError(t, err, "5 + 2 is exactly the cap")
+
+	// The bootstrap block's groups count against neither cap: at both, its
+	// create and an update adding selectors pass, and the API's count leaves
+	// them out, so an API create is still refused, naming the same totals.
+	declared := withBootstrapWrite(other, "test-declaration")
+	_, err = c.identityStore.CreateGroup(declared, virtualGroup("owned"))
+	require.NoError(t, err, "at both caps")
+	more := virtualGroup("owned")
+	more.Rules = append(more.Rules, logical.GroupRule{"mount": {"auth/jwt/"}, "sub": {"y"}})
+	_, err = c.identityStore.UpdateGroup(declared, more, "")
+	require.NoError(t, err)
+	_, err = c.identityStore.CreateGroup(other, virtualGroup("f"))
+	assert.EqualError(t, err, "too many virtual groups in the namespace: the namespace has 3/3 virtual groups")
+	_, err = c.identityStore.UpdateGroup(other, over, "")
+	assert.ErrorContains(t, err, "this write would make 8/7 virtual selectors (currently 7;")
+	u, err := c.identityStore.Usage(other)
+	require.NoError(t, err)
+	assert.Equal(t, 4, u.Groups.Total, "the total counts every group")
+	assert.Equal(t, 3, u.Groups.Virtual.Count, "the usage counts what the caps count")
+	assert.Equal(t, 7, u.Groups.Virtual.Selectors)
+
+	// An owned group deleted gives the API nothing back.
+	_, err = c.identityStore.DeleteGroup(declared, "owned", "", "", false)
+	require.NoError(t, err)
+	_, err = c.identityStore.CreateGroup(other, virtualGroup("f"))
+	assert.ErrorIs(t, err, ErrTooManyVirtualGroups)
+}
+
+// A group the bootstrap block owns is written by the block alone. An update or
+// a delete through the API is refused with the ownership wording, root's
+// included, once the request is authorized and audited; a token without the
+// right gets 403. The store refuses past the handler too. The bootstrap's own
+// writes pass and keep it owned, with the mark of the declaration applied,
+// across a reload. Reads and lists show declarative and never the mark. A
+// same-name group in another namespace is another object, and naming the
+// group as an entity's sponsor is a write to the entity. The first API write
+// to a group the block released drops the mark in the same write.
+func TestGroups_Ownership(t *testing.T) {
+	c := setupEntityMounts(t)
+	rec := &accessAuditRecorder{}
+	c.auditManager = rec
+	ctx := rootCtx()
+	declareGroup(t, c, ctx, humanGroup("platform-admins"))
+	root, err := c.tokenStore.GenerateRootToken()
+	require.NoError(t, err)
+
+	const refusal = `group "platform-admins" is owned by the server's bootstrap block; edit the server config and restart instead`
+	resp := roleHTTP(t, c, root, http.MethodPut, "/v1/sys/identity/group/platform-admins",
+		map[string]any{"type": "virtual", "description": "mine"})
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NotNil(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), refusal)
+	assert.Equal(t, "sys/identity/group/platform-admins", rec.requestFor(t, "sys/identity/group/platform-admins").Request.Path,
+		"refused inside the audited request")
+	resp = roleHTTP(t, c, root, http.MethodDelete, "/v1/sys/identity/group/platform-admins?type=virtual", nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), refusal)
+
+	p := testParsePolicy(t, `path "sys/identity/group/*" { capabilities = ["read"] }`)
+	p.Name, p.Type = "group-reader", PolicyTypeCBP
+	require.NoError(t, c.policyStore.SetPolicy(ctx, p, nil))
+	reader, err := c.tokenStore.GenerateToken(ctx, TypeServiceToken, &AuthData{
+		PrincipalID: "reader", ExpireAt: time.Now().Add(time.Hour), Policies: []string{"group-reader"}})
+	require.NoError(t, err)
+	hr := httptest.NewRequest(http.MethodPut, "/v1/sys/identity/group/platform-admins", strings.NewReader(`{"type": "virtual"}`))
+	hr.Header.Set("Content-Type", "application/json")
+	hr.Header.Set(logical.HeaderWardenToken, reader.Data["token"])
+	resp, err = c.HandleRequest(ctx, &logical.Request{Operation: logical.UpdateOperation, Path: "sys/identity/group/platform-admins", HTTPRequest: hr})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusForbidden, status(resp), "no right to the path: refused before ownership is looked at")
+
+	_, err = c.identityStore.UpdateGroup(ctx, humanGroup("platform-admins"), "")
+	assert.ErrorContains(t, err, refusal)
+	_, err = c.identityStore.DeleteGroup(ctx, "platform-admins", "", "", false)
+	assert.ErrorContains(t, err, refusal)
+
+	g := humanGroup("platform-admins")
+	g.Description = "from the block"
+	_, err = c.identityStore.UpdateGroup(withBootstrapWrite(ctx, "second-declaration"), g, "")
+	require.NoError(t, err, "the bootstrap's own write")
+	c.teardownIdentityStore()
+	require.NoError(t, c.setupIdentityStore(ctx, false))
+	stored, _, err := c.identityStore.GetGroup(ctx, "platform-admins")
+	require.NoError(t, err)
+	assert.Equal(t, "from the block", stored.Description)
+	assert.True(t, stored.Declarative, "still owned after a reload")
+	assert.Equal(t, &logical.DeclaredMark{Hash: "second-declaration"}, stored.Declared)
+	assert.Equal(t, 1, c.identityStore.namespaceIndex(namespace.RootNamespaceID).ownedVirtualGroups)
+
+	_, err = c.identityStore.CreateGroup(ctx, virtualGroup("api-group"))
+	require.NoError(t, err)
+	resp = groupRequest(t, c, logical.ReadOperation, "group/platform-admins", nil)
+	assert.Equal(t, true, resp.Data["declarative"])
+	assert.NotContains(t, resp.Data, "declared", "the mark never leaves the group")
+	resp = groupRequest(t, c, logical.ListOperation, "group", nil)
+	items := resp.Data["groups"].([]map[string]any)
+	require.Len(t, items, 2)
+	assert.Equal(t, []any{"api-group", false}, []any{items[0]["name"], items[0]["declarative"]})
+	assert.Equal(t, []any{"platform-admins", true}, []any{items[1]["name"], items[1]["declarative"]})
+
+	other := namespace.ContextWithNamespace(context.Background(),
+		&namespace.Namespace{ID: "other-ns", UUID: "other-ns-uuid", Path: "other/"})
+	_, err = c.identityStore.CreateGroup(other, humanGroup("platform-admins"))
+	require.NoError(t, err)
+	_, err = c.identityStore.UpdateGroup(other, humanGroup("platform-admins"), "")
+	require.NoError(t, err, "another namespace's group of the same name is another object")
+	_, err = c.identityStore.DeleteGroup(other, "platform-admins", "", "", false)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusCreated, entityRequest(t, c, logical.CreateOperation, "entity/billing-agent", billingAgentBody()).StatusCode)
+	_, err = c.identityStore.ProposeSponsor(ctx, "billing-agent", proposeEntry(t, c, ctx, "platform-admins"), true, nil, "")
+	require.NoError(t, err, "naming an owned group as a sponsor writes the entity")
+
+	released := virtualGroup("released", "deploy")
+	released.Declared = &logical.DeclaredMark{Hash: "h", ReleasedAt: time.Now().UTC()}
+	storeGroupUnchecked(t, c, ctx, released)
+	resp = groupRequest(t, c, logical.UpdateOperation, "group/released", map[string]any{"type": "virtual", "description": "mine now"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	stored, _, err = c.identityStore.GetGroup(ctx, "released")
+	require.NoError(t, err)
+	assert.False(t, stored.Declarative)
+	assert.Nil(t, stored.Declared, "an API group from now on")
 }
 
 // readUsage reads sys/identity/usage in the root namespace and returns its

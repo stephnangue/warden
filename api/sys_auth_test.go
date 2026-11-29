@@ -801,7 +801,8 @@ func TestSys_AuthInfo(t *testing.T) {
 					"config": {
 						"default_lease_ttl": 3600,
 						"max_lease_ttl": 7200
-					}
+					},
+					"declarative": true
 				}
 			}`))
 		}))
@@ -822,6 +823,9 @@ func TestSys_AuthInfo(t *testing.T) {
 
 		if authInfo == nil {
 			t.Fatal("expected auth info, got nil")
+		}
+		if !authInfo.Declarative {
+			t.Error("expected declarative, the mount's owner being the bootstrap block")
 		}
 
 		if authInfo.Type != "userpass" {

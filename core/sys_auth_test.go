@@ -3,10 +3,14 @@ package core
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	certmethod "github.com/stephnangue/warden/auth/method/cert"
 	"github.com/stephnangue/warden/framework"
+	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -164,6 +168,124 @@ func TestSystemBackend_HandleAuthDelete(t *testing.T) {
 	cfg, err := core.identityStore.IdentityConfig(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
+}
+
+// ownAuthMount sets the bootstrap block's ownership on the auth mount at path
+// (relative to auth/) of ctx's namespace and stores it, as the block's run
+// leaves it.
+func ownAuthMount(t *testing.T, c *Core, ctx context.Context, path string, declarative bool, mark *logical.DeclaredMark) *MountEntry {
+	t.Helper()
+	entry := c.router.MatchingMountEntry(ctx, authRoutePrefix+path)
+	require.NotNil(t, entry)
+	c.authLock.Lock()
+	defer c.authLock.Unlock()
+	entry.setOwnership(declarative, mark)
+	require.NoError(t, c.persistAuth(ctx, nil, c.auth, entry.UUID))
+	return entry
+}
+
+// storedAuthEntry reads back the root namespace's auth mount entry uuid as
+// storage holds it.
+func storedAuthEntry(t *testing.T, c *Core, uuid string) *MountEntry {
+	t.Helper()
+	entry, err := c.fetchAndDecodeMountTableEntry(rootCtx(), NamespaceView(c.barrier, namespace.RootNamespace), coreAuthConfigPath, uuid)
+	require.NoError(t, err)
+	return entry
+}
+
+// An auth mount the bootstrap block owns is written by the block alone. A
+// write to any of its control paths is refused with the ownership wording,
+// root's included, once the request is authorized and audited, and never
+// reaches the method; a token without the right gets 403. Its disable is
+// refused by sys/auth and by any other route. A read passes, a sign-in
+// through it works, and the bootstrap's own requests pass. Reads and lists
+// show declarative. The first API write to a mount the block released drops
+// the mark, in memory and in storage.
+func TestSystemBackend_AuthMountOwnership(t *testing.T) {
+	e := newJWTEnv(t, "")
+	rec := &accessAuditRecorder{}
+	e.c.auditManager = rec
+	e.mount("jwt/", map[string]any{"facts": map[string]any{"sub": "sub"}})
+	e.policy("read")
+	grantRole(t, e.c, e.ctx, testGrant{Role: "reader", Policies: []string{"read"}, Mount: "auth/jwt/",
+		Rule: map[string][]string{"sub": {"agent-*"}}})
+	entry := ownAuthMount(t, e.c, e.ctx, "jwt/", true, &logical.DeclaredMark{Hash: "first-declaration"})
+	root, err := e.c.tokenStore.GenerateRootToken()
+	require.NoError(t, err)
+
+	send := func(ctx context.Context, method, path, token string, body string) (*logical.Response, error) {
+		t.Helper()
+		hr := httptest.NewRequest(method, "/v1/"+path, strings.NewReader(body))
+		hr.Header.Set("Content-Type", "application/json")
+		hr.Header.Set(logical.HeaderWardenToken, token)
+		op := map[string]logical.Operation{http.MethodGet: logical.ReadOperation, http.MethodPut: logical.UpdateOperation,
+			http.MethodDelete: logical.DeleteOperation}[method]
+		return e.c.HandleRequest(ctx, &logical.Request{Operation: op, Path: path, HTTPRequest: hr})
+	}
+	readConfig := func() map[string]any {
+		t.Helper()
+		resp, err := send(rootCtx(), http.MethodGet, "auth/jwt/config", root, "")
+		require.NoError(t, err)
+		require.Nil(t, resp.Err, "a read passes")
+		return resp.Data
+	}
+	before := readConfig()
+
+	const refusal = `auth mount "auth/jwt/" is owned by the server's bootstrap block; edit the server config and restart instead`
+	for _, path := range []string{"auth/jwt/config", "auth/jwt/anything"} {
+		resp, _ := send(rootCtx(), http.MethodPut, path, root, `{"bound_audiences": "other"}`)
+		assert.Equal(t, http.StatusBadRequest, status(resp), path)
+		require.NotNil(t, resp.Err, path)
+		assert.Contains(t, resp.Err.Error(), refusal, path)
+		assert.Equal(t, path, rec.requestFor(t, path).Request.Path, "%s: refused inside the audited request", path)
+	}
+	assert.Equal(t, before, readConfig(), "the method never saw the write")
+
+	reader, err := e.c.tokenStore.GenerateToken(e.ctx, TypeServiceToken, &AuthData{
+		PrincipalID: "reader", ExpireAt: time.Now().Add(time.Hour), Policies: []string{"read"}})
+	require.NoError(t, err)
+	resp, err := send(rootCtx(), http.MethodPut, "auth/jwt/config", reader.Data["token"], `{"bound_audiences": "other"}`)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusForbidden, status(resp), "no right to the path: refused before ownership is looked at")
+
+	resp, _ = send(rootCtx(), http.MethodDelete, "sys/auth/jwt", root, "")
+	assert.Equal(t, http.StatusBadRequest, status(resp))
+	assert.Contains(t, resp.Err.Error(), refusal)
+	assert.ErrorContains(t, e.c.unmount(e.ctx, "jwt/", mountClassAuth), refusal, "by any route")
+	require.NotNil(t, e.c.router.MatchingMountEntry(e.ctx, "auth/jwt/"), "still mounted")
+
+	req, _, err := e.request("jwt/", e.token("agent-1", ""), "reader")
+	require.NoError(t, err, "a sign-in through an owned mount")
+	assert.True(t, req.RoleGrant().Granted())
+
+	resp = roleRequest(t, e.c, e.ctx, logical.ReadOperation, "auth/jwt", nil)
+	assert.Equal(t, true, resp.Data["declarative"])
+	require.NoError(t, e.c.mount(e.ctx, &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "api/"}))
+	resp = roleRequest(t, e.c, e.ctx, logical.ListOperation, "auth", nil)
+	mounts := resp.Data["mounts"].(map[string]any)
+	assert.Equal(t, true, mounts["jwt/"].(map[string]any)["declarative"])
+	assert.Equal(t, false, mounts["api/"].(map[string]any)["declarative"])
+	assert.NotContains(t, mounts["jwt/"], "declared", "the mark never leaves the entry")
+
+	bootstrap := withBootstrapWrite(rootCtx(), "second-declaration")
+	resp, err = send(bootstrap, http.MethodPut, "auth/jwt/config", root, `{"bound_audiences": "from-the-block"}`)
+	require.NoError(t, err, "the bootstrap's own write")
+	assert.Nil(t, resp.Err)
+
+	ownAuthMount(t, e.c, e.ctx, "jwt/", false, &logical.DeclaredMark{Hash: "second-declaration", ReleasedAt: time.Now().UTC()})
+	resp, err = send(rootCtx(), http.MethodPut, "auth/jwt/config", root, `{"bound_audiences": "mine"}`)
+	require.NoError(t, err, "a released mount is written through the API")
+	assert.Nil(t, resp.Err)
+	assert.Equal(t, mountAPI, entry.ownershipState())
+	assert.Nil(t, entry.Declared)
+	stored := storedAuthEntry(t, e.c, entry.UUID)
+	assert.False(t, stored.Declarative)
+	assert.Nil(t, stored.Declared, "dropped in storage too: never re-adopted")
+	assert.NotEqual(t, before, readConfig())
+
+	ownAuthMount(t, e.c, e.ctx, "jwt/", true, nil)
+	require.NoError(t, e.c.unmount(withBootstrapWrite(e.ctx, "third-declaration"), "jwt/", mountClassAuth),
+		"the bootstrap removes its own mount")
 }
 
 // sensitiveAuth is an auth backend that lists client_secret as sensitive.

@@ -197,6 +197,10 @@ type MountOutput struct {
 	Description string         `json:"description"`
 	Accessor    string         `json:"accessor"`
 	Config      map[string]any `json:"config" mapstructure:"config"`
+	// Declarative is set for an audit device declared in the server config,
+	// and for an auth mount the server's bootstrap block owns: either changes
+	// only through the server config.
+	Declarative bool `json:"declarative"`
 	// MountURL is the relative URL path that resolves to this mount.
 	// Agents append it to $WARDEN_ADDR plus the per-provider suffix
 	// (e.g. "gateway", "role/<role>/gateway", "access/<grant>") to reach

@@ -151,6 +151,12 @@ type Group struct {
 	Metadata    map[string]string `json:"metadata,omitempty"`
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
+
+	// Declarative is set while the server's bootstrap block owns the group: a
+	// write through the API is refused. Declared is the block's mark on it
+	// (DeclaredMark). The group store sets both; no request does.
+	Declarative bool          `json:"declarative,omitempty"`
+	Declared    *DeclaredMark `json:"declared,omitempty"`
 }
 
 // Clone returns a deep copy of g, or nil for a nil group. Its slices have no
@@ -172,14 +178,16 @@ func (g *Group) Clone() *Group {
 		out.Members = slices.Clip(slices.Clone(g.Members))
 	}
 	out.Metadata = maps.Clone(g.Metadata)
+	out.Declared = g.Declared.Clone()
 	return &out
 }
 
 // Hash identifies the group's content: two groups with the same name, type,
 // roles, rules, members, valid_until and metadata hash alike, whenever they were
 // written. A writer that read a group passes its hash back to make the write
-// conditional on nothing having changed since. The ID and the timestamps are
-// not part of it.
+// conditional on nothing having changed since. The ID, the timestamps and the
+// bootstrap block's ownership (Declarative, Declared) are not part of it, so
+// marking a group never reads as a change to it.
 func (g *Group) Hash() string {
 	h := sha256.New()
 	// Length-prefixed, so no choice of values can make two different groups

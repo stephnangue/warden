@@ -71,8 +71,9 @@ type groupGrant struct {
 //
 // A grant of warden-root is compiled only from a group rootGrantCounts
 // accepts; any other group that lists it grants nothing through it. That
-// covers a group stored with it before the API refused it. Decided here, on
-// write and on load, so a request pays nothing for it.
+// covers a group stored with it before the API refused it, and one the
+// bootstrap block released. Decided here, on write and on load, so a request
+// pays nothing for it.
 func compileGroup(g *logical.Group) (*groupEntry, error) {
 	cg := &groupEntry{grants: make([]groupGrant, 0, len(g.Roles)), validUntil: endNanos(g.ValidUntil)}
 	label := logical.GroupLabel(g.Name)
@@ -93,19 +94,12 @@ func compileGroup(g *logical.Group) (*groupEntry, error) {
 	return cg, nil
 }
 
-// testHookRootGrant, when set, decides rootGrantCounts. No group can be owned
-// by the server's bootstrap block yet, so nothing else makes a grant of
-// warden-root count; tests grant it through this hook.
-var testHookRootGrant func(*logical.Group) bool
-
-// rootGrantCounts reports whether g's grant of warden-root counts. Only a
-// group the server's bootstrap block declares will, with a valid_until; none
-// can be declared yet, so none does.
+// rootGrantCounts reports whether g's grant of warden-root counts: only from a
+// group the server's bootstrap block owns now, with a valid_until. A released
+// group keeps the block's mark, not its ownership, and grants nothing through
+// it.
 func rootGrantCounts(g *logical.Group) bool {
-	if h := testHookRootGrant; h != nil {
-		return h(g)
-	}
-	return false
+	return g.Declarative && !g.ValidUntil.IsZero()
 }
 
 // compileRules compiles a virtual group's rules, each of which must name the
@@ -266,9 +260,15 @@ func (mi *memberIndex) with(old, next *groupEntry) *memberIndex {
 	return out
 }
 
+// apiVirtualGroups and apiSelectors are what the namespace's caps count: its
+// virtual groups, and the selectors of their rules, less those the server's
+// bootstrap block owns.
+func (g *nsIndex) apiVirtualGroups() int { return len(g.virtualGroups) - g.ownedVirtualGroups }
+func (g *nsIndex) apiSelectors() int     { return g.selectors - g.ownedSelectors }
+
 // indexGroups builds the indexes of g's virtual groups: virtualGroups,
-// selectors, byMount and mountGlobs. Called once, by buildNSIndex, before g
-// is published.
+// selectors and their owned share, byMount and mountGlobs. Called once, by
+// buildNSIndex, before g is published.
 func (g *nsIndex) indexGroups() {
 	g.byMount = map[string][]int32{}
 	g.virtualGroups = make([]*groupEntry, 0, len(g.groupsByName))
@@ -276,6 +276,10 @@ func (g *nsIndex) indexGroups() {
 		if cg.rules != nil {
 			g.virtualGroups = append(g.virtualGroups, cg)
 			g.selectors += cg.rules.selectors
+			if cg.Declarative {
+				g.ownedVirtualGroups++
+				g.ownedSelectors += cg.rules.selectors
+			}
 		}
 	}
 	slices.SortFunc(g.virtualGroups, func(a, b *groupEntry) int { return strings.Compare(a.Name, b.Name) })

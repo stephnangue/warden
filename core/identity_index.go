@@ -28,6 +28,12 @@ type nsIndex struct {
 	// compute matches by rule.
 	virtualGroups []*groupEntry
 
+	// ownedVirtualGroups and ownedSelectors are the share of virtualGroups and
+	// of selectors that the server's bootstrap block owns, which counts
+	// against neither of the namespace's caps.
+	ownedVirtualGroups int
+	ownedSelectors     int
+
 	// byMount maps an exact mount value to the indexes into virtualGroups of the
 	// groups that name it, ascending and without repeats.
 	byMount map[string][]int32

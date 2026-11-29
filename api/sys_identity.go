@@ -33,7 +33,10 @@ type Group struct {
 	Hash          string                `json:"hash,omitempty"`
 	CreatedAt     time.Time             `json:"created_at"`
 	UpdatedAt     time.Time             `json:"updated_at"`
-	Warnings      []string              `json:"warnings,omitempty"`
+	// Declarative is set while the server's bootstrap block owns the group:
+	// it changes only through the server config.
+	Declarative bool     `json:"declarative"`
+	Warnings    []string `json:"warnings,omitempty"`
 }
 
 // GroupMember is a member of a static group: an entity of the group's
@@ -744,10 +747,13 @@ type IdentityConfig struct {
 	// AutoAuthPath is the auth mount, by path, that admits a raw credential on
 	// the namespace's paths off any provider's surface; empty for none.
 	// AutoAuthMountAccessor is that mount's accessor, which still names it
-	// when it was disabled since.
-	AutoAuthPath          string   `json:"auto_auth_path"`
-	AutoAuthMountAccessor string   `json:"auto_auth_mount_accessor"`
-	Warnings              []string `json:"warnings,omitempty"`
+	// when it was disabled since. AutoAuthPathDeclarative is set while the
+	// server's bootstrap block declares AutoAuthPath (root's only): a write
+	// may set it only to the declared value, and a reset is refused.
+	AutoAuthPath            string   `json:"auto_auth_path"`
+	AutoAuthMountAccessor   string   `json:"auto_auth_mount_accessor"`
+	AutoAuthPathDeclarative bool     `json:"auto_auth_path_declarative"`
+	Warnings                []string `json:"warnings,omitempty"`
 }
 
 // ExemptMount is an exempt auth mount: by its current path (Mount; empty when

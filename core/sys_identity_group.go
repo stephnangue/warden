@@ -146,7 +146,8 @@ func (b *SystemBackend) pathIdentityGroups() []*framework.Path {
 			HelpSynopsis: "Read the namespace's identity usage",
 			HelpDescription: "Count the namespace's identity objects by kind against their caps. groups.total counts " +
 				"every group; groups.virtual counts virtual groups and the selectors of their rules (\"mount\" " +
-				"included) against max and max_selectors. identities counts the entities against max_entities, and " +
+				"included) against max and max_selectors, leaving out the groups the server's bootstrap block owns, " +
+				"which count against neither. identities counts the entities against max_entities, and " +
 				"the native identities they claim.",
 		},
 	}
@@ -207,6 +208,7 @@ func groupToMap(g *logical.Group, ents *nsEntities) map[string]any {
 		"metadata":       metadata,
 		"created_at":     g.CreatedAt,
 		"updated_at":     g.UpdatedAt,
+		"declarative":    g.Declarative,
 	}
 }
 
@@ -491,6 +493,11 @@ func (b *SystemBackend) handleGroupUpdate(ctx context.Context, req *logical.Requ
 		g, hash, err := b.core.identityStore.GetGroup(ctx, name)
 		if err != nil {
 			return groupErrorResponse(name, err), nil
+		}
+		// Before the merge and its checks, so an owned group is refused for
+		// what it is. The store checks again.
+		if err := refuseOwnedGroup(ctx, g); err != nil {
+			return logical.ErrorResponse(err), nil
 		}
 		if expected != "" && expected != hash {
 			return groupErrorResponse(name, ErrGroupChanged), nil

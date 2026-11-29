@@ -140,7 +140,8 @@ type StaticGroupsUsage struct {
 
 // VirtualGroupsUsage counts a namespace's virtual groups and the selectors of
 // their rules ("mount" included), against MaxVirtualGroupsPerNamespace and
-// MaxSelectorsPerNamespace.
+// MaxSelectorsPerNamespace. The groups the server's bootstrap block owns count
+// against neither, and are left out; GroupsUsage.Total counts them.
 type VirtualGroupsUsage struct {
 	Count        int `json:"count"`
 	Max          int `json:"max"`
@@ -160,9 +161,9 @@ func (s *IdentityStore) Usage(ctx context.Context) (IdentityUsage, error) {
 		Groups: GroupsUsage{
 			Total: len(gs.groupsByName),
 			Virtual: VirtualGroupsUsage{
-				Count:        len(gs.virtualGroups),
+				Count:        gs.apiVirtualGroups(),
 				Max:          int(s.maxVirtualGroups.Load()),
-				Selectors:    gs.selectors,
+				Selectors:    gs.apiSelectors(),
 				MaxSelectors: int(s.maxSelectors.Load()),
 			},
 			Static: StaticGroupsUsage{

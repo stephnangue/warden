@@ -48,6 +48,12 @@ type identityConfig struct {
 	AutoAuthMount string `json:"auto_auth_mount,omitempty"`
 	AutoAuthPath  string `json:"auto_auth_path,omitempty"`
 
+	// AutoAuthDeclared is set while the server's bootstrap block declares
+	// auto_auth_path (root's only): a write through the API that changes or
+	// clears it, and a reset, are refused. Only the bootstrap's own write sets
+	// it; every other write keeps it as stored.
+	AutoAuthDeclared bool `json:"auto_auth_declared,omitempty"`
+
 	// unreadable marks the config a namespace runs under because its stored
 	// one could not be read (deny, nothing exempt). Never stored; a write or a
 	// reset replaces it.
@@ -91,7 +97,8 @@ func (c *identityConfig) clone() *identityConfig {
 		return &identityConfig{UnknownAliases: unknownAliasesObserve}
 	}
 	return &identityConfig{UnknownAliases: c.mode(), ExemptMounts: slices.Clone(c.ExemptMounts),
-		AutoAuthMount: c.AutoAuthMount, AutoAuthPath: c.AutoAuthPath, unreadable: c.unreadable}
+		AutoAuthMount: c.AutoAuthMount, AutoAuthPath: c.AutoAuthPath, AutoAuthDeclared: c.AutoAuthDeclared,
+		unreadable: c.unreadable}
 }
 
 // parseUnknownAliases checks a mode.
@@ -133,14 +140,24 @@ func (s *IdentityStore) IdentityConfig(ctx context.Context) (*identityConfig, er
 // SetIdentityConfig makes cfg the identity config of the namespace in ctx:
 // stored and published under the next generation, so every cached membership
 // computes again on its next request. A config equal to the defaults removes
-// the stored one. cfg is normalized in place; the store keeps its own copy.
+// the stored one. cfg is normalized in place; the store keeps its own copy. A
+// nil cfg is a reset to the defaults.
+//
+// While the bootstrap block declares auto_auth_path, a write through the API
+// that changes or clears it, and a reset, are refused; every other write keeps
+// the mark. The bootstrap's own write marks the value it writes.
 func (s *IdentityStore) SetIdentityConfig(ctx context.Context, cfg *identityConfig) error {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
 		return ErrNamespaceNotInContext
 	}
-	if cfg == nil {
+	reset := cfg == nil
+	if reset {
 		cfg = &identityConfig{}
+	}
+	_, declaring := bootstrapWrite(ctx)
+	if declaring {
+		cfg.AutoAuthDeclared = cfg.AutoAuthMount != ""
 	}
 	// What is written is read back, whatever the namespace ran under before.
 	cfg.unreadable = false
@@ -166,6 +183,19 @@ func (s *IdentityStore) SetIdentityConfig(ctx context.Context, cfg *identityConf
 
 		if err := s.writableLocked(); err != nil {
 			return err
+		}
+		// Under mu, where the mark changes: the caller's own check ran on an
+		// earlier read.
+		prev := s.namespaceIndex(ns.ID).config
+		next := cfg
+		if reset {
+			next = nil
+		}
+		if err := refuseDeclaredAutoAuth(ctx, prev, next); err != nil {
+			return err
+		}
+		if !declaring {
+			cfg.AutoAuthDeclared = prev != nil && prev.AutoAuthDeclared
 		}
 		var published *identityConfig
 		if cfg.isDefault() {
