@@ -416,6 +416,40 @@ func TestAliasAdd_And_Move(t *testing.T) {
 	assert.Equal(t, true, out["claimed"])
 }
 
+// -force, or "force" in -json, sends force, which a claim that ends the
+// roles a bootstrap group grants the identity needs; beside -json it is a
+// usage error, and it is a bool in the payload. remove takes none.
+func TestAliasAdd_Force(t *testing.T) {
+	f, _, _ := setupEntityFake(t, http.StatusOK, `{"data":{
+		"entity":"bot","mount":"auth/ci/","mount_accessor":"auth_jwt_1","name":"pipeline"
+	}}`)
+	cmd := freshAliasCmd(&aliasAddFlags, claimCommand)
+	for flag, v := range map[string]string{"mount": "auth/ci/", "name": "pipeline", "to": "bot", "force": "true"} {
+		require.NoError(t, cmd.Flags().Set(flag, v))
+	}
+	require.NoError(t, runAliasClaim(cmd, &aliasAddFlags, false))
+	assert.Equal(t, map[string]any{"mount": "auth/ci/", "name": "pipeline", "force": true}, f.last(t).body)
+
+	cmd = freshAliasCmd(&aliasMoveFlags, claimCommand)
+	require.NoError(t, cmd.Flags().Set("json", `{"mount": "auth/ci/", "name": "pipeline", "to": "bot", "force": true}`))
+	require.NoError(t, runAliasClaim(cmd, &aliasMoveFlags, true))
+	assert.Equal(t, map[string]any{"mount": "auth/ci/", "name": "pipeline", "move": true, "force": true}, f.last(t).body)
+
+	for name, set := range map[string]map[string]string{
+		"-force beside -json": {"json": `{"mount": "auth/ci/", "name": "pipeline", "to": "bot"}`, "force": "true"},
+		"force not a bool":    {"json": `{"mount": "auth/ci/", "name": "pipeline", "to": "bot", "force": "yes"}`},
+	} {
+		cmd = freshAliasCmd(&aliasAddFlags, claimCommand)
+		for flag, v := range set {
+			require.NoError(t, cmd.Flags().Set(flag, v), name)
+		}
+		err := runAliasClaim(cmd, &aliasAddFlags, false)
+		require.Error(t, err, name)
+		assert.True(t, errors.Is(err, helpers.ErrUsage), name)
+	}
+	assert.Nil(t, freshAliasCmd(&aliasRemoveFlags, releaseCommand).Flags().Lookup("force"), "remove takes none")
+}
+
 // A new claim's warning (virtual groups no longer grant the caller roles)
 // reaches stderr and the JSON output.
 func TestAliasAdd_Warnings(t *testing.T) {

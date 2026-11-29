@@ -1043,18 +1043,23 @@ func (c *Sys) ListEntitiesWithContext(ctx context.Context, f *EntityFilter) ([]*
 // ClaimAlias claims the native identity ref for the entity name. One another
 // entity claims is refused unless move is set, or that entity is retired; it
 // is then taken from it (AliasClaim.MovedFrom). ref names its mount by path.
-func (c *Sys) ClaimAlias(name string, ref AliasRef, move bool) (*AliasClaim, error) {
-	return c.ClaimAliasWithContext(context.Background(), name, ref, move)
+// A claim that ends the roles a group of the server's bootstrap block grants
+// the identity, or one of the writer's own, is refused unless force is set.
+func (c *Sys) ClaimAlias(name string, ref AliasRef, move, force bool) (*AliasClaim, error) {
+	return c.ClaimAliasWithContext(context.Background(), name, ref, move, force)
 }
 
 // ClaimAliasWithContext claims the native identity ref with context.
-func (c *Sys) ClaimAliasWithContext(ctx context.Context, name string, ref AliasRef, move bool) (*AliasClaim, error) {
+func (c *Sys) ClaimAliasWithContext(ctx context.Context, name string, ref AliasRef, move, force bool) (*AliasClaim, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
 	body := ref.Body()
 	if move {
 		body["move"] = true
+	}
+	if force {
+		body["force"] = true
 	}
 	r := c.c.NewRequest(http.MethodPost, fmt.Sprintf("/v1/sys/identity/entity/%s/alias", name))
 	if err := r.SetJSONBody(body); err != nil {

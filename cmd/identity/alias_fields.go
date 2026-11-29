@@ -19,15 +19,18 @@ type aliasFlags struct {
 	accessor string
 	name     string
 	entity   string
+	force    bool
 	json     string
 }
 
 // aliasCommand describes one alias command's input: the payload key naming
 // the entity, which is then required ("to", "from", or "" when the command
-// takes none), and whether the mount may be named by accessor.
+// takes none), whether the mount may be named by accessor, and whether the
+// command takes force (-force, or "force" in -json).
 type aliasCommand struct {
 	entityKey  string
 	byAccessor bool
+	force      bool
 }
 
 func (f *aliasFlags) bind(cmd *cobra.Command, ac aliasCommand) {
@@ -43,6 +46,10 @@ func (f *aliasFlags) bind(cmd *cobra.Command, ac aliasCommand) {
 		fs.StringVar(&f.entity, "to", "", "The entity that claims the native identity")
 	case "from":
 		fs.StringVar(&f.entity, "from", "", "The entity that claims it now; any other is refused")
+	}
+	if ac.force {
+		fs.BoolVar(&f.force, "force", false,
+			"Claim it although the claim ends the roles a group of the server's bootstrap block grants it, or one of your own")
 	}
 	fs.StringVarP(&f.json, "json", "j", "",
 		"Full JSON payload — '<json>', '@file.json', or '-' for stdin (mutually exclusive with the typed flags)")
@@ -62,6 +69,9 @@ func (f *aliasFlags) input(cmd *cobra.Command, ac aliasCommand) (api.AliasRef, s
 	if ac.entityKey != "" {
 		keys = append(keys, ac.entityKey)
 	}
+	if ac.force {
+		keys = append(keys, "force")
+	}
 
 	var ref api.AliasRef
 	var entity string
@@ -71,7 +81,7 @@ func (f *aliasFlags) input(cmd *cobra.Command, ac aliasCommand) (api.AliasRef, s
 	}
 	if payload != nil {
 		changed := map[string]bool{}
-		for _, flag := range []string{"mount", "mount-accessor", "name", "to", "from"} {
+		for _, flag := range []string{"mount", "mount-accessor", "name", "to", "from", "force"} {
 			if cmd.Flags().Lookup(flag) != nil {
 				changed["-"+flag] = cmd.Flags().Changed(flag)
 			}
@@ -83,6 +93,14 @@ func (f *aliasFlags) input(cmd *cobra.Command, ac aliasCommand) (api.AliasRef, s
 		for k, v := range payload {
 			if !slices.Contains(keys, k) {
 				return ref, "", fmt.Errorf("unknown field %q: the payload takes %s: %w", k, strings.Join(keys, ", "), helpers.ErrUsage)
+			}
+			if k == "force" {
+				b, ok := v.(bool)
+				if !ok {
+					return ref, "", fmt.Errorf("%q must be a bool: %w", k, helpers.ErrUsage)
+				}
+				f.force = b
+				continue
 			}
 			s, ok := v.(string)
 			if !ok {

@@ -433,13 +433,17 @@ func TestSys_ClaimAlias(t *testing.T) {
 	}}`)
 
 	ref := AliasRef{Mount: "auth/jwt/", Name: "repo:corp/x"}
-	_, err := client.Sys().ClaimAlias("invoice-agent", ref, false)
+	_, err := client.Sys().ClaimAlias("invoice-agent", ref, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, http.MethodPost, rec.method)
 	assert.Equal(t, "/v1/sys/identity/entity/invoice-agent/alias", rec.path)
-	assert.Equal(t, map[string]any{"mount": "auth/jwt/", "name": "repo:corp/x"}, rec.body, "no move unless asked")
+	assert.Equal(t, map[string]any{"mount": "auth/jwt/", "name": "repo:corp/x"}, rec.body, "no move nor force unless asked")
 
-	claim, err := client.Sys().ClaimAlias("invoice-agent", ref, true)
+	_, err = client.Sys().ClaimAlias("invoice-agent", ref, false, true)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"mount": "auth/jwt/", "name": "repo:corp/x", "force": true}, rec.body)
+
+	claim, err := client.Sys().ClaimAlias("invoice-agent", ref, true, false)
 	require.NoError(t, err)
 	assert.Equal(t, true, rec.body["move"])
 	assert.Equal(t, &AliasClaim{

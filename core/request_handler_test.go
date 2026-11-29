@@ -2748,12 +2748,22 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		require.NoError(t, core.unmount(ctx, "ci/", mountClassAuth))
 		mountRawCredentialBackend(t, core, ctx, "ci-fake", "ci/", "")
 		sampleJWT := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZ2Fpbi11c2VyIn0.again-sig"
+		warnings := &lockedBuffer{}
+		quiet := core.logger
+		core.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.WarnLevel, Outputs: []io.Writer{warnings}},
+			logger.GatedWriterConfig{InitialState: logger.GateOpen})
+		t.Cleanup(func() { core.logger = quiet })
+		const failed = "transparent operations auth failed"
 
 		req, resp := operate(t, sampleJWT, "operator")
 		assert.False(t, req.Transparent, "no mount is called")
 		assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
-		assert.Contains(t, resp.Err.Error(), `the namespace's auto_auth_path "auth/ci/" names no auth mount now`)
+		assert.Contains(t, resp.Err.Error(), `the namespace's auto_auth_path names no auth mount now`)
+		assert.NotContains(t, resp.Err.Error(), "auth/ci/", "the path is the log's, not the caller's")
+		assert.Equal(t, 1, strings.Count(warnings.String(), failed))
+		assert.Contains(t, warnings.String(), "auth/ci/")
 
+		// No role, no credential: a scanner's requests, logged at debug.
 		_, resp = operate(t, sampleJWT, "")
 		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
 		assert.Contains(t, resp.Err.Error(), noRoleSelectedOperations)
@@ -2761,6 +2771,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		_, resp = operate(t, "", "")
 		assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
 		assert.Contains(t, resp.Err.Error(), errNoImplicitCredential.Error())
+		assert.Equal(t, 1, strings.Count(warnings.String(), failed), "neither is a warning")
 	})
 
 	// The identity config names an auth mount; one that names a provider
@@ -2777,7 +2788,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		assert.Equal(t, "gw/", named)
 		req, resp := operate(t, "eyJ.any.token", "operator")
 		assert.False(t, req.Transparent)
-		assert.Contains(t, resp.Err.Error(), `auto_auth_path "gw/" names no auth mount now`)
+		assert.Contains(t, resp.Err.Error(), `auto_auth_path names no auth mount now`)
 	})
 
 	t.Run("the lookup allocates nothing in root", func(t *testing.T) {

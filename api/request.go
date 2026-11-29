@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 
 	retryablehttp "github.com/hashicorp/go-retryablehttp"
 )
@@ -101,5 +103,20 @@ func (r *Request) toRetryableHTTP() (*retryablehttp.Request, error) {
 		req.Header.Set(TokenHeaderName, r.ClientToken)
 	}
 
+	// The auth namespace names where a raw credential is checked: a request
+	// with a Warden token or a ticket carries none, and a provider's gateway
+	// takes none. The server refuses the header on either, so a
+	// WARDEN_AUTH_NAMESPACE exported for a pipeline's raw-credential calls is
+	// left off them.
+	if req.Header.Get(AuthNamespaceHeaderName) != "" && (len(r.ClientToken) != 0 || gatewayPath(r.URL.Path)) {
+		req.Header.Del(AuthNamespaceHeaderName)
+	}
+
 	return req, nil
+}
+
+// gatewayPath reports whether path is a provider's gateway path: one of its
+// segments is "gateway", which no namespace may take.
+func gatewayPath(path string) bool {
+	return slices.Contains(strings.Split(path, "/"), "gateway")
 }
