@@ -153,6 +153,14 @@ type BootstrapCluster struct {
 // ends. No node runs until Start.
 func NewBootstrapCluster(t *testing.T, block *BootstrapBlock) *BootstrapCluster {
 	t.Helper()
+	// A node an earlier run left behind (its test binary killed before its
+	// cleanup) would answer on these ports, against the database dropped
+	// below, and the nodes started here would fail to bind.
+	for _, port := range BootstrapPorts {
+		if status, _ := TryRequest(http.MethodGet, NodeURL(port)+"/v1/sys/health", nil, ""); status != 0 {
+			t.Fatalf("port %d answers already (health %d): a bootstrap node of an earlier run is still up; stop it first", port, status)
+		}
+	}
 	c := &BootstrapCluster{t: t, dir: t.TempDir()}
 	bootstrapSQL(t, "DROP DATABASE IF EXISTS "+bootstrapDatabase+" WITH (FORCE)", "CREATE DATABASE "+bootstrapDatabase)
 	key := make([]byte, 32)
@@ -349,6 +357,7 @@ func (c *BootstrapCluster) WaitActive(ns ...int) int {
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, n := range ns {
+			c.mustRun(n)
 			if c.Health(n) == http.StatusOK {
 				return c.Port(n)
 			}
@@ -357,6 +366,15 @@ func (c *BootstrapCluster) WaitActive(ns ...int) int {
 	}
 	c.t.Fatalf("no active node among %v within 60s", ns)
 	return 0
+}
+
+// mustRun fails the test at once when node n's process has exited: its
+// port would answer for no node of this test, or not at all.
+func (c *BootstrapCluster) mustRun(n int) {
+	c.t.Helper()
+	if !c.Running(n) {
+		c.t.Fatalf("node %d has exited; its log (tail):\n%s", n, tail(c.Log(n), 30))
+	}
 }
 
 // WaitUnsealed waits for nodes ns (every running node when none) to be
@@ -373,6 +391,7 @@ func (c *BootstrapCluster) WaitUnsealed(ns ...int) {
 	deadline := time.Now().Add(60 * time.Second)
 	for _, n := range ns {
 		for {
+			c.mustRun(n)
 			if s := c.Health(n); s == http.StatusOK || s == http.StatusTooManyRequests {
 				break
 			}

@@ -107,12 +107,14 @@ func TestBootstrapCluster_FirstBoot(t *testing.T) {
 	c.Start()
 	c.WaitUnsealed()
 	leader := c.WaitActive()
-	inits := 0
+	inits, rootless := 0, 0
 	for n := 1; n <= 3; n++ {
 		assert.NotContains(t, c.Log(n), "root token generated", "node %d", n)
 		inits += len(c.LogEntries(n, "initialized from the bootstrap block"))
+		rootless += len(c.LogEntries(n, "initialized with no root token"))
 	}
 	assert.Equal(t, 1, inits, "one node initialized")
+	assert.Equal(t, 1, rootless, "and said it minted no root token")
 	run := c.WaitLog(c.Node(leader), "bootstrap: run done", 0)
 	assert.EqualValues(t, 2, run["applied"], "the mount and the group: %v", run)
 
@@ -150,6 +152,7 @@ func TestBootstrapCluster_FirstBoot(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, status, "a provider delete never reaches the auth mount: %s", body)
 
 	killed := c.Node(leader)
+	require.Positive(t, bootstrapWrites(c, killed), "the first run's writes are audited under the bootstrap's token type")
 	c.Kill(killed)
 	var others []int
 	for n := 1; n <= 3; n++ {
@@ -169,6 +172,25 @@ func TestBootstrapCluster_FirstBoot(t *testing.T) {
 // after ones.
 func runDone(c *h.BootstrapCluster, n, after int) map[string]any {
 	return c.WaitLog(n, "bootstrap: run done", after)
+}
+
+// runWhere waits for a "bootstrap: run done" line of node n, after its first
+// after ones, for which ok holds, and returns it: a retry may come between
+// the count and what the test waits for.
+func runWhere(t *testing.T, c *h.BootstrapCluster, n, after int, ok func(map[string]any) bool) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		es := c.LogEntries(n, "bootstrap: run done")
+		for _, e := range es[min(after, len(es)):] {
+			if ok(e) {
+				return e
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("node %d logged no such run within 90s: %v", n, c.LogEntries(n, "bootstrap: run done"))
+	return nil
 }
 
 // runs counts node n's "bootstrap: run done" lines so far.
@@ -293,8 +315,7 @@ func TestBootstrapCluster_LateIdP(t *testing.T) {
 	tried := runs(c, leader)
 	idp := h.StartHumanIdPAt(t, addr, map[string]map[string]any{alice: {}})
 	require.Equal(t, "http://"+addr, idp.URL)
-	run = runDone(c, leader, tried)
-	assert.EqualValues(t, 2, run["applied"], "%v", run)
+	runWhere(t, c, leader, tried, func(run map[string]any) bool { return run["applied"] == float64(2) })
 
 	ticket := signIn(t, c.Port(leader), alice, "warden-admin")
 	_, objects := bootstrapStatus(t, c.Port(leader), ticket, "warden-admin")
@@ -326,6 +347,7 @@ func TestBootstrapCluster_RemoveBlock(t *testing.T) {
 	port := c.Port(active)
 	status, body = as(t, port, ticket, "warden-admin", http.MethodPut, "auth/operators/config", `{"session_ttl": "2h"}`)
 	assert.Equal(t, http.StatusBadRequest, status, "still owned: %s", body)
+	assert.Contains(t, string(body), "is owned by the server's bootstrap block")
 	status, body = as(t, port, ticket, "warden-admin", http.MethodGet, "sys/identity/group/platform-admins?type=virtual", "")
 	require.Equal(t, http.StatusOK, status, "%s", body)
 	assert.Contains(t, string(body), `"declarative":true`)
