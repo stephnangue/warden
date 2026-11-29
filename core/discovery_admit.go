@@ -286,19 +286,50 @@ func (c *Core) certProvenAt(ctx context.Context, req *logical.Request, mount str
 	return err == nil && tc.cert
 }
 
-// namespaceAuthTarget returns the auth mount the namespace's auto_auth_path
-// resolves to (its path relative to the namespace, without "auth/"), resolved
-// verbatim as the non-gateway path resolves it, or "" when none is set or it
-// names no auth mount.
+// namespaceAuthTarget returns the auth mount namespaceAuthMount resolves, by
+// its path relative to the namespace and without "auth/", or "".
 func (c *Core) namespaceAuthTarget(ctx context.Context, ns *namespace.Namespace) string {
-	path := ns.CustomMetadata["auto_auth_path"]
-	if path == "" {
-		return ""
-	}
-	if e := c.router.MatchingMountEntry(ctx, path); e != nil && e.Class == mountClassAuth {
+	if e, _ := c.namespaceAuthMount(ctx, ns); e != nil {
 		return e.Path
 	}
 	return ""
+}
+
+// namespaceAuthMount returns the auth mount that admits a raw credential on
+// the paths of namespace ns off any provider's surface (its auto_auth_path),
+// or nil, and the path the namespace names, "" when it names none. It is the
+// one resolver the operations path, discovery and the role warning share, so
+// they can't disagree. ctx must carry ns.
+//
+// The namespace's identity config names the mount by accessor and path. The
+// mount must still be there: an auth mount of ns, at exactly that path, with
+// that accessor. A mount enabled again at the same path is a new accessor:
+// the result is nil with the path named, until the path is named again. A
+// config that can't be read names none: it fails closed. A config that names
+// none falls back to the auto_auth_path key of the namespace's
+// custom_metadata, resolved alike but with no accessor to check, until that
+// key is moved into the config.
+//
+// One atomic load for the config and one router lookup under the router's
+// read lock; in the root namespace it allocates nothing.
+func (c *Core) namespaceAuthMount(ctx context.Context, ns *namespace.Namespace) (*MountEntry, string) {
+	var path, accessor string
+	if cfg := c.grantIndex(ns.ID).config; cfg != nil && (cfg.AutoAuthMount != "" || cfg.unreadable) {
+		path, accessor = cfg.AutoAuthPath, cfg.AutoAuthMount
+	} else {
+		path = ns.CustomMetadata["auto_auth_path"]
+	}
+	if path == "" {
+		return nil, ""
+	}
+	e := c.router.MatchingMountEntry(ctx, path)
+	if e == nil || e.Class != mountClassAuth || e.NamespaceID != ns.ID || authRoutePrefix+e.Path != path {
+		return nil, path
+	}
+	if accessor != "" && e.Accessor != accessor {
+		return nil, path
+	}
+	return e, path
 }
 
 // admitAt routes one in-process introspect/admit read, marked Internal, to the

@@ -242,7 +242,7 @@ func (s *IdentityStore) loadConfigLocked(ctx context.Context, ns *namespace.Name
 	}
 	if err != nil {
 		s.logger.Error("the stored identity config cannot be loaded; the namespace runs under unknown_aliases=deny "+
-			"with no exempt mounts until it is written or reset",
+			"with no exempt mounts and no auto_auth_path until it is written or reset",
 			logger.String("namespace", ns.Path), logger.Err(err))
 		return unreadableIdentityConfig(), nil
 	}

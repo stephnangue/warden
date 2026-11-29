@@ -505,9 +505,9 @@ func TestTicketRequest_SysPath(t *testing.T) {
 	})
 
 	t.Run("a bearer ticket is never sent to the namespace's auto_auth_path", func(t *testing.T) {
-		ns := namespace.RootNamespace
-		ns.CustomMetadata = map[string]string{"auto_auth_path": "auth/agent-jwt/"}
-		defer func() { ns.CustomMetadata = nil }()
+		mountStubAuthMethod(t, e.c, "agent-jwt/", "jwt")
+		setAutoAuthPath(t, e.c, e.ctx, "auth/agent-jwt/")
+		defer setAutoAuthPath(t, e.c, e.ctx, "")
 		resp, req, err := e.do("sys/providers?role=operator", bearer(e.value))
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)

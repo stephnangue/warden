@@ -79,7 +79,8 @@ func (b *SystemBackend) identityConfigWarnings(ctx context.Context, cfg *identit
 	var warnings []string
 	if cfg.unreadable {
 		warnings = append(warnings, "the stored identity config cannot be read (see the server log); this namespace "+
-			"runs under unknown_aliases=deny with no exempt mounts until the config is written or reset")
+			"runs under unknown_aliases=deny with no exempt mounts and no auto_auth_path, so no raw credential is "+
+			"admitted on its own paths, until the config is written or reset")
 	}
 	for _, acc := range cfg.ExemptMounts {
 		path := b.core.aliasMountPath(acc)

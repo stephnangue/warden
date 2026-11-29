@@ -343,15 +343,11 @@ func TestAdmissionLogin_NoRoleSelected(t *testing.T) {
 	})
 
 	t.Run("transparent operations", func(t *testing.T) {
-		withAuth := &namespace.Namespace{
-			ID: namespace.RootNamespaceID, Path: "",
-			CustomMetadata: map[string]string{"auto_auth_path": "auth/jwt/"},
-		}
-		ctx := namespace.ContextWithNamespace(context.Background(), withAuth)
+		setAutoAuthPath(t, e.c, e.ctx, "auth/jwt/")
 		hr := httptest.NewRequest(http.MethodGet, "/v1/sys/cred/sources", nil)
 		hr.Header.Set("Authorization", "Bearer "+token)
 		req := &logical.Request{Path: "sys/cred/sources", Operation: logical.ReadOperation, HTTPRequest: hr}
-		resp, _, _ := e.c.handleNonLoginRequest(ctx, req)
+		resp, _, _ := e.c.handleNonLoginRequest(e.ctx, req)
 		require.NotNil(t, resp)
 		require.Error(t, resp.Err)
 		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
@@ -407,11 +403,7 @@ func TestAdmissionLogin_OperationsEmptyRoleQuery(t *testing.T) {
 	b := e.mount("jwt/", nil)
 	grantRole(t, e.c, e.ctx, testGrant{Role: "reader", Policies: []string{"read"}, Mount: "auth/jwt/"})
 	token := e.token("agent-1", "")
-	withAuth := &namespace.Namespace{
-		ID: namespace.RootNamespaceID, Path: "",
-		CustomMetadata: map[string]string{"auto_auth_path": "auth/jwt/"},
-	}
-	ctx := namespace.ContextWithNamespace(context.Background(), withAuth)
+	setAutoAuthPath(t, e.c, e.ctx, "auth/jwt/")
 
 	operate := func(target, headerRole string) *logical.Request {
 		t.Helper()
@@ -421,7 +413,7 @@ func TestAdmissionLogin_OperationsEmptyRoleQuery(t *testing.T) {
 			hr.Header.Set("X-Warden-Role", headerRole)
 		}
 		req := &logical.Request{Path: "sys/cred/sources", Operation: logical.ReadOperation, HTTPRequest: hr}
-		resp, _, _ := e.c.handleNonLoginRequest(ctx, req)
+		resp, _, _ := e.c.handleNonLoginRequest(e.ctx, req)
 		if resp != nil && resp.Err != nil {
 			assert.NotContains(t, resp.Err.Error(), noRoleSelectedOperations, "%s with X-Warden-Role %q", target, headerRole)
 		}
@@ -449,15 +441,11 @@ func TestAdmissionLogin_HumanMountRefusedOnAgentLeg(t *testing.T) {
 	require.ErrorIs(t, err, errHumanMountOnAgentLeg)
 	assert.Nil(t, req.TokenEntry(), "refused before the token is set on the request")
 
-	withAuth := &namespace.Namespace{
-		ID: namespace.RootNamespaceID, Path: "",
-		CustomMetadata: map[string]string{"auto_auth_path": "auth/jwt/"},
-	}
-	opsCtx := namespace.ContextWithNamespace(context.Background(), withAuth)
+	setAutoAuthPath(t, e.c, e.ctx, "auth/jwt/")
 	hr := httptest.NewRequest(http.MethodGet, "/v1/sys/cred/sources?role=reader", nil)
 	hr.Header.Set("Authorization", "Bearer "+token)
 	opsReq := &logical.Request{Path: "sys/cred/sources", Operation: logical.ReadOperation, HTTPRequest: hr}
-	resp, _, _ := e.c.handleNonLoginRequest(opsCtx, opsReq)
+	resp, _, _ := e.c.handleNonLoginRequest(e.ctx, opsReq)
 	require.NotNil(t, resp)
 	require.Error(t, resp.Err)
 	assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
