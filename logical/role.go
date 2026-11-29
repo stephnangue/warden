@@ -45,6 +45,14 @@ type Role struct {
 	// a proxy passed in a header, is refused.
 	KeyProofOnly bool `json:"key_proof_only,omitempty"`
 
+	// TicketKeyProof grants the role to a ticket only when the request proved
+	// possession of the ticket's key (DPoP); a raw workload token or
+	// certificate presented on the request needs no proof. It is set on
+	// built-in roles only: a ticket lives for hours on a person's machine and
+	// can be copied, while a workload credential is short-lived and pinned by
+	// its mount.
+	TicketKeyProof bool `json:"ticket_key_proof,omitempty"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -100,7 +108,17 @@ func (r *Role) Hash() string {
 	if r.KeyProofOnly {
 		fmt.Fprint(h, "key_proof_only")
 	}
+	if r.TicketKeyProof {
+		fmt.Fprint(h, "ticket_key_proof")
+	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// KeyProofRequired reports whether r refuses a request that proved no key: a
+// KeyProofOnly role always, a TicketKeyProof role when the credential is a
+// ticket.
+func (r *Role) KeyProofRequired(ticket bool) bool {
+	return r.KeyProofOnly || (r.TicketKeyProof && ticket)
 }
 
 // rootPolicy is the policy that makes a token a root token. No login and no

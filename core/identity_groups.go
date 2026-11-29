@@ -610,6 +610,16 @@ func (s *IdentityStore) validateGroup(ctx context.Context, ns *namespace.Namespa
 		return nil, nil, err
 	}
 	g.Roles = roles
+	// warden-root skips every check. Whoever writes groups through the API
+	// (warden-security-admin) would otherwise make itself root, past every
+	// deny: only a group the server's bootstrap block declares grants it. An
+	// update that sends no roles keeps the stored ones, so a group stored
+	// with warden-root before the upgrade is refused here too, and the
+	// message says what to send.
+	if slices.Contains(g.Roles, builtinRootRole) {
+		return nil, nil, logical.ErrBadRequestf(
+			"role %q is granted only by a group the server's bootstrap block declares; send roles without it", builtinRootRole)
+	}
 
 	var warnings []string
 	switch g.Type {
@@ -667,6 +677,18 @@ func (s *IdentityStore) validateGroup(ctx context.Context, ns *namespace.Namespa
 	}
 	if g.Type == logical.GroupTypeVirtual {
 		warnings = append(warnings, ruleWarnings(g, mounts)...)
+		// The operator built-ins a workload credential holds with no key
+		// proof: pinning stands in for it, once per group however many it
+		// lists.
+		var unproved []string
+		if builtinRolesEnabled(ns.ID, ns) {
+			for _, r := range g.Roles {
+				if v := builtinRoleValue(r); v != nil && v.TicketKeyProof {
+					unproved = append(unproved, r)
+				}
+			}
+		}
+		warnings = append(warnings, workloadPinningWarnings(g, unproved, mounts)...)
 	}
 	return cg, warnings, nil
 }
@@ -750,6 +772,17 @@ type authMountFacts struct {
 	path  string   // namespace-relative, "auth/<path>/": what "mount" answers
 	names []string // the fact names the mount answers; nil when it publishes none
 	kind  string   // the kind of entity the mount admits; "" when it publishes no facts
+	alias string   // the fact its aliases are taken from; "" when it names none
+
+	// workload is set for a mount whose credential is a raw workload token or
+	// certificate rather than a ticket (logical.WorkloadPinning: jwt,
+	// kubernetes, cert). An operator built-in is held through it with no key
+	// proof, so pinning stands in for the proof: gaps are what the mount's
+	// config leaves unpinned, and ruleFacts the facts every rule through it
+	// must select exactly, beside alias.
+	workload  bool
+	gaps      []string
+	ruleFacts []string
 }
 
 // namespaceAuthMountFacts lists the auth mounts of the namespace in ctx with
@@ -773,11 +806,20 @@ func (c *Core) namespaceAuthMountFacts(ctx context.Context) []authMountFacts {
 	for _, path := range paths {
 		m := authMountFacts{path: path}
 		if c.router != nil {
-			if fp, ok := c.router.MatchingBackend(ctx, path).(logical.FactsProvider); ok {
+			backend := c.router.MatchingBackend(ctx, path)
+			if fp, ok := backend.(logical.FactsProvider); ok {
 				m.names = fp.FactNames()
 				if m.kind = fp.EntityKind(); m.kind == "" {
 					m.kind = logical.EntityKindAgent
 				}
+				if n := fp.MountFacts().Load(); n != nil {
+					m.alias = n.AliasSource
+				}
+			}
+			if wp, ok := backend.(logical.WorkloadPinning); ok {
+				m.workload = true
+				m.gaps = wp.PinningGaps()
+				m.ruleFacts = wp.PinnedRuleFacts()
 			}
 		}
 		out = append(out, m)

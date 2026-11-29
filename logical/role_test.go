@@ -57,10 +57,32 @@ func TestRoleHash(t *testing.T) {
 		"metadata":      func(r *Role) { r.Metadata["env"] = "dev" },
 		"metadata key":  func(r *Role) { r.Metadata["extra"] = "" },
 		"key proof":     func(r *Role) { r.KeyProofOnly = true },
+		"ticket proof":  func(r *Role) { r.TicketKeyProof = true },
 	} {
 		r := base()
 		mutate(r)
 		assert.NotEqual(t, h, r.Hash(), name)
+	}
+	both := base()
+	both.KeyProofOnly = true
+	ticketOnly := base()
+	ticketOnly.TicketKeyProof = true
+	assert.NotEqual(t, both.Hash(), ticketOnly.Hash(), "the two key-proof flags hash apart")
+}
+
+// KeyProofOnly needs a key proof from every credential; TicketKeyProof from a
+// ticket only; neither from none.
+func TestRoleKeyProofRequired(t *testing.T) {
+	for name, tc := range map[string]struct {
+		role                Role
+		fromTicket, fromRaw bool
+	}{
+		"none":             {Role{}, false, false},
+		"key_proof_only":   {Role{KeyProofOnly: true}, true, true},
+		"ticket_key_proof": {Role{TicketKeyProof: true}, true, false},
+	} {
+		assert.Equal(t, tc.fromTicket, tc.role.KeyProofRequired(true), "%s, a ticket", name)
+		assert.Equal(t, tc.fromRaw, tc.role.KeyProofRequired(false), "%s, a raw credential", name)
 	}
 
 	// Field boundaries are unambiguous.

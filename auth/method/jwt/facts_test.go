@@ -460,6 +460,38 @@ func TestConfigWrite_Facts(t *testing.T) {
 	assert.Equal(t, []string{"aud", "iss", "sub"}, b.FactNames())
 }
 
+// PinningGaps names what a jwt mount's config leaves unpinned for holding an
+// operator role with no key proof: the issuer, the audiences, a max_age with
+// token_ttl inside it, aliases from sub. A pinned mount has no gap, and a
+// rule through it pins sub alone.
+func TestPinningGaps(t *testing.T) {
+	unconfigured, _ := createTestBackendWithStorage(t)
+	assert.Equal(t, []string{"the mount is not configured"}, unconfigured.PinningGaps())
+
+	b, _ := factsBackend(t, map[string]any{"max_age": "10m", "token_ttl": "10m"})
+	assert.Empty(t, b.PinningGaps(), "pinned")
+	assert.Nil(t, b.PinnedRuleFacts())
+
+	for name, tc := range map[string]struct {
+		extra map[string]any
+		want  []string
+	}{
+		"no max_age": {nil, []string{"max_age is not set"}},
+		"token_ttl past max_age": {map[string]any{"max_age": "10m"},
+			[]string{"token_ttl (1h0m0s) is longer than max_age (10m0s)"}},
+		"no bound_issuer": {map[string]any{"bound_issuer": "", "max_age": "10m", "token_ttl": "5m"},
+			[]string{"bound_issuer is not set"}},
+		"an alias that names a class": {map[string]any{"max_age": "10m", "token_ttl": "5m",
+			"facts": map[string]any{"repository": "repo"}, "alias_name_source": "repo"},
+			[]string{`alias_name_source "repo" can name more than one workload; use one of ["sub"]`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _ := factsBackend(t, tc.extra)
+			assert.Equal(t, tc.want, b.PinningGaps())
+		})
+	}
+}
+
 // alias_name_source on a jwt mount may name any fact the mount publishes,
 // built-in or mapped, and defaults to sub; a claim the mount does not publish
 // is refused, and so is removing the mapping a configured source relies on.

@@ -68,11 +68,19 @@ type groupGrant struct {
 // compileGroup compiles g's grants and, for a virtual group, its rules. It
 // reads g but keeps no reference to it: the caller sets Group and hash on the
 // result before publishing it. An error names the rule at fault.
+//
+// A grant of warden-root is compiled only from a group rootGrantCounts
+// accepts; any other group that lists it grants nothing through it. That
+// covers a group stored with it before the API refused it. Decided here, on
+// write and on load, so a request pays nothing for it.
 func compileGroup(g *logical.Group) (*groupEntry, error) {
-	cg := &groupEntry{grants: make([]groupGrant, len(g.Roles)), validUntil: endNanos(g.ValidUntil)}
+	cg := &groupEntry{grants: make([]groupGrant, 0, len(g.Roles)), validUntil: endNanos(g.ValidUntil)}
 	label := logical.GroupLabel(g.Name)
-	for i, role := range g.Roles {
-		cg.grants[i] = groupGrant{role: role, grant: logical.GroupGrant{Group: g.Name, Label: label, Type: g.Type}}
+	for _, role := range g.Roles {
+		if role == builtinRootRole && !rootGrantCounts(g) {
+			continue
+		}
+		cg.grants = append(cg.grants, groupGrant{role: role, grant: logical.GroupGrant{Group: g.Name, Label: label, Type: g.Type}})
 	}
 	if g.Type != logical.GroupTypeVirtual {
 		return cg, nil
@@ -83,6 +91,21 @@ func compileGroup(g *logical.Group) (*groupEntry, error) {
 	}
 	cg.rules = rules
 	return cg, nil
+}
+
+// testHookRootGrant, when set, decides rootGrantCounts. No group can be owned
+// by the server's bootstrap block yet, so nothing else makes a grant of
+// warden-root count; tests grant it through this hook.
+var testHookRootGrant func(*logical.Group) bool
+
+// rootGrantCounts reports whether g's grant of warden-root counts. Only a
+// group the server's bootstrap block declares will, with a valid_until; none
+// can be declared yet, so none does.
+func rootGrantCounts(g *logical.Group) bool {
+	if h := testHookRootGrant; h != nil {
+		return h(g)
+	}
+	return false
 }
 
 // compileRules compiles a virtual group's rules, each of which must name the

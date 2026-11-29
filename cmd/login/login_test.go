@@ -318,6 +318,32 @@ func TestLogin_RoleSelection(t *testing.T) {
 		assert.Empty(t, s.Role)
 	})
 
+	// A deny in the built-in policies refuses sys/introspect/roles to
+	// everyone, the holder of warden-root included: the break-glass sign-in
+	// keeps the role it asked for, says it could not check it, and succeeds.
+	t.Run("a requested role the list refuses to check (403) is kept, warned", func(t *testing.T) {
+		useSessions(t)
+		f := newFakeWarden(t, "operator")
+		f.refused, f.refusedStatus = fakeTicket, http.StatusForbidden
+		run := login(t, f, map[string]string{api.EnvWardenRole: "warden-root"}, nil)
+		require.NoError(t, run.err)
+		assert.Contains(t, run.stderr, `could not check role "warden-root"`)
+		assert.Contains(t, run.stderr, `Using role "warden-root"`)
+		assert.Equal(t, "warden-root", savedSession(t, f, "").Role)
+	})
+
+	t.Run("a 403 with no role requested: the error stands, no role saved", func(t *testing.T) {
+		useSessions(t)
+		f := newFakeWarden(t, "operator")
+		f.refused, f.refusedStatus = fakeTicket, http.StatusForbidden
+		run := login(t, f, nil, nil)
+		require.Error(t, run.err)
+		assert.Contains(t, run.err.Error(), "failed to list the roles you can assume")
+		s := savedSession(t, f, "")
+		require.NotNil(t, s, "signed in all the same")
+		assert.Empty(t, s.Role)
+	})
+
 	t.Run("several roles without a terminal: listed, none chosen", func(t *testing.T) {
 		useSessions(t)
 		f := newFakeWarden(t, "operator", "auditor")

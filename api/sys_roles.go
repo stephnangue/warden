@@ -23,6 +23,9 @@ type Role struct {
 	Metadata     map[string]string `json:"metadata"`
 	GovernedOnly bool              `json:"governed_only"`
 	KeyProofOnly bool              `json:"key_proof_only"`
+	// TicketKeyProof, set on built-in roles only, grants the role to a ticket
+	// only when the request proves the ticket's key.
+	TicketKeyProof bool `json:"ticket_key_proof"`
 	// Builtin marks a built-in operator role: defined by Warden, read only.
 	// A read of one carries the body it grants in PolicyDocument.
 	Builtin        bool      `json:"builtin,omitempty"`

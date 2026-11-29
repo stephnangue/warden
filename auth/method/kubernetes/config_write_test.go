@@ -52,6 +52,29 @@ func TestConfigWrite_AliasNameSource(t *testing.T) {
 	assert.Equal(t, factServiceAccountUID, b.mountFacts.Load().AliasSource)
 }
 
+// PinningGaps names what a kubernetes mount's config leaves unpinned for
+// holding an operator role with no key proof: the audiences, a max_age with
+// token_ttl inside it. Its aliases always name one service account (the
+// method refuses any other source), and a rule pins the alias alone.
+func TestPinningGaps(t *testing.T) {
+	b, _ := newTestBackend(t)
+	assert.Equal(t, []string{"the mount is not configured"}, b.PinningGaps())
+
+	resp := writeConfig(b, map[string]any{
+		"kubernetes_host": "https://10.0.0.1:6443", "tls_skip_verify": true,
+		"bound_audiences": "warden",
+	})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Equal(t, []string{"max_age is not set"}, b.PinningGaps())
+
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"max_age": "10m"}).StatusCode)
+	assert.Equal(t, []string{"token_ttl (1h0m0s) is longer than max_age (10m0s)"}, b.PinningGaps())
+
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"token_ttl": "10m", "alias_name_source": "service_account_uid"}).StatusCode)
+	assert.Empty(t, b.PinningGaps(), "pinned, with the UID as alias")
+	assert.Nil(t, b.PinnedRuleFacts())
+}
+
 // A write that cannot be persisted is not installed either: TokenReviews keep
 // going to the cluster that storage names. Before, the new config — host, TLS
 // client and all — was live by the time the storage write failed.

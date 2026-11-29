@@ -44,6 +44,35 @@ func (b *jwtAuthBackend) AliasChange(data map[string]any) (from, to string) {
 	})
 }
 
+var _ logical.WorkloadPinning = (*jwtAuthBackend)(nil)
+
+// PinningGaps implements logical.WorkloadPinning: a jwt mount is pinned by its
+// issuer and audiences, a max_age with token_ttl inside it, and aliases taken
+// from sub, which names one workload.
+func (b *jwtAuthBackend) PinningGaps() []string {
+	b.configMu.RLock()
+	cfg := b.config
+	b.configMu.RUnlock()
+	if cfg == nil {
+		return []string{"the mount is not configured"}
+	}
+	var gaps []string
+	if cfg.BoundIssuer == "" {
+		gaps = append(gaps, "bound_issuer is not set")
+	}
+	if len(cfg.BoundAudiences) == 0 {
+		gaps = append(gaps, "bound_audiences is not set")
+	}
+	gaps = append(gaps, helper.AgePinningGaps(cfg.MaxAge, cfg.TokenTTL)...)
+	if n := b.mountFacts.Load(); n != nil {
+		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, "sub")...)
+	}
+	return gaps
+}
+
+// PinnedRuleFacts implements logical.WorkloadPinning: a rule pins sub alone.
+func (b *jwtAuthBackend) PinnedRuleFacts() []string { return nil }
+
 var _ logical.CredentialFormatProvider = (*jwtAuthBackend)(nil)
 
 // CredentialFormat implements logical.CredentialFormatProvider: the mount

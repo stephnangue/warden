@@ -3,6 +3,7 @@ package roles
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -73,6 +74,18 @@ func ChooseRole(c *api.Client, requested string) (string, error) {
 	c.ClearRole()
 	resource, err := c.Operator().ReadWithData("sys/introspect/roles", nil)
 	if err != nil {
+		// A role asked for by name is kept when the list itself is refused:
+		// the list takes no role, so a deny in the built-in policies refuses
+		// it to everyone, the holder of warden-root included, and that is
+		// the very moment the break-glass role is needed. Each request is
+		// still checked when it is sent.
+		var re *api.ResponseError
+		if requested != "" && errors.As(err, &re) && re.StatusCode == http.StatusForbidden {
+			helpers.PrintWarnings([]string{fmt.Sprintf(
+				"could not check role %q: listing the roles you can assume was refused (403); the role is kept, and each request under it is checked when it is sent",
+				requested)})
+			return requested, nil
+		}
 		return "", fmt.Errorf("failed to list the roles you can assume: %w", err)
 	}
 	var raw []any

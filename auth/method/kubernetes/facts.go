@@ -69,6 +69,33 @@ func (b *kubernetesAuthBackend) AliasChange(data map[string]any) (from, to strin
 	})
 }
 
+var _ logical.WorkloadPinning = (*kubernetesAuthBackend)(nil)
+
+// PinningGaps implements logical.WorkloadPinning: a kubernetes mount is pinned
+// by its audiences, a max_age with token_ttl inside it, and aliases taken from
+// a fact that names one service account: username or service_account_uid.
+func (b *kubernetesAuthBackend) PinningGaps() []string {
+	b.configMu.RLock()
+	cfg := b.config
+	b.configMu.RUnlock()
+	if cfg == nil {
+		return []string{"the mount is not configured"}
+	}
+	var gaps []string
+	if len(cfg.BoundAudiences) == 0 {
+		gaps = append(gaps, "bound_audiences is not set")
+	}
+	gaps = append(gaps, helper.AgePinningGaps(cfg.MaxAge, cfg.TokenTTL)...)
+	if n := b.mountFacts.Load(); n != nil {
+		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, factUsername, factServiceAccountUID)...)
+	}
+	return gaps
+}
+
+// PinnedRuleFacts implements logical.WorkloadPinning: a rule pins the alias
+// alone.
+func (b *kubernetesAuthBackend) PinnedRuleFacts() []string { return nil }
+
 var _ logical.CredentialFormatProvider = (*kubernetesAuthBackend)(nil)
 
 // CredentialFormat implements logical.CredentialFormatProvider: the mount

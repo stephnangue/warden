@@ -401,6 +401,21 @@ type FactsProvider interface {
 	MountFacts() *MountFacts
 }
 
+// WorkloadPinning is implemented by an auth method whose credential is a raw
+// workload token or certificate, presented on the request, rather than a
+// ticket. A built-in operator role is held through such a mount with no key
+// proof, so pinning stands in for the proof: the mount's config and every rule
+// through it must name workloads one by one. A group write warns of each gap.
+type WorkloadPinning interface {
+	// PinningGaps returns one phrase per pin the mount's live configuration
+	// lacks, or nil.
+	PinningGaps() []string
+	// PinnedRuleFacts returns the facts, beside the alias fact, that every
+	// rule through the mount must select with exact values: "ca" for a cert
+	// mount trusting more than one anchor. Nil when there are none.
+	PinnedRuleFacts() []string
+}
+
 // CredentialFormat names the credential a transparent auth method admits, which
 // tells core where in a request to find it.
 type CredentialFormat string

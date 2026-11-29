@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-uuid"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/helper/dpop"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -18,7 +20,7 @@ import (
 // builtinEnv is a core with namespaces acme/ (built-in roles on), acme/dev/
 // and beta/ (off), an oidc mount in acme/ whose group "operators" grants every
 // built-in to the humans it admits with the app role Warden.Operator, and one
-// live acme ticket.
+// live acme ticket, bound to a key as warden login binds one.
 type builtinEnv struct {
 	*ticketEnv
 	audit            *accessAuditRecorder
@@ -26,11 +28,14 @@ type builtinEnv struct {
 	acmeCtx          context.Context
 	acmeTicket       string
 	acmeIssuerAccess string
+	// keys are the proof keys of the bound tickets the env issued, by ticket:
+	// do proves the key of each, as the CLI does.
+	keys map[string]*dpop.Key
 }
 
 func newBuiltinEnv(t *testing.T) *builtinEnv {
 	t.Helper()
-	e := &builtinEnv{ticketEnv: newTicketEnv(t), audit: &accessAuditRecorder{}}
+	e := &builtinEnv{ticketEnv: newTicketEnv(t), audit: &accessAuditRecorder{}, keys: map[string]*dpop.Key{}}
 	e.c.auditManager = e.audit
 	e.acme = e.namespace("acme/", true)
 	e.dev = e.namespace("acme/dev/", false)
@@ -40,8 +45,19 @@ func newBuiltinEnv(t *testing.T) *builtinEnv {
 	b, me := e.mountIssuer(e.acmeCtx, "oidc/")
 	e.acmeIssuerAccess = me.Accessor
 	e.grantBuiltins(e.acmeCtx)
-	e.acmeTicket, _ = e.login(e.acmeCtx, b, me, time.Hour)
+	e.acmeTicket = e.loginKeyed(e.acmeCtx, b, me)
 	return e
+}
+
+// loginKeyed signs in through b at me with a ticket bound to a new key, and
+// keeps the key so that do proves it.
+func (e *builtinEnv) loginKeyed(ctx context.Context, b *ticketIssuer, me *MountEntry) string {
+	e.t.Helper()
+	key, err := dpop.GenerateKey()
+	require.NoError(e.t, err)
+	ticket, _ := e.loginBound(ctx, b, me, time.Hour, key.Thumbprint())
+	e.keys[ticket] = key
+	return ticket
 }
 
 func (e *builtinEnv) namespace(path string, builtins bool) *namespace.Namespace {
@@ -65,13 +81,17 @@ func (e *builtinEnv) grantBuiltins(ctx context.Context) {
 	require.NoError(e.t, err)
 }
 
-// do runs op on path (namespace prefix included) with the ticket and role.
+// do runs op on path (namespace prefix included) with the ticket and role,
+// proving the ticket's key when the env issued it bound.
 func (e *builtinEnv) do(op logical.Operation, path, ticket, role string) (*logical.Response, *logical.Request, error) {
 	e.t.Helper()
 	method := map[logical.Operation]string{logical.ReadOperation: http.MethodGet, logical.ListOperation: "LIST",
 		logical.UpdateOperation: http.MethodPut, logical.CreateOperation: http.MethodPost, logical.DeleteOperation: http.MethodDelete}[op]
 	hr := httptest.NewRequest(method, "/v1/"+path, nil)
 	hr.Header.Set(logical.HeaderWardenToken, ticket)
+	if key := e.keys[ticket]; key != nil {
+		hr.Header.Set(dpop.HeaderName, signProof(e.t, key, ticket, hr, "", time.Now()))
+	}
 	req := &logical.Request{Path: path, Operation: op, HTTPRequest: hr, RequestID: "req-builtin",
 		Data: map[string]any{"role": role}}
 	resp, err := e.c.HandleRequest(context.Background(), req)
@@ -149,7 +169,7 @@ func TestBuiltinGrant_OnlyWhereEnabled(t *testing.T) {
 	betaCtx := namespace.ContextWithNamespace(context.Background(), e.beta)
 	b, me := e.mountIssuer(betaCtx, "oidc/")
 	e.grantBuiltins(betaCtx)
-	betaTicket, _ := e.login(betaCtx, b, me, time.Hour)
+	betaTicket := e.loginKeyed(betaCtx, b, me)
 	resp, req, err := e.do(logical.ReadOperation, "beta/sys/roles/x", betaTicket, "warden-admin")
 	require.Error(t, err)
 	assert.Equal(t, http.StatusForbidden, status(resp))
@@ -160,7 +180,7 @@ func TestBuiltinGrant_OnlyWhereEnabled(t *testing.T) {
 	devCtx := namespace.ContextWithNamespace(context.Background(), e.dev)
 	b, me = e.mountIssuer(devCtx, "oidc/")
 	e.grantBuiltins(devCtx)
-	devTicket, _ := e.login(devCtx, b, me, time.Hour)
+	devTicket := e.loginKeyed(devCtx, b, me)
 	_, req, err = e.do(logical.ReadOperation, "acme/dev/sys/roles/x", devTicket, "warden-admin")
 	require.Error(t, err)
 	assert.Equal(t, logical.RoleDeniedNotFound, req.RoleGrant().DeniedReason)
@@ -217,7 +237,9 @@ func TestBuiltinGrant_NoDataPlane(t *testing.T) {
 
 	for _, role := range []string{"warden-admin", "warden-provider-admin", "warden-security-admin", "warden-viewer"} {
 		for _, path := range []string{"db/access/ro?role=" + role, "fakegw/role/" + role + "/gateway/x"} {
-			resp, req, _ := e.do(path, wardenToken(e.value))
+			// A ticket bound to its key, proved: the operator roles need it.
+			// On a provider's surface it names its role in X-Warden-Role.
+			resp, req, _ := e.doProved(path, map[string]string{"X-Warden-Role": role})
 			require.NotNil(t, resp, "%s %s", role, path)
 			assert.True(t, req.DataPlane, "%s %s", role, path)
 			if role == "warden-admin" {
@@ -371,4 +393,214 @@ func TestBuiltinGrant_Allocations(t *testing.T) {
 	without := testing.AllocsPerRun(200, build(-1))
 	with := testing.AllocsPerRun(200, build(0))
 	assert.LessOrEqual(t, with-without, 2.0, "warden-admin's one stanza: measured %v without, %v with", without, with)
+}
+
+// operatorHumans is the rule matching the humans a ticket env's oidc mount
+// admits with the app role Warden.Operator.
+var operatorHumans = []logical.GroupRule{{"mount": {"auth/oidc/"}, "kind": {"human"}, "roles": {"Warden.Operator"}}}
+
+// storeGroupUnchecked stores g in ctx's namespace past the API's checks, as a
+// group stored by an earlier release would be, compiled as it is on load.
+func storeGroupUnchecked(t *testing.T, c *Core, ctx context.Context, g *logical.Group) {
+	t.Helper()
+	ns, err := namespace.FromContext(ctx)
+	require.NoError(t, err)
+	id, err := uuid.GenerateUUID()
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	g.ID, g.CreatedAt, g.UpdatedAt = id, now, now
+	cg, err := compileGroup(g)
+	require.NoError(t, err)
+	s := c.identityStore
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.NoError(t, s.commitLocked(ctx, ns, s.namespaceIndex(ns.ID), g, cg))
+}
+
+// countRootGrant makes the group named name count as a grant of warden-root,
+// as a group the bootstrap block declares will: nothing else can make it
+// count yet.
+func countRootGrant(t *testing.T, name string) {
+	t.Helper()
+	testHookRootGrant = func(g *logical.Group) bool { return g.Name == name }
+	t.Cleanup(func() { testHookRootGrant = nil })
+}
+
+// newBreakGlassEnv is a ticketRequestEnv (root namespace) whose operators are
+// granted every built-in by the group "breakglass", its grant of warden-root
+// counted.
+func newBreakGlassEnv(t *testing.T) *ticketRequestEnv {
+	t.Helper()
+	e := newTicketRequestEnv(t)
+	countRootGrant(t, "breakglass")
+	storeGroupUnchecked(t, e.c, e.ctx, &logical.Group{
+		Name: "breakglass", Type: logical.GroupTypeVirtual, ValidUntil: time.Now().Add(24 * time.Hour),
+		Roles: []string{"warden-admin", "warden-provider-admin", "warden-root", "warden-security-admin", "warden-viewer"},
+		Rules: operatorHumans,
+	})
+	return e
+}
+
+// A ticket proves its key for every built-in that can change Warden, and not
+// for warden-viewer: an unbound ticket is refused the four and offered none of
+// them; a bound ticket that proves its key is granted and offered all.
+func TestBuiltinGrant_TicketKeyProof(t *testing.T) {
+	e := newBreakGlassEnv(t)
+	operators := []string{"warden-admin", "warden-provider-admin", "warden-root", "warden-security-admin"}
+	for _, role := range operators {
+		_, req, _ := e.doProved("sys/providers?role="+role, nil)
+		require.NotNil(t, req.RoleGrant(), role)
+		assert.True(t, req.RoleGrant().Granted(), "%s: %s", role, req.RoleGrant().DeniedReason)
+
+		_, req, _ = e.do("sys/providers?role="+role, wardenToken(e.value))
+		require.NotNil(t, req.RoleGrant(), role)
+		assert.Equal(t, logical.RoleDeniedKeyProofRequired, req.RoleGrant().DeniedReason, role)
+	}
+	_, req, _ := e.do("sys/providers?role=warden-viewer", wardenToken(e.value))
+	assert.True(t, req.RoleGrant().Granted(), "warden-viewer needs no key proof: %s", req.RoleGrant().DeniedReason)
+
+	resp, _, err := e.doProved("sys/introspect/roles", nil)
+	require.NoError(t, err)
+	assert.Equal(t, append(append([]string{"operator"}, operators...), "warden-viewer"),
+		roleNames(resp.Data["roles"].([]admittedRole)), "a proved ticket is offered all")
+	resp, _, err = e.do("sys/introspect/roles", wardenToken(e.value))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"operator", "warden-viewer"}, roleNames(resp.Data["roles"].([]admittedRole)),
+		"an unbound ticket is offered none of the four")
+}
+
+// A raw workload credential holds warden-admin, warden-provider-admin and
+// warden-security-admin with no key proof, and needs one for warden-root:
+// proved, as a certificate from the TLS handshake proves it, it is granted
+// warden-root, whose grant is the root policy; unproved, as a bearer token or
+// a certificate a proxy forwarded, it is refused.
+func TestBuiltinGrant_WorkloadCredentials(t *testing.T) {
+	e := newGrantEnv(t)
+	g, hash, err := e.c.identityStore.GetGroup(e.ctx, "deployers")
+	require.NoError(t, err)
+	g.Roles = append(g.Roles, "warden-admin", "warden-provider-admin", "warden-security-admin")
+	_, err = e.c.identityStore.UpdateGroup(e.ctx, g, hash)
+	require.NoError(t, err)
+	countRootGrant(t, "breakglass")
+	storeGroupUnchecked(t, e.c, e.ctx, &logical.Group{Name: "breakglass", Type: logical.GroupTypeVirtual,
+		ValidUntil: time.Now().Add(time.Hour), Roles: []string{"warden-root"}, Rules: deployersGroup().Rules})
+
+	now := time.Now()
+	for _, role := range []string{"warden-admin", "warden-provider-admin", "warden-security-admin"} {
+		req := mustTransparent(e, e.token, role)
+		e.c.resolveRoleGrant(req, req.TokenEntry(), namespace.RootNamespace, now)
+		assert.True(t, req.RoleGrant().Granted(), "%s: %s", role, req.RoleGrant().DeniedReason)
+	}
+
+	req := mustTransparent(e, e.token, "warden-root")
+	te := req.TokenEntry()
+	e.c.resolveRoleGrant(req, te, namespace.RootNamespace, now)
+	assert.Equal(t, logical.RoleDeniedKeyProofRequired, req.RoleGrant().DeniedReason, "a bearer credential")
+
+	req.ProofOfPossession = true // what a certificate from the TLS handshake sets
+	e.c.resolveRoleGrant(req, te, namespace.RootNamespace, now)
+	require.True(t, req.RoleGrant().Granted(), req.RoleGrant().DeniedReason)
+	assert.Equal(t, []string{"root"}, te.Policies, "the grant is the root policy")
+}
+
+// warden-root is the root policy. With path "sys/*" denied in root's
+// default-cbp, a request granted warden-root still reads and writes
+// sys/policies, built like a root token's, while warden-admin is refused as
+// before. The identity paths take no role, so the deny still refuses them to
+// the same person, whatever role they name. Like every built-in, warden-root
+// has no data plane.
+func TestBuiltinGrant_RootRole(t *testing.T) {
+	e := newBreakGlassEnv(t)
+	denied := testParsePolicy(t, builtinCBPBody+"\npath \"sys/*\" {\n  capabilities = [\"deny\"]\n}\n")
+	denied.Name, denied.Type = builtinCBPPolicy, PolicyTypeCBP
+	require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, denied, nil))
+
+	resp, req, err := e.doProved("sys/policies/cbp/default-cbp?role=warden-root", nil)
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+	assert.True(t, req.RoleGrant().Granted())
+	entry := e.audit.requestFor(t, "sys/policies/cbp/default-cbp")
+	require.NotNil(t, entry.Auth)
+	assert.Equal(t, "warden-root", entry.Auth.RoleName)
+	assert.Equal(t, []string{"root"}, entry.Auth.PolicyResults.GrantingPolicies, "granted as a root token is, past default-cbp")
+
+	resp, _, err = e.doBound(http.MethodPost, "sys/policies/cbp/repair",
+		map[string]string{"X-Warden-Role": "warden-root", "Content-Type": "application/json"},
+		`{"policy": "path \"secret/*\" { capabilities = [\"read\"] }"}`, true, nil)
+	require.NoError(t, err)
+	assert.Nil(t, resp.Err, "the repair is written")
+
+	_, req, err = e.doProved("sys/policies/cbp/default-cbp?role=warden-admin", nil)
+	require.Error(t, err, "warden-admin answers to the deny")
+	assert.True(t, req.RoleGrant().Granted(), "granted, then refused by the policy")
+
+	for _, path := range []string{"sys/introspect/roles", "sys/introspect/roles?role=warden-root"} {
+		resp, _, _ = e.doProved(path, nil)
+		assert.Equal(t, http.StatusForbidden, status(resp), "%s: an identity path takes no role", path)
+	}
+
+	resp, _, _ = e.doProved("fakegw/role/warden-root/gateway/x", map[string]string{"X-Warden-Role": "warden-root"})
+	assert.Equal(t, http.StatusBadRequest, status(resp))
+	require.NotNil(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), `role "warden-root" is a built-in operator role and has no data plane`)
+}
+
+// No group written through the API grants warden-root: a create listing it is
+// refused in root and in a child namespace with built-in roles. A group stored
+// with it before the upgrade grants nothing through it, and keeps granting its
+// other roles; an update that sends no roles keeps the stored ones and is
+// refused, saying to send roles without it, and one that does passes.
+func TestBuiltinGrant_RootRoleGroupWrites(t *testing.T) {
+	e := newBuiltinEnv(t)
+	for _, ctx := range []context.Context{rootCtx(), e.acmeCtx} {
+		_, err := e.c.identityStore.CreateGroup(ctx, &logical.Group{Name: "root-ops", Type: logical.GroupTypeVirtual,
+			ValidUntil: time.Now().Add(time.Hour), Roles: []string{"warden-root"}, Rules: operatorHumans})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `role "warden-root" is granted only by a group the server's bootstrap block declares; send roles without it`)
+	}
+
+	storeGroupUnchecked(t, e.c, rootCtx(), &logical.Group{Name: "legacy-root", Type: logical.GroupTypeVirtual,
+		Roles: []string{"warden-root", "warden-viewer"}, Rules: operatorHumans})
+	rootTicket := e.loginKeyed(e.ctx, e.issuer, e.mount)
+	_, req, _ := e.do(logical.ReadOperation, "sys/roles/x", rootTicket, "warden-root")
+	assert.Equal(t, logical.RoleDeniedNotAssumable, req.RoleGrant().DeniedReason, "the stored grant counts for nothing")
+	_, req, _ = e.do(logical.ReadOperation, "sys/roles/x", rootTicket, "warden-viewer")
+	assert.True(t, req.RoleGrant().Granted(), "the group's other roles still grant: %s", req.RoleGrant().DeniedReason)
+
+	resp := roleRequest(t, e.c, rootCtx(), logical.UpdateOperation, "identity/group/legacy-root",
+		map[string]any{"type": "virtual", "description": "kept"})
+	require.NotNil(t, resp.Error())
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, resp.Error().Error(), "send roles without it")
+	resp = roleRequest(t, e.c, rootCtx(), logical.UpdateOperation, "identity/group/legacy-root",
+		map[string]any{"type": "virtual", "roles": []string{"warden-viewer"}})
+	assert.Nil(t, resp.Error())
+}
+
+// warden-root resolves in the root namespace alone: in a child namespace with
+// built-in roles it is not found, not listed and never granted, and never a
+// 500. A read in root shows it with no body, the root policy and a note; the
+// operator built-ins show that a ticket must prove its key, warden-viewer
+// that it needn't.
+func TestBuiltinGrant_RootRoleIsRootOnly(t *testing.T) {
+	e := newBuiltinEnv(t)
+	resp := roleRead(t, e.c, e.acmeCtx, "warden-root")
+	require.NotNil(t, resp.Error())
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	assert.NotContains(t, roleList(t, e.c, e.acmeCtx, "").Data["keys"], "warden-root")
+	_, req, _ := e.do(logical.ReadOperation, "acme/sys/roles/x", e.acmeTicket, "warden-root")
+	assert.Equal(t, logical.RoleDeniedNotFound, req.RoleGrant().DeniedReason)
+
+	read := roleRead(t, e.c, rootCtx(), "warden-root")
+	require.Nil(t, read.Error())
+	assert.Equal(t, "", read.Data["policy_document"])
+	assert.Equal(t, builtinRootRoleNote, read.Data["note"])
+	assert.Equal(t, []string{"root"}, read.Data["policies"])
+	assert.Equal(t, true, read.Data["key_proof_only"])
+	assert.Equal(t, true, roleRead(t, e.c, rootCtx(), "warden-admin").Data["ticket_key_proof"])
+	assert.Equal(t, false, roleRead(t, e.c, rootCtx(), "warden-viewer").Data["ticket_key_proof"])
+
+	resp = roleRequest(t, e.c, rootCtx(), logical.UpdateOperation, "roles/warden-root", map[string]any{"governed_only": true})
+	require.NotNil(t, resp.Error())
+	assert.Contains(t, resp.Error().Error(), "grants the root policy", "no copy of a body is offered")
 }

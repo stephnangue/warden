@@ -184,7 +184,7 @@ func (c *Core) resolveRoleGrant(req *logical.Request, te *logical.TokenEntry, to
 		rg.DeniedReason = logical.RoleDeniedGovernedOnly
 		return
 	}
-	if role.KeyProofOnly && !req.ProofOfPossession {
+	if role.KeyProofRequired(req.TicketAdmitted) && !req.ProofOfPossession {
 		rg.DeniedReason = logical.RoleDeniedKeyProofRequired
 		return
 	}
@@ -227,10 +227,11 @@ func (c *Core) grantIndex(nsID string) *nsIndex {
 // stored under that name before the space was reserved.
 func (c *Core) grantRole(tokenNS *namespace.Namespace, nsID, name string) *logical.Role {
 	if isReservedRoleName(name) {
-		if !builtinRolesEnabled(nsID, tokenNS) {
+		i := builtinRoleIndex(name)
+		if i < 0 || !builtinRoleResolves(i, nsID, tokenNS) {
 			return nil
 		}
-		return builtinRoleValue(name)
+		return builtinRoles[i].role
 	}
 	if c.roleStore == nil {
 		return nil
