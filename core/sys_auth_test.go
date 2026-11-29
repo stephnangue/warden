@@ -9,6 +9,7 @@ import (
 	"time"
 
 	certmethod "github.com/stephnangue/warden/auth/method/cert"
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
@@ -286,6 +287,48 @@ func TestSystemBackend_AuthMountOwnership(t *testing.T) {
 	ownAuthMount(t, e.c, e.ctx, "jwt/", true, nil)
 	require.NoError(t, e.c.unmount(withBootstrapWrite(e.ctx, "third-declaration"), "jwt/", mountClassAuth),
 		"the bootstrap removes its own mount")
+}
+
+// An auth mount path the bootstrap block declares can't be created through
+// the API, nor one under or above it: "operators" and "operators/" are one
+// name. Any other path can, the same path in another namespace too, and the
+// bootstrap's own create passes.
+func TestSystemBackend_AuthMountDeclaredNames(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["mock"] = MockProviderFactory
+	core.bootstrap = newBootstrapper(core, &config.BootstrapBlock{Auths: []*config.BootstrapAuth{
+		{Type: "mock", Path: "operators"}, {Type: "mock", Path: "team/sso"}}}, nil)
+	create := func(ctx context.Context, path string) *logical.Response {
+		t.Helper()
+		raw := map[string]any{"path": path, "type": "mock"}
+		resp, err := backend.handleAuthCreate(ctx, createTestRequest(logical.CreateOperation, "auth/"+path, raw),
+			createFieldData(backend.pathAuth()[0].Fields, raw))
+		require.NoError(t, err)
+		return resp
+	}
+
+	declared := `auth mount "auth/operators/" is declared by the server's bootstrap block, which creates it; edit the server config and restart instead`
+	for path, want := range map[string]string{
+		"operators":   declared,
+		"operators/":  declared,
+		"operators/x": `auth mount "auth/operators/x/" overlaps "auth/operators/", which the server's bootstrap block declares and creates; edit the server config and restart instead`,
+		"team":        `auth mount "auth/team/" overlaps "auth/team/sso/", which the server's bootstrap block declares and creates; edit the server config and restart instead`,
+	} {
+		resp := create(ctx, path)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+		require.NotNil(t, resp.Err, path)
+		assert.Equal(t, want, resp.Err.Error(), path)
+	}
+	for _, path := range []string{"other", "operatorsx"} {
+		assert.Equal(t, http.StatusCreated, create(ctx, path).StatusCode, path)
+	}
+
+	require.NoError(t, core.namespaceStore.SetNamespace(rootCtx(), &namespace.Namespace{Path: "acme/"}))
+	acme, err := core.namespaceStore.GetNamespaceByPath(rootCtx(), "acme/")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, create(namespace.ContextWithNamespace(context.Background(), acme), "operators").StatusCode,
+		"another namespace's mount of the same path")
+	assert.Equal(t, http.StatusCreated, create(withBootstrapWrite(ctx, "h"), "operators").StatusCode, "the bootstrap's own create")
 }
 
 // sensitiveAuth is an auth backend that lists client_secret as sensitive.

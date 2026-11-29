@@ -154,6 +154,10 @@ type bootstrapper struct {
 	hash    string
 	methods map[string]authhelper.Description
 
+	// names are the names the block declares, which an API create may not
+	// take; nil without a block.
+	names *bootstrapNames
+
 	// retryBase and retryMax are the retry waits. Tests shorten them.
 	retryBase, retryMax time.Duration
 
@@ -181,7 +185,7 @@ type bootstrapTerm struct {
 
 func newBootstrapper(c *Core, block *config.BootstrapBlock, methods map[string]authhelper.Description) *bootstrapper {
 	return &bootstrapper{
-		c: c, block: block, hash: bootstrapBlockHash(block), methods: methods,
+		c: c, block: block, hash: bootstrapBlockHash(block), methods: methods, names: newBootstrapNames(block),
 		retryBase: bootstrapRetryBase, retryMax: bootstrapRetryMax,
 	}
 }
