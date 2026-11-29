@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -48,10 +49,25 @@ type HumanIdP struct {
 // sign-in).
 func StartHumanIdP(t *testing.T, people map[string]map[string]any, opts ...func(*playground.AuthServerConfig)) *HumanIdP {
 	t.Helper()
+	return StartHumanIdPAt(t, "", people, opts...)
+}
+
+// StartHumanIdPAt is StartHumanIdP listening at addr (host:port), so that a
+// config can name the IdP before it runs (FreeLoopbackAddr); "" picks a free
+// port.
+func StartHumanIdPAt(t *testing.T, addr string, people map[string]map[string]any, opts ...func(*playground.AuthServerConfig)) *HumanIdP {
+	t.Helper()
 	var h atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.Load().(http.Handler).ServeHTTP(w, r)
 	}))
+	if addr != "" {
+		l, err := net.Listen("tcp", addr)
+		require.NoError(t, err)
+		require.NoError(t, srv.Listener.Close())
+		srv.Listener = l
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
 	idp, err := playground.NewIdP(srv.URL)
 	require.NoError(t, err)
