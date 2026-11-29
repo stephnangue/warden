@@ -58,8 +58,10 @@ var (
 // PostgreSQLBackend is a physical backend that stores data
 // within a PostgreSQL database.
 type PostgreSQLBackend struct {
-	table  string
-	client *sql.DB
+	table           string
+	tableConstraint string
+	index           string
+	client          *sql.DB
 
 	putQuery             string
 	getQuery             string
@@ -69,6 +71,7 @@ type PostgreSQLBackend struct {
 	listPageLimitedQuery string
 
 	haTable                  string
+	haTableConstraint        string
 	haGetLockValueQuery      string
 	haUpsertLockIdentityExec string
 	haRenewLockIdentityExec  string
@@ -108,17 +111,52 @@ func quoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// schemaNames are the names the backend uses in its schema, each quoted. A
+// constraint's or an index's name is the schema's, like a table's, so they
+// are derived from their table's: two backends whose tables share a schema
+// would otherwise clash on them.
+type schemaNames struct {
+	table, tableConstraint, index string
+	haTable, haTableConstraint    string
+}
+
+// resolveSchemaNames reads the tables' names from conf, table and ha_table,
+// and derives the others. haTable, the key once read in place of ha_table by
+// mistake, is still read when ha_table isn't set, with a warning: a config
+// that relied on it keeps its HA table.
+func resolveSchemaNames(conf map[string]string) (names schemaNames, warning string) {
+	table, ok := conf["table"]
+	if !ok {
+		table = "warden_kv_store"
+	}
+	haTable, ok := conf["ha_table"]
+	if !ok {
+		if haTable, ok = conf["haTable"]; ok {
+			warning = "the HA table is named by haTable, which is read for compatibility only; name it with ha_table"
+		} else {
+			haTable = "warden_ha_locks"
+		}
+	}
+	return schemaNames{
+		table:             quoteIdentifier(table),
+		tableConstraint:   quoteIdentifier(table + "_pkey"),
+		index:             quoteIdentifier(table + "_idx"),
+		haTable:           quoteIdentifier(haTable),
+		haTableConstraint: quoteIdentifier(haTable + "_pkey"),
+	}, warning
+}
+
 // NewPostgreSQLBackend constructs a PostgreSQL backend using the given
 // API client, server address, credentials, and database.
 func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.Backend, error) {
 	// Get the PostgreSQL credentials to perform read/write operations.
 	connURL := connectionURL(conf)
 
-	unquotedTable, ok := conf["table"]
-	if !ok {
-		unquotedTable = "warden_kv_store"
+	names, warning := resolveSchemaNames(conf)
+	if warning != "" {
+		logger.Warn(warning)
 	}
-	quotedTable := quoteIdentifier(unquotedTable)
+	quotedTable, quotedHaTable := names.table, names.haTable
 
 	maxParStr, ok := conf["max_parallel"]
 	var maxParInt int
@@ -198,16 +236,12 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 		return nil, errors.New("PostgreSQL version must be at least 9.5")
 	}
 
-	unquotedHaTable, ok := conf["haTable"]
-	if !ok {
-		unquotedHaTable = "warden_ha_locks"
-	}
-	quotedHaTable := quoteIdentifier(unquotedHaTable)
-
 	// Setup the backend.
 	m := &PostgreSQLBackend{
-		table:  quotedTable,
-		client: db,
+		table:           quotedTable,
+		tableConstraint: names.tableConstraint,
+		index:           names.index,
+		client:          db,
 		putQuery: "INSERT INTO " + quotedTable + " VALUES($1, $2, $3, $4)" +
 			" ON CONFLICT (path, key) DO " +
 			" UPDATE SET (parent_path, path, key, value) = ($1, $2, $3, $4)",
@@ -225,7 +259,8 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 			" UNION ALL SELECT DISTINCT substring(substr(path, length($1)+1) from '^.*?/') FROM " + quotedTable +
 			" WHERE parent_path LIKE $1 || '%' AND substring(substr(path, length($1)+1) from '^.*?/') > $2" +
 			" ORDER BY key LIMIT $3",
-		haTable: quotedHaTable,
+		haTable:           quotedHaTable,
+		haTableConstraint: names.haTableConstraint,
 		haGetLockValueQuery:
 		// only read non expired data
 		" SELECT ha_value FROM " + quotedHaTable + " WHERE NOW() <= valid_until AND ha_key = $1 ",
@@ -315,6 +350,12 @@ func doRetryConnect(logger log.Logger, connURL string, retries uint) (*sql.DB, e
 	return db, nil
 }
 
+// parentPathIndexedQuery reports whether the table $1, its quoted name, has a
+// valid index whose first column is parent_path.
+const parentPathIndexedQuery = `SELECT EXISTS (SELECT 1 FROM pg_index i` +
+	` JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]` +
+	` WHERE i.indrelid = $1::text::regclass AND i.indisvalid AND a.attname = 'parent_path')`
+
 func (m *PostgreSQLBackend) createTables() error {
 	txn, err := m.client.BeginTx(context.TODO(), &sql.TxOptions{
 		Isolation: sql.LevelRepeatableRead,
@@ -330,7 +371,7 @@ func (m *PostgreSQLBackend) createTables() error {
 		`  path        TEXT COLLATE "C",` +
 		`  key         TEXT COLLATE "C",` +
 		`  value       BYTEA,` +
-		`  CONSTRAINT pkey PRIMARY KEY (path, key)` +
+		`  CONSTRAINT ` + m.tableConstraint + ` PRIMARY KEY (path, key)` +
 		`);`
 	if _, err := txn.Exec(createTableQuery); err != nil {
 		if strings.Contains(err.Error(), "SQLSTATE 25006") {
@@ -345,13 +386,24 @@ func (m *PostgreSQLBackend) createTables() error {
 		return fmt.Errorf("failed to execute create query: %w", err)
 	}
 
-	createIndexQuery := `CREATE INDEX IF NOT EXISTS parent_path_idx ON ` + m.table + ` (parent_path);`
-	if _, err := txn.Exec(createIndexQuery); err != nil {
-		if strings.Contains(err.Error(), "SQLSTATE 23505") {
-			m.logger.Warn("Skipping table creation as other processes have already created the index", "err", err)
-			return nil
+	// The index is created only when the table has none on parent_path,
+	// whatever its name. A table created before the names were derived from
+	// it holds one as parent_path_idx, and a second would slow every write,
+	// and hold writes while it builds. A table created by hand without one,
+	// which the fixed name used to skip in silence, gets it.
+	var indexed bool
+	if err := txn.QueryRow(parentPathIndexedQuery, m.table).Scan(&indexed); err != nil {
+		return fmt.Errorf("failed to look up the table's indexes: %w", err)
+	}
+	if !indexed {
+		createIndexQuery := `CREATE INDEX IF NOT EXISTS ` + m.index + ` ON ` + m.table + ` (parent_path);`
+		if _, err := txn.Exec(createIndexQuery); err != nil {
+			if strings.Contains(err.Error(), "SQLSTATE 23505") {
+				m.logger.Warn("Skipping table creation as other processes have already created the index", "err", err)
+				return nil
+			}
+			return fmt.Errorf("failed to create index on table: %w", err)
 		}
-		return fmt.Errorf("failed to create index on table: %w", err)
 	}
 
 	if m.haEnabled {
@@ -360,7 +412,7 @@ func (m *PostgreSQLBackend) createTables() error {
 			`  ha_identity TEXT COLLATE "C" NOT NULL,` +
 			`  ha_value    TEXT COLLATE "C",` +
 			`  valid_until TIMESTAMP WITH TIME ZONE NOT NULL,` +
-			`  CONSTRAINT ha_key PRIMARY KEY (ha_key)` +
+			`  CONSTRAINT ` + m.haTableConstraint + ` PRIMARY KEY (ha_key)` +
 			`);`
 		if _, err := txn.Exec(createTableQuery); err != nil {
 			if strings.Contains(err.Error(), "SQLSTATE 23505") {

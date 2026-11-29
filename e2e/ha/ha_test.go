@@ -3,10 +3,16 @@
 package ha
 
 import (
+	"context"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-hclog"
+	"github.com/openbao/openbao/sdk/v2/physical"
+
 	h "github.com/stephnangue/warden/e2e/helpers"
+	"github.com/stephnangue/warden/physical/postgresql"
 )
 
 // TestLeaderSIGKILL verifies new leader elected after SIGKILL (T13).
@@ -114,4 +120,98 @@ func TestRapidKillRestartCycle(t *testing.T) {
 		time.Sleep(2 * time.Second)
 	}
 	t.Fatal("node did not stabilize after rapid kill/restart cycles")
+}
+
+// TestStorageSchemaNames verifies the storage's tables and the names in their
+// schema. The cluster's leader holds its lock in the ha_table its config
+// names, e2e_ha_locks. In a database of their own, two backends whose tables
+// share the schema both start, each with constraints and an index named after
+// its tables; a table created under the old fixed names (pkey,
+// parent_path_idx) gets no second index on parent_path, and a table created by
+// hand without one gets it.
+func TestStorageSchemaNames(t *testing.T) {
+	var held int
+	if err := h.OpenPostgres(t, "warden").QueryRow(
+		`SELECT count(*) FROM e2e_ha_locks WHERE ha_key = 'core/lock' AND valid_until > now()`).Scan(&held); err != nil {
+		t.Fatalf("read the cluster's lock from its ha_table: %v", err)
+	}
+	if held != 1 {
+		t.Fatalf("the leader's lock in e2e_ha_locks: %d rows, want 1", held)
+	}
+
+	const scratch = "warden_schema_names"
+	admin := h.OpenPostgres(t, "warden")
+	drop := func() {
+		if _, err := admin.Exec("DROP DATABASE IF EXISTS " + scratch + " WITH (FORCE)"); err != nil {
+			t.Fatalf("drop %s: %v", scratch, err)
+		}
+	}
+	drop()
+	if _, err := admin.Exec("CREATE DATABASE " + scratch); err != nil {
+		t.Fatalf("create %s: %v", scratch, err)
+	}
+	t.Cleanup(drop)
+	db := h.OpenPostgres(t, scratch)
+	for _, stmt := range []string{
+		`CREATE TABLE c_kv (parent_path TEXT COLLATE "C" NOT NULL, path TEXT COLLATE "C", key TEXT COLLATE "C", value BYTEA,` +
+			` CONSTRAINT pkey PRIMARY KEY (path, key))`,
+		`CREATE INDEX parent_path_idx ON c_kv (parent_path)`,
+		`CREATE TABLE d_kv (parent_path TEXT COLLATE "C" NOT NULL, path TEXT COLLATE "C", key TEXT COLLATE "C", value BYTEA,` +
+			` PRIMARY KEY (path, key))`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	open := func(conf map[string]string) physical.Backend {
+		t.Helper()
+		conf["connection_url"] = h.PostgresURL(scratch)
+		b, err := postgresql.NewPostgreSQLBackend(conf, hclog.NewNullLogger())
+		if err != nil {
+			t.Fatalf("open the backend on %s: %v", conf["table"], err)
+		}
+		return b
+	}
+	open(map[string]string{"table": "a_kv", "ha_table": "a_ha", "ha_enabled": "true"})
+	b := open(map[string]string{"table": "b_kv", "ha_table": "b_ha", "ha_enabled": "true"})
+	open(map[string]string{"table": "c_kv"})
+	open(map[string]string{"table": "d_kv"})
+	open(map[string]string{"table": "a_kv", "ha_table": "a_ha", "ha_enabled": "true"})
+
+	ctx := context.Background()
+	if err := b.Put(ctx, &physical.Entry{Key: "dir/entry", Value: []byte("v")}); err != nil {
+		t.Fatalf("put on b_kv: %v", err)
+	}
+	if keys, err := b.List(ctx, "dir/"); err != nil || !reflect.DeepEqual(keys, []string{"entry"}) {
+		t.Fatalf("list on b_kv: %v, %v", keys, err)
+	}
+
+	rows, err := db.Query(`SELECT tablename, indexname FROM pg_indexes WHERE schemaname = current_schema() ORDER BY 1, 2`)
+	if err != nil {
+		t.Fatalf("list the indexes: %v", err)
+	}
+	defer rows.Close()
+	got := map[string][]string{}
+	for rows.Next() {
+		var table, index string
+		if err := rows.Scan(&table, &index); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got[table] = append(got[table], index)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list the indexes: %v", err)
+	}
+	want := map[string][]string{
+		"a_kv": {"a_kv_idx", "a_kv_pkey"},
+		"a_ha": {"a_ha_pkey"},
+		"b_kv": {"b_kv_idx", "b_kv_pkey"},
+		"b_ha": {"b_ha_pkey"},
+		"c_kv": {"parent_path_idx", "pkey"},
+		"d_kv": {"d_kv_idx", "d_kv_pkey"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("indexes: got %v, want %v", got, want)
+	}
 }

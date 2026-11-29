@@ -4,6 +4,7 @@ package helpers
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,24 @@ const (
 	// storedBarrierKeysPath is where the seal keeps the barrier's root key.
 	storedBarrierKeysPath = "core/hsm/barrier-unseal-keys"
 )
+
+// PostgresURL is the URL of database on the suite's Postgres server.
+func PostgresURL(database string) string {
+	return "postgres://warden:wardenpassword@localhost:5433/" + database + "?sslmode=disable"
+}
+
+// OpenPostgres connects to database on the suite's Postgres server with the
+// driver the nodes' storage uses, and closes the connection when the test
+// ends.
+func OpenPostgres(t *testing.T, database string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("pgx", PostgresURL(database))
+	if err != nil {
+		t.Fatalf("open database %s: %v", database, err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
 
 // ClusterStorage is the cluster's storage behind its barrier.
 type ClusterStorage struct {
