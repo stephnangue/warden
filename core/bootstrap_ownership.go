@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -127,6 +128,165 @@ func (c *Core) refuseDeclaredMount(ctx context.Context, path string) error {
 			"edit the server config and restart instead", authRoutePrefix+path, authRoutePrefix+d)
 	}
 	return nil
+}
+
+// blockGrantsEnded returns the groups the server's bootstrap block owns, with
+// roles, whose rules pin the native identity (accessor, alias) of a root auth
+// mount, sorted: the grants a claim of it would end, since virtual groups
+// never apply to a claimed identity. An identity an entity already claims has
+// no grant left to end. Block rules name their mount and pin its alias fact
+// exactly, so this is a lookup among the owned groups' rules, the block's 512
+// selectors at most, on the write path only.
+func (c *Core) blockGrantsEnded(ctx context.Context, accessor, alias string) []string {
+	ns, err := namespace.FromContext(ctx)
+	if err != nil || ns.ID != namespace.RootNamespaceID || c.identityStore == nil {
+		return nil
+	}
+	if c.identityStore.namespaceIndex(ns.ID).entities.byAlias(accessor, alias) != nil {
+		return nil
+	}
+	path := c.aliasMountPath(accessor)
+	fact := c.mountAliasFact(ctx, path)
+	if fact == "" {
+		return nil
+	}
+	groups, _, _ := c.identityStore.ListGroups(ctx, "")
+	var out []string
+	for _, g := range groups {
+		if !g.Declarative || len(g.Roles) == 0 {
+			continue
+		}
+		for _, rule := range g.Rules {
+			if ruleTrustsMount(rule, path) && selectorValuesMatch(rule[fact], alias) {
+				out = append(out, g.Name)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// mountAliasFact returns the fact the auth mount at path (auth/<path>/) takes
+// its aliases from; "" for none, or no such mount.
+func (c *Core) mountAliasFact(ctx context.Context, path string) string {
+	if path == "" || c.router == nil {
+		return ""
+	}
+	if fp, ok := c.router.MatchingBackend(ctx, path).(logical.FactsProvider); ok {
+		if n := fp.MountFacts().Load(); n != nil {
+			return n.AliasSource
+		}
+	}
+	return ""
+}
+
+// claimEndsBlockGrant decides a claim of the native identity (mount, alias)
+// that ends the roles the bootstrap groups named grant it: refused with 409
+// unless force, and with force, the warning for the write's response. No
+// group, no refusal and no warning. With force a leaked pipeline key stops
+// granting at once; releasing the claim gives the grant back.
+func claimEndsBlockGrant(mount, alias string, groups []string, force bool) (string, error) {
+	if len(groups) == 0 {
+		return "", nil
+	}
+	quoted := make([]string, len(groups))
+	for i, g := range groups {
+		quoted[i] = fmt.Sprintf("%q", g)
+	}
+	grants := "the bootstrap group " + quoted[0] + " grants"
+	if len(groups) > 1 {
+		grants = "the bootstrap groups " + strings.Join(quoted, ", ") + " grant"
+	}
+	if !force {
+		return "", logical.ErrConflictf("this claim ends the roles %s native identity (%s, %s); pass force=true to claim it anyway",
+			grants, mount, alias)
+	}
+	return fmt.Sprintf("forced: native identity (%s, %s) is claimed, and %s it nothing while it is", mount, alias, grants), nil
+}
+
+// bootstrapClaimNotes returns, by group name, what each group the bootstrap
+// block owns grants nothing to: every native identity its rules pin that an
+// entity of root claims, since virtual groups never apply to a claimed
+// identity. Computed when the status is read, from the entity index, so a
+// claim made before the group existed shows too, and a released claim goes.
+func (c *Core) bootstrapClaimNotes(ctx context.Context) map[string]string {
+	if c.identityStore == nil {
+		return nil
+	}
+	ctx = namespace.ContextWithNamespace(ctx, namespace.RootNamespace)
+	ents := c.identityStore.namespaceIndex(namespace.RootNamespaceID).entities
+	if ents.count() == 0 {
+		return nil
+	}
+	groups, _, _ := c.identityStore.ListGroups(ctx, "")
+	notes := map[string]string{}
+	for _, g := range groups {
+		if !g.Declarative {
+			continue
+		}
+		var parts []string
+		for _, rule := range g.Rules {
+			for _, path := range rule[selector.NameMount] {
+				fact := c.mountAliasFact(ctx, path)
+				if fact == "" {
+					continue
+				}
+				accessor, _, err := c.resolveAliasMount(ctx, path)
+				if err != nil {
+					continue
+				}
+				for _, alias := range rule[fact] {
+					if en := ents.byAlias(accessor, alias); en != nil {
+						parts = append(parts, fmt.Sprintf("grants nothing to (%s, %s): claimed by entity %q", path, alias, en.Name))
+					}
+				}
+			}
+		}
+		if len(parts) > 0 {
+			notes[g.Name] = strings.Join(parts, "; ")
+		}
+	}
+	return notes
+}
+
+// denyWarning returns the warning for g, a group the bootstrap block owns,
+// under cfg, root's identity config: with unknown_aliases=deny, a group that
+// grants through an agent mount cfg doesn't exempt grants nobody, since an
+// unclaimed caller is refused and virtual groups never apply to a claimed
+// one. "" when it doesn't apply.
+func (c *Core) denyWarning(ctx context.Context, cfg *identityConfig, g *logical.Group) string {
+	if cfg.mode() != unknownAliasesDeny || !g.Declarative || len(g.Roles) == 0 {
+		return ""
+	}
+	for _, rule := range g.Rules {
+		for _, path := range rule[selector.NameMount] {
+			accessor, kind, err := c.resolveAliasMount(ctx, path)
+			if err != nil || kind == logical.EntityKindHuman || cfg.exempt(accessor) {
+				continue
+			}
+			return fmt.Sprintf("unknown_aliases=deny: the bootstrap group %q grants through %s, which is not exempt, so it "+
+				"grants nobody: an unclaimed caller is refused, and virtual groups never apply to a claimed one; exempt "+
+				"the mount to keep its grant", g.Name, path)
+		}
+	}
+	return ""
+}
+
+// denyWarnings returns denyWarning for every group the bootstrap block owns
+// in root, when ctx's namespace is root: what a write of cfg there says.
+func (c *Core) denyWarnings(ctx context.Context, cfg *identityConfig) []string {
+	ns, err := namespace.FromContext(ctx)
+	if err != nil || ns.ID != namespace.RootNamespaceID || cfg.mode() != unknownAliasesDeny {
+		return nil
+	}
+	groups, _, _ := c.identityStore.ListGroups(ctx, "")
+	var out []string
+	for _, g := range groups {
+		if w := c.denyWarning(ctx, cfg, g); w != "" {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // refuseDeclaredGroup refuses an API create of the group name in namespace

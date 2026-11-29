@@ -11,8 +11,8 @@ import (
 
 // entityFlags are the typed flags create and update share. Only the flags the
 // user set are sent, so on update an omitted flag keeps the stored value and
-// an empty one (e.g. -description="") clears it. -kind and -alias are create
-// only, -new-name update only. The sponsor and the state change through
+// an empty one (e.g. -description="") clears it. -kind, -alias and -force are
+// create only, -new-name update only. The sponsor and the state change through
 // commands of their own ('entity sponsor', 'entity state').
 type entityFlags struct {
 	kind        string
@@ -21,6 +21,7 @@ type entityFlags struct {
 	metadata    map[string]string
 	aliases     []string
 	newName     string
+	force       bool
 }
 
 // entityFlagNames maps each typed flag to the payload key it sets.
@@ -31,6 +32,7 @@ var entityFlagNames = []struct{ flag, key string }{
 	{"metadata", "metadata"},
 	{"alias", "aliases"},
 	{"new-name", "new_name"},
+	{"force", "force"},
 }
 
 func (f *entityFlags) bind(cmd *cobra.Command, create bool) {
@@ -39,6 +41,8 @@ func (f *entityFlags) bind(cmd *cobra.Command, create bool) {
 		fs.StringVar(&f.kind, "kind", "", `Kind of entity: "agent" (the default; the only kind yet). Never changes.`)
 		fs.StringArrayVar(&f.aliases, "alias", nil,
 			`A native identity the entity claims, as <mount>=<name>, e.g. auth/kubernetes/=system:serviceaccount:billing:agent (repeatable)`)
+		fs.BoolVar(&f.force, "force", false,
+			"Claim the native identities even when a claim ends the roles a group of the server's bootstrap block grants them")
 	} else {
 		fs.StringVar(&f.newName, "new-name", "", "Rename the entity; its ID does not change")
 	}
@@ -72,6 +76,7 @@ func (f *entityFlags) payload(cmd *cobra.Command) (map[string]any, error) {
 	set("kind", "kind", f.kind)
 	set("description", "description", f.description)
 	set("new-name", "new_name", f.newName)
+	set("force", "force", f.force)
 	set("profile", "profile", stringMapToAny(f.profile))
 	set("metadata", "metadata", stringMapToAny(f.metadata))
 	if cmd.Flags().Lookup("alias") != nil && cmd.Flags().Changed("alias") {

@@ -887,6 +887,12 @@ func (r *bootstrapRun) writeGroup(o *bootstrapObject, want *logical.Group, hash,
 		if note != "" {
 			o.Note = note
 		}
+		// What a write of root's identity config says, said at every run.
+		if cfg, err := r.c.identityStore.IdentityConfig(r.ctx); err == nil {
+			if w := r.c.denyWarning(r.ctx, cfg, &logical.Group{Name: want.Name, Rules: want.Rules, Roles: want.Roles, Declarative: true}); w != "" {
+				o.Warnings = append(o.Warnings, w)
+			}
+		}
 		o.Status = status
 		r.record(o)
 		return

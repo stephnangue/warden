@@ -150,6 +150,29 @@ func TestEntityCreate_BadAliasFlag(t *testing.T) {
 	assert.Zero(t, f.count())
 }
 
+// -force sends force, which a claim that ends the roles a bootstrap group
+// grants the identity needs; it is create only, and refused beside -json,
+// whose payload carries "force" itself.
+func TestEntityCreate_Force(t *testing.T) {
+	f, _, _ := setupEntityFake(t, http.StatusCreated, cannedEntity)
+	cmd := freshEntityCmd(true)
+	require.NoError(t, cmd.Flags().Set("alias", "auth/ci/=pipeline"))
+	require.NoError(t, cmd.Flags().Set("force", "true"))
+	require.NoError(t, runEntityCreate(cmd, []string{"bot"}))
+	assert.Equal(t, map[string]any{
+		"aliases": []any{map[string]any{"mount": "auth/ci/", "name": "pipeline"}},
+		"force":   true,
+	}, f.last(t).body)
+	assert.Nil(t, freshEntityCmd(false).Flags().Lookup("force"), "create only")
+
+	cmd = freshEntityCmd(true)
+	entityCreateJSON = `{"aliases": [{"mount": "auth/ci/", "name": "pipeline"}], "force": true}`
+	require.NoError(t, cmd.Flags().Set("force", "true"))
+	err := runEntityCreate(cmd, []string{"bot"})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, helpers.ErrUsage))
+}
+
 // A rename renders the entity under its new name; -expected-hash is sent.
 func TestEntityUpdate_Rename(t *testing.T) {
 	f, stdout, _ := setupEntityFake(t, http.StatusOK, cannedEntity)

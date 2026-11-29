@@ -44,8 +44,9 @@ func (b *SystemBackend) pathBootstrap() []*framework.Path {
 // the active node's memory; until this node's first run ends, the last run of
 // any node, from the status cache; before any run, the declared objects,
 // pending. configured says whether this node's config holds a bootstrap
-// block. Names, types, statuses and the handlers' messages only: never a
-// config value.
+// block. A group's note also says which native identities it grants nothing
+// to, because an entity claims them, as of the read. Names, types, statuses
+// and the handlers' messages only: never a config value.
 func (b *SystemBackend) handleBootstrapRead(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	bs := b.core.bootstrap
 	configured := bs != nil && bs.block != nil
@@ -63,7 +64,22 @@ func (b *SystemBackend) handleBootstrapRead(ctx context.Context, req *logical.Re
 	if report == nil {
 		return b.respondSuccess(data), nil
 	}
-	data["objects"] = report.Objects
+	// What a group grants nothing to is read now, from the entity index: a
+	// claim made since the run, or before the group existed, shows at once.
+	notes := b.core.bootstrapClaimNotes(ctx)
+	objects := make([]*bootstrapObject, len(report.Objects))
+	for i, o := range report.Objects {
+		objects[i] = o
+		if note := notes[o.Name]; note != "" && o.Kind == bootstrapKindGroup && o.Status != bootstrapRemoved {
+			withNote := *o
+			if withNote.Note != "" {
+				withNote.Note += "; "
+			}
+			withNote.Note += note
+			objects[i] = &withNote
+		}
+	}
+	data["objects"] = objects
 	if report.Hash != "" {
 		data["applied_hash"] = shortHash(report.Hash)
 		data["applied_at"] = report.At

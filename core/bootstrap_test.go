@@ -808,6 +808,30 @@ func TestBootstrap_RenameConverges(t *testing.T) {
 	assert.Equal(t, mountReleased, state)
 }
 
+// unknown_aliases=deny in root, while a group of the bootstrap block grants
+// through an agent mount that isn't exempt, is accepted with a warning naming
+// the group: under deny it grants nobody. The group's status says the same
+// after the next run. With the mount exempt, neither warns.
+func TestBootstrap_DenyWarning(t *testing.T) {
+	e := newBootstrapEnv(t)
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{adminGroup("deployers", "ci")}})
+	_, _ = e.apply()
+	const want = `unknown_aliases=deny: the bootstrap group "deployers" grants through auth/ci/, which is not exempt, so it ` +
+		`grants nobody: an unclaimed caller is refused, and virtual groups never apply to a claimed one; exempt the mount to keep its grant`
+
+	resp := tokenRequest(t, e.c, e.ctx, rootEntry, logical.UpdateOperation, "identity/config", map[string]any{"unknown_aliases": "deny"})
+	require.Nil(t, resp.Err, "accepted")
+	assert.Contains(t, respWarnings(resp), want)
+	objects, _ := e.apply()
+	assert.Contains(t, objects[objKey("group", "deployers")].Warnings, want)
+
+	resp = tokenRequest(t, e.c, e.ctx, rootEntry, logical.UpdateOperation, "identity/config", map[string]any{"exempt_mounts": "auth/ci/"})
+	require.Nil(t, resp.Err)
+	assert.NotContains(t, respWarnings(resp), want)
+	objects, _ = e.apply()
+	assert.NotContains(t, objects[objKey("group", "deployers")].Warnings, want)
+}
+
 // withBootstrapBlock configures a core built by createHACoreWith to apply
 // block, with the real jwt method.
 func withBootstrapBlock(block *config.BootstrapBlock) func(*CoreConfig) {

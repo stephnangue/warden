@@ -118,7 +118,11 @@ func (b *SystemBackend) pathIdentityEntities() []*framework.Path {
 					Type:        framework.TypeBool,
 					Description: "Take the native identity from the entity that claims it",
 				},
-				"force": ownForceField,
+				"force": {
+					Type: framework.TypeBool,
+					Description: "Claim it even though it changes the writer's own entity or identity, which may lock the " +
+						"writer out, or ends the roles a group of the server's bootstrap block grants it",
+				},
 			},
 			Operations: map[logical.Operation]framework.OperationHandler{
 				logical.CreateOperation: &framework.PathOperation{Callback: b.guardOwnEntity("entity", b.handleAliasClaim), Summary: "Claim a native identity"},
@@ -233,7 +237,8 @@ func (b *SystemBackend) pathIdentityEntities() []*framework.Path {
 					Type: framework.TypeBool,
 					Description: "On delete: delete a retired entity, whose native identities are then unclaimed again " +
 						"(DELETE sys/identity/entity/<name>?force=true). On update: apply it even though it changes " +
-						"the writer's own entity, which may lock the writer out",
+						"the writer's own entity, which may lock the writer out. On create: claim the aliases even when " +
+						"a claim ends the roles a group of the server's bootstrap block grants them",
 				},
 			},
 			Operations: map[logical.Operation]framework.OperationHandler{
@@ -614,8 +619,17 @@ func (b *SystemBackend) handleEntityCreate(ctx context.Context, req *logical.Req
 			if err != nil {
 				return logical.ErrorResponse(fmt.Errorf("aliases[%d]: %w", i, err)), nil
 			}
+			// A claim that ends the roles a group of the bootstrap block grants
+			// the identity needs force, as on the alias path.
+			ended, err := claimEndsBlockGrant(mount, alias, b.core.blockGrantsEnded(ctx, accessor, alias), d.Get("force").(bool))
+			if err != nil {
+				return logical.ErrorResponse(fmt.Errorf("aliases[%d]: %w", i, err)), nil
+			}
 			e.Aliases = append(e.Aliases, logical.EntityAlias{MountAccessor: accessor, Name: alias})
 			warnings = append(warnings, claimWarning(mount, alias, name))
+			if ended != "" {
+				warnings = append(warnings, ended)
+			}
 		}
 	}
 	if err := b.core.identityStore.CreateEntity(ctx, e); err != nil {
@@ -799,6 +813,12 @@ func (b *SystemBackend) handleAliasClaim(ctx context.Context, req *logical.Reque
 		}
 		ownWarning = fmt.Sprintf("forced: native identity (%s, %s) is the writer's own", mount, alias)
 	}
+	// A second reason on the same force: the claim would end the roles a
+	// group of the bootstrap block grants the identity, a pipeline's way in.
+	endedWarning, err := claimEndsBlockGrant(mount, alias, b.core.blockGrantsEnded(ctx, accessor, alias), d.Get("force").(bool))
+	if err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 	from, err := b.core.identityStore.ClaimAlias(ctx, name, accessor, alias, d.Get("move").(bool))
 	if err != nil {
 		return b.entityErrorResponse(name, err), nil
@@ -816,6 +836,9 @@ func (b *SystemBackend) handleAliasClaim(ctx context.Context, req *logical.Reque
 	}
 	if ownWarning != "" {
 		appendWarnings(data, ownWarning)
+	}
+	if endedWarning != "" {
+		appendWarnings(data, endedWarning)
 	}
 	return b.respondSuccess(data), nil
 }
