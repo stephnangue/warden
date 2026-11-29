@@ -366,6 +366,8 @@ func TestPreflight_Errors(t *testing.T) {
 		"an unknown auth type": {`bootstrap {
   auth "nope" "x" { config = {} }
 }`, `bootstrap: auth "x": "nope" is not a registered auth method`},
+		"a dot segment": {"bootstrap {\n auth \"jwt\" \"a/../b\" { config = {} }\n}", `bootstrap: auth "a/../b": each segment of a path holds letters`},
+		"a single dot":  {"bootstrap {\n auth \"jwt\" \".\" { config = {} }\n}", `bootstrap: auth ".": each segment of a path holds letters`},
 		"a path holding *": {`bootstrap {
   auth "jwt" "c*" { config = {} }
 }`, `bootstrap: auth "c*": each segment of a path holds letters`},
@@ -536,6 +538,16 @@ func TestPreflight_CertHandshake(t *testing.T) {
 
 	_, warnings := errsOf(listener(`trusted_proxies = ["10.0.0.0/8"]`+"\n  tls_disable = true") + block("warden-admin"))
 	assert.True(t, slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "the certificate proves no key") }), "%q", warnings)
+
+	// -validate-config, in a CI job without the listener's files: whether
+	// the anchor is in them waits for the start.
+	missingFile := listener(`tls_client_ca_file = "` + filepath.Join(t.TempDir(), "not-here.pem") + `"`)
+	errs, warnings = pfMessages(pfLoad(t, missingFile+block("warden-root"), true))
+	assert.Empty(t, errs)
+	assert.True(t, slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "can't be read here") }), "%q", warnings)
+	errs, _ = errsOf(missingFile + block("warden-root"))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "is in no listener's tls_client_ca_file") }),
+		"at start, still an error: %q", errs)
 }
 
 // The warnings: no oidc mount, listeners that all require a client
@@ -672,6 +684,13 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	assert.Contains(t, strings.Join(warnings, "\n"), "env PF_NOT_IN_CI: not set; the checks that need it are skipped")
 	assert.Contains(t, strings.Join(warnings, "\n"), "file /run/secrets/oidc: no such file; the checks that need it are skipped")
 
+	// An unresolved value skips only the checks that read it: the mount the
+	// rule trusts is still held to its pins, every finding in one pass.
+	errs, _ = pfMessages(pfLoad(t, strings.Replace(block, `bound_issuer    = "https://issuer.example.com"`, ``, 1), true))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool {
+		return strings.Contains(e, "config.bound_issuer: a group trusts this mount, so it sets bound_issuer")
+	}), "%q", errs)
+
 	path := filepath.Join(t.TempDir(), "warden.hcl")
 	require.NoError(t, os.WriteFile(path, []byte(preflightBase+`seal "static" {
   current_key_id = "k1"
@@ -695,7 +714,20 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	out.Reset()
 	err = validateConfig(conf, &out)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "bootstrap: the seal in use is Shamir")
+	assert.Equal(t, "the config is not valid: 1 errors, printed above", err.Error(), "the findings are printed once")
+	assert.Equal(t, 1, strings.Count(out.String(), "bootstrap: the seal in use is Shamir"))
+
+	// The storage's connection_url reference: unresolved here, a warning;
+	// empty, an error.
+	conf.Seals = []config.KMS{{Type: "static"}}
+	conf.Storage = &config.StorageBlock{Type: "postgres", ConnectionUrl: "env://PF_DB_NOT_IN_CI"}
+	out.Reset()
+	require.NoError(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), "warning: storage.connection_url: env PF_DB_NOT_IN_CI: not set; it is resolved at start")
+	conf.Storage.ConnectionUrl = "env://PF_BLANK"
+	out.Reset()
+	require.Error(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), "error: storage.connection_url: env PF_BLANK: empty")
 }
 
 // The seal -validate-config reads is the one setSeal would build: Shamir
@@ -710,6 +742,12 @@ func TestConfigSealShamir(t *testing.T) {
 	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{disabled}}))
 	t.Setenv("WARDEN_SEAL_TYPE", "shamir")
 	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{static}}))
+
+	// WARDEN_SEAL_TYPE names an auto-unseal seal: what setSeal builds with
+	// no seal block too, but not over a migration's disabled first seal.
+	t.Setenv("WARDEN_SEAL_TYPE", "awskms")
+	assert.False(t, configSealShamir(&config.Config{}))
+	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{disabled}}))
 }
 
 // Every finding is reported in one pass.
