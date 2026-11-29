@@ -119,6 +119,10 @@ var builtinRoleCases = []builtinCase{
 	{"sys/oidc-issuer/config", logical.UpdateOperation, "system", false, false, roles("warden-admin", "warden-security-admin")},
 	{"sys/protected-resource/config", logical.ReadOperation, "system", false, false, roles("warden-admin", "warden-security-admin", "warden-viewer")},
 	{"sys/step-down", logical.UpdateOperation, "system", false, true, roles("warden-admin")},
+	// The bootstrap's status is read by the viewer and the security admin;
+	// only warden-admin starts a run.
+	{"sys/bootstrap", logical.ReadOperation, "system", false, false, roles("warden-admin", "warden-security-admin", "warden-viewer")},
+	{"sys/bootstrap/apply", logical.UpdateOperation, "system", false, false, roles("warden-admin")},
 }
 
 func roles(names ...string) map[string]bool {

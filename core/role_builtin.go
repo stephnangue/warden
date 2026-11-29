@@ -112,6 +112,7 @@ request.path in [
   "sys/roles",
   "sys/auth",
   "sys/audit",
+  "sys/bootstrap",
   "sys/oidc-issuer/config",
   "sys/protected-resource/config"
 ] ||
@@ -138,6 +139,7 @@ request.path in [
   "sys/roles",
   "sys/auth",
   "sys/audit",
+  "sys/bootstrap",
   "sys/namespaces",
   "sys/oidc-issuer/config",
   "sys/protected-resource/config"

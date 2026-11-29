@@ -49,6 +49,8 @@ func init() {
 	restrictedSysAPIs.AddPaths([]string{
 		"audit-hash",
 		"audit",
+		"bootstrap",
+		"bootstrap/apply",
 		"config/auditing",
 		"config/cors",
 		"config/reload",

@@ -821,7 +821,7 @@ func withBootstrapBlock(block *config.BootstrapBlock) func(*CoreConfig) {
 // Without HA the block applies once the node is unsealed, from the end of
 // unsealInternal: the first boot's writes all land on the first run, with no
 // retry (a retry waits 5 s, longer than the run is given here). A seal stops
-// the run, and the next unseal starts a new one.
+// the worker, and the next unseal starts a new one.
 func TestBootstrap_NonHAUnseal(t *testing.T) {
 	e := newBootstrapEnv(t)
 	physBackend, _ := newInmemHABackends(t)
@@ -834,13 +834,9 @@ func TestBootstrap_NonHAUnseal(t *testing.T) {
 	_, sealKey := initAndUnsealCore(t, c)
 	term := c.bootstrap.term
 	require.NotNil(t, term, "started by the unseal")
-	select {
-	case <-term.done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the run didn't end on its first pass")
-	}
+	require.Eventually(t, func() bool { return c.bootstrap.last.Load() != nil && !term.running.Load() },
+		3*time.Second, 10*time.Millisecond, "the first run ends")
 	report := c.bootstrap.last.Load()
-	require.NotNil(t, report)
 	for _, o := range report.Objects {
 		assert.Equal(t, bootstrapApplied, o.Status, "%s %s: %s", o.Kind, o.Name, o.Error)
 	}
@@ -989,4 +985,161 @@ func storedConfigString(t *testing.T, c *Core, path string) string {
 	b, err := c.storedAuthConfig(rootCtx(), path, "config")
 	require.NoError(t, err)
 	return string(b)
+}
+
+// sys/bootstrap shows the declared objects pending before any run, then the
+// last run's outcome: the block's hash, when and by which node, and each
+// object's status, with no config value. Both paths are refused outside the
+// root namespace.
+func TestBootstrap_Status(t *testing.T) {
+	e := newBootstrapEnv(t)
+	e.c.redirectAddr = "https://warden-1.example.com:8400"
+	e.declare(&config.BootstrapBlock{AutoAuthPath: "auth/ci/",
+		Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{adminGroup("deployers", "ci")}})
+	read := func() map[string]any {
+		t.Helper()
+		resp := roleRequest(t, e.c, e.ctx, logical.ReadOperation, "bootstrap", nil)
+		require.Nil(t, resp.Err)
+		return resp.Data
+	}
+
+	data := read()
+	assert.Equal(t, true, data["configured"])
+	assert.NotContains(t, data, "applied_hash", "no run yet")
+	var kinds []string
+	for _, o := range data["objects"].([]*bootstrapObject) {
+		kinds = append(kinds, o.Kind+" "+o.Name)
+		assert.Equal(t, bootstrapPending, o.Status)
+	}
+	assert.Equal(t, []string{"auth ci", "setting auto_auth_path", "group deployers"}, kinds, "in the order a run reaches them")
+
+	_, _ = e.apply()
+	data = read()
+	assert.Equal(t, shortHash(e.c.bootstrap.hash), data["applied_hash"])
+	assert.Equal(t, "https://warden-1.example.com:8400", data["applied_by"])
+	for _, o := range data["objects"].([]*bootstrapObject) {
+		assert.Equal(t, bootstrapApplied, o.Status, o.Name)
+		assert.False(t, o.Since.IsZero())
+	}
+	raw, err := json.Marshal(data)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `{"kind":"auth","name":"ci","type":"jwt","status":"applied","since":`)
+	assert.NotContains(t, string(raw), "PUBLIC KEY", "no config value")
+	assert.NotContains(t, string(raw), "jwt_validation_pubkeys")
+
+	require.NoError(t, e.c.namespaceStore.SetNamespace(rootCtx(), &namespace.Namespace{Path: "acme/"}))
+	root, err := e.c.tokenStore.GenerateRootToken()
+	require.NoError(t, err)
+	for method, path := range map[string]string{http.MethodGet: "/v1/acme/sys/bootstrap", http.MethodPut: "/v1/acme/sys/bootstrap/apply"} {
+		resp := roleHTTP(t, e.c, root, method, path, nil)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+		assert.ErrorContains(t, resp.Err, "operation unavailable in namespaces", path)
+	}
+}
+
+// apply answers 400 without a block. Otherwise it starts one run, everything
+// tried again, and a second apply during that run starts none. What preflight
+// resolved at the start is what every run applies, never read again: a
+// rewritten CA file changes nothing, while a rewritten secret is written by
+// the next run.
+func TestBootstrap_Apply(t *testing.T) {
+	e := newBootstrapEnv(t)
+	e.declare(nil)
+	resp := roleRequest(t, e.c, e.ctx, logical.UpdateOperation, "bootstrap/apply", nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.ErrorContains(t, resp.Err, "this server's config has no bootstrap block: there is nothing to apply")
+
+	dir := t.TempDir()
+	caFile, secretFile := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "reviewer")
+	_, _, caPEM := spiffeMintCA(t)
+	_, _, otherCA := spiffeMintCA(t)
+	require.NoError(t, os.WriteFile(caFile, []byte(caPEM), 0o600))
+	require.NoError(t, os.WriteFile(secretFile, []byte("reviewer-1"), 0o600))
+	pf := PreflightBootstrap(BootstrapPreflightInput{Audits: 1,
+		Methods: map[string]authhelper.Description{"kubernetes": authk8s.Description()},
+		Block: &config.BootstrapBlock{Auths: []*config.BootstrapAuth{{Type: "kubernetes", Path: "k8s", Config: map[string]any{
+			"kubernetes_host": "https://10.0.0.1:6443", "kubernetes_ca_cert": "file://" + caFile,
+			"token_reviewer_jwt": "file://" + secretFile, "bound_audiences": "warden",
+		}}}},
+	})
+	require.NoError(t, pf.Err())
+	assert.Equal(t, strings.TrimSpace(caPEM), pf.Checked.Auths[0].Config["kubernetes_ca_cert"], "resolved at the start")
+	assert.Equal(t, "file://"+secretFile, pf.Checked.Auths[0].Config["token_reviewer_jwt"], "a secret stays a reference")
+	e.declare(pf.Checked)
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	term := e.c.bootstrap.term
+	ran := func(before *bootstrapReport) {
+		t.Helper()
+		require.Eventually(t, func() bool { return e.c.bootstrap.last.Load() != before && !term.running.Load() },
+			5*time.Second, 5*time.Millisecond)
+	}
+	apply := func() map[string]any {
+		t.Helper()
+		resp := roleRequest(t, e.c, e.ctx, logical.UpdateOperation, "bootstrap/apply", nil)
+		require.Nil(t, resp.Err)
+		return resp.Data
+	}
+	ran(nil)
+	require.Len(t, e.writes(), 2, "the activation's run creates and configures the mount")
+
+	before := e.c.bootstrap.last.Load()
+	first, second := apply(), apply()
+	assert.Equal(t, true, first["started"])
+	assert.Equal(t, false, second["started"])
+	assert.Contains(t, respWarnings(&logical.Response{Data: second}), "a run is going on; none was started: read sys/bootstrap once it ends")
+	ran(before)
+	assert.Empty(t, e.writes(), "nothing changed")
+
+	require.NoError(t, os.WriteFile(caFile, []byte(otherCA), 0o600))
+	before = e.c.bootstrap.last.Load()
+	apply()
+	ran(before)
+	assert.Empty(t, e.writes(), "a non-sensitive file is read once, at the start")
+	assert.Contains(t, readAuthConfig(t, e.c, "k8s/")["kubernetes_ca_cert"], strings.TrimSpace(caPEM)[30:90])
+
+	require.NoError(t, os.WriteFile(secretFile, []byte("reviewer-2"), 0o600))
+	before = e.c.bootstrap.last.Load()
+	apply()
+	ran(before)
+	assert.Len(t, e.writes(), 1, "a secret is read at every run")
+	assert.Contains(t, storedConfigString(t, e.c, "k8s/"), "reviewer-2")
+}
+
+// The status cache carries the last run to the log line of the next run and
+// to sys/bootstrap until a node's own run ends. It decides nothing: a missing
+// or unreadable entry, or one of another format, changes nothing but the log
+// line. A run that writes nothing leaves it as it is.
+func TestBootstrap_StatusCache(t *testing.T) {
+	e := newBootstrapEnv(t)
+	logs := &lockedBuffer{}
+	e.c.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.InfoLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	e.c.redirectAddr = "https://warden-1.example.com:8400"
+	require.NoError(t, e.c.barrier.Put(e.ctx, &sdklogical.StorageEntry{Key: bootstrapStatusPath, Value: []byte("{")}))
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}})
+	hash := shortHash(e.c.bootstrap.hash)
+
+	objects, _ := e.apply()
+	assert.Equal(t, bootstrapApplied, objects[objKey("auth", "ci")].Status, "an unreadable cache changes nothing")
+	assert.Contains(t, logs.String(), "bootstrap: applying "+hash)
+	assert.NotContains(t, logs.String(), " over ")
+	cached := e.c.readBootstrapStatus(e.ctx)
+	require.NotNil(t, cached, "written by a run that wrote")
+	assert.Equal(t, "https://warden-1.example.com:8400", cached.By)
+	assert.Equal(t, e.c.bootstrap.hash, cached.Hash)
+
+	// Another node becomes active: until its own run ends, sys/bootstrap
+	// shows the last one, from the cache, and its run names it.
+	e.c.bootstrap.last.Store(nil)
+	e.c.redirectAddr = "https://warden-2.example.com:8400"
+	resp := roleRequest(t, e.c, e.ctx, logical.ReadOperation, "bootstrap", nil)
+	require.Nil(t, resp.Err)
+	assert.Equal(t, "https://warden-1.example.com:8400", resp.Data["applied_by"])
+	_, _ = e.apply()
+	assert.Contains(t, logs.String(), fmt.Sprintf("bootstrap: applying %s over %s (applied by https://warden-1.example.com:8400 at ", hash, hash))
+	assert.Equal(t, "https://warden-1.example.com:8400", e.c.readBootstrapStatus(e.ctx).By, "a run that writes nothing leaves it")
+
+	require.NoError(t, e.c.barrier.Put(e.ctx, &sdklogical.StorageEntry{Key: bootstrapStatusPath, Value: []byte(`{"format":2}`)}))
+	assert.Nil(t, e.c.readBootstrapStatus(e.ctx), "another format is ignored")
 }
