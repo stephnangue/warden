@@ -28,6 +28,7 @@ import (
 	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core"
+	log "github.com/stephnangue/warden/logger"
 	wardenlogical "github.com/stephnangue/warden/logical"
 )
 
@@ -699,4 +700,35 @@ func TestPreflight_OnePass(t *testing.T) {
 		`"deploy" is not a built-in role`, `"auth/missing/" is not exactly`, `rules[0]: selector "x": empty value`} {
 		assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }), "%s in %q", want, errs)
 	}
+}
+
+// With a bootstrap block in the config, an empty one included, the unseal
+// loop initializes uninitialized storage itself and unseals the node: no one
+// calls sys/init, which is closed.
+func TestRunUnseal_InitializesWithABootstrapBlock(t *testing.T) {
+	access, _ := core.NewTestSeal(&core.TestSealOpts{Secret: []byte("bootstrap-test-seal")})
+	as, err := core.NewAutoSeal(access)
+	require.NoError(t, err)
+	phys, err := storageBackends["inmem"](nil, nil)
+	require.NoError(t, err)
+	logger, _ := log.NewGatedLogger(log.DefaultConfig(), log.GatedWriterConfig{})
+	c, err := core.NewCore(&core.CoreConfig{Physical: phys, Seal: as, Logger: logger, Bootstrap: &config.BootstrapBlock{}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Shutdown() })
+	require.True(t, c.BootstrapConfigured())
+
+	done := make(chan struct{})
+	go func() {
+		runUnseal(context.Background(), c, context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the unseal loop never ended")
+	}
+	assert.False(t, c.Sealed())
+	init, err := c.Initialized(context.Background())
+	require.NoError(t, err)
+	assert.True(t, init)
 }
