@@ -2,6 +2,7 @@ package helper
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -59,6 +60,31 @@ func TestProbeURL(t *testing.T) {
 		assert.False(t, Unreachable(err), name)
 		assert.Equal(t, http.StatusBadRequest, IdPWriteStatus(err), name)
 	}
+}
+
+// A probe with a CA trusts it and nothing else, and keeps what the default
+// transport does: the proxy the environment names, its timeouts. Without a
+// CA it is the default transport. A probe trusting a server's CA reaches it.
+func TestProbeURL_CAClient(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(tlsSrv.Close)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw}))
+
+	client, err := probeClient(caPEM)
+	require.NoError(t, err)
+	tr, ok := client.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.NotNil(t, tr.Proxy, "the environment's proxy")
+	assert.Equal(t, http.DefaultTransport.(*http.Transport).TLSHandshakeTimeout, tr.TLSHandshakeTimeout)
+	assert.NotZero(t, tr.IdleConnTimeout)
+	require.NotNil(t, tr.TLSClientConfig)
+	assert.NotNil(t, tr.TLSClientConfig.RootCAs)
+
+	client, err = probeClient("")
+	require.NoError(t, err)
+	assert.Nil(t, client.Transport, "the default transport")
+
+	require.NoError(t, ProbeURL(context.Background(), tlsSrv.URL, caPEM))
 }
 
 // An error from a library that wrapped a network failure is unreachable; one

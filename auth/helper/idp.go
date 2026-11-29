@@ -34,13 +34,12 @@ func ProbeURL(ctx context.Context, rawURL, caPEM string) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%q is not an http or https URL", rawURL)
 	}
-	client := &http.Client{Timeout: probeTimeout}
-	if caPEM != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(caPEM)) {
-			return errors.New("failed to parse CA certificate")
-		}
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}
+	client, err := probeClient(caPEM)
+	if err != nil {
+		return err
+	}
+	if t, ok := client.Transport.(*http.Transport); ok {
+		defer t.CloseIdleConnections()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -58,6 +57,26 @@ func ProbeURL(ctx context.Context, rawURL, caPEM string) error {
 		return fmt.Errorf("%w: %s answered %d", ErrIdPUnreachable, rawURL, resp.StatusCode)
 	}
 	return fmt.Errorf("%s answered %d", rawURL, resp.StatusCode)
+}
+
+// probeClient is the client of one probe. Without caPEM it is the default
+// transport's. With it, a clone of the default transport trusting caPEM, so
+// the probe goes through the proxy the environment names, with the default
+// timeouts, as the discovery that follows the probe does; ProbeURL closes its
+// connections once the probe is done.
+func probeClient(caPEM string) (*http.Client, error) {
+	client := &http.Client{Timeout: probeTimeout}
+	if caPEM == "" {
+		return client, nil
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+		return nil, errors.New("failed to parse CA certificate")
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{RootCAs: pool}
+	client.Transport = t
+	return client, nil
 }
 
 // Unreachable reports whether err, from a config write that called an
