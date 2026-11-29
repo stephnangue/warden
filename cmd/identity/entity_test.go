@@ -491,6 +491,7 @@ var schemaDocs = map[string]string{
 		"post":{"requestBody":{"content":{"application/json":{"schema":{"properties":{
 			"unknown_aliases":{"type":"string"},
 			"exempt_mounts":{"type":"array"},
+			"auto_auth_path":{"type":"string"},
 			"force":{"type":"boolean"}
 		}}}}}}
 	}}}}}`,
@@ -521,6 +522,41 @@ func TestIdentityConfig_DryRun(t *testing.T) {
 	require.NoError(t, runConfigReset(ConfigResetCmd, nil))
 	assert.Equal(t, true, decodeOut(t, stdout)["validated"])
 	assert.Zero(t, f.count())
+}
+
+// -auto-auth-path and the -json key send auto_auth_path, "" clears it, and it
+// alone is something to write; a dry run validates it against the schema.
+func TestIdentityConfig_AutoAuthPath(t *testing.T) {
+	f, stdout, _ := setupFake(t, http.StatusOK, `{"data":{"unknown_aliases":"observe","exempt_mounts":[],`+
+		`"auto_auth_path":"auth/ci/","auto_auth_mount_accessor":"auth_jwt_1a2b3c4d"}}`)
+	t.Cleanup(func() {
+		configAutoAuthPath, configJSON = "", ""
+		ConfigWriteCmd.Flags().Lookup("auto-auth-path").Changed = false
+	})
+
+	require.NoError(t, ConfigWriteCmd.Flags().Set("auto-auth-path", "auth/ci/"))
+	require.NoError(t, runConfigWrite(ConfigWriteCmd, nil))
+	assert.Equal(t, map[string]any{"auto_auth_path": "auth/ci/"}, f.last(t).body)
+	assert.Contains(t, stdout.String(), "auth_jwt_1a2b3c4d", "the accessor is shown")
+
+	require.NoError(t, ConfigWriteCmd.Flags().Set("auto-auth-path", ""))
+	require.NoError(t, runConfigWrite(ConfigWriteCmd, nil))
+	assert.Equal(t, map[string]any{"auto_auth_path": ""}, f.last(t).body, "an empty value clears it")
+	ConfigWriteCmd.Flags().Lookup("auto-auth-path").Changed = false
+
+	configJSON = `{"auto_auth_path": "auth/ci/"}`
+	require.NoError(t, runConfigWrite(ConfigWriteCmd, nil))
+	assert.Equal(t, map[string]any{"auto_auth_path": "auth/ci/"}, f.last(t).body)
+	configJSON = `{"auto_auth_path": true}`
+	assert.ErrorContains(t, runConfigWrite(ConfigWriteCmd, nil), `"auto_auth_path" must be a mount path`)
+
+	helpers.SetDryRun(true)
+	stdout.Reset()
+	configJSON = `{"auto_auth_path": "auth/ci/"}`
+	sent := f.count()
+	require.NoError(t, runConfigWrite(ConfigWriteCmd, nil))
+	assert.Equal(t, true, decodeOut(t, stdout)["validated"], "the schema takes auto_auth_path")
+	assert.Equal(t, sent, f.count(), "a dry run sends nothing")
 }
 
 // -dry-run validates the payload against the server's schema of the path

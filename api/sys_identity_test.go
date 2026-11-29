@@ -82,6 +82,36 @@ func TestSys_ReadUpdateGroup(t *testing.T) {
 	assert.Equal(t, map[string]any{"type": "virtual", "valid_until": ""}, rec.body, "an empty valid_until is sent, to clear it")
 }
 
+// The identity config's auto_auth_path round-trips: sent only when the input
+// sets it, "" to clear it, and read back with the mount's accessor.
+func TestSys_IdentityConfigAutoAuthPath(t *testing.T) {
+	client, rec := newRoleServer(t, http.StatusOK, `{"data":{
+		"unknown_aliases":"observe",
+		"exempt_mounts":[],
+		"auto_auth_path":"auth/ci/",
+		"auto_auth_mount_accessor":"auth_jwt_1a2b3c4d"
+	}}`)
+
+	cfg, err := client.Sys().WriteIdentityConfig(&IdentityConfigInput{AutoAuthPath: strPtr("auth/ci/")})
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/sys/identity/config", rec.path)
+	assert.Equal(t, map[string]any{"auto_auth_path": "auth/ci/"}, rec.body)
+	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
+	assert.Equal(t, "auth_jwt_1a2b3c4d", cfg.AutoAuthMountAccessor)
+
+	_, err = client.Sys().WriteIdentityConfig(&IdentityConfigInput{AutoAuthPath: strPtr("")})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"auto_auth_path": ""}, rec.body, "an empty value is sent, to clear it")
+
+	_, err = client.Sys().WriteIdentityConfig(&IdentityConfigInput{UnknownAliases: "deny"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"unknown_aliases": "deny"}, rec.body, "left out, it is not sent")
+
+	cfg, err = client.Sys().ReadIdentityConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
+}
+
 func TestSys_SponsorSurface(t *testing.T) {
 	client, rec := newRoleServer(t, http.StatusOK, billingAgentJSON)
 

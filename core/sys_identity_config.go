@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/internal/namespace"
@@ -28,6 +29,13 @@ func (b *SystemBackend) pathIdentityConfig() []*framework.Path {
 					Type:        framework.TypeCommaStringSlice,
 					Description: `Auth mounts of this namespace, by path (e.g. "auth/github-oidc/"), whose callers unknown_aliases=deny never refuses`,
 				},
+				"auto_auth_path": {
+					Type: framework.TypeString,
+					Description: `The auth mount of this namespace, by path (e.g. "auth/ci/"), that admits a raw credential ` +
+						`(a JWT, a service-account token, a certificate) on the namespace's paths off any provider's surface: ` +
+						`a request presenting no Warden token is admitted through it, under the role it names. ` +
+						`The mount must take a raw credential (not oidc) and admit agents. Empty clears it`,
+				},
 				"force": {
 					Type:        framework.TypeBool,
 					Description: "Write a config that would refuse the writer's own requests",
@@ -41,7 +49,8 @@ func (b *SystemBackend) pathIdentityConfig() []*framework.Path {
 			},
 			HelpSynopsis: "Read or write the namespace's identity verdict settings",
 			HelpDescription: "unknown_aliases decides whether callers whose native identity no entity claims are admitted " +
-				"(observe) or refused (deny); exempt_mounts lists the auth mounts deny never applies to. A write sets the " +
+				"(observe) or refused (deny); exempt_mounts lists the auth mounts deny never applies to; auto_auth_path " +
+				"names the auth mount that admits a raw credential off any provider's surface. A write sets the " +
 				"fields it names and keeps the others; a delete restores the defaults.",
 		},
 	}
@@ -55,8 +64,10 @@ func (b *SystemBackend) identityConfigToMap(cfg *identityConfig) map[string]any 
 		exempt[i] = map[string]any{"mount": b.core.aliasMountPath(acc), "mount_accessor": acc}
 	}
 	return map[string]any{
-		"unknown_aliases": cfg.mode(),
-		"exempt_mounts":   exempt,
+		"unknown_aliases":          cfg.mode(),
+		"exempt_mounts":            exempt,
+		"auto_auth_path":           cfg.AutoAuthPath,
+		"auto_auth_mount_accessor": cfg.AutoAuthMount,
 	}
 }
 
@@ -80,7 +91,41 @@ func (b *SystemBackend) identityConfigWarnings(ctx context.Context, cfg *identit
 			warnings = append(warnings, fmt.Sprintf("exempt mount %s admits humans, whom unknown_aliases never refuses; it has no effect", path))
 		}
 	}
+	if acc := cfg.AutoAuthMount; acc != "" {
+		path := b.core.aliasMountPath(acc)
+		if path == "" {
+			warnings = append(warnings, fmt.Sprintf("auto_auth_path %s names no auth mount any more (it was disabled); "+
+				"no raw credential is admitted through it until it is set again", cfg.AutoAuthPath))
+		} else if _, kind, err := b.core.resolveAliasMount(ctx, path); err == nil && kind == logical.EntityKindHuman {
+			warnings = append(warnings, fmt.Sprintf("auto_auth_path %s admits humans now; implicit auth admits agents only, "+
+				"so nothing is admitted through it", path))
+		}
+	}
 	return warnings
+}
+
+// resolveAutoAuthMount checks path as the auto_auth_path of the namespace in
+// ctx and returns the mount's accessor and its path, slash-terminated. The
+// mount must be one of the namespace's auth mounts, named exactly and not
+// tainted (resolveAliasMount); take a raw credential, which an oidc mount
+// doesn't (it issues tickets); and admit agents, since implicit auth never
+// admits a human.
+func (c *Core) resolveAutoAuthMount(ctx context.Context, path string) (accessor, normalized string, err error) {
+	if !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	accessor, kind, err := c.resolveAliasMount(ctx, path)
+	if err != nil {
+		return "", "", err
+	}
+	if _, ok := c.router.MatchingBackend(ctx, path).(logical.CredentialFormatProvider); !ok {
+		return "", "", logical.ErrBadRequestf("the auth method at %q takes no raw credential (an oidc mount issues tickets); "+
+			"name a jwt, kubernetes, cert or spiffe mount", path)
+	}
+	if kind == logical.EntityKindHuman {
+		return "", "", logical.ErrBadRequestf("the auth mount at %q admits humans; implicit auth admits agents only", path)
+	}
+	return accessor, path, nil
 }
 
 // handleIdentityConfigRead handles GET sys/identity/config.
@@ -120,6 +165,17 @@ func (b *SystemBackend) handleIdentityConfigWrite(ctx context.Context, req *logi
 		}
 		slices.Sort(accessors)
 		cfg.ExemptMounts = slices.Compact(accessors)
+	}
+	if v, ok := d.GetOk("auto_auth_path"); ok {
+		if path := v.(string); path == "" {
+			cfg.AutoAuthMount, cfg.AutoAuthPath = "", ""
+		} else {
+			accessor, normalized, err := b.core.resolveAutoAuthMount(ctx, path)
+			if err != nil {
+				return logical.ErrorResponse(fmt.Errorf("auto_auth_path: %w", err)), nil
+			}
+			cfg.AutoAuthMount, cfg.AutoAuthPath = accessor, normalized
+		}
 	}
 
 	var warnings []string
