@@ -2967,6 +2967,46 @@ func TestTransparentOps_AuthNamespace(t *testing.T) {
 	})
 }
 
+// On a path whose handler declares a role field, role= is the handler's
+// parameter and X-Warden-Role selects: an agent filtering the group list by a
+// role it doesn't hold lists, where it was refused as that role. Elsewhere
+// role= still selects. Deciding allocates nothing in root.
+func TestTransparentOps_RoleFilterIsNotASelector(t *testing.T) {
+	e := newAuthNSEnv(t)
+	_, err := e.c.roleStore.Create(e.ctx, &logical.Role{Name: "reader"})
+	require.NoError(t, err)
+	_, err = e.c.identityStore.CreateGroup(e.ctx, &logical.Group{Name: "readers", Type: logical.GroupTypeVirtual,
+		Roles: []string{"reader"}, Rules: []logical.GroupRule{{"mount": {"auth/jwt/"}, "sub": {"nobody"}}}})
+	require.NoError(t, err)
+
+	list := func(path string) (*logical.Response, *logical.Request) {
+		hr := httptest.NewRequest(http.MethodGet, "/v1/"+path+"?list=true&role=reader", nil)
+		hr.Header.Set("Authorization", "Bearer "+e.jwt)
+		hr.Header.Set("X-Warden-Role", "warden-admin")
+		req := &logical.Request{Path: path, Operation: logical.ListOperation, HTTPRequest: hr,
+			Data: map[string]any{"role": "reader"}}
+		resp, _ := e.c.HandleRequest(context.Background(), req)
+		return resp, req
+	}
+
+	resp, req := list("sys/identity/group")
+	require.NotNil(t, resp)
+	require.Nil(t, resp.Err)
+	assert.Equal(t, "warden-admin", req.RoleGrant().RoleName, "X-Warden-Role selects")
+	assert.Equal(t, []string{"readers"}, resp.Data["keys"], "role= filters")
+
+	resp, _ = list("sys/providers")
+	assert.Equal(t, http.StatusForbidden, status(resp), "sys/providers declares no role: role= selects reader, not granted")
+
+	req = &logical.Request{Path: "sys/identity/group", HTTPRequest: httptest.NewRequest(http.MethodGet, "/v1/sys/identity/group", nil),
+		Data: map[string]any{"role": "reader"}}
+	req.HTTPRequest.Header.Set("X-Warden-Role", "warden-admin")
+	assert.Equal(t, "warden-admin", e.c.operationsRole(e.ctx, req))
+	if !raceEnabled {
+		assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = e.c.operationsRole(e.ctx, req) }))
+	}
+}
+
 // TestHandleNonLoginRequest_StreamingWithoutBodyParsing tests that backends without
 // StreamBodyParser do not get body parsing on streaming requests
 func TestHandleNonLoginRequest_StreamingWithoutBodyParsing(t *testing.T) {

@@ -128,11 +128,11 @@ func (c *Core) admitTicket(ctx context.Context, req *logical.Request, identityPa
 }
 
 // operationsTicketSurface is the surface of a request off any provider's
-// transparent surface: the role from ?role= then X-Warden-Role, and a refusal
-// that is 400 for no role and 403 otherwise.
-func operationsTicketSurface(req *logical.Request) ticketSurface {
+// transparent surface: the role from ?role= then X-Warden-Role (operationsRole),
+// and a refusal that is 400 for no role and 403 otherwise.
+func (c *Core) operationsTicketSurface(ctx context.Context, req *logical.Request) ticketSurface {
 	return func() (string, bool, func(error) *logical.Response) {
-		return operationsRole(req), false, func(err error) *logical.Response {
+		return c.operationsRole(ctx, req), false, func(err error) *logical.Response {
 			if errors.Is(err, errNoRoleSelected) {
 				return logical.ErrorResponse(logical.ErrBadRequest(noRoleSelectedOperations))
 			}
