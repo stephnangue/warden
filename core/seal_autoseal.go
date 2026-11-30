@@ -167,6 +167,10 @@ func (d *autoSeal) upgradeStoredKeys(ctx context.Context) error {
 // with the current key if the current KeyId is different from the KeyId
 // the stored keys and the recovery key are encrypted with. The provided
 // Context must be non-nil.
+//
+// Both are tried, and their errors joined: the stored keys are what unseals
+// the node, so a recovery key that can't be upgraded never keeps them under
+// a key the seal may later destroy.
 func (d *autoSeal) UpgradeKeys(ctx context.Context) error {
 	// Many of the seals update their keys to the latest KeyId when Encrypt
 	// is called.
@@ -174,13 +178,7 @@ func (d *autoSeal) UpgradeKeys(ctx context.Context) error {
 		return err
 	}
 
-	if err := d.upgradeRecoveryKey(ctx); err != nil {
-		return err
-	}
-	if err := d.upgradeStoredKeys(ctx); err != nil {
-		return err
-	}
-	return nil
+	return errors.Join(d.upgradeRecoveryKey(ctx), d.upgradeStoredKeys(ctx))
 }
 
 func (d *autoSeal) BarrierConfig(ctx context.Context) (*SealConfig, error) {
@@ -439,13 +437,16 @@ func (d *autoSeal) getRecoveryKeyInternal(ctx context.Context) ([]byte, error) {
 	return pt, nil
 }
 
+// upgradeRecoveryKey re-encrypts the recovery key under the seal's current
+// key. A cluster that initialized itself has none (it issues no recovery
+// key), and there is then nothing to upgrade.
 func (d *autoSeal) upgradeRecoveryKey(ctx context.Context) error {
 	pe, err := d.core.physical.Get(ctx, recoveryKeyPath)
 	if err != nil {
 		return fmt.Errorf("failed to fetch recovery key: %w", err)
 	}
 	if pe == nil {
-		return errors.New("no recovery key found")
+		return nil
 	}
 
 	blobInfo := &wrapping.BlobInfo{}
