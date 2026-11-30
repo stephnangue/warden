@@ -12,10 +12,20 @@ FIRST BOOT — no root token
 ==========================
 The server config holds a bootstrap block (bootstrap.hcl): the cluster
 initializes itself on first boot and mints no root token. Once a pod is
-Ready, sign in through an auth mount the block declares and check what
-it applied:
+Ready, reach it, come in through an auth mount the block declares, and
+check what it applied:
 
-  warden login -path=<an oidc mount the block declares>
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "warden.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }} &
+  export WARDEN_ADDR=https://127.0.0.1:{{ .Values.service.port }} WARDEN_CACERT=<the TLS Secret's ca.crt>
+
+  # Through an oidc mount, a person signs in:
+  warden login -path=<the oidc mount>
+
+  # Through a cert mount, a client certificate it trusts, under a role
+  # a group grants it:
+  export WARDEN_CLIENT_CERT=<cert file> WARDEN_CLIENT_KEY=<key file>
+  export WARDEN_ROLE=<the role>
+
   warden read sys/bootstrap
 
 To change who may operate Warden, change bootstrap.hcl and run
