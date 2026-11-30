@@ -203,6 +203,29 @@ const MCPUnrestricted = `  methods   { allowed = ["*"] }
 // token, and a mount whose agent leg is auth/cert cannot validate one.
 func (p ProviderEnv) JWTAgentRole() string { return p.Mount + "-jwt-agent" }
 
+// TicketRole has the agent's policies and no credential spec, and only an
+// operator ticket is granted it (OperatorTicket): a request under it that the
+// ticket carries passes the gate and the policy and stops at the mint, a 400
+// naming the credential spec; one any other credential carries is refused for
+// want of the role, a 403.
+func (p ProviderEnv) TicketRole() string { return p.Mount + "-ticket" }
+
+// OperatorTicket writes p's TicketRole and returns a bearer ticket granted it
+// and nothing else: an operator credential that resolves and gets as far as
+// the mint, in place of the root token. A ticket on X-Warden-Token wins
+// whatever else the request carries, before any provider's extractor runs, so
+// it can't show which channel an extractor reads first.
+func OperatorTicket(t *testing.T, port int, p ProviderEnv) string {
+	t.Helper()
+	policies := []string{p.Policy()}
+	if p.MCPPolicyRules != "" {
+		policies = append(policies, p.MCPPolicy())
+	}
+	WriteRoleInNS(t, port, "", p.TicketRole(), Role{Policies: policies})
+	t.Cleanup(func() { NSRequestBestEffort(port, "", "DELETE", "sys/roles/"+p.TicketRole()) })
+	return BearerTicket(t, port, p.TicketRole())
+}
+
 // UpstreamRequest is one request the recording upstream received.
 type UpstreamRequest struct {
 	Method   string

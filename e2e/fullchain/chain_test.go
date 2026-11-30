@@ -295,8 +295,10 @@ func TestFullChain_MalformedBodyIsARequestError(t *testing.T) {
 func TestFullChain_OperatorTokenPlusUserIsRejected(t *testing.T) {
 	ensureEnv(t)
 
+	// The gate looks at which headers are present, before any is resolved, so
+	// a token that resolves to nothing shows it as well as a real one.
 	status, body, _ := h.ChainRequest(t, leaderPort, openaiEnv, h.ChainOpts{
-		WardenToken: h.RootToken(t),
+		WardenToken: h.UnresolvedWardenToken,
 		Bearer:      h.FullChainUserJWT(t),
 		Role:        openaiEnv.CertRole(),
 	})
@@ -324,13 +326,14 @@ func TestFullChain_NonOptedInMountIsUnaffected(t *testing.T) {
 	t.Cleanup(func() { h.ResetFullChainLegs(t, leaderPort, upstream.URL, anthropicEnv) })
 
 	status, body, _ := h.ChainRequest(t, leaderPort, anthropicEnv, h.ChainOpts{
-		WardenToken: h.RootToken(t),
+		WardenToken: h.OperatorTicket(t, leaderPort, anthropicEnv),
 		Bearer:      h.FullChainUserJWT(t),
-		Role:        anthropicEnv.CertRole(),
+		Role:        anthropicEnv.TicketRole(),
 	})
 
-	// The request still fails, but further along and for an unrelated reason: an
-	// operator token binds no credential spec, so there is nothing to mint.
+	// The request still fails, but further along and for an unrelated reason:
+	// the operator ticket's role has no credential spec, so there is nothing to
+	// mint.
 	//
 	// That failure is also a 400 — the same status the ambiguity gate returns —
 	// so the status alone cannot tell the two apart and the body has to. Both

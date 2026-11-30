@@ -48,45 +48,38 @@ func TestNewRelic_ClientApiKeyNeverReachesUpstream(t *testing.T) {
 	})
 }
 
-// TestNewRelic_NativeChannelOutranksOperatorToken pins the ordering that makes
-// newrelic different from every other channels provider: Api-Key is consulted
-// *before* X-Warden-Token, where anthropic and the rest consult X-Warden-Token
-// first. Read it together with its mirror,
-// TestAnthropic_OperatorTokenOutranksNativeChannel — neither means much alone.
+// TestNewRelic_TicketOutranksNativeChannel pins that an operator's ticket on
+// X-Warden-Token is the caller even here, where the extractor reads Api-Key
+// *before* X-Warden-Token (TestExtractTokens pins that order). Core admits a
+// ticket before any extractor runs, so the order applies only to the
+// credentials the extractor reads. Its mirror is
+// TestAnthropic_TicketOutranksNativeChannel, whose extractor reads
+// X-Warden-Token first: the outcome is the same.
 //
-// Both headers are sent, and which one the extractor picks decides which of two
-// distinct failures follows. Neither request can succeed: presenting
-// X-Warden-Token at all makes core skip transparent authentication entirely,
-// whatever the extractor chose, so no agent gets authenticated either way. What
-// differs is the shape of the failure, and that is the observable:
+// Neither credential can produce a successful request, which is why the
+// failure shape is the observable:
 //
-//	Api-Key wins here            → agent is a JWT, looked up as an opaque
-//	                               operator token, resolves to nothing → 403
-//	X-Warden-Token wins (anthropic) → agent is the operator token, which resolves
-//	                               but binds no credential spec → 400
+//	the ticket wins     → it holds a role with no credential spec → 400
+//	the Api-Key JWT wins → it is refused the role                  → 403
 //
-// Reorder the varargs in either provider's extractor and these two swap. No
-// Bearer is sent — with one, the ambiguity gate would reject the request before
-// any extractor ran and the ordering would stay unobserved.
-func TestNewRelic_NativeChannelOutranksOperatorToken(t *testing.T) {
+// No Bearer is sent — with one, the ambiguity gate would reject the request
+// before either was looked at.
+func TestNewRelic_TicketOutranksNativeChannel(t *testing.T) {
 	ensureEnv(t)
 	useJWTAgentLeg(t, newrelicEnv)
 
 	status, body, _ := h.ChainRequest(t, leaderPort, newrelicEnv, h.ChainOpts{
-		WardenToken: h.RootToken(t),
-		Role:        newrelicEnv.JWTAgentRole(),
+		WardenToken: h.OperatorTicket(t, leaderPort, newrelicEnv),
+		Role:        newrelicEnv.TicketRole(),
 		Headers:     map[string]string{"Api-Key": h.GetDefaultJWT(t)},
 	})
 
 	h.AssertChain(t, upstream, status, body, h.ChainWant{
-		Status:        403,
+		Status:        400,
 		UpstreamCalls: 0,
 	})
-	// Distinguishes this from anthropic's outcome: had the operator token been
-	// selected it would have resolved, and the request would have died at the
-	// mint with "no credential spec" instead.
-	if strings.Contains(string(body), "credential spec") {
-		t.Errorf("operator token appears to have won the agent slot; want the Api-Key value: %s", body)
+	if !strings.Contains(string(body), "credential spec") {
+		t.Errorf("want the ticket to win and the mint to fail for a missing credential spec, got: %s", body)
 	}
 }
 

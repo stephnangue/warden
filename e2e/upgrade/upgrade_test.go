@@ -53,28 +53,45 @@ func legacyRole(name string) map[string]any {
 	}
 }
 
-// legacyRoot is a root token as the earlier release stored it: an old type
-// name, a cws. value, and an ID under the old wtkn_ prefix.
-type legacyRoot struct {
-	value, id, accessor string
+// storedRoot is a root token written straight into storage, as a release
+// stored it. The suite seeds its own: a cluster that initializes from a
+// bootstrap block holds none.
+type storedRoot struct {
+	value, id, accessor, typ string
 }
 
-func newLegacyRoot() legacyRoot {
+// newLegacyRoot is a root token as the earlier release stored it: an old type
+// name, a cws. value, and an ID under the old wtkn_ prefix.
+func newLegacyRoot() storedRoot {
 	value := "cws." + strings.Repeat("e2eLegacyRoot", 5)[:64]
 	sum := sha256.Sum256([]byte(value))
-	return legacyRoot{
+	return storedRoot{
 		value:    value,
 		id:       "wtkn_" + hex.EncodeToString(sum[:])[:32],
 		accessor: "e2e-legacy-root-accessor",
+		typ:      "warden_token",
 	}
 }
 
-func (r legacyRoot) seed(t *testing.T, s *h.ClusterStorage) {
+// newCurrentRoot is a root token as this release stores one: a wds. value
+// under a wds_ ID.
+func newCurrentRoot() storedRoot {
+	value := "wds." + strings.Repeat("e2eCurrentRoot", 5)[:64]
+	sum := sha256.Sum256([]byte(value))
+	return storedRoot{
+		value:    value,
+		id:       "wds_" + hex.EncodeToString(sum[:])[:32],
+		accessor: "e2e-current-root-accessor",
+		typ:      logical.TokenTypeService,
+	}
+}
+
+func (r storedRoot) seed(t *testing.T, s *h.ClusterStorage) {
 	t.Helper()
 	s.PutJSON(t, "core/token/id/"+r.id, &logical.TokenEntry{
 		ID:            r.id,
 		Accessor:      r.accessor,
-		Type:          "warden_token",
+		Type:          r.typ,
 		NamespaceID:   namespace.RootNamespaceID,
 		NamespacePath: "",
 		CreatedAt:     time.Now().Add(-24 * time.Hour),
@@ -85,7 +102,7 @@ func (r legacyRoot) seed(t *testing.T, s *h.ClusterStorage) {
 	s.Put(t, "core/token/accessor/"+r.accessor, []byte(r.id))
 }
 
-func (r legacyRoot) remove(t *testing.T, s *h.ClusterStorage) {
+func (r storedRoot) remove(t *testing.T, s *h.ClusterStorage) {
 	t.Helper()
 	s.Delete(t, "core/token/id/"+r.id)
 	s.Delete(t, "core/token/accessor/"+r.accessor)
@@ -245,8 +262,8 @@ func gateway(t *testing.T, port int, p, role string, headers map[string]string) 
 //     refused (403) and the config read says why, until a config write drops
 //     it;
 //   - a root token in the old cws. format: it survives the restart, is
-//     recognised as the root token at load, and authorizes; the root token
-//     this release issued at init has the wds. format and keeps working;
+//     recognised as the root token at load, and authorizes; so does one in
+//     this release's wds. format;
 //   - a namespace's auto_auth_path in its custom_metadata: read by nothing
 //     before the restart, moved into the namespace's identity config at it
 //     when it names an auth mount, so the agent is admitted again and the
@@ -255,10 +272,6 @@ func gateway(t *testing.T, port int, p, role string, headers map[string]string) 
 func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	setupMounts(t, port)
-
-	if root := h.RootToken(t); !strings.HasPrefix(root, "wds.") {
-		t.Fatalf("the root token issued at init is not a wds. token: %.4s...", root)
-	}
 
 	storage := h.OpenClusterStorage(t)
 	authUUID := storage.AuthMountUUID(t, agentMount)
@@ -294,13 +307,17 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 		t.Fatalf("before the restart, this release reads no auto_auth_path in custom_metadata: status %d, want 403: %s", status, body)
 	}
 
-	root := newLegacyRoot()
+	// Two root tokens, so storage holds more than one whether or not init
+	// issued one: the earlier release's, and one of this release's format.
+	root, current := newLegacyRoot(), newCurrentRoot()
 	root.seed(t, storage)
+	current.seed(t, storage)
 	t.Cleanup(func() {
-		// The node that loaded the token keeps it until it seals; stepping
+		// The node that loaded the tokens keeps them until it seals; stepping
 		// down seals the active node's token cache, and the next one loads
-		// storage without it.
+		// storage without them.
 		root.remove(t, storage)
+		current.remove(t, storage)
 		h.StepDown(t, h.GetLeaderPort(t))
 		h.WaitForCluster(t, 30, 2*time.Second)
 	})
@@ -388,7 +405,7 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 		}
 
 		u := h.NodeURL(port) + "/v1/sys/auth?warden-list=true"
-		for name, token := range map[string]string{"cws. root": root.value, "wds. root": h.RootToken(t)} {
+		for name, token := range map[string]string{"cws. root": root.value, "wds. root": current.value} {
 			status, body := h.DoRequest(t, "GET", u, map[string]string{"X-Warden-Token": token}, "")
 			if status != 200 {
 				t.Errorf("%s token after the restart: status %d: %s", name, status, body)

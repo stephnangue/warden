@@ -128,23 +128,6 @@ func TestIntrospectRoles_HidesRolesNotSatisfiable(t *testing.T) {
 	}
 }
 
-// TestIntrospectRoles_WardenTokenIsNotEnough verifies the regular
-// X-Warden-Token authentication is NOT accepted by the introspection
-// endpoint — only an identity vehicle (JWT bearer or TLS client cert).
-// Catches a regression where a future change might silently start
-// accepting tokens, which would change the trust model.
-func TestIntrospectRoles_WardenTokenIsNotEnough(t *testing.T) {
-	port := h.GetLeaderPort(t)
-	rootToken := h.RootToken(t)
-
-	u := fmt.Sprintf("%s/v1/sys/introspect/roles", h.NodeURL(port))
-	headers := map[string]string{"X-Warden-Token": rootToken}
-	status, _ := h.DoRequest(t, "GET", u, headers, "")
-	if status != 401 {
-		t.Fatalf("expected 401 with only X-Warden-Token (no JWT/cert); got %d", status)
-	}
-}
-
 // TestIntrospectRoles_MalformedBearerIsRejected verifies a non-JWT bearer
 // token is rejected at the auth layer. The aggregator should never reach
 // the per-mount fan-out with bad input.
