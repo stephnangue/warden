@@ -623,8 +623,20 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 	defer closeSpiffeSources()
 
+	// Dev mode serves its identity provider on the dev listener, beside the
+	// API; production builds no such route.
+	apiHandler := httpHandler
+	if flagDev {
+		apiHandler, err = devHandler(httpHandler, conf.Listeners[0])
+		if err != nil {
+			return err
+		}
+		info["dev identity provider"] = devIdPIssuer(conf.Listeners[0])
+		infoKeys = append(infoKeys, "dev identity provider")
+	}
+
 	// init the listeners
-	lns, err := initListeners(httpHandler, newCore, conf, logger, &infoKeys, &info, spiffeSources)
+	lns, err := initListeners(apiHandler, httpHandler, newCore, conf, logger, &infoKeys, &info, spiffeSources)
 	if err != nil {
 		// Error already logged in initListeners
 		return err
@@ -955,7 +967,9 @@ func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, 
 	return storage, nil
 }
 
-func initListeners(httpHandler http.Handler, c *core.Core, conf *config.Config, logger *log.GatedLogger, infoKeys *[]string, info *map[string]string, spiffeSources map[string]*spiffetls.Source) ([]listener.Listener, error) {
+// initListeners builds the configured API listeners, serving apiHandler, and
+// the cluster listener, serving clusterHandler.
+func initListeners(apiHandler, clusterHandler http.Handler, c *core.Core, conf *config.Config, logger *log.GatedLogger, infoKeys *[]string, info *map[string]string, spiffeSources map[string]*spiffetls.Source) ([]listener.Listener, error) {
 	lns := make([]listener.Listener, 0, len(conf.Listeners)+1)
 
 	for _, lnConfig := range conf.Listeners {
@@ -990,7 +1004,7 @@ func initListeners(httpHandler http.Handler, c *core.Core, conf *config.Config, 
 				apiCfg.TLSRequireClientCert = lnConfig.TLSRequireClientCert
 			}
 
-			ln, err := api.NewApiListener(apiCfg, httpHandler)
+			ln, err := api.NewApiListener(apiCfg, apiHandler)
 			if err != nil {
 				return nil, fmt.Errorf("error initializing listener of type %s: %s", lnConfig.Type, err)
 			}
@@ -1017,7 +1031,7 @@ func initListeners(httpHandler http.Handler, c *core.Core, conf *config.Config, 
 		clusterLn, err := clusterlistener.NewClusterListener(clusterlistener.ClusterListenerConfig{
 			Logger:        logger.WithSystem("cluster"),
 			Address:       clusterAddr,
-			Handler:       httpHandler,
+			Handler:       clusterHandler,
 			TLSConfigFunc: c.ClusterTLSConfig,
 			ReadTimeout:   cc.ClusterListenerReadTimeout,
 			WriteTimeout:  cc.ClusterListenerWriteTimeout,
