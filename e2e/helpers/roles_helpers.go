@@ -237,6 +237,15 @@ func EnableAuth(t *testing.T, port int, namespace, mount, kind string, config ma
 	}
 }
 
+// SetAutoAuthPath names the auth mount at mount, enabled already, the
+// auto_auth_path of namespace (the root namespace when empty), in its
+// identity config: the mount a raw credential is admitted through on the
+// namespace's own paths.
+func SetAutoAuthPath(t *testing.T, port int, namespace, mount string) {
+	t.Helper()
+	MustNS(t, port, namespace, "POST", "sys/identity/config", JSON(t, map[string]any{"auto_auth_path": AuthMountPath(mount)}))
+}
+
 // HydraJWTConfig is the config of a jwt mount admitting the suites' Hydra
 // tokens, with extra merged over it.
 func HydraJWTConfig(extra map[string]any) map[string]any {

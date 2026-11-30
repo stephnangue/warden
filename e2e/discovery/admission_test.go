@@ -59,16 +59,11 @@ func listRoles(t *testing.T, port int, namespace, bearer string) rolesResult {
 	return roles
 }
 
-// discoveryNamespace creates namespace ns with custom metadata and removes it
-// when the test ends.
-func discoveryNamespace(t *testing.T, port int, ns, metadata string) {
+// discoveryNamespace creates namespace ns and removes it when the test ends.
+func discoveryNamespace(t *testing.T, port int, ns string) {
 	t.Helper()
 	h.APIRequest(t, "DELETE", "sys/namespaces/"+ns, port, "")
-	body := ""
-	if metadata != "" {
-		body = `{"custom_metadata":` + metadata + `}`
-	}
-	h.MustNS(t, port, "", "POST", "sys/namespaces/"+ns, body)
+	h.MustNS(t, port, "", "POST", "sys/namespaces/"+ns, "")
 	t.Cleanup(func() { h.CleanupNamespaces(t, port, ns) })
 }
 
@@ -106,7 +101,7 @@ func TestDiscovery_BatchSharesOneAdmissionPerTarget(t *testing.T) {
 		mount = "auth/k8s/"
 		role  = "k8s-reader"
 	)
-	discoveryNamespace(t, port, ns, "")
+	discoveryNamespace(t, port, ns)
 	reviewer := h.StartTokenReviewer(t)
 	h.EnableKubernetesAuth(t, port, ns, mount, reviewer, map[string]any{"bound_audiences": []string{h.HydraAudience}})
 	discoveryProvider(t, port, ns, "vault", mount)
@@ -175,8 +170,9 @@ func TestDiscovery_NamespaceTargets(t *testing.T) {
 		reachNo  = "unreachable-reader"
 		reachHum = "human-reader"
 	)
-	discoveryNamespace(t, port, ns, `{"auto_auth_path":"`+agent+`"}`)
+	discoveryNamespace(t, port, ns)
 	discoveryMount(t, port, ns, agent, "agent")
+	h.SetAutoAuthPath(t, port, ns, agent)
 	discoveryMount(t, port, ns, human, "human")
 	discoveryProvider(t, port, ns, "vault-ok", agent)
 	discoveryProvider(t, port, ns, "vault-missing", missing)

@@ -305,28 +305,18 @@ func (c *Core) namespaceAuthTarget(ctx context.Context, ns *namespace.Namespace)
 // mount must still be there: an auth mount of ns, at exactly that path, with
 // that accessor. A mount enabled again at the same path is a new accessor:
 // the result is nil with the path named, until the path is named again. A
-// config that can't be read names none: it fails closed. A config that names
-// none falls back to the auto_auth_path key of the namespace's
-// custom_metadata, resolved alike but with no accessor to check, until that
-// key is moved into the config.
+// config that can't be read names none: it fails closed.
 //
 // One atomic load for the config and one router lookup under the router's
 // read lock; in the root namespace it allocates nothing.
 func (c *Core) namespaceAuthMount(ctx context.Context, ns *namespace.Namespace) (*MountEntry, string) {
-	var path, accessor string
-	if cfg := c.grantIndex(ns.ID).config; cfg != nil && (cfg.AutoAuthMount != "" || cfg.unreadable) {
-		path, accessor = cfg.AutoAuthPath, cfg.AutoAuthMount
-	} else {
-		path = ns.CustomMetadata["auto_auth_path"]
-	}
-	if path == "" {
+	cfg := c.grantIndex(ns.ID).config
+	if cfg == nil || cfg.AutoAuthMount == "" {
 		return nil, ""
 	}
+	path := cfg.AutoAuthPath
 	e := c.router.MatchingMountEntry(ctx, path)
-	if e == nil || e.Class != mountClassAuth || e.NamespaceID != ns.ID || authRoutePrefix+e.Path != path {
-		return nil, path
-	}
-	if accessor != "" && e.Accessor != accessor {
+	if e == nil || e.Class != mountClassAuth || e.NamespaceID != ns.ID || authRoutePrefix+e.Path != path || e.Accessor != cfg.AutoAuthMount {
 		return nil, path
 	}
 	return e, path

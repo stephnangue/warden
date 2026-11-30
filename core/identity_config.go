@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 
@@ -252,4 +254,97 @@ func (s *IdentityStore) loadConfigLocked(ctx context.Context, ns *namespace.Name
 		return nil, nil
 	}
 	return cfg, nil
+}
+
+// legacyAutoAuthPathKey is the custom_metadata key a namespace's
+// auto_auth_path was kept under before it moved into its identity config.
+const legacyAutoAuthPathKey = "auto_auth_path"
+
+// legacyAutoAuthPathMount checks value, the legacy auto_auth_path of the
+// namespace in ctx, as requests resolved it before it moved: verbatim, no
+// slash added, under the checks a sys/identity/config write applies. It
+// returns the mount's accessor, or why the value admitted no one.
+func (c *Core) legacyAutoAuthPathMount(ctx context.Context, value string) (string, error) {
+	if !strings.HasSuffix(value, "/") {
+		return "", errors.New("it doesn't end in a slash, so it names no auth mount")
+	}
+	accessor, _, err := c.resolveAutoAuthMount(ctx, value)
+	return accessor, err
+}
+
+// moveLegacyAutoAuthPaths moves each namespace's auto_auth_path out of its
+// custom_metadata into its identity config. It runs at unseal on the active
+// node, once the identity store has loaded. The key's presence is the only
+// marker: each unseal runs it again, and a namespace without the key costs
+// nothing. An unseal never fails for it.
+//
+// A value that passes legacyAutoAuthPathMount is written to a config that
+// names no mount yet, then removed from the record; a crash between the two
+// leaves the config written, and the next unseal removes the key only. A
+// value that doesn't pass admitted no one: it is left, with a warning, and
+// admits no one still. Nothing that was off is turned on.
+//
+// A namespace whose config can't be read keeps its key: a write would
+// replace a record the operator may still recover. A namespace that fails is
+// logged and the others are moved; its key is tried again at the next unseal,
+// and until then no raw credential is admitted on its own paths.
+func (c *Core) moveLegacyAutoAuthPaths(ctx context.Context) {
+	namespaces, err := c.namespaceStore.ListAllNamespaces(ctx, false)
+	if err != nil {
+		c.logger.Error("could not list namespaces to move their auto_auth_path into their identity config", logger.Err(err))
+		return
+	}
+	for _, ns := range namespaces {
+		value, ok := ns.CustomMetadata[legacyAutoAuthPathKey]
+		if !ok || ns.Tainted {
+			continue
+		}
+		moved, err := c.moveLegacyAutoAuthPath(ctx, ns, value)
+		switch {
+		case err != nil:
+			c.logger.Warn("the auto_auth_path in the namespace's custom_metadata is not moved into its identity config, "+
+				"and admits no one; set auto_auth_path with sys/identity/config inside the namespace, then remove the key",
+				logger.String("namespace", ns.Path), logger.String("auto_auth_path", value), logger.Err(err))
+		case moved:
+			c.logger.Info("moved the namespace's auto_auth_path from its custom_metadata into its identity config",
+				logger.String("namespace", ns.Path), logger.String("auto_auth_path", value))
+		default:
+			c.logger.Info("removed the auto_auth_path from the namespace's custom_metadata: its identity config names one already",
+				logger.String("namespace", ns.Path), logger.String("auto_auth_path", value))
+		}
+	}
+}
+
+// moveLegacyAutoAuthPath moves value, the legacy auto_auth_path of namespace
+// ns, into its identity config and removes the key from its record. moved is
+// false when the config named a mount already, or value is empty: the key is
+// only removed.
+func (c *Core) moveLegacyAutoAuthPath(ctx context.Context, ns *namespace.Namespace, value string) (moved bool, err error) {
+	if value != "" {
+		nsCtx := namespace.ContextWithNamespace(ctx, ns)
+		accessor, err := c.legacyAutoAuthPathMount(nsCtx, value)
+		if err != nil {
+			return false, err
+		}
+		cfg, err := c.identityStore.IdentityConfig(nsCtx)
+		if err != nil {
+			return false, err
+		}
+		if cfg.unreadable {
+			return false, errors.New("the namespace's identity config can't be read")
+		}
+		if cfg.AutoAuthMount == "" {
+			cfg.AutoAuthMount, cfg.AutoAuthPath = accessor, value
+			if err := c.identityStore.SetIdentityConfig(nsCtx, cfg); err != nil {
+				return false, err
+			}
+			moved = true
+		}
+	}
+	rootCtx := namespace.ContextWithNamespace(ctx, namespace.RootNamespace)
+	_, err = c.namespaceStore.ModifyNamespaceByPath(rootCtx, ns.Path, func(_ context.Context, n *namespace.Namespace) (*namespace.Namespace, error) {
+		delete(n.CustomMetadata, legacyAutoAuthPathKey)
+		return n, nil
+	})
+	return moved, err
 }

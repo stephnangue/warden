@@ -2226,6 +2226,12 @@ func (readonlyUnsealStrategy) unsealShared(ctx context.Context, log *logger.Gate
 		return err
 	}
 
+	// A namespace's auto_auth_path left in its custom_metadata moves into its
+	// identity config, which the auth mounts above are checked against.
+	if !standby {
+		c.moveLegacyAutoAuthPaths(ctx)
+	}
+
 	// Auth roles left in auth mount storage are no longer used: say so, once
 	// per mount, without touching them.
 	if !standby {

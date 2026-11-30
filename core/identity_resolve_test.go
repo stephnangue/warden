@@ -634,41 +634,82 @@ func TestIdentityConfig_AutoAuthPath(t *testing.T) {
 	assert.Equal(t, "", resp.Data["auto_auth_path"], "a reset clears it")
 }
 
-// Until the key is moved into the config, a namespace whose config names no
-// auto_auth_path falls back to the key in its custom_metadata, resolved alike:
-// an auth mount at exactly that path. A config that names one wins over the
-// key, and a config that can't be read names none: the key isn't read.
-func TestNamespaceAuthMount_MetadataFallback(t *testing.T) {
-	c := setupEntityMounts(t)
+// At unseal, a namespace's auto_auth_path left in its custom_metadata moves
+// into its identity config when it names, exactly, an auth mount of the
+// namespace that takes a raw credential and admits agents; the key leaves the
+// record and the other labels stay. A value that admitted no one (no slash,
+// no mount, a human mount, a provider) is left and admits no one still. A
+// config that names a mount already keeps it, and one that can't be read is
+// not replaced. An empty value is removed. A second run changes nothing.
+func TestIdentityConfig_MovesLegacyAutoAuthPath(t *testing.T) {
+	c := createTestCore(t)
 	ctx := rootCtx()
-	ns := &namespace.Namespace{ID: namespace.RootNamespaceID, CustomMetadata: map[string]string{"auto_auth_path": "auth/jwt/"}}
-
-	e, named := c.namespaceAuthMount(ctx, ns)
-	require.NotNil(t, e)
-	assert.Equal(t, "jwt/", e.Path)
-	assert.Equal(t, "auth/jwt/", named)
-
-	for _, path := range []string{"auth/jwt", "auth/nope/", "sys/"} {
-		ns.CustomMetadata["auto_auth_path"] = path
-		e, named = c.namespaceAuthMount(ctx, ns)
-		assert.Nil(t, e, path)
-		assert.Equal(t, path, named, "named, so the operations path refuses it")
+	type nsEnv struct {
+		ns  *namespace.Namespace
+		ctx context.Context
 	}
-
-	ns.CustomMetadata["auto_auth_path"] = "auth/jwt/"
-	setAutoAuthPath(t, c, ctx, "auth/k8s/")
-	e, _ = c.namespaceAuthMount(ctx, ns)
-	require.NotNil(t, e)
-	assert.Equal(t, "k8s/", e.Path, "the config wins")
-
+	envs := map[string]nsEnv{}
+	for name, value := range map[string]string{
+		"moved": "auth/ci/", "no-slash": "auth/ci", "missing": "auth/nope/", "human": "auth/staff/",
+		"provider": "vault/", "preset": "auth/ci/", "unreadable": "auth/ci/", "empty": "",
+	} {
+		ns := &namespace.Namespace{Path: name + "/", CustomMetadata: map[string]string{legacyAutoAuthPathKey: value, "team": "ci"}}
+		require.NoError(t, c.namespaceStore.SetNamespace(ctx, ns))
+		nsCtx := namespace.ContextWithNamespace(context.Background(), ns)
+		mountRawCredentialBackend(t, c, nsCtx, "ci-fake", "ci/", "")
+		envs[name] = nsEnv{ns, nsCtx}
+	}
+	mountRawCredentialBackend(t, c, envs["human"].ctx, "staff-fake", "staff/", logical.EntityKindHuman)
+	mountDiscoveryProvider(t, c, envs["provider"].ctx, "vault", "vault/", "", "")
+	mountRawCredentialBackend(t, c, envs["preset"].ctx, "other-fake", "other/", "")
+	setAutoAuthPath(t, c, envs["preset"].ctx, "auth/other/")
+	unreadable := envs["unreadable"]
 	require.NoError(t, c.identityStore.storage.Put(ctx, &sdklogical.StorageEntry{
-		Key: identityConfigKey(namespace.RootNamespaceUUID), Value: []byte(`{not json`),
+		Key: identityConfigKey(unreadable.ns.UUID), Value: []byte(`{not json`),
 	}))
 	c.identityStore.Unload()
 	require.NoError(t, c.identityStore.Load(ctx))
-	e, named = c.namespaceAuthMount(ctx, ns)
-	assert.Nil(t, e)
-	assert.Empty(t, named)
+
+	check := func(run string) {
+		metadata := func(name string) map[string]string {
+			ns, err := c.namespaceStore.GetNamespaceByPath(ctx, name)
+			require.NoError(t, err)
+			return ns.CustomMetadata
+		}
+		config := func(name string) *identityConfig {
+			cfg, err := c.identityStore.IdentityConfig(envs[name].ctx)
+			require.NoError(t, err)
+			return cfg
+		}
+
+		moved := envs["moved"]
+		assert.Equal(t, map[string]string{"team": "ci"}, metadata("moved"), run)
+		assert.Equal(t, "auth/ci/", config("moved").AutoAuthPath, run)
+		e, _ := c.namespaceAuthMount(moved.ctx, moved.ns)
+		require.NotNil(t, e, run)
+		assert.Equal(t, e.Accessor, config("moved").AutoAuthMount, run)
+
+		for name, value := range map[string]string{"no-slash": "auth/ci", "missing": "auth/nope/", "human": "auth/staff/", "provider": "vault/"} {
+			assert.Equal(t, value, metadata(name)[legacyAutoAuthPathKey], "%s %s: left", run, name)
+			e, named := c.namespaceAuthMount(envs[name].ctx, envs[name].ns)
+			assert.Nil(t, e, "%s %s: admits no one", run, name)
+			assert.Empty(t, named, "%s %s: the key isn't read", run, name)
+		}
+
+		assert.Equal(t, map[string]string{"team": "ci"}, metadata("preset"), run)
+		assert.Equal(t, "auth/other/", config("preset").AutoAuthPath, "%s: the config keeps its mount", run)
+
+		assert.Equal(t, "auth/ci/", metadata("unreadable")[legacyAutoAuthPathKey], run)
+		assert.True(t, config("unreadable").unreadable, "%s: not replaced", run)
+
+		assert.Equal(t, map[string]string{"team": "ci"}, metadata("empty"), run)
+		assert.Empty(t, config("empty").AutoAuthMount, run)
+	}
+
+	c.moveLegacyAutoAuthPaths(ctx)
+	check("first run")
+	c.moveLegacyAutoAuthPaths(ctx)
+	check("second run")
 }
 
 // A namespace that only has a config is published, and keeps it across group

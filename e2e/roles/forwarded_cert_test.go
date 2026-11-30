@@ -28,12 +28,13 @@ func TestForwardedCert_TransparentOperations(t *testing.T) {
 		target = "auth/cert/config"
 	)
 	h.APIRequest(t, "DELETE", "sys/namespaces/"+ns, port, "")
-	h.MustNS(t, port, "", "POST", "sys/namespaces/"+ns, `{"custom_metadata":{"auto_auth_path":"`+mount+`"}}`)
+	h.MustNS(t, port, "", "POST", "sys/namespaces/"+ns, "")
 	t.Cleanup(func() { h.CleanupNamespaces(t, port, ns) })
 
 	pinnedPEM, pinnedKey := newCA(t)
 	otherPEM, otherKey := newCA(t)
 	h.EnableAuth(t, port, ns, mount, "cert", h.CertMountConfig([]string{pinnedPEM, otherPEM}, nil))
+	h.SetAutoAuthPath(t, port, ns, mount)
 	h.MustNS(t, port, ns, "POST", "sys/policies/cbp/"+policy,
 		`{"policy":"path \"auth/cert/config\" {\n  capabilities = [\"read\"]\n}"}`)
 	writeRole(t, port, ns, role, h.Role{Policies: []string{policy}})

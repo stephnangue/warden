@@ -47,9 +47,8 @@ func setupCLITransparentOpsEnv(t *testing.T, port int) (clientCertFile, clientKe
 	t.Helper()
 	ns := cliOpsNamespace
 
-	// Create namespace with auto_auth_path for transparent operations
-	h.APIRequest(t, "POST", "sys/namespaces/"+ns, port,
-		`{"custom_metadata":{"auto_auth_path":"auth/cert/"}}`)
+	// Create the namespace; its auto_auth_path is set once the mount exists.
+	h.APIRequest(t, "POST", "sys/namespaces/"+ns, port, "")
 
 	// Mount cert auth with mTLS client CA
 	caCertPEM, caKey := h.LoadMTLSClientCA(t)
@@ -58,6 +57,7 @@ func setupCLITransparentOpsEnv(t *testing.T, port int) (clientCertFile, clientKe
 	if status != 200 && status != 201 && status != 204 {
 		t.Fatalf("failed to mount cert auth in namespace (status %d): %s", status, string(body))
 	}
+	h.SetAutoAuthPath(t, port, ns, "auth/cert/")
 
 	escapedPEM := strings.ReplaceAll(caCertPEM, "\n", "\\n")
 	configBody := fmt.Sprintf(`{"trusted_ca_pem":"%s"}`, escapedPEM)
