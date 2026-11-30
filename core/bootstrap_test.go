@@ -633,8 +633,7 @@ func TestBootstrap_RemovalAndReadoption(t *testing.T) {
 
 	// The API writes the released "old" mount and the released "auditors"
 	// group: they are the API's now.
-	root, err := e.c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 	resp := roleHTTP(t, e.c, root, http.MethodPut, "/v1/auth/old/config", map[string]any{"bound_audiences": "mine"})
 	require.Nil(t, resp.Err)
 	resp = groupRequest(t, e.c, logical.UpdateOperation, "group/auditors", map[string]any{"type": "virtual", "description": "mine"})
@@ -1242,8 +1241,7 @@ func TestBootstrap_Status(t *testing.T) {
 	assert.NotContains(t, string(raw), "jwt_validation_pubkeys")
 
 	require.NoError(t, e.c.namespaceStore.SetNamespace(rootCtx(), &namespace.Namespace{Path: "acme/"}))
-	root, err := e.c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 	for method, path := range map[string]string{http.MethodGet: "/v1/acme/sys/bootstrap", http.MethodPut: "/v1/acme/sys/bootstrap/apply"} {
 		resp := roleHTTP(t, e.c, root, method, path, nil)
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, path)

@@ -211,17 +211,17 @@ func TestSystemBackend_AuthMountOwnership(t *testing.T) {
 	grantRole(t, e.c, e.ctx, testGrant{Role: "reader", Policies: []string{"read"}, Mount: "auth/jwt/",
 		Rule: map[string][]string{"sub": {"agent-*"}}})
 	entry := ownAuthMount(t, e.c, e.ctx, "jwt/", true, &logical.DeclaredMark{Hash: "first-declaration"})
-	root, err := e.c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 
 	send := func(ctx context.Context, method, path, token string, body string) (*logical.Response, error) {
 		t.Helper()
 		hr := httptest.NewRequest(method, "/v1/"+path, strings.NewReader(body))
 		hr.Header.Set("Content-Type", "application/json")
-		hr.Header.Set(logical.HeaderWardenToken, token)
 		op := map[string]logical.Operation{http.MethodGet: logical.ReadOperation, http.MethodPut: logical.UpdateOperation,
 			http.MethodDelete: logical.DeleteOperation}[method]
-		return e.c.HandleRequest(ctx, &logical.Request{Operation: op, Path: path, HTTPRequest: hr})
+		req := &logical.Request{Operation: op, Path: path, HTTPRequest: hr}
+		presentCredential(req, hr, token)
+		return e.c.HandleRequest(ctx, req)
 	}
 	readConfig := func() map[string]any {
 		t.Helper()

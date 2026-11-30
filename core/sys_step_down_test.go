@@ -29,17 +29,16 @@ func stepDownRequest(t *testing.T, c *Core, reqCtx context.Context, token string
 func stepDownRequestAt(t *testing.T, c *Core, reqCtx context.Context, urlPath, token string, headers map[string]string) (*logical.Response, error) {
 	t.Helper()
 	httpReq := httptest.NewRequest(http.MethodPut, urlPath, nil).WithContext(reqCtx)
-	if token != "" {
-		httpReq.Header.Set("X-Warden-Token", token)
-	}
 	for k, v := range headers {
 		httpReq.Header.Set(k, v)
 	}
-	return c.HandleRequest(rootCtx(), &logical.Request{
+	req := &logical.Request{
 		Path:        strings.TrimPrefix(urlPath, "/v1/"),
 		Operation:   logical.UpdateOperation,
 		HTTPRequest: httpReq,
-	})
+	}
+	presentCredential(req, httpReq, token)
+	return c.HandleRequest(rootCtx(), req)
 }
 
 // serviceTokenWith returns a service token whose one policy is body.
@@ -61,8 +60,7 @@ func serviceTokenWith(t *testing.T, c *Core, name, body string) string {
 // A node without HA answers 400 once the caller is authorized.
 func TestStepDown_NoHA(t *testing.T) {
 	c := createTestCore(t)
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 
 	resp, _ := stepDownRequest(t, c, context.Background(), root, nil)
 	require.NotNil(t, resp)
@@ -102,8 +100,7 @@ func TestStepDown_RequiresSudo(t *testing.T) {
 // operation is cluster-wide.
 func TestStepDown_RefusedInNamespace(t *testing.T) {
 	c := createTestCore(t)
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 	require.NoError(t, c.namespaceStore.SetNamespace(rootCtx(), &namespace.Namespace{Path: "ns1/"}))
 
 	for name, send := range map[string]func() (*logical.Response, error){
@@ -137,8 +134,9 @@ func TestStepDown_AfterRequestCompletes(t *testing.T) {
 	defer core1.Shutdown()
 	defer core2.Shutdown()
 
-	root, unsealKey := initAndUnsealCore(t, core1)
+	_, unsealKey := initAndUnsealCore(t, core1)
 	unsealCore(t, core2, unsealKey)
+	root := asRoot
 	active := waitForActiveNode(t, []*Core{core1, core2}, 5*time.Second)
 	standby := waitForStandbyNode(t, []*Core{core1, core2}, 5*time.Second)
 	require.True(t, active != standby)

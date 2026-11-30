@@ -883,8 +883,7 @@ func TestEntities_AliasChangeGuardOnRequestPath(t *testing.T) {
 	c := e.c
 	c.authMethods["jwt"] = jwtmethod.Factory
 	require.NoError(t, c.mount(rootCtx(), &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "jwt/"}))
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 	config := func(body map[string]any) *logical.Response {
 		return roleHTTP(t, c, root, http.MethodPost, "/v1/auth/jwt/config", body)
 	}
