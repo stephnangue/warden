@@ -271,6 +271,17 @@ jobs:
           if render --set-string bootstrap.hcl='bootstrap {}' >/dev/null 2>&1; then
             echo "a bootstrap.hcl holding its own bootstrap { } was not refused"; exit 1
           fi
+          # The dev profile's way in is its block: without one its cluster
+          # would wait for a manual sys/init.
+          if ! helm template warden deploy/helm/warden \
+              -f deploy/helm/warden/values-dev.yaml \
+              --set tls.existingSecret=warden-tls \
+              --set storage.connectionUrl='postgres://example' \
+              --set seal.static.existingSecret=warden-seal \
+              --set seal.static.keyId=dev \
+              --show-only templates/configmap-config.yaml | grep -q 'auth "cert" "dev"'; then
+            echo "values-dev.yaml rendered no bootstrap block"; exit 1
+          fi
 
   helm-smoke:
     name: helm-smoke
