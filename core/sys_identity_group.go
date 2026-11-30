@@ -295,7 +295,9 @@ func groupErrorResponse(name string, err error) *logical.Response {
 	case errors.As(err, new(*GroupTypeMismatchError)):
 		return logical.ErrorResponse(logical.ErrBadRequest(err.Error()))
 	case errors.As(err, new(*GroupSponsorsError)):
-		return logical.ErrorResponse(logical.ErrConflict(err.Error()))
+		// The typed error itself: it answers 409, and the bootstrap run reads
+		// its type.
+		return logical.ErrorResponse(err)
 	case errors.Is(err, ErrGroupNotFound):
 		return logical.ErrorResponse(logical.ErrNotFoundf("group %q not found", name))
 	case errors.Is(err, ErrGroupAlreadyExists):

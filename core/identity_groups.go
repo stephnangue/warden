@@ -153,15 +153,17 @@ func (s *IdentityStore) CreateGroup(ctx context.Context, g *logical.Group) ([]st
 			return ErrGroupAlreadyExists
 		}
 		// The caps bound what recomputes evaluate: virtual groups only. They
-		// count the API's groups alone: the bootstrap block has caps of its
-		// own, and no one who writes groups can keep its groups out.
-		if max := int(s.maxVirtualGroups.Load()); g.Type == logical.GroupTypeVirtual && !g.Declarative && cur.apiVirtualGroups() >= max {
+		// count the API's groups alone, and hold the API's writes only: the
+		// bootstrap block has caps of its own, and no one who writes groups
+		// can keep its groups out.
+		_, bootstrap := bootstrapWrite(ctx)
+		if max := int(s.maxVirtualGroups.Load()); g.Type == logical.GroupTypeVirtual && !bootstrap && cur.apiVirtualGroups() >= max {
 			return fmt.Errorf("%w: the namespace has %d/%d virtual groups", ErrTooManyVirtualGroups, cur.apiVirtualGroups(), max)
 		}
 		if max := logical.MaxStaticGroupsPerNamespace; g.Type == logical.GroupTypeStatic && cur.members.groups >= max {
 			return fmt.Errorf("%w: the namespace has %d/%d static groups", ErrTooManyStaticGroups, cur.members.groups, max)
 		}
-		if err := s.checkSelectorsLocked(cur, nil, cg, g.Declarative); err != nil {
+		if err := s.checkSelectorsLocked(cur, nil, cg, bootstrap); err != nil {
 			return err
 		}
 		if err := s.checkStaticMembersLocked(cur, nil, g); err != nil {
@@ -223,7 +225,10 @@ func (s *IdentityStore) UpdateGroup(ctx context.Context, g *logical.Group, expec
 		if g.Type != old.Type {
 			return &GroupTypeMismatchError{Name: g.Name, Stored: old.Type}
 		}
-		if err := s.checkSelectorsLocked(cur, old, cg, g.Declarative); err != nil {
+		// Any write of the bootstrap block, its release of a group included:
+		// a release refused at the cap would keep a revoked grant.
+		_, bootstrap := bootstrapWrite(ctx)
+		if err := s.checkSelectorsLocked(cur, old, cg, bootstrap); err != nil {
 			return err
 		}
 		if err := s.checkStaticMembersLocked(cur, old.Group, g); err != nil {
@@ -244,11 +249,12 @@ func (s *IdentityStore) UpdateGroup(ctx context.Context, g *logical.Group, expec
 // checkSelectorsLocked refuses a write that would take the namespace past its
 // cap on the selectors of virtual groups' rules: cur's total, less old's
 // selectors (the group replaced, if any), plus next's. Only the API's groups
-// count: a write that leaves the group owned by the bootstrap block (owned)
-// adds nothing and is not checked, and an owned old frees nothing. Caller
-// holds mu.
-func (s *IdentityStore) checkSelectorsLocked(cur *nsIndex, old, next *groupEntry, owned bool) error {
-	if owned {
+// count, and only the API's writes are checked: a write of the bootstrap
+// block (bootstrap) is not, since the block has caps of its own and no one
+// who writes groups may keep its writes out, and an owned old frees nothing.
+// Caller holds mu.
+func (s *IdentityStore) checkSelectorsLocked(cur *nsIndex, old, next *groupEntry, bootstrap bool) error {
+	if bootstrap {
 		return nil
 	}
 	current := cur.apiSelectors()
@@ -309,6 +315,13 @@ func (e *GroupSponsorsError) Error() string {
 	return fmt.Sprintf("group %q sponsors %d entities and is a pending handover for %d; hand them over first, or pass force=true",
 		e.Name, e.Sponsors, e.Pending)
 }
+
+// errGroupSponsors is what a GroupSponsorsError unwraps to: its status, 409.
+// The response keeps the typed error, so a caller in the process (the
+// bootstrap run) tells it apart from any other conflict without reading text.
+var errGroupSponsors = logical.ErrConflict("the group sponsors entities")
+
+func (e *GroupSponsorsError) Unwrap() error { return errGroupSponsors }
 
 // maxNamedInWarning bounds the entities a warning names; the rest are counted.
 const maxNamedInWarning = 10

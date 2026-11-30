@@ -19,19 +19,35 @@ import (
 // bootstrapWriteKey is the context key of the bootstrap marker.
 type bootstrapWriteKey struct{}
 
+// bootstrapMarker is what the bootstrap marker carries: the hash of the
+// declaration the request applies, and whether it releases the object
+// instead of owning it.
+type bootstrapMarker struct {
+	hash    string
+	release bool
+}
+
 // withBootstrapWrite returns ctx carrying the bootstrap marker: the requests
 // the bootstrap block is applied with, applying the declaration whose hash is
 // hash. Only core sets it, and no HTTP input maps to it. It lets the request
-// past the ownership refusals, and makes the store mark the object it writes.
+// past the ownership refusals, and makes the store mark the object it writes
+// as owned.
 func withBootstrapWrite(ctx context.Context, hash string) context.Context {
-	return context.WithValue(ctx, bootstrapWriteKey{}, hash)
+	return context.WithValue(ctx, bootstrapWriteKey{}, bootstrapMarker{hash: hash})
 }
 
-// bootstrapWrite returns the hash of the declaration the request in ctx
-// applies, and whether it carries the bootstrap marker.
-func bootstrapWrite(ctx context.Context) (hash string, ok bool) {
-	hash, ok = ctx.Value(bootstrapWriteKey{}).(string)
-	return hash, ok
+// withBootstrapRelease is withBootstrapWrite for the write that releases an
+// object the block no longer declares: the store keeps the block's mark,
+// with the time of the release, and drops its ownership.
+func withBootstrapRelease(ctx context.Context, hash string) context.Context {
+	return context.WithValue(ctx, bootstrapWriteKey{}, bootstrapMarker{hash: hash, release: true})
+}
+
+// bootstrapWrite returns the marker of the request in ctx, and whether it
+// carries one.
+func bootstrapWrite(ctx context.Context) (bootstrapMarker, bool) {
+	m, ok := ctx.Value(bootstrapWriteKey{}).(bootstrapMarker)
+	return m, ok
 }
 
 // ownedRefusal is the refusal of a write through the API to what, an object
@@ -123,12 +139,16 @@ func (c *Core) authMountWrite(ctx context.Context, entry *MountEntry, op logical
 // is an API mount, which the block never takes back. It is dropped before
 // that write, so no failure between the two can leave a mount the API changed
 // looking untouched. A mount whose mark another write dropped first, or that
-// has left the table, is left alone.
+// has left the table, is left alone. One the block re-adopted since the
+// request looked is owned, and the write is refused.
 func (c *Core) dropReleasedAuthMark(ctx context.Context, entry *MountEntry) error {
 	c.authLock.Lock()
 	defer c.authLock.Unlock()
 
-	if entry.ownershipState() != mountReleased || c.auth == nil || !slices.Contains(c.auth.Entries, entry) {
+	switch {
+	case entry.ownershipState() == mountOwned:
+		return ownedRefusal(fmt.Sprintf("auth mount %q", authRoutePrefix+entry.Path))
+	case entry.ownershipState() != mountReleased || c.auth == nil || !slices.Contains(c.auth.Entries, entry):
 		return nil
 	}
 	mark := entry.Declared
@@ -147,26 +167,39 @@ func (c *Core) dropReleasedAuthMark(ctx context.Context, entry *MountEntry) erro
 
 // stampGroupOwnership sets g's ownership from the request in ctx, whatever g
 // carried: owned, with the mark of the declaration applied, for the
-// bootstrap's own write; an API group for any other. So an API write to a
+// bootstrap's own write; released, the mark kept with the time of the
+// release, for its release; an API group for any other. So an API write to a
 // group the block released drops the block's mark in the same write.
 func stampGroupOwnership(ctx context.Context, g *logical.Group) {
-	if hash, ok := bootstrapWrite(ctx); ok {
-		g.Declarative, g.Declared = true, &logical.DeclaredMark{Hash: hash}
-		return
+	m, ok := bootstrapWrite(ctx)
+	switch {
+	case !ok:
+		g.Declarative, g.Declared = false, nil
+	case m.release:
+		g.Declarative, g.Declared = false, &logical.DeclaredMark{Hash: m.hash, ReleasedAt: time.Now().UTC()}
+	default:
+		g.Declarative, g.Declared = true, &logical.DeclaredMark{Hash: m.hash}
 	}
-	g.Declarative, g.Declared = false, nil
 }
 
-// refuseOwnedGroup refuses a write through the API to g, the stored group,
-// while the bootstrap block owns it. The bootstrap's own writes pass.
+// refuseOwnedGroup decides a write to g, the stored group. Through the API it
+// is refused while the bootstrap block owns g. The bootstrap's own write is
+// refused unless the block owns g or released it untouched: the block never
+// takes a group it didn't create, nor one written through the API since.
 func refuseOwnedGroup(ctx context.Context, g *logical.Group) error {
-	if g == nil || !g.Declarative {
+	if g == nil {
 		return nil
 	}
 	if _, ok := bootstrapWrite(ctx); ok {
-		return nil
+		if g.Declarative || g.Declared != nil {
+			return nil
+		}
+		return logical.ErrConflictf("group %q exists and was not created by the server's bootstrap block", g.Name)
 	}
-	return ownedRefusal(fmt.Sprintf("group %q", g.Name))
+	if g.Declarative {
+		return ownedRefusal(fmt.Sprintf("group %q", g.Name))
+	}
+	return nil
 }
 
 // checkRootGrantWindow refuses g, a group the bootstrap block declares that

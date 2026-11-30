@@ -17,6 +17,13 @@ import (
 // backend and redirect address. The core is not yet initialized or unsealed.
 func createHACore(t *testing.T, backend physical.Backend, haBackend physical.HABackend, redirectAddr string) *Core {
 	t.Helper()
+	return createHACoreWith(t, backend, haBackend, redirectAddr, nil)
+}
+
+// createHACoreWith is createHACore with its config changed by configure, when
+// set, before the core is built.
+func createHACoreWith(t *testing.T, backend physical.Backend, haBackend physical.HABackend, redirectAddr string, configure func(*CoreConfig)) *Core {
+	t.Helper()
 
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 
@@ -30,6 +37,9 @@ func createHACore(t *testing.T, backend physical.Backend, haBackend physical.HAB
 		AuditDevices: map[string]audit.Factory{
 			"file": &mockAuditFactory{},
 		},
+	}
+	if configure != nil {
+		configure(conf)
 	}
 
 	c, err := NewCore(conf)
