@@ -355,6 +355,33 @@ func TestGetProxy_DirectorCarriesRequestID(t *testing.T) {
 	assert.Empty(t, without.Header.Values(listener.ForwardedRequestIDHeader))
 }
 
+// The standby passes the client's selectors on as sent, so the active node
+// gives them the same meaning: the namespace, the role, and the namespace a
+// raw credential is checked in.
+func TestGetProxy_DirectorKeepsSelectors(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	cert := &x509.Certificate{}
+	cert.Subject.CommonName = "fw-test"
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{{Leaf: cert}}}
+	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
+	proxy := f.getProxy("https://leader:8201", "https://leader:8200")
+	require.NotNil(t, proxy)
+
+	req := httptest.NewRequest(http.MethodPost, "https://standby:8200/v1/sys/namespaces/team", nil)
+	sent := map[string]string{
+		"X-Warden-Namespace":      "acme",
+		"X-Warden-Role":           "warden-admin",
+		"X-Warden-Auth-Namespace": "/",
+	}
+	for k, v := range sent {
+		req.Header.Set(k, v)
+	}
+	proxy.Director(req)
+	for k, v := range sent {
+		assert.Equal(t, v, req.Header.Get(k), k)
+	}
+}
+
 // The standby vouches for a client certificate only when it took that
 // certificate from its own handshake with the client, and only from what its
 // listener recorded: a marker or a certificate header the request still

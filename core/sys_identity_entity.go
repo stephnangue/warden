@@ -893,11 +893,12 @@ func (b *SystemBackend) guardOwnEntity(key string, h framework.OperationFunc) fr
 	}
 }
 
-// sponsorNamespace resolves the namespace a sponsor proposal names by path:
-// the request's own namespace when path is empty, or one of its ancestors
-// ("/" is the root namespace). A sibling or a descendant is refused: a sponsor
-// group is one the entity's namespace inherits.
-func (c *Core) sponsorNamespace(ctx context.Context, path string) (*namespace.Namespace, error) {
+// ownOrAncestorNamespace resolves a namespace a request names by path: the
+// request's own namespace when path is empty, or one of its ancestors ("/" is
+// the root namespace). A sibling or a descendant is refused with 400: a
+// sponsor group is one the entity's namespace inherits, and a raw credential
+// is checked only where the request's namespace sits (X-Warden-Auth-Namespace).
+func (c *Core) ownOrAncestorNamespace(ctx context.Context, path string) (*namespace.Namespace, error) {
 	reqNS, err := namespace.FromContext(ctx)
 	if err != nil {
 		return nil, ErrNamespaceNotInContext
@@ -969,7 +970,7 @@ func (b *SystemBackend) handleSponsorPropose(ctx context.Context, req *logical.R
 	if te == nil {
 		return logical.ErrorResponse(logical.ErrForbidden("a sponsor is proposed by a caller with a token")), nil
 	}
-	ns, err := b.core.sponsorNamespace(ctx, d.Get("namespace").(string))
+	ns, err := b.core.ownOrAncestorNamespace(ctx, d.Get("namespace").(string))
 	if err != nil {
 		return logical.ErrorResponse(err), nil
 	}

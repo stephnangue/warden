@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1185,6 +1186,50 @@ func TestClient_WithRole(t *testing.T) {
 	c3 := client.WithRole("")
 	if c3.Role() != "" {
 		t.Errorf("expected empty, got %q", c3.Role())
+	}
+}
+
+// The auth namespace is set, read and cleared on the client, read from
+// WARDEN_AUTH_NAMESPACE, and sent on every request as X-Warden-Auth-Namespace.
+func TestClient_AuthNamespace(t *testing.T) {
+	t.Setenv(EnvWardenAuthNamespace, "/")
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("X-Warden-Auth-Namespace"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+	config := DefaultConfig()
+	config.Address = srv.URL
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ns := client.AuthNamespace(); ns != "/" {
+		t.Errorf("expected / from the environment, got %q", ns)
+	}
+	send := func() {
+		resp, err := client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/sys/providers"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	send()
+	client.SetAuthNamespace("acme")
+	if ns := client.AuthNamespace(); ns != "acme" {
+		t.Errorf("expected acme, got %q", ns)
+	}
+	send()
+	client.ClearAuthNamespace()
+	if ns := client.AuthNamespace(); ns != "" {
+		t.Errorf("expected empty after clear, got %q", ns)
+	}
+	send()
+	if want := []string{"/", "acme", ""}; !slices.Equal(got, want) {
+		t.Errorf("sent %q, want %q", got, want)
 	}
 }
 

@@ -98,8 +98,16 @@ func (c *Core) admitRoleless(ctx context.Context, req *logical.Request) *logical
 		return rolelessUnauthorized(errRolelessNotAdmitted)
 	}
 
+	// The credential was checked in d.ns: the request's namespace, or the
+	// ancestor it names (authNamespace). As for a ticket of an ancestor, the
+	// entry still takes the built-in policies of the request's namespace, and
+	// the mounts that admitted it are named with their namespace.
 	first := d.admitted[0]
-	id, err := c.identityTokenIDAt(ctx, req, first.mount)
+	authCtx, mountNS := ctx, ""
+	if d.ns.ID != ns.ID {
+		authCtx, mountNS = namespace.ContextWithNamespace(ctx, d.ns), d.ns.Path
+	}
+	id, err := c.identityTokenIDAt(authCtx, req, first.mount)
 	if err != nil {
 		c.logger.Error("role-less admission: no identity token ID", logger.Err(err), logger.String("mount", first.mount))
 		return logical.ErrorResponse(logical.ErrInternal("discovery failed"))
@@ -107,7 +115,7 @@ func (c *Core) admitRoleless(ctx context.Context, req *logical.Request) *logical
 
 	admittedBy := make([]logical.AdmittedMount, len(d.admitted))
 	for i, a := range d.admitted {
-		admittedBy[i] = logical.AdmittedMount{Mount: a.mount, PrincipalID: a.adm.PrincipalID, AliasName: a.adm.AliasName}
+		admittedBy[i] = logical.AdmittedMount{Mount: mountNS + a.mount, PrincipalID: a.adm.PrincipalID, AliasName: a.adm.AliasName}
 		if e := a.membership.Entity; e != nil {
 			admittedBy[i].EntityID = e.ID
 		}

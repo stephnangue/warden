@@ -1039,9 +1039,6 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 	identityPath := req.HTTPRequest != nil && entry != nil &&
 		(entry.Class == mountClassSystem || entry.Class == mountClassNSSystem) &&
 		c.router.IdentityPath(ctx, req.Path)
-	if identityPath {
-		ctx = withDiscoveryRequest(ctx, req.HTTPRequest)
-	}
 
 	// Parse request body before CheckToken since req.Data may be used during policy evaluation.
 	// Help requests are never streaming - they should return help text, not proxy upstream.
@@ -1051,6 +1048,16 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 	// branch's implicit auth and ticket admission below.
 	surface, dataPlane := c.dataPlane(ctx, req, entry, isStreaming)
 	req.DataPlane = dataPlane
+
+	// The ancestor a raw credential is checked in, when the request names one
+	// (X-Warden-Auth-Namespace); nil for the request's own namespace.
+	authNS, err := c.authNamespace(ctx, req, dataPlane)
+	if err != nil {
+		return logical.ErrorResponse(err), nil, nil
+	}
+	if identityPath {
+		ctx = withDiscoveryRequest(ctx, req.HTTPRequest, authNS)
+	}
 
 	// Whether this mount is a protected resource — i.e. whether a user
 	// credential can be presented at all. Resolved inside the streaming branch
@@ -1105,10 +1112,22 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		// request selecting neither is refused before its credential is
 		// admitted.
 		if !providerAuth && !identityPath && req.TokenEntry() == nil && req.HTTPRequest != nil && req.HTTPRequest.Header.Get("X-Warden-Token") == "" {
+			// The credential is checked in the request's namespace, or in the
+			// ancestor it names, whose auto_auth_path admits it; the token it
+			// gets is that namespace's, as a ticket is its issuer's.
+			ns, _ := namespace.FromContext(ctx)
+			authCtx := ctx
+			if authNS != nil && ns != nil && authNS.ID != ns.ID {
+				ns, authCtx = authNS, namespace.ContextWithNamespace(ctx, authNS)
+			}
 			var mount *MountEntry
 			var named string
-			if ns, _ := namespace.FromContext(ctx); ns != nil {
-				mount, named = c.namespaceAuthMount(ctx, ns)
+			if ns != nil {
+				mount, named = c.namespaceAuthMount(authCtx, ns)
+			}
+			if named == "" && authNS != nil {
+				return logical.ErrorResponse(logical.ErrBadRequestf("%s names namespace %q, which sets no auto_auth_path",
+					logical.HeaderWardenAuthNamespace, req.HTTPRequest.Header.Get(logical.HeaderWardenAuthNamespace))), nil, nil
 			}
 			if named != "" {
 				authRole := operationsRole(req)
@@ -1116,12 +1135,13 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 				if mount == nil {
 					err = autoAuthUnresolvable(req, authRole, named)
 				} else {
-					err = c.performImplicitAuth(ctx, req, authRoutePrefix+mount.Path, authRole)
+					err = c.performImplicitAuth(authCtx, req, authRoutePrefix+mount.Path, authRole)
 				}
 				if err != nil {
 					c.logger.Warn("transparent operations auth failed",
 						logger.Err(err),
 						logger.String("path", req.Path),
+						logger.String("auth_namespace", ns.Path),
 						logger.String("auth_path", named),
 					)
 					return implicitAuthFailure(err, noRoleSelectedOperations), nil, nil

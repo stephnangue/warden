@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2785,6 +2786,172 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		require.NotNil(t, e)
 		assert.Equal(t, jwtMount.Accessor, e.Accessor)
 		assert.Zero(t, testing.AllocsPerRun(1000, func() { core.namespaceAuthMount(ctx, namespace.RootNamespace) }))
+	})
+}
+
+// authNSEnv is a root namespace whose auto_auth_path is a real jwt mount, a
+// virtual group of root granting warden-admin to every agent it admits, and
+// the namespaces acme/, acme/dev/ and beta/, which name none.
+type authNSEnv struct {
+	*jwtEnv
+	audit *accessAuditRecorder
+	jwt   string
+	acme  *namespace.Namespace
+}
+
+func newAuthNSEnv(t *testing.T) *authNSEnv {
+	t.Helper()
+	e := &authNSEnv{jwtEnv: newJWTEnv(t, ""), audit: &accessAuditRecorder{}}
+	e.c.auditManager = e.audit
+	e.mount("jwt/", nil)
+	setAutoAuthPath(t, e.c, e.ctx, "auth/jwt/")
+	_, err := e.c.identityStore.CreateGroup(e.ctx, &logical.Group{Name: "platform", Type: logical.GroupTypeVirtual,
+		Roles: []string{"warden-admin"}, Rules: []logical.GroupRule{{"mount": {"auth/jwt/"}}}})
+	require.NoError(t, err)
+	for _, p := range []string{"acme/", "acme/dev/", "beta/"} {
+		require.NoError(t, e.c.namespaceStore.SetNamespace(rootCtx(), &namespace.Namespace{Path: p}))
+	}
+	e.acme, err = e.c.namespaceStore.GetNamespaceByPath(rootCtx(), "acme/")
+	require.NoError(t, err)
+	e.jwt = e.token("terraform", "")
+	return e
+}
+
+// do sends op on path (namespace prefix included) through the request path,
+// with the env's JWT as a bearer and the role warden-admin, then headers; an
+// empty value removes a header.
+func (e *authNSEnv) do(op logical.Operation, path string, headers map[string]string) (*logical.Response, *logical.Request) {
+	e.t.Helper()
+	method := map[logical.Operation]string{logical.ReadOperation: http.MethodGet, logical.CreateOperation: http.MethodPost}[op]
+	hr := httptest.NewRequest(method, "/v1/"+path, nil)
+	hr.Header.Set("Authorization", "Bearer "+e.jwt)
+	hr.Header.Set("X-Warden-Role", "warden-admin")
+	for k, v := range headers {
+		if v == "" {
+			hr.Header.Del(k)
+		} else {
+			hr.Header.Set(k, v)
+		}
+	}
+	req := &logical.Request{Path: path, Operation: op, HTTPRequest: hr}
+	resp, _ := e.c.HandleRequest(context.Background(), req)
+	return resp, req
+}
+
+// X-Warden-Auth-Namespace: a raw credential is checked in the ancestor the
+// request names, whose auto_auth_path admits it and whose groups grant its
+// role; that role's policy reaches down, as a ticket's does. Without the
+// header nothing changes. The header is refused with 400 for a namespace that
+// isn't the request's own or an ancestor, one that names no auto_auth_path,
+// next to a ticket or a Warden token, and on a provider's gateway or access
+// paths.
+func TestTransparentOps_AuthNamespace(t *testing.T) {
+	e := newAuthNSEnv(t)
+	root := map[string]string{"X-Warden-Auth-Namespace": "/"}
+
+	t.Run("an agent of root writes in acme/, and is refused without the header", func(t *testing.T) {
+		resp, req := e.do(logical.CreateOperation, "acme/sys/namespaces/team", root)
+		require.Nil(t, resp.Err)
+		assert.Equal(t, http.StatusCreated, status(resp))
+		require.NotNil(t, req.RoleGrant())
+		assert.True(t, req.RoleGrant().Granted(), req.RoleGrant().DeniedReason)
+		team, err := e.c.namespaceStore.GetNamespaceByPath(rootCtx(), "acme/team/")
+		require.NoError(t, err)
+		assert.NotNil(t, team)
+
+		entry := e.audit.requestFor(t, "sys/namespaces/team")
+		assert.Equal(t, e.acme.ID, entry.Request.NamespaceID)
+		require.NotNil(t, entry.Auth)
+		assert.Equal(t, namespace.RootNamespaceID, entry.Auth.NamespaceID, "the namespace the credential was checked in")
+		assert.Equal(t, "warden-admin", entry.Auth.RoleName)
+
+		resp, req = e.do(logical.CreateOperation, "acme/sys/namespaces/other", nil)
+		assert.Equal(t, http.StatusForbidden, status(resp), "acme/ names no auto_auth_path: the bearer is not a Warden token")
+		assert.False(t, req.Transparent)
+	})
+
+	t.Run("a namespace that isn't the request's own or an ancestor is 400", func(t *testing.T) {
+		for _, name := range []string{"beta", "acme/dev", "ac", "nope"} {
+			resp, req := e.do(logical.CreateOperation, "acme/sys/namespaces/x", map[string]string{"X-Warden-Auth-Namespace": name})
+			assert.Equal(t, http.StatusBadRequest, status(resp), name)
+			require.Error(t, resp.Err, name)
+			assert.Equal(t, fmt.Sprintf("X-Warden-Auth-Namespace: namespace %q is neither this namespace nor one of its ancestors", name),
+				resp.Err.Error(), name)
+			assert.Nil(t, req.TokenEntry(), name)
+		}
+		resp, _ := e.do(logical.CreateOperation, "acme/dev/sys/namespaces/x", map[string]string{"X-Warden-Auth-Namespace": "acme"})
+		assert.Equal(t, http.StatusBadRequest, status(resp))
+		assert.Equal(t, `X-Warden-Auth-Namespace names namespace "acme", which sets no auto_auth_path`, resp.Err.Error())
+	})
+
+	t.Run("next to a ticket or a Warden token it is 400", func(t *testing.T) {
+		for name, h := range map[string]map[string]string{
+			"a ticket as a bearer":   {"Authorization": "Bearer " + ticketValuePrefix + "x"},
+			"a ticket on the header": {"Authorization": "", "X-Warden-Token": ticketValuePrefix + "x"},
+			"a Warden token":         {"Authorization": "", "X-Warden-Token": "wds_x"},
+		} {
+			h["X-Warden-Auth-Namespace"] = "/"
+			resp, req := e.do(logical.CreateOperation, "acme/sys/namespaces/x", h)
+			assert.Equal(t, http.StatusBadRequest, status(resp), name)
+			assert.Equal(t, "X-Warden-Auth-Namespace is not taken with a Warden token or a ticket: they name their own namespace",
+				resp.Err.Error(), name)
+			assert.Nil(t, req.TokenEntry(), name)
+		}
+	})
+
+	t.Run("on a provider's gateway or access path it is 400", func(t *testing.T) {
+		mountGateway(t, e.c, "gw/", &gwProvider{mockTransparentModeProvider{transparentMode: true, autoAuthPath: "auth/jwt/"}})
+		mountAccessTestBackend(t, e.c, "auth/jwt/")
+		for _, path := range []string{"gw/gateway/x", "db/access/ro"} {
+			hr := httptest.NewRequest(http.MethodGet, "/v1/"+path, nil)
+			hr.Header.Set("Authorization", "Bearer "+e.jwt)
+			hr.Header.Set("X-Warden-Role", "reader")
+			hr.Header.Set("X-Warden-Auth-Namespace", "/")
+			req := &logical.Request{Path: path, Operation: logical.ReadOperation, HTTPRequest: hr}
+			resp, _, _ := e.c.handleNonLoginRequest(e.ctx, req)
+			require.NotNil(t, resp, path)
+			assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err), path)
+			assert.Contains(t, resp.Err.Error(), "is not taken on a provider's gateway or access paths", path)
+			assert.Nil(t, req.TokenEntry(), path)
+		}
+	})
+
+	t.Run("discovery in acme/ lists the roles root's groups grant", func(t *testing.T) {
+		resp, _ := e.do(logical.ReadOperation, "acme/sys/introspect/roles", root)
+		require.NoError(t, resp.Err)
+		assert.Equal(t, []string{"warden-admin"}, roleNames(resp.Data["roles"].([]admittedRole)))
+		// As for a ticket of an ancestor, the role-less entry runs under the
+		// request's built-in policies, and names the mount that admitted it.
+		entry := e.audit.requestFor(t, "sys/introspect/roles")
+		assert.Equal(t, e.acme.ID, entry.Auth.NamespaceID)
+		require.NotNil(t, entry.Auth.Discovery)
+		require.Len(t, entry.Auth.Discovery.AdmittedBy, 1)
+		assert.Equal(t, "jwt/", entry.Auth.Discovery.AdmittedBy[0].Mount)
+
+		resp, _ = e.do(logical.ReadOperation, "acme/sys/introspect/roles", nil)
+		assert.Equal(t, http.StatusUnauthorized, status(resp), "acme/ admits the credential nowhere")
+	})
+
+	t.Run("a namespace with its own value uses it without the header", func(t *testing.T) {
+		acmeCtx := namespace.ContextWithNamespace(context.Background(), e.acme)
+		require.NoError(t, e.c.mount(acmeCtx, &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "jwt/"}))
+		e.writeConfig(e.created, map[string]any{"jwt_validation_pubkeys": []string{e.pubPEM}, "bound_audiences": "warden"})
+		setAutoAuthPath(t, e.c, acmeCtx, "auth/jwt/")
+
+		_, req := e.do(logical.CreateOperation, "acme/sys/namespaces/own", nil)
+		assert.True(t, req.Transparent)
+		assert.Equal(t, e.acme.ID, e.audit.requestFor(t, "sys/namespaces/own").Auth.NamespaceID, "admitted through acme/'s own mount")
+
+		_, req = e.do(logical.CreateOperation, "acme/sys/namespaces/own-root", root)
+		assert.True(t, req.Transparent)
+		assert.Equal(t, namespace.RootNamespaceID, e.audit.requestFor(t, "sys/namespaces/own-root").Auth.NamespaceID,
+			"and through root's when it names root")
+	})
+
+	t.Run("without the header it allocates nothing", func(t *testing.T) {
+		req := &logical.Request{HTTPRequest: httptest.NewRequest(http.MethodGet, "/v1/sys/providers", nil)}
+		req.HTTPRequest.Header.Set("Authorization", "Bearer "+e.jwt)
+		assert.Zero(t, testing.AllocsPerRun(1000, func() { _, _ = e.c.authNamespace(e.ctx, req, false) }))
 	})
 }
 
