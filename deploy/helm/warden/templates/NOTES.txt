@@ -7,8 +7,24 @@ Headless service (per-pod DNS for inter-node cluster comms and direct
 operator access while pods are NotReady):
   pod-name.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local
 
-NEXT STEP — first-time initialization
-=====================================
+{{ if trim .Values.bootstrap.hcl -}}
+FIRST BOOT — no root token
+==========================
+The server config holds a bootstrap block (bootstrap.hcl): the cluster
+initializes itself on first boot and mints no root token. Once a pod is
+Ready, sign in through an auth mount the block declares and check what
+it applied:
+
+  warden login -path=<an oidc mount the block declares>
+  warden read sys/bootstrap
+
+To change who may operate Warden, change bootstrap.hcl and run
+helm upgrade: the pods roll one at a time, and the active pod applies
+the block. A block the server refuses keeps the first restarted pod
+from turning Ready, which stops the rollout there.
+{{- else -}}
+NEXT STEP — first-time initialization (deprecated)
+==================================================
 On a fresh install the pods come up uninitialized: readiness fails
 with 501 and they are excluded from the {{ include "warden.fullname" . }}
 Service. Initialize the cluster manually:
@@ -19,11 +35,16 @@ Service. Initialize the cluster manually:
     -H 'Content-Type: application/json' \
     -d '{"secret_shares": 1, "secret_threshold": 1}'
 
-Store the returned root_token and unseal_keys_b64 securely — you
+Store the returned root_token and recovery_keys_base64 securely — you
 cannot recover them later. Once one pod is initialized the rest will
 auto-unseal{{ if eq .Values.seal.type "transit" }} via the Transit
 seal at {{ .Values.seal.transit.address | quote }}{{ else }} using the
 shared static seal key{{ end }} and become Ready within ~30 seconds.
+
+Manual initialization is deprecated and will be removed in a later
+release. Declare who may operate Warden in bootstrap.hcl instead: the
+cluster then initializes itself and no root token exists.
+{{- end }}
 
 {{- if eq .Values.seal.type "static" }}
 

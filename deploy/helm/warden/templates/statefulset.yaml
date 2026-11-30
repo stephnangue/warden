@@ -103,18 +103,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            - name: WARDEN_POSTGRES_URL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.storage.existingSecret | default (include "warden.credentialsSecretName" .) }}
-                  key: {{ .Values.storage.connectionUrlKey }}
-            {{- if eq .Values.seal.type "transit" }}
-            - name: WARDEN_SEAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.seal.transit.existingSecret | default (include "warden.credentialsSecretName" .) }}
-                  key: {{ .Values.seal.transit.tokenKey }}
-            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -152,6 +140,16 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            # The postgres connection URL and the transit seal token, read
+            # through file:// references in the rendered config.
+            - name: postgres-secret
+              mountPath: /secrets/postgres
+              readOnly: true
+            {{- if eq .Values.seal.type "transit" }}
+            - name: seal-secret
+              mountPath: /secrets/seal
+              readOnly: true
+            {{- end }}
             {{- if .Values.audit.enabled }}
             # Writable mount backing the chart-rendered audit "file" block.
             # Swap this emptyDir for a PVC if you need audit logs to
@@ -164,6 +162,12 @@ spec:
               mountPath: /seal
               readOnly: true
             {{- end }}
+            # What the bootstrap block reads through file:// references.
+            {{- range .Values.bootstrap.files }}
+            - name: bootstrap-{{ .name }}
+              mountPath: /bootstrap/{{ .name }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -173,6 +177,23 @@ spec:
             secretName: {{ include "warden.tlsSecretName" . }}
         - name: tmp
           emptyDir: {}
+        # Only the key the config reads is projected, not the whole Secret.
+        - name: postgres-secret
+          secret:
+            secretName: {{ .Values.storage.existingSecret | default (include "warden.credentialsSecretName" .) }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.storage.connectionUrlKey }}
+                path: {{ .Values.storage.connectionUrlKey }}
+        {{- if eq .Values.seal.type "transit" }}
+        - name: seal-secret
+          secret:
+            secretName: {{ .Values.seal.transit.existingSecret | default (include "warden.credentialsSecretName" .) }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.seal.transit.tokenKey }}
+                path: {{ .Values.seal.transit.tokenKey }}
+        {{- end }}
         {{- if .Values.audit.enabled }}
         - name: audit
           emptyDir: {}
@@ -184,4 +205,18 @@ spec:
             items:
               - key: {{ .Values.seal.static.currentKeyKey }}
                 path: key
+        {{- end }}
+        # Readable by the owner and the pod's fsGroup only. A Secret's keys are
+        # symlinks into ..data/, which a file:// reference follows.
+        {{- range .Values.bootstrap.files }}
+        - name: bootstrap-{{ .name }}
+          {{- if .secret }}
+          secret:
+            secretName: {{ .secret }}
+            defaultMode: 0440
+          {{- else }}
+          configMap:
+            name: {{ .configMap }}
+            defaultMode: 0440
+          {{- end }}
         {{- end }}

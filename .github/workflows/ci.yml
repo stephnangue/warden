@@ -183,6 +183,18 @@ jobs:
             --set seal.static.existingSecret=warden-seal \
             --set seal.static.keyId=dev
 
+      - name: helm lint (bootstrap values)
+        run: |
+          helm lint deploy/helm/warden \
+            --set tls.existingSecret=warden-tls \
+            --set storage.existingSecret=warden-db \
+            --set seal.transit.address=https://vault.example.com:8200 \
+            --set seal.transit.keyName=warden-unseal \
+            --set seal.transit.existingSecret=warden-seal \
+            --set-file bootstrap.hcl=deploy/helm/warden/ci/smoke-bootstrap.hcl \
+            --set 'bootstrap.files[0].name=client-ca' \
+            --set 'bootstrap.files[0].secret=warden-smoke-client-ca'
+
       - name: kubeconform (production values)
         run: |
           helm template warden deploy/helm/warden \
@@ -218,6 +230,47 @@ jobs:
             | kubeconform -strict -summary -verbose \
                 -schema-location default \
                 -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+
+      - name: kubeconform (bootstrap values)
+        run: |
+          helm template warden deploy/helm/warden \
+            --namespace warden \
+            --set tls.existingSecret=warden-tls \
+            --set storage.existingSecret=warden-db \
+            --set seal.transit.address=https://vault.example.com:8200 \
+            --set seal.transit.keyName=warden-unseal \
+            --set seal.transit.existingSecret=warden-seal \
+            --set-file bootstrap.hcl=deploy/helm/warden/ci/smoke-bootstrap.hcl \
+            --set 'bootstrap.files[0].name=client-ca' \
+            --set 'bootstrap.files[0].secret=warden-smoke-client-ca' \
+            | kubeconform -strict -summary -verbose
+
+      # An empty bootstrap.hcl must render no block (the server then changes
+      # nothing a block owns); only a body written on purpose, a comment
+      # alone, renders the empty block that takes everything back.
+      - name: bootstrap rendering
+        run: |
+          render() {
+            helm template warden deploy/helm/warden \
+              --set tls.existingSecret=warden-tls \
+              --set storage.existingSecret=warden-db \
+              --set seal.transit.address=https://vault.example.com:8200 \
+              --set seal.transit.keyName=warden-unseal \
+              --set seal.transit.existingSecret=warden-seal \
+              --show-only templates/configmap-config.yaml "$@"
+          }
+          if render | grep -q '30-bootstrap.hcl'; then
+            echo "no bootstrap.hcl rendered a block"; exit 1
+          fi
+          if render --set-string bootstrap.hcl='   ' | grep -q '30-bootstrap.hcl'; then
+            echo "a whitespace-only bootstrap.hcl rendered a block"; exit 1
+          fi
+          if ! render --set-string bootstrap.hcl='# take back everything' | grep -qx '    bootstrap {'; then
+            echo "a comment-only bootstrap.hcl rendered no empty block"; exit 1
+          fi
+          if render --set-string bootstrap.hcl='bootstrap {}' >/dev/null 2>&1; then
+            echo "a bootstrap.hcl holding its own bootstrap { } was not refused"; exit 1
+          fi
 
   helm-smoke:
     name: helm-smoke

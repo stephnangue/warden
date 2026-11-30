@@ -1,16 +1,19 @@
 # Helm value overrides for the helm-smoke CI job.
 # Combined with the secrets created by seal-key.sh and tls-cert.sh
-# alongside the postgres.yaml manifest in this directory, this should
-# bring a single-replica warden up against a real kind cluster.
-# Mirrors values-dev.yaml's shape (single replica, static seal, no
-# topology spread) but pins the image to the locally-built smoke tag.
+# alongside the postgres.yaml manifest in this directory, this brings a
+# three-replica warden up against a real kind cluster. The bootstrap block
+# itself is passed with --set-file (smoke-bootstrap.hcl): the cluster
+# initializes itself, and no root token exists at any point.
+# Static seal and no topology spread, as in values-dev.yaml, with the image
+# pinned to the locally-built smoke tag.
 
 image:
   repository: warden
   tag: smoke
   pullPolicy: Never        # kind load handles the image; never pull
 
-replicaCount: 1
+# Three pods started together: one initializes, the others wait for it.
+replicaCount: 3
 
 topologySpreadConstraints: []
 podDisruptionBudget:
@@ -40,3 +43,10 @@ audit:
   name: default
   description: chart-provisioned smoke-test audit
   filePath: /var/log/warden/audit.log
+
+# The client CA the block's cert mount trusts, read as
+# file:///bootstrap/client-ca/ca.crt. tls-cert.sh creates the Secret.
+bootstrap:
+  files:
+    - name: client-ca
+      secret: warden-smoke-client-ca

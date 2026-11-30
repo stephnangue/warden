@@ -12,6 +12,10 @@
 # switch to a static seal key for unattended unsealing. They are
 # explicitly NOT safe for production — see deploy/helm/warden/values.yaml
 # for the production baseline.
+#
+# This profile declares no bootstrap block, so the cluster still waits for
+# a manual sys/init (see the install notes), which is deprecated. It gets a
+# bootstrap block before manual init is removed.
 
 replicaCount: 1
 
