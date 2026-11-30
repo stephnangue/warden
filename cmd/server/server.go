@@ -568,7 +568,7 @@ func run(cmd *cobra.Command, args []string) error {
 	// Wire Warden to the playground, then check discovery sees what a first-time
 	// user will be told to expect.
 	if pg != nil {
-		if err := bootstrapPlayground(cmd.Context(), newCore, devInitResult.RootToken, pg); err != nil {
+		if err := bootstrapPlayground(cmd.Context(), newCore, pg); err != nil {
 			// Shut the core down before the deferred cleanup removes the audit
 			// directory, so the audit device closes its file first.
 			_ = newCore.Shutdown()
