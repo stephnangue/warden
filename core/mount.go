@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/go-uuid"
 	"github.com/mitchellh/copystructure"
@@ -269,12 +270,22 @@ type MountEntry struct {
 	Config                map[string]any `json:"config"`                            // Config options for this mount
 	SealWrap              bool           `json:"seal_wrap"`                         // Whether to wrap CSPs
 	NamespaceID           string         `json:"namespace_id"`
-	Declarative           bool           `json:"declarative,omitempty"` // True for audit devices declared in the HCL server config (vs. imperatively created via sys/audit/{path}). Declarative entries can only be modified via HCL+restart.
+	Declarative           bool           `json:"declarative,omitempty"` // True for audit devices declared in the HCL server config (vs. imperatively created via sys/audit/{path}), and for auth mounts the server's bootstrap block owns. Declarative entries can only be modified via HCL+restart.
+
+	// Declared is the bootstrap block's mark on an auth mount
+	// (logical.DeclaredMark). Like Declarative, it changes under the auth
+	// table's lock, through setOwnership.
+	Declared *logical.DeclaredMark `json:"declared,omitempty"`
 
 	// namespace contains the populated namespace
 	namespace *namespace.Namespace `json:"-"`
 
 	configMu sync.RWMutex `json:"-"`
+
+	// ownership is Declarative and Declared as the request path reads them,
+	// with no lock, while they may change under the table's: mountAPI,
+	// mountOwned or mountReleased. Set from them on load and by setOwnership.
+	ownership atomic.Uint32
 }
 
 // Clone returns a deep copy of the mount entry
@@ -283,7 +294,11 @@ func (e *MountEntry) Clone() (*MountEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cp.(*MountEntry), nil
+	// The copy skips unexported fields: ownership is set again from the
+	// fields it mirrors.
+	out := cp.(*MountEntry)
+	out.syncOwnership()
+	return out, nil
 }
 
 // Namespace returns the namespace for the mount entry
@@ -723,6 +738,11 @@ func (c *Core) unmountInternal(ctx context.Context, path, class string, updateSt
 	}
 	if entry == nil || entry.Class != class {
 		return logical.ErrNotFoundf("no %s mount found at path %q", class, mountPath)
+	}
+	// Whatever route asked: an owned mount is removed by the bootstrap block
+	// alone.
+	if err := refuseOwnedAuthMount(ctx, entry); err != nil {
+		return err
 	}
 
 	// Get the view for this backend
@@ -1350,6 +1370,7 @@ func (c *Core) fetchAndDecodeMountTableEntry(ctx context.Context, barrier sdklog
 	if err := jsonutil.DecodeJSON(sEntry.Value, entry); err != nil {
 		return nil, err
 	}
+	entry.syncOwnership()
 
 	if entry.UUID == "" {
 		entry.UUID = uuid

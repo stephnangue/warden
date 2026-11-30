@@ -4754,3 +4754,40 @@ func TestResolveExchangeInputs_UserWithEntityPrefixIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// The control-path ownership check allocates nothing on every path that
+// passes: a mount the block never owned (one atomic load, whatever the
+// operation), a read of an owned mount, and the bootstrap's own write to it.
+// A gateway request never calls it: a provider's entry fails the class test
+// before it.
+func TestAuthMountWrite_Allocations(t *testing.T) {
+	c := createTestCore(t)
+	c.authMethods["mock"] = MockProviderFactory
+	ctx := rootCtx()
+	require.NoError(t, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "api/"}))
+	require.NoError(t, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "operators/"}))
+	api := c.router.MatchingMountEntry(ctx, "auth/api/")
+	owned := ownAuthMount(t, c, ctx, "operators/", true, &logical.DeclaredMark{Hash: "h"})
+	bootstrap := withBootstrapWrite(ctx, "h")
+
+	for name, f := range map[string]func() error{
+		"an API mount":                     func() error { return c.authMountWrite(ctx, api, logical.UpdateOperation) },
+		"a read of an owned mount":         func() error { return c.authMountWrite(ctx, owned, logical.ReadOperation) },
+		"the bootstrap's write to its own": func() error { return c.authMountWrite(bootstrap, owned, logical.UpdateOperation) },
+	} {
+		require.NoError(t, f(), name)
+		assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = f() }), name)
+	}
+}
+
+func BenchmarkAuthMountWrite(b *testing.B) {
+	c := createTestCore(b)
+	c.authMethods["mock"] = MockProviderFactory
+	ctx := rootCtx()
+	require.NoError(b, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "api/"}))
+	api := c.router.MatchingMountEntry(ctx, "auth/api/")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = c.authMountWrite(ctx, api, logical.UpdateOperation)
+	}
+}

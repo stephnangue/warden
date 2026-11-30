@@ -53,6 +53,12 @@ func TestGroup_CloneIsDeep(t *testing.T) {
 	assert.Equal(t, len(c.Roles), cap(c.Roles), "no spare capacity")
 	assert.Equal(t, len(c.Rules[1]["workload"]), cap(c.Rules[1]["workload"]))
 	assert.Nil(t, (*Group)(nil).Clone())
+
+	g.Declarative, g.Declared = true, &DeclaredMark{Hash: "h", Salt: []byte{1}}
+	c = g.Clone()
+	require.Equal(t, g, c)
+	c.Declared.Hash, c.Declared.Salt[0] = "x", 2
+	assert.Equal(t, &DeclaredMark{Hash: "h", Salt: []byte{1}}, g.Declared, "the mark is copied, not shared")
 }
 
 func TestGroup_Hash(t *testing.T) {
@@ -61,6 +67,10 @@ func TestGroup_Hash(t *testing.T) {
 	same := testGroup()
 	same.ID, same.CreatedAt, same.UpdatedAt = "other-id", time.Now(), time.Now()
 	assert.Equal(t, base, same.Hash(), "ID and timestamps are not content")
+
+	marked := testGroup()
+	marked.Declarative, marked.Declared = true, &DeclaredMark{Hash: "h", ReleasedAt: time.Now()}
+	assert.Equal(t, base, marked.Hash(), "marking a group is not a change to it")
 
 	zoned := testGroup()
 	zoned.ValidUntil = zoned.ValidUntil.In(time.FixedZone("UTC+2", 2*60*60))

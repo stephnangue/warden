@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"testing"
@@ -632,6 +633,71 @@ func TestIdentityConfig_AutoAuthPath(t *testing.T) {
 	assert.NotEqual(t, acc, cfgReq(logical.ReadOperation, nil).Data["auto_auth_mount_accessor"], "a mount enabled again is a new accessor")
 	resp = cfgReq(logical.DeleteOperation, nil)
 	assert.Equal(t, "", resp.Data["auto_auth_path"], "a reset clears it")
+}
+
+// Root's auto_auth_path while the bootstrap block declares it: the block's own
+// write marks it, and a read shows that. A write through the API changing or
+// clearing it is refused with the ownership wording, and so is a reset, whose
+// refusal says what to write instead; a write of the declared value, or of
+// other fields alone, passes and keeps the mark, across a reload. The store
+// refuses past the handler too. A config stored without the mark (the block
+// released it, or an older binary rewrote it) keeps its value, which the API
+// may change.
+func TestIdentityConfig_DeclaredAutoAuthPath(t *testing.T) {
+	c := setupEntityMounts(t)
+	ctx := rootCtx()
+	mountRawCredentialBackend(t, c, ctx, "ci-fake", "ci/", "")
+	mountRawCredentialBackend(t, c, ctx, "other-fake", "other/", "")
+	cfgReq := func(ctx context.Context, op logical.Operation, data map[string]any) *logical.Response {
+		return tokenRequest(t, c, ctx, rootEntry, op, "identity/config", data)
+	}
+
+	resp := cfgReq(withBootstrapWrite(ctx, "test-declaration"), logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci/"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Equal(t, true, resp.Data["auto_auth_path_declarative"])
+	assert.Equal(t, true, cfgReq(ctx, logical.ReadOperation, nil).Data["auto_auth_path_declarative"])
+
+	const refusal = `auto_auth_path auth/ci/ is owned by the server's bootstrap block; edit the server config and restart instead`
+	for _, path := range []string{"auth/other/", ""} {
+		resp = cfgReq(ctx, logical.UpdateOperation, map[string]any{"auto_auth_path": path})
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+		require.NotNil(t, resp.Err, path)
+		assert.Contains(t, resp.Err.Error(), refusal, path)
+	}
+	resp = cfgReq(ctx, logical.DeleteOperation, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), `auto_auth_path auth/ci/ is owned by the server's bootstrap block, and a reset `+
+		`would clear it; write the other fields back to their defaults instead (unknown_aliases=observe, exempt_mounts="")`)
+
+	resp = cfgReq(ctx, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/ci"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "the declared value: %v", resp.Err)
+	assert.Equal(t, true, resp.Data["auto_auth_path_declarative"])
+	resp = cfgReq(ctx, logical.UpdateOperation, map[string]any{"unknown_aliases": "deny"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Equal(t, "deny", resp.Data["unknown_aliases"])
+	assert.Equal(t, true, resp.Data["auto_auth_path_declarative"], "other fields keep the mark")
+
+	c.identityStore.Unload()
+	require.NoError(t, c.identityStore.Load(ctx))
+	cfg, err := c.identityStore.IdentityConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, cfg.AutoAuthDeclared, "stored with the mark")
+	cfg.AutoAuthMount, cfg.AutoAuthPath = "", ""
+	assert.ErrorContains(t, c.identityStore.SetIdentityConfig(ctx, cfg), refusal)
+	assert.ErrorContains(t, c.identityStore.SetIdentityConfig(ctx, nil), "a reset would clear it")
+
+	raw := fmt.Sprintf(`{"version":1,"config":{"unknown_aliases":"deny","exempt_mounts":null,"auto_auth_mount":%q,"auto_auth_path":"auth/ci/"}}`,
+		accessorOf(t, c, "ci/"))
+	require.NoError(t, c.identityStore.storage.Put(ctx, &sdklogical.StorageEntry{
+		Key: identityConfigKey(namespace.RootNamespace.UUID), Value: []byte(raw)}))
+	c.identityStore.Unload()
+	require.NoError(t, c.identityStore.Load(ctx))
+	resp = cfgReq(ctx, logical.ReadOperation, nil)
+	assert.Equal(t, "auth/ci/", resp.Data["auto_auth_path"], "the value stays")
+	assert.Equal(t, false, resp.Data["auto_auth_path_declarative"])
+	resp = cfgReq(ctx, logical.UpdateOperation, map[string]any{"auto_auth_path": "auth/other/"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Equal(t, "auth/other/", resp.Data["auto_auth_path"])
 }
 
 // At unseal, a namespace's auto_auth_path left in its custom_metadata moves

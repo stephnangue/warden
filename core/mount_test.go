@@ -4,8 +4,10 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/internal/namespace"
@@ -243,6 +245,82 @@ func TestMountEntry_Clone(t *testing.T) {
 	// Deep clone should have independent config map
 	clone.Config["key"] = "modified"
 	assert.Equal(t, "value", entry.Config["key"], "original config should not be modified")
+
+	// The ownership the request path reads is set again on the copy.
+	entry.setOwnership(true, &logical.DeclaredMark{Hash: "h", Salt: []byte{1}})
+	clone, err = entry.Clone()
+	require.NoError(t, err)
+	assert.Equal(t, mountOwned, clone.ownershipState())
+	clone.Declared.Salt[0] = 2
+	assert.Equal(t, byte(1), entry.Declared.Salt[0], "the mark is copied, not shared")
+}
+
+// An auth mount's ownership is decided by Declarative alone: an entry with it
+// and no mark is still owned (an older binary drops the mark, and so does a
+// crash between a create and its config write), one with the mark alone is
+// released. Both are read back from storage as they were stored.
+func TestMountEntry_Ownership(t *testing.T) {
+	c := createTestCore(t)
+	c.authMethods["mock"] = MockProviderFactory
+	ctx := rootCtx()
+	require.NoError(t, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "operators/"}))
+
+	for _, tc := range []struct {
+		name        string
+		declarative bool
+		mark        *logical.DeclaredMark
+		want        uint32
+	}{
+		{"owned", true, &logical.DeclaredMark{Hash: "h"}, mountOwned},
+		{"owned, to be configured again", true, nil, mountOwned},
+		{"released", false, &logical.DeclaredMark{Hash: "h", ReleasedAt: time.Now().UTC()}, mountReleased},
+		{"an API mount", false, nil, mountAPI},
+	} {
+		entry := ownAuthMount(t, c, ctx, "operators/", tc.declarative, tc.mark)
+		assert.Equal(t, tc.want, entry.ownershipState(), tc.name)
+		stored := storedAuthEntry(t, c, entry.UUID)
+		assert.Equal(t, tc.want, stored.ownershipState(), "%s: as stored", tc.name)
+		assert.Equal(t, tc.mark, stored.Declared, tc.name)
+	}
+}
+
+// The request path reads an auth mount's ownership with no lock while it is
+// flipped under the auth table's: run under -race.
+func TestMountEntry_OwnershipConcurrent(t *testing.T) {
+	c := createTestCore(t)
+	c.authMethods["mock"] = MockProviderFactory
+	ctx := rootCtx()
+	require.NoError(t, c.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "operators/"}))
+	entry := c.router.MatchingMountEntry(ctx, "auth/operators/")
+	require.NotNil(t, entry)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					err := c.authMountWrite(ctx, entry, logical.UpdateOperation)
+					if err != nil {
+						assert.Contains(t, err.Error(), "is owned by the server's bootstrap block")
+					}
+				}
+			}
+		}()
+	}
+	mark := &logical.DeclaredMark{Hash: "h"}
+	for i := range 200 {
+		c.authLock.Lock()
+		entry.setOwnership(i%2 == 0, mark)
+		c.authLock.Unlock()
+	}
+	close(stop)
+	wg.Wait()
 }
 
 // TestMountEntry_Namespace tests getting namespace from mount entry

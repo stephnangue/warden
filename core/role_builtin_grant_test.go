@@ -417,23 +417,22 @@ func storeGroupUnchecked(t *testing.T, c *Core, ctx context.Context, g *logical.
 	require.NoError(t, s.commitLocked(ctx, ns, s.namespaceIndex(ns.ID), g, cg))
 }
 
-// countRootGrant makes the group named name count as a grant of warden-root,
-// as a group the bootstrap block declares will: nothing else can make it
-// count yet.
-func countRootGrant(t *testing.T, name string) {
+// declareGroup creates g in ctx's namespace as the server's bootstrap block
+// does: through the store's checks, with the bootstrap marker, so the group
+// is owned.
+func declareGroup(t *testing.T, c *Core, ctx context.Context, g *logical.Group) {
 	t.Helper()
-	testHookRootGrant = func(g *logical.Group) bool { return g.Name == name }
-	t.Cleanup(func() { testHookRootGrant = nil })
+	_, err := c.identityStore.CreateGroup(withBootstrapWrite(ctx, "test-declaration"), g)
+	require.NoError(t, err)
 }
 
 // newBreakGlassEnv is a ticketRequestEnv (root namespace) whose operators are
-// granted every built-in by the group "breakglass", its grant of warden-root
-// counted.
+// granted every built-in by the group "breakglass", which the bootstrap block
+// declares.
 func newBreakGlassEnv(t *testing.T) *ticketRequestEnv {
 	t.Helper()
 	e := newTicketRequestEnv(t)
-	countRootGrant(t, "breakglass")
-	storeGroupUnchecked(t, e.c, e.ctx, &logical.Group{
+	declareGroup(t, e.c, e.ctx, &logical.Group{
 		Name: "breakglass", Type: logical.GroupTypeVirtual, ValidUntil: time.Now().Add(24 * time.Hour),
 		Roles: []string{"warden-admin", "warden-provider-admin", "warden-root", "warden-security-admin", "warden-viewer"},
 		Rules: operatorHumans,
@@ -481,8 +480,7 @@ func TestBuiltinGrant_WorkloadCredentials(t *testing.T) {
 	g.Roles = append(g.Roles, "warden-admin", "warden-provider-admin", "warden-security-admin")
 	_, err = e.c.identityStore.UpdateGroup(e.ctx, g, hash)
 	require.NoError(t, err)
-	countRootGrant(t, "breakglass")
-	storeGroupUnchecked(t, e.c, e.ctx, &logical.Group{Name: "breakglass", Type: logical.GroupTypeVirtual,
+	declareGroup(t, e.c, e.ctx, &logical.Group{Name: "breakglass", Type: logical.GroupTypeVirtual,
 		ValidUntil: time.Now().Add(time.Hour), Roles: []string{"warden-root"}, Rules: deployersGroup().Rules})
 
 	now := time.Now()
@@ -575,6 +573,52 @@ func TestBuiltinGrant_RootRoleGroupWrites(t *testing.T) {
 	resp = roleRequest(t, e.c, rootCtx(), logical.UpdateOperation, "identity/group/legacy-root",
 		map[string]any{"type": "virtual", "roles": []string{"warden-viewer"}})
 	assert.Nil(t, resp.Error())
+}
+
+// A group the bootstrap block declares grants warden-root until its
+// valid_until, and nothing after it, to the same token. The store refuses a
+// declared group granting it with no valid_until, or with one more than 7
+// days after the write, the bootstrap's own write included; 7 days passes. A
+// group holding the block's mark without its ownership (released) grants
+// nothing through it.
+func TestBuiltinGrant_RootRoleDeclaredGroup(t *testing.T) {
+	e := newGrantEnv(t)
+	breakglass := func(name string, until time.Time) *logical.Group {
+		return &logical.Group{Name: name, Type: logical.GroupTypeVirtual, ValidUntil: until,
+			Roles: []string{"warden-root"}, Rules: deployersGroup().Rules}
+	}
+	until := time.Now().Add(time.Hour)
+	declareGroup(t, e.c, e.ctx, breakglass("breakglass", until))
+
+	req := mustTransparent(e, e.token, "warden-root")
+	req.ProofOfPossession = true
+	te := req.TokenEntry()
+	e.c.resolveRoleGrant(req, te, namespace.RootNamespace, time.Now())
+	require.True(t, req.RoleGrant().Granted(), req.RoleGrant().DeniedReason)
+	e.c.resolveRoleGrant(req, te, namespace.RootNamespace, until.Add(time.Second))
+	assert.Equal(t, logical.RoleDeniedNotAssumable, req.RoleGrant().DeniedReason, "past valid_until, the same token is refused")
+
+	bootstrap := withBootstrapWrite(e.ctx, "test-declaration")
+	_, err := e.c.identityStore.CreateGroup(bootstrap, breakglass("forever", time.Time{}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `a group granting "warden-root" ends on its own: set valid_until, at most 7 days ahead`)
+	_, err = e.c.identityStore.CreateGroup(bootstrap, breakglass("too-long", time.Now().Add(7*24*time.Hour+time.Second)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is more than 7 days after this write")
+	_, err = e.c.identityStore.CreateGroup(bootstrap, breakglass("a-week", time.Now().Add(7*24*time.Hour)))
+	require.NoError(t, err, "7 days is the cap")
+
+	for _, name := range []string{"breakglass", "a-week"} {
+		_, err = e.c.identityStore.DeleteGroup(bootstrap, name, logical.GroupTypeVirtual, "", false)
+		require.NoError(t, err)
+	}
+	released := breakglass("released", until)
+	released.Declared = &logical.DeclaredMark{Hash: "test-declaration", ReleasedAt: time.Now()}
+	storeGroupUnchecked(t, e.c, e.ctx, released)
+	req = mustTransparent(e, e.token, "warden-root")
+	req.ProofOfPossession = true
+	e.c.resolveRoleGrant(req, req.TokenEntry(), namespace.RootNamespace, time.Now())
+	assert.Equal(t, logical.RoleDeniedNotAssumable, req.RoleGrant().DeniedReason, "a released group grants nothing through warden-root")
 }
 
 // warden-root resolves in the root namespace alone: in a child namespace with

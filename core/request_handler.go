@@ -1488,6 +1488,17 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 			"role %q is a built-in operator role and has no data plane", te.RoleName)), auth, nil
 	}
 
+	// An auth mount the server's bootstrap block owns is written by the block
+	// alone: a write to any of its control paths is refused here, once the
+	// request is authorized and audited, and the first write to one it
+	// released drops its mark. Its sign-in paths are login requests and never
+	// get here, and a provider's entry fails the first test.
+	if entry != nil && entry.Class == mountClassAuth {
+		if err := c.authMountWrite(ctx, entry, req.Operation); err != nil {
+			return logical.ErrorResponse(err), auth, nil
+		}
+	}
+
 	// For streaming requests, mint credentials (unless StreamUnauthenticated).
 	// An identity path never mints: it takes no role, so there is nothing to
 	// mint for.

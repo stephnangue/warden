@@ -24,6 +24,7 @@ const deployersGroupJSON = `{"data":{
 	"hash":"h1",
 	"created_at":"2026-10-20T10:00:00Z",
 	"updated_at":"2026-10-20T10:00:00Z",
+	"declarative":true,
 	"warnings":["role \"deploy\" does not exist yet; the group grants it once it does"]
 }}`
 
@@ -66,6 +67,7 @@ func TestSys_ReadUpdateGroup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.MethodGet, rec.method)
 	assert.Equal(t, "deployers", g.Name)
+	assert.True(t, g.Declarative)
 	assert.False(t, rec.query.Has("type"), "no type when none is asked for")
 
 	_, err = client.Sys().ReadGroup("deployers", "virtual")
@@ -90,7 +92,8 @@ func TestSys_IdentityConfigAutoAuthPath(t *testing.T) {
 		"unknown_aliases":"observe",
 		"exempt_mounts":[],
 		"auto_auth_path":"auth/ci/",
-		"auto_auth_mount_accessor":"auth_jwt_1a2b3c4d"
+		"auto_auth_mount_accessor":"auth_jwt_1a2b3c4d",
+		"auto_auth_path_declarative":true
 	}}`)
 
 	cfg, err := client.Sys().WriteIdentityConfig(&IdentityConfigInput{AutoAuthPath: strPtr("auth/ci/")})
@@ -99,6 +102,7 @@ func TestSys_IdentityConfigAutoAuthPath(t *testing.T) {
 	assert.Equal(t, map[string]any{"auto_auth_path": "auth/ci/"}, rec.body)
 	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
 	assert.Equal(t, "auth_jwt_1a2b3c4d", cfg.AutoAuthMountAccessor)
+	assert.True(t, cfg.AutoAuthPathDeclarative)
 
 	_, err = client.Sys().WriteIdentityConfig(&IdentityConfigInput{AutoAuthPath: strPtr("")})
 	require.NoError(t, err)

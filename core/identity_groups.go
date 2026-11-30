@@ -152,14 +152,16 @@ func (s *IdentityStore) CreateGroup(ctx context.Context, g *logical.Group) ([]st
 		if cur.groupsByName[g.Name] != nil {
 			return ErrGroupAlreadyExists
 		}
-		// The caps bound what recomputes evaluate: virtual groups only.
-		if max := int(s.maxVirtualGroups.Load()); g.Type == logical.GroupTypeVirtual && len(cur.virtualGroups) >= max {
-			return fmt.Errorf("%w: the namespace has %d/%d virtual groups", ErrTooManyVirtualGroups, len(cur.virtualGroups), max)
+		// The caps bound what recomputes evaluate: virtual groups only. They
+		// count the API's groups alone: the bootstrap block has caps of its
+		// own, and no one who writes groups can keep its groups out.
+		if max := int(s.maxVirtualGroups.Load()); g.Type == logical.GroupTypeVirtual && !g.Declarative && cur.apiVirtualGroups() >= max {
+			return fmt.Errorf("%w: the namespace has %d/%d virtual groups", ErrTooManyVirtualGroups, cur.apiVirtualGroups(), max)
 		}
 		if max := logical.MaxStaticGroupsPerNamespace; g.Type == logical.GroupTypeStatic && cur.members.groups >= max {
 			return fmt.Errorf("%w: the namespace has %d/%d static groups", ErrTooManyStaticGroups, cur.members.groups, max)
 		}
-		if err := s.checkSelectorsLocked(cur, nil, cg); err != nil {
+		if err := s.checkSelectorsLocked(cur, nil, cg, g.Declarative); err != nil {
 			return err
 		}
 		if err := s.checkStaticMembersLocked(cur, nil, g); err != nil {
@@ -212,13 +214,16 @@ func (s *IdentityStore) UpdateGroup(ctx context.Context, g *logical.Group, expec
 		if old == nil {
 			return ErrGroupNotFound
 		}
+		if err := refuseOwnedGroup(ctx, old.Group); err != nil {
+			return err
+		}
 		if expectedHash != "" && old.hash != expectedHash {
 			return ErrGroupChanged
 		}
 		if g.Type != old.Type {
 			return &GroupTypeMismatchError{Name: g.Name, Stored: old.Type}
 		}
-		if err := s.checkSelectorsLocked(cur, old, cg); err != nil {
+		if err := s.checkSelectorsLocked(cur, old, cg, g.Declarative); err != nil {
 			return err
 		}
 		if err := s.checkStaticMembersLocked(cur, old.Group, g); err != nil {
@@ -238,15 +243,22 @@ func (s *IdentityStore) UpdateGroup(ctx context.Context, g *logical.Group, expec
 
 // checkSelectorsLocked refuses a write that would take the namespace past its
 // cap on the selectors of virtual groups' rules: cur's total, less old's
-// selectors (the group replaced, if any), plus next's. Caller holds mu.
-func (s *IdentityStore) checkSelectorsLocked(cur *nsIndex, old, next *groupEntry) error {
-	total := cur.selectors + next.selectors()
-	if old != nil {
+// selectors (the group replaced, if any), plus next's. Only the API's groups
+// count: a write that leaves the group owned by the bootstrap block (owned)
+// adds nothing and is not checked, and an owned old frees nothing. Caller
+// holds mu.
+func (s *IdentityStore) checkSelectorsLocked(cur *nsIndex, old, next *groupEntry, owned bool) error {
+	if owned {
+		return nil
+	}
+	current := cur.apiSelectors()
+	total := current + next.selectors()
+	if old != nil && !old.Declarative {
 		total -= old.selectors()
 	}
 	if maxSelectors := int(s.maxSelectors.Load()); total > maxSelectors {
 		return fmt.Errorf("%w: this write would make %d/%d virtual selectors (currently %d; every key of every rule counts, \"mount\" included)",
-			ErrTooManySelectors, total, maxSelectors, cur.selectors)
+			ErrTooManySelectors, total, maxSelectors, current)
 	}
 	return nil
 }
@@ -329,6 +341,9 @@ func (s *IdentityStore) DeleteGroup(ctx context.Context, name string, t logical.
 		old := cur.groupsByName[name]
 		if old == nil {
 			return ErrGroupNotFound
+		}
+		if err := refuseOwnedGroup(ctx, old.Group); err != nil {
+			return err
 		}
 		if t != "" && old.Type != t {
 			return &GroupTypeMismatchError{Name: name, Stored: old.Type}
@@ -572,11 +587,13 @@ func (s *IdentityStore) readGroup(ctx context.Context, nsUUID, id string) (*grou
 // validateGroup normalizes g in place, checks it and compiles it. It reads the
 // role store and the auth mounts, so it runs before mu is taken. A role that
 // does not exist, or a fact or mount nothing in the namespace answers, is a
-// warning, not an error: either may be created after the group.
+// warning, not an error: either may be created after the group. g's ownership
+// is set from the request in ctx (stampGroupOwnership).
 func (s *IdentityStore) validateGroup(ctx context.Context, ns *namespace.Namespace, g *logical.Group) (*groupEntry, []string, error) {
 	if g == nil {
 		return nil, nil, logical.ErrBadRequest("group is required")
 	}
+	stampGroupOwnership(ctx, g)
 	if !validSysName(g.Name) {
 		return nil, nil, logical.ErrBadRequestf("invalid group name %q: %s", g.Name, sysNameRule)
 	}
@@ -612,13 +629,19 @@ func (s *IdentityStore) validateGroup(ctx context.Context, ns *namespace.Namespa
 	g.Roles = roles
 	// warden-root skips every check. Whoever writes groups through the API
 	// (warden-security-admin) would otherwise make itself root, past every
-	// deny: only a group the server's bootstrap block declares grants it. An
-	// update that sends no roles keeps the stored ones, so a group stored
+	// deny: only a group the server's bootstrap block declares grants it, and
+	// only for at most 7 days from the write, the block's own write included.
+	// An update that sends no roles keeps the stored ones, so a group stored
 	// with warden-root before the upgrade is refused here too, and the
 	// message says what to send.
 	if slices.Contains(g.Roles, builtinRootRole) {
-		return nil, nil, logical.ErrBadRequestf(
-			"role %q is granted only by a group the server's bootstrap block declares; send roles without it", builtinRootRole)
+		if !g.Declarative {
+			return nil, nil, logical.ErrBadRequestf(
+				"role %q is granted only by a group the server's bootstrap block declares; send roles without it", builtinRootRole)
+		}
+		if err := checkRootGrantWindow(g, time.Now()); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	var warnings []string

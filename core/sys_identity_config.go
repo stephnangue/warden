@@ -57,17 +57,19 @@ func (b *SystemBackend) pathIdentityConfig() []*framework.Path {
 }
 
 // identityConfigToMap renders cfg for a response: each exempt mount by its
-// current path, and by accessor, which still names a mount disabled since.
+// current path, and by accessor, which still names a mount disabled since;
+// and whether the server's bootstrap block declares auto_auth_path.
 func (b *SystemBackend) identityConfigToMap(cfg *identityConfig) map[string]any {
 	exempt := make([]map[string]any, len(cfg.ExemptMounts))
 	for i, acc := range cfg.ExemptMounts {
 		exempt[i] = map[string]any{"mount": b.core.aliasMountPath(acc), "mount_accessor": acc}
 	}
 	return map[string]any{
-		"unknown_aliases":          cfg.mode(),
-		"exempt_mounts":            exempt,
-		"auto_auth_path":           cfg.AutoAuthPath,
-		"auto_auth_mount_accessor": cfg.AutoAuthMount,
+		"unknown_aliases":            cfg.mode(),
+		"exempt_mounts":              exempt,
+		"auto_auth_path":             cfg.AutoAuthPath,
+		"auto_auth_mount_accessor":   cfg.AutoAuthMount,
+		"auto_auth_path_declarative": cfg.AutoAuthDeclared,
 	}
 }
 
@@ -180,6 +182,11 @@ func (b *SystemBackend) handleIdentityConfigWrite(ctx context.Context, req *logi
 		}
 	}
 
+	// Before the lock-out guard, so a declared value is refused for what it is
+	// rather than after a force that could not help. The store checks again.
+	if err := refuseDeclaredAutoAuth(ctx, prev, cfg); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 	forced, err := forceLockout("this config", writerLockout(ctx, prev, cfg, req.TokenEntry()), d.Get("force").(bool))
 	if err != nil {
 		return logical.ErrorResponse(err), nil
@@ -201,6 +208,9 @@ func (b *SystemBackend) handleIdentityConfigDelete(ctx context.Context, req *log
 	prev, err := b.core.identityStore.IdentityConfig(ctx)
 	if err != nil {
 		return b.entityErrorResponse("", err), nil
+	}
+	if err := refuseDeclaredAutoAuth(ctx, prev, nil); err != nil {
+		return logical.ErrorResponse(err), nil
 	}
 	forced, err := forceLockout("the defaults", writerLockout(ctx, prev, &identityConfig{}, req.TokenEntry()), d.Get("force").(bool))
 	if err != nil {

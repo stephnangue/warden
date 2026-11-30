@@ -148,6 +148,11 @@ func (b *SystemBackend) handleAuthCreate(ctx context.Context, req *logical.Reque
 		Description: description,
 		Config:      config,
 	}
+	// The bootstrap's own create is owned from the write that creates it, so
+	// it never exists unmarked. Its mark comes with its config write.
+	if _, ok := bootstrapWrite(ctx); ok {
+		entry.setOwnership(true, nil)
+	}
 
 	// Mount via Core
 	if err := b.core.mount(ctx, entry); err != nil {
@@ -202,6 +207,7 @@ func (b *SystemBackend) handleAuthRead(ctx context.Context, req *logical.Request
 		"description": entry.Description,
 		"accessor":    entry.Accessor,
 		"config":      maskedConfig,
+		"declarative": entry.Declarative,
 	}
 	if n := b.core.authRoleLeftoverCount(entry.UUID); n > 0 {
 		appendWarnings(data, authRoleLeftoverWarning(entry.Path, n))
@@ -330,6 +336,7 @@ func (b *SystemBackend) handleAuthList(ctx context.Context, req *logical.Request
 			"description": entry.Description,
 			"accessor":    entry.Accessor,
 			"config":      maskedConfig,
+			"declarative": entry.Declarative,
 		}
 	}
 
