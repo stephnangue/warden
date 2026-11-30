@@ -11,14 +11,17 @@ import (
 	"testing"
 	"time"
 
+	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/core/seal"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // newConfiguredCore builds a core from raw, the server config.
@@ -298,4 +301,103 @@ func TestInitialize_InitLockReleasedWhenAlreadyInitialized(t *testing.T) {
 	assert.Equal(t, 1, already)
 
 	assert.NoError(t, cores[0].refuseWhileInitializing(), "the init lock is free")
+}
+
+// rotatingSealCore builds a core on storage of its own, sealed by a seal
+// whose first key has the ID "k1" and whose config holds an empty bootstrap
+// block, as autoSealCore does. log nil keeps the default logger.
+func rotatingSealCore(t *testing.T, log *logger.GatedLogger) (*Core, *RotatingTestWrapper) {
+	t.Helper()
+	w := NewRotatingTestWrapper("k1")
+	as, err := NewAutoSeal(seal.NewAccess(w))
+	require.NoError(t, err)
+	phys, _ := newInmemHABackends(t)
+	c := createHACoreWith(t, phys, nil, "http://node1:8400", func(conf *CoreConfig) {
+		conf.Seal = as
+		conf.Bootstrap = &config.BootstrapBlock{}
+		if log != nil {
+			conf.Logger = log
+		}
+	})
+	t.Cleanup(func() { _ = c.Shutdown() })
+	return c, w
+}
+
+// storedKeyID returns the ID of the seal key the entry at path is encrypted
+// under.
+func storedKeyID(t *testing.T, c *Core, path string) string {
+	t.Helper()
+	pe, err := c.physical.Get(context.Background(), path)
+	require.NoError(t, err)
+	require.NotNil(t, pe, path)
+	blob := &wrapping.BlobInfo{}
+	require.NoError(t, proto.Unmarshal(pe.Value, blob))
+	require.NotNil(t, blob.KeyInfo, path)
+	return blob.KeyInfo.KeyId
+}
+
+// A cluster that initialized itself has no recovery key. When the seal's key
+// rotates, the next activation re-encrypts its stored keys under the new key,
+// with no warning, so the node still unseals once the old key is destroyed.
+func TestAutoInit_StoredKeysFollowTheSealKey(t *testing.T) {
+	ctx := context.Background()
+	logs := &lockedBuffer{}
+	log, _ := logger.NewGatedLogger(&logger.Config{Level: logger.WarnLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	c, w := rotatingSealCore(t, log)
+	require.NoError(t, c.NewAutoInit().Pass(ctx))
+	require.False(t, c.Sealed())
+	assert.Equal(t, "k1", storedKeyID(t, c, StoredBarrierKeysPath))
+
+	w.Rotate("k2")
+	require.NoError(t, c.Seal())
+	require.NoError(t, c.NewAutoInit().Pass(ctx), "unsealed under k1, which still decrypts")
+	assert.Equal(t, "k2", storedKeyID(t, c, StoredBarrierKeysPath), "re-encrypted at activation")
+	assert.NotContains(t, logs.String(), "upgrade seal keys failed")
+
+	w.Drop("k1")
+	require.NoError(t, c.Seal())
+	require.NoError(t, c.NewAutoInit().Pass(ctx))
+	assert.False(t, c.Sealed(), "unsealed with k1 destroyed")
+}
+
+// initWithRecoveryKey initializes c by hand with one recovery share, as
+// sys/init does, and unseals it.
+func initWithRecoveryKey(t *testing.T, c *Core) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := c.Initialize(ctx, &InitParams{BarrierConfig: &SealConfig{SecretShares: 1, SecretThreshold: 1, StoredShares: 1},
+		RecoveryConfig: &SealConfig{SecretShares: 1, SecretThreshold: 1}, SkipRootToken: true})
+	require.NoError(t, err)
+	require.NoError(t, c.UnsealWithStoredKeys(ctx))
+}
+
+// A cluster initialized with a recovery key re-encrypts both its stored keys
+// and its recovery key when the seal's key rotates.
+func TestUpgradeKeys_RecoveryKeyFollowsTheSealKey(t *testing.T) {
+	ctx := context.Background()
+	c, w := rotatingSealCore(t, nil)
+	initWithRecoveryKey(t, c)
+	assert.Equal(t, "k1", storedKeyID(t, c, recoveryKeyPath))
+
+	w.Rotate("k2")
+	require.NoError(t, c.Seal())
+	require.NoError(t, c.UnsealWithStoredKeys(ctx))
+	assert.Equal(t, "k2", storedKeyID(t, c, StoredBarrierKeysPath))
+	assert.Equal(t, "k2", storedKeyID(t, c, recoveryKeyPath))
+}
+
+// A recovery key that can't be upgraded is reported, and the stored keys are
+// re-encrypted anyway: they are what unseals the node.
+func TestUpgradeKeys_RecoveryKeyFailureKeepsStoredKeysMoving(t *testing.T) {
+	ctx := context.Background()
+	c, w := rotatingSealCore(t, nil)
+	initWithRecoveryKey(t, c)
+	require.NoError(t, c.physical.Put(ctx, &physical.Entry{Key: recoveryKeyPath, Value: []byte{0xff}}))
+
+	w.Rotate("k2")
+	as, ok := c.seal.(*autoSeal)
+	require.True(t, ok)
+	assert.ErrorContains(t, as.UpgradeKeys(ctx), "recovery key")
+	assert.Equal(t, "k2", storedKeyID(t, c, StoredBarrierKeysPath))
 }
