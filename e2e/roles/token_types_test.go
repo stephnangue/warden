@@ -16,7 +16,8 @@ import (
 // conditions see them:
 //
 //   - a caller admitted by an auth mount runs on an identity_token whose ID
-//     starts wdi_; the root token is a service_token whose ID starts wds_;
+//     starts wdi_, warden-root's included: the e2e operator, admitted by its
+//     cert mount;
 //   - a CBP condition on agent.token_type == "identity_token" allows the
 //     admitted caller, one on "service_token" refuses it;
 //   - the same JWT admitted at a jwt mount and at a kubernetes mount (whose API
@@ -69,7 +70,7 @@ func TestTokenTypes_AuditAndCEL(t *testing.T) {
 		t.Fatalf("the role was not granted, so the condition decided nothing: %s", body)
 	}
 
-	// A request on the root token, for its audit entry.
+	// A request as the e2e operator, under warden-root, for its audit entry.
 	h.APIRequest(t, "GET", probePath, port, "")
 
 	entries := gatewayEntries(t, port, identity, start, 2)
@@ -87,7 +88,8 @@ func TestTokenTypes_AuditAndCEL(t *testing.T) {
 	root := h.AwaitAuditEntries(t, h.NodeNumberForPort(port), "e2e-roles-tt-probe", 1, func(e audit.LogEntry) bool {
 		return e.Type == string(audit.EntryTypeResponse) && e.Auth != nil && !e.Timestamp.Before(start)
 	})[0]
-	if root.Auth.TokenType != "service_token" || !strings.HasPrefix(root.Auth.TokenID, "wds_") {
-		t.Errorf("root token request: token %q of type %q, want a service_token wds_ ID", root.Auth.TokenID, root.Auth.TokenType)
+	if root.Auth.TokenType != "identity_token" || !strings.HasPrefix(root.Auth.TokenID, "wdi_") || root.Auth.RoleName != h.OperatorRole {
+		t.Errorf("warden-root request: token %q of type %q under role %q, want an identity_token wdi_ ID under %s",
+			root.Auth.TokenID, root.Auth.TokenType, root.Auth.RoleName, h.OperatorRole)
 	}
 }

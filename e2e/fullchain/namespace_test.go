@@ -92,9 +92,8 @@ var (
 // teardownNamespaceEnvBestEffort removes the namespace, and with it everything
 // mounted inside. Called from TestMain, so it takes no *testing.T.
 func teardownNamespaceEnvBestEffort(port int) {
-	token := h.RootTokenBestEffort()
 	h.TryRequest("DELETE", fmt.Sprintf("%s/v1/sys/namespaces/%s", h.NodeURL(port), nsName),
-		map[string]string{"X-Warden-Token": token}, "")
+		h.OperatorHeaders(nil), "")
 }
 
 // waitForNamespaceGone blocks until the namespace no longer exists, so a create

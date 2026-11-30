@@ -110,7 +110,8 @@ func TestRequestWithNoToken(t *testing.T) {
 	}
 }
 
-// TestRootPolicyAccess verifies root token can access system endpoints (T-064).
+// TestRootPolicyAccess verifies warden-root, the e2e operator's role, can
+// access system endpoints (T-064).
 func TestRootPolicyAccess(t *testing.T) {
 	port := h.GetLeaderPort(t)
 

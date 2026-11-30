@@ -23,9 +23,7 @@ func TestJSON_NamespaceCreateWithJSON(t *testing.T) {
 		h.CleanupNamespaces(t, port, path)
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "namespace", "create", path,
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "namespace", "create", path,
 		"--json", `{"custom_metadata":{"environment":"e2e","team":"agents"}}`,
 		"-o", "json")
 	if err != nil {
@@ -64,9 +62,7 @@ func TestJSON_NamespaceUpdateWithJSON(t *testing.T) {
 		h.CleanupNamespaces(t, port, path)
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "namespace", "update", path,
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "namespace", "update", path,
 		"--json", `{"custom_metadata":{"environment":"updated","team":"agents"}}`,
 		"-o", "json")
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -31,11 +32,11 @@ func E2EDir() string {
 	// Tests run from their own package dir (e2e/cluster/, e2e/vault/, etc.)
 	wd, _ := os.Getwd()
 	for d := wd; d != "/"; d = filepath.Dir(d) {
-		if _, err := os.Stat(filepath.Join(d, "e2e", ".root_token")); err == nil {
+		if _, err := os.Stat(filepath.Join(d, "e2e", "setup.sh")); err == nil {
 			return filepath.Join(d, "e2e")
 		}
 		// Also check if we're inside e2e/ already
-		if _, err := os.Stat(filepath.Join(d, ".root_token")); err == nil {
+		if _, err := os.Stat(filepath.Join(d, "setup.sh")); err == nil {
 			return d
 		}
 	}
@@ -43,14 +44,109 @@ func E2EDir() string {
 	return filepath.Join(wd, "..")
 }
 
-// RootToken reads the root token from .root_token file.
-func RootToken(t *testing.T) string {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(E2EDir(), ".root_token"))
+// The e2e operator. The cluster initializes from a bootstrap block
+// (setup.sh) and mints no root token: its operator is a client certificate,
+// CN e2e-operator, issued by the e2e client CA, which the block's cert mount
+// auth/e2e-operator/ trusts and its group e2e-operator grants warden-root
+// until a date six days after setup (warden-root's cap is seven). A run of
+// setup.sh renews it.
+const (
+	// OperatorRole is the role the operator acts under.
+	OperatorRole = "warden-root"
+	// OperatorMount is the cert mount the bootstrap block declares for the
+	// operator, and root's auto_auth_path.
+	OperatorMount = "auth/e2e-operator/"
+	// operatorHeader marks a request DoRequest and TryRequest send as the
+	// operator (OperatorHeaders). It never goes out.
+	operatorHeader = "X-E2e-Operator"
+)
+
+// OperatorCertFiles returns the e2e operator's certificate and key files.
+func OperatorCertFiles() (cert, key string) {
+	d := filepath.Join(E2EDir(), ".certs")
+	return filepath.Join(d, "operator.crt"), filepath.Join(d, "operator.key")
+}
+
+// RenderedConfigsDir is where setup.sh writes the nodes' configs, each the
+// tracked e2e/configs/node<N>.hcl plus the bootstrap block, with the
+// operator group's date and the CA's absolute path: a node starts from it,
+// and a helper that changes a node's config edits it there.
+func RenderedConfigsDir() string { return filepath.Join(E2EDir(), ".configs") }
+
+// operatorValidUntilFile holds the operator group's valid_until, as setup.sh
+// declared it.
+func operatorValidUntilFile() string {
+	return filepath.Join(RenderedConfigsDir(), "operator-valid-until")
+}
+
+// errOperatorExpired names the cause of the 403 every operator request gets
+// once the group's date has passed.
+var errOperatorExpired = fmt.Errorf("the e2e operator's group has expired; run setup.sh again")
+
+// operatorExpired reports whether the operator group's date has passed.
+func operatorExpired() bool {
+	b, err := os.ReadFile(operatorValidUntilFile())
 	if err != nil {
-		t.Fatalf("failed to read root token: %v", err)
+		return false
 	}
-	return strings.TrimSpace(string(data))
+	until, err := time.Parse(time.RFC3339, strings.TrimSpace(string(b)))
+	return err == nil && time.Now().After(until)
+}
+
+// operatorCert loads the operator's certificate once.
+var operatorCert = sync.OnceValues(func() (tls.Certificate, error) {
+	cert, key := OperatorCertFiles()
+	return tls.LoadX509KeyPair(cert, key)
+})
+
+// OperatorHeaders returns headers that make DoRequest and TryRequest send a
+// request as the e2e operator: over the node's direct listener (DirectPort),
+// where the handshake's certificate proves its key, with the operator's
+// certificate, under warden-root, authenticated in the root namespace
+// whatever namespace the request names. extra is merged over them.
+func OperatorHeaders(extra map[string]string) map[string]string {
+	h := map[string]string{
+		operatorHeader:            "1",
+		"X-Warden-Role":           OperatorRole,
+		"X-Warden-Auth-Namespace": "/",
+	}
+	for k, v := range extra {
+		h[k] = v
+	}
+	return h
+}
+
+// OperatorCLIEnv is the environment that makes the warden CLI act as the e2e
+// operator. The CLI helpers point it at the direct listener.
+func OperatorCLIEnv() map[string]string {
+	cert, key := OperatorCertFiles()
+	return map[string]string{
+		"WARDEN_CLIENT_CERT":    cert,
+		"WARDEN_CLIENT_KEY":     key,
+		"WARDEN_ROLE":           OperatorRole,
+		"WARDEN_AUTH_NAMESPACE": "/",
+		"WARDEN_TOKEN":          "",
+	}
+}
+
+// directURL returns rawURL with a node's API port replaced by its direct
+// listener's; any other URL as it is.
+func directURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() != "127.0.0.1" {
+		return rawURL
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		return rawURL
+	}
+	for _, p := range NodePorts {
+		if p == port {
+			u.Host = fmt.Sprintf("127.0.0.1:%d", DirectPort(port))
+			return u.String()
+		}
+	}
+	return rawURL
 }
 
 // NodeURL returns the base URL for a given port (HTTPS, self-signed cert).
@@ -111,21 +207,35 @@ func doHTTP(method, rawURL string, headers map[string]string, body string) (int,
 		bodyReader = strings.NewReader(body)
 	}
 
+	operator := headers[operatorHeader] != ""
+	if operator {
+		if operatorExpired() {
+			return 0, nil, errOperatorExpired
+		}
+		rawURL = directURL(rawURL)
+	}
 	req, err := http.NewRequest(method, rawURL, bodyReader)
 	if err != nil {
 		return 0, nil, err
 	}
 	applyHeaders(req, headers)
+	req.Header.Del(operatorHeader)
 	if body != "" && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	signBoundTicket(req)
 
+	tlsConfig := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // self-signed e2e cert
+	if operator {
+		cert, err := operatorCert()
+		if err != nil {
+			return 0, nil, fmt.Errorf("the e2e operator's certificate (run setup.sh): %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
 	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed e2e cert
-		},
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: tlsConfig},
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -140,25 +250,19 @@ func doHTTP(method, rawURL string, headers map[string]string, body string) (int,
 	return resp.StatusCode, respBody, nil
 }
 
-// APIRequest makes an authenticated API request using root token.
+// APIRequest makes an API request as the e2e operator (OperatorHeaders).
 func APIRequest(t *testing.T, method, path string, port int, body string) (int, []byte) {
 	t.Helper()
-	token := RootToken(t)
 	u := fmt.Sprintf("%s/v1/%s", NodeURL(port), path)
-	headers := map[string]string{"X-Warden-Token": token}
-	return DoRequest(t, method, u, headers, body)
+	return DoRequest(t, method, u, OperatorHeaders(nil), body)
 }
 
-// NSAPIRequest makes a namespace-scoped API request.
+// NSAPIRequest makes a namespace-scoped API request as the e2e operator, who
+// authenticates in the root namespace.
 func NSAPIRequest(t *testing.T, method, path, namespace string, port int, body string) (int, []byte) {
 	t.Helper()
-	token := RootToken(t)
 	u := fmt.Sprintf("%s/v1/%s", NodeURL(port), path)
-	headers := map[string]string{
-		"X-Warden-Token":     token,
-		"X-Warden-Namespace": namespace,
-	}
-	return DoRequest(t, method, u, headers, body)
+	return DoRequest(t, method, u, OperatorHeaders(map[string]string{"X-Warden-Namespace": namespace}), body)
 }
 
 // --- JSON Helpers ---

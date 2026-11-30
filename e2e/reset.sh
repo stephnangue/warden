@@ -50,7 +50,7 @@ docker exec e2e-postgres-warden psql -U warden -d warden -c \
 # Clean up local state
 echo ""
 echo "Cleaning up local state..."
-rm -f "$SCRIPT_DIR/.root_token"
+rm -rf "$SCRIPT_DIR/.configs"
 rm -f "$SCRIPT_DIR/.logs"/*.log
 rm -f "$SCRIPT_DIR/configs/seal.key"
 

@@ -225,10 +225,12 @@ func TestAccessBackend_ImplicitAuth(t *testing.T) {
 		if status, body := h.APIRequest(t, "PUT", accessMount+"/config", leader, `{"auto_auth_path":""}`); status != 204 && status != 200 {
 			t.Fatalf("clear auto_auth_path (status %d): %s", status, body)
 		}
+		// The request falls to root's auto_auth_path, the e2e operator's
+		// cert mount, which admits no JWT.
 		status, body := accessRequest(t, leader, "?role="+accessRole,
 			map[string]string{"Authorization": "Bearer " + jwt})
-		if status != 403 {
-			t.Fatalf("expected 403, got %d: %s", status, body)
+		if status != 401 || !strings.Contains(string(body), h.OperatorMount) {
+			t.Fatalf("expected 401 from root's auto_auth_path, got %d: %s", status, body)
 		}
 	})
 }

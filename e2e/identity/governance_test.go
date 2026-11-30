@@ -60,7 +60,9 @@ func TestGovernance_EndToEnd(t *testing.T) {
 	h.EnableAuth(t, port, "", jwtA, "jwt", h.HydraJWTConfig(nil))
 	h.EnableAuth(t, port, "", jwtB, "jwt", h.HydraJWTConfig(nil))
 	deleteEntityAtEnd(t, port, agent)
-	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/identity/config") })
+	// The bootstrap block owns root's auto_auth_path, so the config is never
+	// deleted: its other settings go back to their defaults.
+	t.Cleanup(func() { resetRootIdentityConfigBestEffort(port) })
 	policyA := h.VaultProvider(t, port, "", vaultA, jwtA)
 	policyB := h.VaultProvider(t, port, "", vaultB, jwtB)
 	for _, role := range []string{deploy, prod} {
@@ -191,9 +193,11 @@ func TestGovernance_EndToEnd(t *testing.T) {
 
 	// 6. deny, with jwtB exempt: the pipeline's cached admission is refused
 	// through jwtA, admitted through jwtB; the governed agent is not judged,
-	// nor is Ada, a human, whose menu still lists her role.
+	// nor is Ada, a human, whose menu still lists her role. The e2e operator's
+	// mount is exempt too: its certificate is an unclaimed identity, and every
+	// suite acts through it.
 	cli(t, port, "identity", "config", "write", "-json", h.JSON(t, map[string]any{
-		"unknown_aliases": "deny", "exempt_mounts": []string{h.AuthMountPath(jwtB)},
+		"unknown_aliases": "deny", "exempt_mounts": []string{h.AuthMountPath(jwtB), h.OperatorMount},
 	}))
 	call("the pipeline", pipeJWT, vaultA, deploy, 403, "native identity ("+h.AuthMountPath(jwtA)+", "+pipeID+") is unclaimed; unknown_aliases=deny")
 	call("the pipeline", pipeJWT, vaultB, deploy, 200, "")
@@ -203,7 +207,9 @@ func TestGovernance_EndToEnd(t *testing.T) {
 	status, body := h.TicketRequest(t, "GET", "sys/introspect/roles", port, h.SessionTicket(t, adaHome), nil)
 	expectStatus(t, "Ada's menu under deny", status, body, http.StatusOK)
 	assert(strings.Contains(string(body), `"`+admin+`"`), "Ada's menu under deny: %s, want her role %s", body, admin)
-	cli(t, port, "identity", "config", "reset")
+	// Back to the defaults; a reset would clear auto_auth_path, which the
+	// bootstrap block owns.
+	cli(t, port, "identity", "config", "write", "-json", rootIdentityDefaults)
 
 	// Steps 7 to 10 run under the default config, observe: what refuses the
 	// agent there is its entity's state and the claim rule, not deny.

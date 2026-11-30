@@ -13,14 +13,12 @@
 package msgraph
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -292,23 +290,8 @@ func setup(t *testing.T, port int) {
 }
 
 func teardownBestEffort(port int) {
-	token := rootTokenBestEffort()
-	if token == "" {
-		return
-	}
-	client := &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // self-signed e2e cert
-	}
 	del := func(path string) {
-		req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/v1/%s", h.NodeURL(port), path), nil)
-		if err != nil {
-			return
-		}
-		req.Header.Set("X-Warden-Token", token)
-		if resp, err := client.Do(req); err == nil {
-			resp.Body.Close()
-		}
+		h.TryRequest(http.MethodDelete, fmt.Sprintf("%s/v1/%s", h.NodeURL(port), path), h.OperatorHeaders(nil), "")
 	}
 	for _, mount := range []string{stubMount, graphMount, shortStubMount, azureMount, localGraphMount} {
 		del("sys/providers/" + mount)
@@ -319,14 +302,6 @@ func teardownBestEffort(port int) {
 	del("sys/cred/sources/" + sourceName)
 	del("sys/auth/" + userAuthMount)
 	del("sys/auth/" + shortUserAuthMount)
-}
-
-func rootTokenBestEffort() string {
-	b, err := os.ReadFile(filepath.Join(h.E2EDir(), ".root_token"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
 }
 
 // gatewayGET calls a mount's gateway as agentRole, with the agent's JWT out of

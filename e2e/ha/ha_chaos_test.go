@@ -97,7 +97,7 @@ func TestLeaderCrashDuringNamespaceCreation(t *testing.T) {
 	go func() {
 		status, body := h.TryRequest("POST",
 			fmt.Sprintf("%s/v1/sys/namespaces/e2e-crash-test", h.NodeURL(leader)),
-			map[string]string{"X-Warden-Token": h.RootToken(t)}, "")
+			h.OperatorHeaders(nil), "")
 		ch <- result{status, body}
 	}()
 

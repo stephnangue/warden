@@ -24,9 +24,7 @@ func TestDryRun_NoMutation_OnValidPayload(t *testing.T) {
 	// Make sure the source doesn't pre-exist (clean slate).
 	h.APIRequest(t, "DELETE", "sys/cred/sources/"+name, port, "")
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	},
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(),
 		"cred", "source", "create", name,
 		"--type", "aws",
 		"--config", "access_key_id=fake",
@@ -68,9 +66,7 @@ func TestDryRun_RejectsUnknownField(t *testing.T) {
 
 	const name = "e2e-dryrun-unknown-field"
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	},
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(),
 		"write", "sys/cred/sources/"+name,
 		"type=aws",
 		"definitelynotafield=oops",
@@ -113,9 +109,7 @@ func TestDryRun_RejectsMissingRequired(t *testing.T) {
 
 	// Skip `type` — the path schema marks it required. rotation_period is
 	// supplied so it isn't the field flagged as missing.
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	},
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(),
 		"write", "sys/cred/sources/"+name,
 		"rotation_period=86400",
 		"--dry-run",
@@ -138,9 +132,7 @@ func TestDryRun_TemplateMatchedPath(t *testing.T) {
 	leader := h.GetLeaderPort(t)
 	port := leader
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	},
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(),
 		"schema", fmt.Sprintf("sys/cred/sources/%s", "any-concrete-name"),
 		"-o", "json",
 	)

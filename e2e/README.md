@@ -24,7 +24,7 @@ claude --dangerously-skip-permissions "Begin the chaos testing loop"
 # 3. When done, tear everything down
 bash e2e/teardown.sh
 
-# To fully reset (drop DB tables, clear root token, wipe logs) and start fresh:
+# To fully reset (drop DB tables, clear the rendered node configs, wipe logs) and start fresh:
 bash e2e/reset.sh
 bash e2e/setup.sh
 ```
@@ -34,9 +34,12 @@ bash e2e/setup.sh
 1. Starts PostgreSQL, Vault, and Hydra via docker-compose (isolated `e2e-*` volumes/network)
 2. Resets E2E-specific tables (`e2e_kv_store`, `e2e_ha_locks`)
 3. Builds the Warden binary
-4. Starts 3 nodes (ports 8500, 8510, 8520)
-5. Initializes the cluster via `warden operator init`
-6. Verifies 1 active leader + 2 standbys
+4. Renders each node's config with a bootstrap block into `.configs/` and starts 3 nodes
+   (ports 8500, 8510, 8520; direct listeners 8503, 8513, 8523)
+5. Waits for the cluster to initialize itself from the block, which mints no root token
+   and grants `warden-root` to the e2e operator's client certificate
+   (`.certs/operator.crt`, CN `e2e-operator`) for six days
+6. Verifies 1 active leader + 2 standbys, and that the block is applied
 7. Configures Vault (KV secrets, AppRole auth, policies, token roles)
 8. Creates Hydra OAuth2 clients (`e2e-agent`, `e2e-pipeline`, `e2e-ephemeral`)
 9. Configures Warden (Vault provider, credential source/spec, JWT auth, transparent mode)
