@@ -60,7 +60,15 @@ type BootstrapPreflightInput struct {
 
 	// Now is the start of the process; the zero time is time.Now.
 	Now time.Time
+
+	// Dev is dev mode's block, built in code: its findings name it, since it
+	// has no position in a file, and no warning says that no audit device is
+	// declared, which dev mode never does.
+	Dev bool
 }
+
+// devBlockOrigin is what a finding of dev mode's block names it by.
+const devBlockOrigin = "dev mode's bootstrap block"
 
 // BootstrapFinding is one finding of PreflightBootstrap: where in the file,
 // and what is wrong, naming the block, the field and the rule. It never holds
@@ -69,6 +77,9 @@ type BootstrapFinding struct {
 	Warning bool
 	Range   hcl.Range
 	Message string
+
+	// Origin names a block with no position in a file, in place of Range.
+	Origin string
 }
 
 func (f BootstrapFinding) String() string {
@@ -76,7 +87,11 @@ func (f BootstrapFinding) String() string {
 	if f.Warning {
 		level = "warning"
 	}
-	return fmt.Sprintf("%s: %s: %s", f.Range, level, f.Message)
+	where := f.Range.String()
+	if f.Origin != "" {
+		where = f.Origin
+	}
+	return fmt.Sprintf("%s: %s: %s", where, level, f.Message)
 }
 
 // BootstrapPreflight is what PreflightBootstrap found.
@@ -214,11 +229,20 @@ func (pa *preflightAuth) resolved(fields ...string) bool {
 }
 
 func (p *preflight) errorf(rng hcl.Range, format string, args ...any) {
-	p.findings = append(p.findings, BootstrapFinding{Range: rng, Message: fmt.Sprintf(format, args...)})
+	p.findings = append(p.findings, BootstrapFinding{Range: rng, Message: fmt.Sprintf(format, args...), Origin: p.origin()})
 }
 
 func (p *preflight) warnf(rng hcl.Range, format string, args ...any) {
-	p.findings = append(p.findings, BootstrapFinding{Warning: true, Range: rng, Message: fmt.Sprintf(format, args...)})
+	p.findings = append(p.findings, BootstrapFinding{Warning: true, Range: rng, Message: fmt.Sprintf(format, args...), Origin: p.origin()})
+}
+
+// origin is what the findings name the block by when it has no position in a
+// file: dev mode's.
+func (p *preflight) origin() string {
+	if p.in.Dev {
+		return devBlockOrigin
+	}
+	return ""
 }
 
 // attrRange is where attribute name is written, or def when it isn't.
@@ -938,7 +962,7 @@ func (p *preflight) blockWarnings(b *config.BootstrapBlock) {
 	if !p.admin {
 		p.warnf(b.DefRange, "bootstrap: no group grants warden-admin: only the config can administer the cluster")
 	}
-	if p.in.Audits == 0 {
+	if p.in.Audits == 0 && !p.in.Dev {
 		p.warnf(b.DefRange, "bootstrap: no audit device is declared, so the bootstrap's writes would go unaudited")
 	}
 	for _, pa := range p.order {

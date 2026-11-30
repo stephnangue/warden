@@ -179,9 +179,19 @@ type bootstrapTerm struct {
 	// kick asks the worker for a run now, everything tried again.
 	kick chan struct{}
 
+	// ran is closed once the term's first run has ended.
+	ran chan struct{}
+
 	// running is set while a run is going, or about to: a start while it is
 	// set starts nothing.
 	running atomic.Bool
+}
+
+// newBootstrapTerm returns a term's worker state, a run about to start.
+func newBootstrapTerm(ctx context.Context, cancel context.CancelFunc) *bootstrapTerm {
+	t := &bootstrapTerm{ctx: ctx, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1), ran: make(chan struct{})}
+	t.running.Store(true)
+	return t
 }
 
 func newBootstrapper(c *Core, block *config.BootstrapBlock, methods map[string]authhelper.Description) *bootstrapper {
@@ -240,14 +250,54 @@ func (c *Core) startBootstrap(activeCtx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(activeCtx)
-	t := &bootstrapTerm{ctx: ctx, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
-	t.running.Store(true)
+	t := newBootstrapTerm(ctx, cancel)
 	b.term = t
 	// A report of this node's from an earlier term is older than the status
 	// cache, which another node's run may have written since: until this
 	// term's first run ends, sys/bootstrap shows the cache.
 	b.last.Store(nil)
 	go b.work(t)
+}
+
+// WaitBootstrap waits for the first bootstrap run of the node's active term
+// to end, and fails naming every object it didn't apply: dev mode serves
+// nothing before its block is applied. Without a block it returns at once.
+func (c *Core) WaitBootstrap(ctx context.Context) error {
+	b := c.bootstrap
+	if b == nil || b.block == nil {
+		return nil
+	}
+	b.mu.Lock()
+	t := b.term
+	b.mu.Unlock()
+	if t == nil {
+		return errors.New("no bootstrap run: the node isn't active")
+	}
+	select {
+	case <-t.ran:
+	case <-t.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	report := b.last.Load()
+	if report == nil {
+		return errors.New("the bootstrap run stopped before it ended")
+	}
+	var failed []string
+	for _, o := range report.Objects {
+		if o.Status == bootstrapApplied {
+			continue
+		}
+		line := o.Kind + " " + o.Name + ": " + o.Status
+		if o.Error != "" {
+			line += ": " + o.Error
+		}
+		failed = append(failed, line)
+	}
+	if len(failed) > 0 {
+		return errors.New("the bootstrap block was not applied:\n" + strings.Join(failed, "\n"))
+	}
+	return nil
 }
 
 // applyBootstrap asks the term's worker for a run now, with the block this
@@ -273,8 +323,7 @@ func (c *Core) applyBootstrap() (started bool, err error) {
 	select {
 	case <-t.done:
 		// The worker stopped on a panic: a new one, on the same term.
-		next := &bootstrapTerm{ctx: t.ctx, cancel: t.cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
-		next.running.Store(true)
+		next := newBootstrapTerm(t.ctx, t.cancel)
 		b.term = next
 		go b.work(next)
 	default:
@@ -344,9 +393,12 @@ func (b *bootstrapper) work(t *bootstrapTerm) {
 	}
 	var prev *bootstrapReport
 	wait := b.retryBase
-	for {
+	for first := true; ; first = false {
 		report, retry := b.runOnce(ctx, prev)
 		t.running.Store(false)
+		if first {
+			close(t.ran)
+		}
 		if ctx.Err() != nil {
 			return
 		}
