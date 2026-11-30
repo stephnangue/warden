@@ -99,6 +99,11 @@ func attachSession(client *api.Client) error {
 		return nil
 	}
 	if _, err := SessionDir(); err != nil {
+		// No home directory, as in many containers, is no session store and
+		// no warning; a session directory named wrongly is warned about.
+		if api.ReadWardenVariable(EnvSessionDir) != "" {
+			fmt.Fprintf(errWriter, "Warning: session not used: %v\n", err)
+		}
 		return nil
 	}
 	addr, err := NormalizeAddr(client.Address())

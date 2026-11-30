@@ -31,6 +31,13 @@ const EnvSessionKeystore = "WARDEN_SESSION_KEYSTORE"
 // keyringService names Warden's items in the OS keystore.
 const keyringService = "warden"
 
+// shellSessions reports whether WARDEN_SESSION_DIR gives the shell sessions of
+// its own. The OS keystore is then left alone: its items are the user's, named
+// by address and namespace only, so two shells' sessions for one address would
+// share one, and a login or logout in one shell would replace or remove the
+// key of the other's.
+func shellSessions() bool { return os.Getenv(EnvSessionDir) != "" }
+
 // sessionKeyItem names the keystore item holding the proof key of the session
 // for addr and ns: the session file's own name, so a new login replaces it.
 func sessionKeyItem(addr, ns string) string {
@@ -42,8 +49,9 @@ func sessionKeyItem(addr, ns string) string {
 func (s *Session) SetKey(k *dpop.Key) { s.key = k }
 
 // StoreSessionKey records k as s's proof key and keeps it: in the OS keystore,
-// or in the session file when WARDEN_SESSION_KEYSTORE is "file" or the
-// keystore cannot be written, which it says on warn. The choice is made here
+// or in the session file when WARDEN_SESSION_KEYSTORE is "file", when
+// WARDEN_SESSION_DIR is set, or when the keystore cannot be written, which it
+// says on warn. The choice is made here
 // only, at login: a session whose keystore item cannot be read later fails,
 // and its key is never moved to the file. s's address and namespace must be
 // set. The keystore item replaces the previous session's, so a login calls it
@@ -55,7 +63,7 @@ func StoreSessionKey(s *Session, k *dpop.Key, warn io.Writer) error {
 	}
 	enc := base64.RawURLEncoding.EncodeToString(raw)
 	s.key, s.KeyStore, s.Key = k, KeyStoreFile, enc
-	if strings.EqualFold(os.Getenv(EnvSessionKeystore), KeyStoreFile) {
+	if shellSessions() || strings.EqualFold(os.Getenv(EnvSessionKeystore), KeyStoreFile) {
 		return nil
 	}
 	if err := keyring.Set(keyringService, sessionKeyItem(s.Addr, s.Namespace), enc); err != nil {
@@ -67,9 +75,10 @@ func StoreSessionKey(s *Session, k *dpop.Key, warn io.Writer) error {
 }
 
 // DeleteSessionKey removes s's proof key from the OS keystore, if it is kept
-// there; none is not an error.
+// there; none is not an error. With WARDEN_SESSION_DIR set it removes nothing:
+// the item would be the key of the user's own session.
 func DeleteSessionKey(s *Session) error {
-	if s == nil || s.KeyStore != KeyStoreOS {
+	if s == nil || s.KeyStore != KeyStoreOS || shellSessions() {
 		return nil
 	}
 	err := keyring.Delete(keyringService, sessionKeyItem(s.Addr, s.Namespace))
@@ -91,6 +100,9 @@ func (s *Session) loadKey() error {
 	case KeyStoreFile:
 		enc = s.Key
 	case KeyStoreOS:
+		if shellSessions() {
+			return fmt.Errorf("the session keeps its key in the OS keystore, which a session directory of %s never reads; run warden login", EnvSessionDir)
+		}
 		v, err := keyring.Get(keyringService, sessionKeyItem(s.Addr, s.Namespace))
 		if err != nil {
 			return fmt.Errorf("the session's key could not be read from the OS keystore: %w; run warden login", err)

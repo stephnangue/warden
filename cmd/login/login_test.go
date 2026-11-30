@@ -262,7 +262,7 @@ type loginRun struct {
 // directory unless dir is given.
 func login(t *testing.T, f *fakeWarden, env map[string]string, set func()) loginRun {
 	t.Helper()
-	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, helpers.EnvSessionKeystore} {
+	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, helpers.EnvSessionKeystore, helpers.EnvSessionDir} {
 		t.Setenv(k, "")
 	}
 	t.Setenv(api.EnvWardenAddress, f.srv.URL)
@@ -931,6 +931,45 @@ func TestLogin_KeystoreChangesWithTheFile(t *testing.T) {
 	assert.Equal(t, helpers.KeyStoreFile, savedSession(t, f, "").KeyStore)
 	_, err = keyring.Get("warden", sessionKeyItem(t, f))
 	assert.ErrorIs(t, err, keyring.ErrNotFound, "the previous session's item is removed")
+}
+
+// A login in a shell with WARDEN_SESSION_DIR keeps its session there, its key
+// in the file, and leaves the user's session and keystore item as they were;
+// so does a logout there. Outside that shell the user's session is used.
+func TestLogin_SessionDirOfTheShell(t *testing.T) {
+	keyring.MockInit()
+	t.Setenv("HOME", t.TempDir())
+	f := newFakeWarden(t, "operator")
+	f.bind = true
+	require.NoError(t, login(t, f, nil, nil).err)
+	user := savedSession(t, f, "")
+	require.NotNil(t, user)
+	userKey, err := keyring.Get("warden", sessionKeyItem(t, f))
+	require.NoError(t, err)
+
+	shell := filepath.Join(t.TempDir(), "shell")
+	run := login(t, f, map[string]string{helpers.EnvSessionDir: shell}, nil)
+	require.NoError(t, run.err, run.stderr)
+	assert.NotContains(t, run.stderr, "Already signed in", "the user's session isn't the shell's")
+	s := savedSession(t, f, "")
+	require.NotNil(t, s)
+	assert.Equal(t, helpers.KeyStoreFile, s.KeyStore)
+	entries, err := os.ReadDir(shell)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
+
+	setSessionEnv(t, "")
+	t.Setenv(api.EnvWardenAddress, f.srv.URL)
+	t.Setenv(helpers.EnvSessionDir, shell)
+	LogoutCmd.SetErr(io.Discard)
+	require.NoError(t, LogoutCmd.RunE(LogoutCmd, nil))
+	assert.Nil(t, savedSession(t, f, ""), "the shell's session is gone")
+
+	t.Setenv(helpers.EnvSessionDir, "")
+	assert.Equal(t, user, savedSession(t, f, ""), "the user's is as it was")
+	key, err := keyring.Get("warden", sessionKeyItem(t, f))
+	require.NoError(t, err)
+	assert.Equal(t, userKey, key)
 }
 
 // Logout removes the session file even when the keystore cannot be reached,

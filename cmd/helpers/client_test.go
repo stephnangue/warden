@@ -29,7 +29,7 @@ const clientTestAddr = "https://warden.example:8400"
 // temporary directory, and returns it and what it wrote on stderr.
 func newSessionClient(t *testing.T, env map[string]string) (*api.Client, string) {
 	t.Helper()
-	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, EnvSessionKeystore} {
+	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, EnvSessionKeystore, EnvSessionDir} {
 		t.Setenv(k, "")
 	}
 	t.Setenv(api.EnvWardenAddress, clientTestAddr)
@@ -127,6 +127,13 @@ func TestClient_BrokenSessionStore(t *testing.T) {
 		client, stderr := newSessionClient(t, nil)
 		assert.Empty(t, client.Token())
 		assert.Empty(t, stderr, "nothing to warn about")
+	})
+
+	t.Run("a relative session directory", func(t *testing.T) {
+		SetSessionDir("")
+		client, stderr := newSessionClient(t, map[string]string{EnvSessionDir: "sessions"})
+		assert.Empty(t, client.Token())
+		assert.Contains(t, stderr, `session not used: WARDEN_SESSION_DIR must be an absolute path, not "sessions"`)
 	})
 
 	t.Run("a corrupt ancestor session", func(t *testing.T) {
@@ -292,7 +299,7 @@ func TestClient_UnreadableSessionKeyFails(t *testing.T) {
 	s := saveTestSession(t, "", "operator", time.Hour)
 	s.KeyStore = KeyStoreOS
 	require.NoError(t, SaveSession(s))
-	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, EnvSessionKeystore} {
+	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, EnvSessionKeystore, EnvSessionDir} {
 		t.Setenv(k, "")
 	}
 	t.Setenv(api.EnvWardenAddress, clientTestAddr)
