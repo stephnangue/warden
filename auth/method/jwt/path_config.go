@@ -13,8 +13,52 @@ import (
 	"github.com/stephnangue/warden/logical"
 )
 
+// Description is what the jwt method says about itself without a backend
+// (helper.Description).
+func Description() helper.Description {
+	return helper.Description{
+		ConfigFields:           configFields(),
+		SensitiveFields:        sensitiveConfigFields(),
+		StoredConfigKey:        "config",
+		ConfigDecidesAdmission: true,
+		BuiltinFacts:           jwtBuiltinFacts(),
+		TakesRawCredential:     true,
+		AliasPolicy:            jwtAliasPolicy,
+		PinFields:              []string{"bound_issuer", "bound_audiences", "max_age", "token_ttl"},
+		SingleWorkloadAliases:  jwtSingleWorkloadAliases(),
+	}
+}
+
+// sensitiveConfigFields are the jwt config fields holding a secret: none.
+// CA certificates validate TLS servers during the handshake, and static
+// public keys are public by definition.
+func sensitiveConfigFields() []string { return nil }
+
+// jwtSingleWorkloadAliases are the alias sources that name one workload: sub.
+func jwtSingleWorkloadAliases() []string { return []string{"sub"} }
+
 // pathConfig returns the config path definition
 func (b *jwtAuthBackend) pathConfig() *framework.Path {
+	return &framework.Path{
+		Pattern: "config",
+		Fields:  configFields(),
+		Operations: map[logical.Operation]framework.OperationHandler{
+			logical.ReadOperation: &framework.PathOperation{
+				Callback: b.handleConfigRead,
+				Summary:  "Read JWT auth configuration",
+			},
+			logical.UpdateOperation: &framework.PathOperation{
+				Callback: b.handleConfigWrite,
+				Summary:  "Configure JWT authentication",
+			},
+		},
+		HelpSynopsis:    "Configure JWT authentication",
+		HelpDescription: configHelp,
+	}
+}
+
+// configFields are the fields of the config path, fresh on each call.
+func configFields() map[string]*framework.FieldSchema {
 	fields := map[string]*framework.FieldSchema{
 		"oidc_discovery_url": {
 			Type:        framework.TypeString,
@@ -64,22 +108,10 @@ func (b *jwtAuthBackend) pathConfig() *framework.Path {
 		"max_age": helper.MaxAgeFieldSchema(),
 	}
 	maps.Copy(fields, helper.FactsFieldSchemas("a claim name, or a JSON Pointer with a leading / into nested claims", jwtAliasSources))
+	return fields
+}
 
-	return &framework.Path{
-		Pattern: "config",
-		Fields:  fields,
-		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.ReadOperation: &framework.PathOperation{
-				Callback: b.handleConfigRead,
-				Summary:  "Read JWT auth configuration",
-			},
-			logical.UpdateOperation: &framework.PathOperation{
-				Callback: b.handleConfigWrite,
-				Summary:  "Configure JWT authentication",
-			},
-		},
-		HelpSynopsis: "Configure JWT authentication",
-		HelpDescription: `This endpoint configures the JWT authentication method.
+const configHelp = `This endpoint configures the JWT authentication method.
 
 Set exactly one of 'oidc_discovery_url' (OIDC discovery), 'jwks_url' (JWKS
 endpoint), or 'jwt_validation_pubkeys' (static PEM-encoded RSA/ECDSA keys)
@@ -94,9 +126,7 @@ relying party would be admitted.
 'facts' maps source claims to the fact names the mount publishes beyond its
 built-in facts (sub, iss, aud); a write replaces the whole map.
 'max_age' bounds a JWT's age at admission, from its iat: a JWT older than it,
-or without an iat, is not admitted.`,
-	}
-}
+or without an iat, is not admitted.`
 
 // handleConfigRead handles reading the configuration
 func (b *jwtAuthBackend) handleConfigRead(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
@@ -156,9 +186,11 @@ func (b *jwtAuthBackend) handleConfigWrite(ctx context.Context, req *logical.Req
 	_, aliasSent := d.GetOk("alias_name_source")
 	factsTouched := factsSent || kindSent || aliasSent
 
-	// Copy existing config if present (under lock to avoid data race)
+	// Copy existing config if present (under lock to avoid data race). A
+	// replace write starts from an empty config instead, so a field it leaves
+	// out takes its default, as on a fresh mount.
 	b.configMu.RLock()
-	if b.config != nil {
+	if b.config != nil && !req.Replace {
 		// Stored facts that do not compile would fail a write that leaves
 		// them in place, whatever else it changes; say how to replace them
 		// before any key set is fetched.
@@ -208,11 +240,13 @@ func (b *jwtAuthBackend) handleConfigWrite(ctx context.Context, req *logical.Req
 		conf["facts"] = facts
 	}
 
-	// Build new config
+	// Build new config. An issuer that can't be reached is a 502, which a
+	// caller retries; a config that is wrong, or that the issuer rejects, a
+	// 400.
 	config, err := buildJWTConfig(ctx, conf)
 	if err != nil {
 		return &logical.Response{
-			StatusCode: http.StatusBadRequest,
+			StatusCode: helper.IdPWriteStatus(err),
 			Err:        err,
 		}, nil
 	}

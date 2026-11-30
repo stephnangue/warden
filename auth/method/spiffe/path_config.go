@@ -13,7 +13,42 @@ import (
 	"github.com/stephnangue/warden/logical"
 )
 
+// Description is what the spiffe method says about itself without a backend
+// (helper.Description). Its trust domains live under trust-domain/, not in
+// its config, so the config alone doesn't decide whom it admits. Its alias is
+// fixed to the SPIFFE ID, which names one workload, and an X.509-SVID from
+// the TLS handshake proves its key.
+func Description() helper.Description {
+	return helper.Description{
+		ConfigFields:          configFields(),
+		SensitiveFields:       sensitiveConfigFields(),
+		StoredConfigKey:       "config",
+		BuiltinFacts:          spiffeBuiltinFacts(),
+		TakesRawCredential:    true,
+		ProvesKey:             true,
+		AliasPolicy:           spiffeAliasPolicy,
+		SingleWorkloadAliases: []string{factSPIFFEID},
+	}
+}
+
+// sensitiveConfigFields are the spiffe config fields holding a secret: none.
+func sensitiveConfigFields() []string { return nil }
+
 func (b *spiffeAuthBackend) pathConfig() *framework.Path {
+	return &framework.Path{
+		Pattern: "config",
+		Fields:  configFields(),
+		Operations: map[logical.Operation]framework.OperationHandler{
+			logical.ReadOperation:   &framework.PathOperation{Callback: b.handleConfigRead, Summary: "Read SPIFFE auth configuration"},
+			logical.UpdateOperation: &framework.PathOperation{Callback: b.handleConfigWrite, Summary: "Configure SPIFFE authentication"},
+		},
+		HelpSynopsis:    "Configure SPIFFE authentication",
+		HelpDescription: configHelp,
+	}
+}
+
+// configFields are the fields of the config path, fresh on each call.
+func configFields() map[string]*framework.FieldSchema {
 	fields := map[string]*framework.FieldSchema{
 		"token_ttl": {
 			Type:        framework.TypeDurationSecond,
@@ -33,16 +68,10 @@ func (b *spiffeAuthBackend) pathConfig() *framework.Path {
 		},
 	}
 	maps.Copy(fields, helper.FactsFieldSchemas(factsSources, spiffeAliasSources))
+	return fields
+}
 
-	return &framework.Path{
-		Pattern: "config",
-		Fields:  fields,
-		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.ReadOperation:   &framework.PathOperation{Callback: b.handleConfigRead, Summary: "Read SPIFFE auth configuration"},
-			logical.UpdateOperation: &framework.PathOperation{Callback: b.handleConfigWrite, Summary: "Configure SPIFFE authentication"},
-		},
-		HelpSynopsis: "Configure SPIFFE authentication",
-		HelpDescription: `Mount-level defaults. Trust domains are managed under trust-domain/.
+const configHelp = `Mount-level defaults. Trust domains are managed under trust-domain/.
 
 'entity_kind' (agent or human, default agent) names what the mount admits.
 'facts' maps SVID fields to the fact names the mount publishes beyond its
@@ -52,9 +81,7 @@ and aud holds a JWT-SVID's audiences); a write replaces the whole map.
 that admits agents.
 'max_age' bounds a JWT-SVID's age at admission, from its iat: a JWT-SVID older
 than it, or without an iat, is not admitted. It applies to JWT-SVIDs;
-X.509-SVIDs carry no issue time and are not checked.`,
-	}
-}
+X.509-SVIDs carry no issue time and are not checked.`
 
 // unconfigured is what a mount with no config runs with, as a config read
 // renders it: the agent kind with the built-in facts only (the naming Factory
@@ -108,8 +135,10 @@ func (b *spiffeAuthBackend) handleConfigWrite(ctx context.Context, req *logical.
 	_, aliasSent := d.GetOk("alias_name_source")
 	factsTouched := factsSent || kindSent || aliasSent
 
+	// A replace write starts from an empty config, so a field it leaves out
+	// takes its default, as on a fresh mount.
 	b.configMu.RLock()
-	if b.config != nil {
+	if b.config != nil && !req.Replace {
 		// Stored facts that do not compile would fail a write that leaves
 		// them in place, whatever else it changes; say how to replace them.
 		if !factsTouched {

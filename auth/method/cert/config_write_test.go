@@ -3,7 +3,9 @@ package cert
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 
@@ -26,6 +28,71 @@ func writeConfig(b *certAuthBackend, raw map[string]any) *logical.Response {
 	resp, _ := b.handleConfigWrite(context.Background(), &logical.Request{},
 		&framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
 	return resp
+}
+
+// replaceConfig is writeConfig with Replace set, as the bootstrap's writes are.
+func replaceConfig(b *certAuthBackend, raw map[string]any) *logical.Response {
+	resp, _ := b.handleConfigWrite(context.Background(), &logical.Request{Replace: true},
+		&framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
+	return resp
+}
+
+func readConfig(t *testing.T, b *certAuthBackend) map[string]any {
+	t.Helper()
+	resp, err := b.handleConfigRead(context.Background(), &logical.Request{},
+		&framework.FieldData{Raw: map[string]any{}, Schema: b.pathConfig().Fields})
+	require.NoError(t, err)
+	return resp.Data
+}
+
+// A replace write starts from an empty config: the mount reads as a fresh
+// mount given the same write, whatever the earlier write set. A write without
+// Replace still merges onto the stored config.
+func TestConfigWrite_Replace(t *testing.T) {
+	_, _, caPEM := testCA(t)
+	all := map[string]any{
+		"trusted_ca_pem": caPEM, "principal_claim": "uri_san", "token_ttl": "30m", "revocation_mode": "crl",
+		"crl_cache_ttl": "30m", "ocsp_timeout": "3s", "alias_name_source": "serial",
+	}
+	subset := map[string]any{"trusted_ca_pem": caPEM}
+
+	b, _ := createTestBackend(t)
+	require.Equal(t, http.StatusOK, writeConfig(b, all).StatusCode)
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"token_ttl": "20m"}).StatusCode)
+	assert.Equal(t, "crl", readConfig(t, b)["revocation_mode"], "a write without Replace merges")
+
+	require.Equal(t, http.StatusOK, replaceConfig(b, subset).StatusCode)
+	fresh, _ := createTestBackend(t)
+	require.Equal(t, http.StatusOK, writeConfig(fresh, subset).StatusCode)
+	assert.Equal(t, readConfig(t, fresh), readConfig(t, b))
+}
+
+// The description agrees with the backend: its config fields are the live
+// config path's, it masks nothing (trusted_ca_pem holds public
+// certificates), its alias policy and built-in facts are the ones its facts
+// compile under, and its stored config key is where a write stores it.
+func TestDescription(t *testing.T) {
+	b, ctx := createTestBackend(t)
+	d := Description()
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(b.pathConfig().Fields)), slices.Collect(maps.Keys(d.ConfigFields)))
+	assert.Empty(t, d.SensitiveFields)
+	assert.Equal(t, d.SensitiveFields, b.SensitiveConfigFields())
+	assert.Equal(t, certAliasPolicy, d.AliasPolicy)
+	assert.Equal(t, certBuiltinFacts(), d.BuiltinFacts)
+	_, raw := any(b).(logical.CredentialFormatProvider)
+	assert.True(t, raw)
+	assert.Equal(t, raw, d.TakesRawCredential)
+	assert.Empty(t, d.PinFields)
+	assert.Equal(t, []string{"cn", "uri_san", "serial"}, d.SingleWorkloadAliases)
+	assert.False(t, d.PeopleOnly)
+	assert.True(t, d.ConfigDecidesAdmission)
+	assert.True(t, d.ProvesKey, "a certificate from the TLS handshake proves its key")
+
+	_, _, caPEM := testCA(t)
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"trusted_ca_pem": caPEM}).StatusCode)
+	entry, err := b.storageView.Get(ctx, d.StoredConfigKey)
+	require.NoError(t, err)
+	assert.NotNil(t, entry, "the config write stores its config at StoredConfigKey")
 }
 
 // A write that cannot be persisted is not installed either: logins keep being

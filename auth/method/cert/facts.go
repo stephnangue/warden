@@ -100,7 +100,7 @@ func (b *certAuthBackend) PinningGaps() []string {
 	if n == nil {
 		return nil
 	}
-	gaps := helper.AliasPinningGaps(n.AliasSource, factCommonName, factURISAN, factSerial)
+	gaps := helper.AliasPinningGaps(n.AliasSource, certSingleWorkloadAliases()...)
 	if anchors := countPEMCertificates(cfg.TrustedCAPEM); n.AliasSource == factCommonName && anchors > 1 {
 		gaps = append(gaps, fmt.Sprintf(cnAliasSpansAnchors, anchors))
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -459,6 +460,58 @@ func TestConfig_RemovedKeys(t *testing.T) {
 	for _, key := range []string{"default_role", "groups_claim", "group_policy_prefix"} {
 		assert.NotContains(t, storedMap, key)
 	}
+}
+
+// An issuer that can't be reached answers 502, which a caller retries:
+// discovery or a JWKS URL that refuses the connection or answers 5xx. A wrong
+// URL (a 404) or a bad PEM in jwt_validation_pubkeys stays 400. Either way the
+// stored config is unchanged.
+func TestConfigWrite_IdPUnreachable(t *testing.T) {
+	_, pemStr := genTestPubKeyPEM(t, "RSA")
+	b, ctx := createTestBackendWithStorage(t)
+	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{
+		"jwt_validation_pubkeys": []string{pemStr}, "bound_audiences": []string{"warden"},
+	}).StatusCode)
+	stored := func() []byte {
+		entry, err := b.storageView.Get(ctx, "config")
+		require.NoError(t, err)
+		return entry.Value
+	}
+	before := stored()
+	serve := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	down, missing := serve(http.StatusServiceUnavailable), serve(http.StatusNotFound)
+	// Each write names its source; the one stored is cleared so that exactly
+	// one is set.
+	source := func(key, value string) map[string]any {
+		raw := map[string]any{"jwt_validation_pubkeys": "", "oidc_discovery_url": "", "jwks_url": ""}
+		raw[key] = value
+		return raw
+	}
+
+	for name, raw := range map[string]map[string]any{
+		"discovery refused": source("oidc_discovery_url", "http://127.0.0.1:1"),
+		"jwks refused":      source("jwks_url", "http://127.0.0.1:1/keys"),
+		"discovery 5xx":     source("oidc_discovery_url", down),
+		"jwks 5xx":          source("jwks_url", down+"/keys"),
+	} {
+		resp := writeConfig(b, raw)
+		require.Error(t, resp.Err, name)
+		assert.Equal(t, http.StatusBadGateway, resp.StatusCode, name)
+		assert.ErrorIs(t, resp.Err, helper.ErrIdPUnreachable, name)
+	}
+	for name, raw := range map[string]map[string]any{
+		"jwks 404": source("jwks_url", missing+"/keys"),
+		"bad pem":  source("jwt_validation_pubkeys", "not a pem"),
+	} {
+		resp := writeConfig(b, raw)
+		require.Error(t, resp.Err, name)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, name)
+	}
+	assert.Equal(t, before, stored(), "nothing was written")
 }
 
 // =============================================================================

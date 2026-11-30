@@ -64,10 +64,13 @@ func TestFactory_SpecialPaths(t *testing.T) {
 	assert.Contains(t, paths.Unauthenticated, "login")
 }
 
+// trusted_ca_pem holds public CA certificates: it is not masked, and a
+// bootstrap block may write it in the file.
 func TestSensitiveConfigFields(t *testing.T) {
 	b, _ := createTestBackend(t)
 	fields := b.SensitiveConfigFields()
-	assert.Contains(t, fields, "trusted_ca_pem")
+	assert.NotContains(t, fields, "trusted_ca_pem")
+	assert.Equal(t, Description().SensitiveFields, fields)
 }
 
 // =============================================================================

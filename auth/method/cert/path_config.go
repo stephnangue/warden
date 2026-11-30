@@ -14,8 +14,53 @@ import (
 	"github.com/stephnangue/warden/logical"
 )
 
+// Description is what the cert method says about itself without a backend
+// (helper.Description).
+func Description() helper.Description {
+	return helper.Description{
+		ConfigFields:           configFields(),
+		SensitiveFields:        sensitiveConfigFields(),
+		StoredConfigKey:        "config",
+		ConfigDecidesAdmission: true,
+		BuiltinFacts:           certBuiltinFacts(),
+		TakesRawCredential:     true,
+		ProvesKey:              true,
+		AliasPolicy:            certAliasPolicy,
+		SingleWorkloadAliases:  certSingleWorkloadAliases(),
+	}
+}
+
+// sensitiveConfigFields are the cert config fields holding a secret: none.
+// trusted_ca_pem holds the public certificates of the anchors a client
+// certificate must chain to.
+func sensitiveConfigFields() []string { return nil }
+
+// certSingleWorkloadAliases are the alias sources that name one workload:
+// the common name, the URI SAN and the serial.
+func certSingleWorkloadAliases() []string { return []string{factCommonName, factURISAN, factSerial} }
+
 // pathConfig returns the config path definition
 func (b *certAuthBackend) pathConfig() *framework.Path {
+	return &framework.Path{
+		Pattern: "config",
+		Fields:  configFields(),
+		Operations: map[logical.Operation]framework.OperationHandler{
+			logical.ReadOperation: &framework.PathOperation{
+				Callback: b.handleConfigRead,
+				Summary:  "Read certificate auth configuration",
+			},
+			logical.UpdateOperation: &framework.PathOperation{
+				Callback: b.handleConfigWrite,
+				Summary:  "Configure certificate authentication",
+			},
+		},
+		HelpSynopsis:    "Configure certificate authentication",
+		HelpDescription: configHelp,
+	}
+}
+
+// configFields are the fields of the config path, fresh on each call.
+func configFields() map[string]*framework.FieldSchema {
 	fields := map[string]*framework.FieldSchema{
 		"trusted_ca_pem": {
 			Type:        framework.TypeString,
@@ -48,22 +93,10 @@ func (b *certAuthBackend) pathConfig() *framework.Path {
 		},
 	}
 	maps.Copy(fields, helper.FactsFieldSchemas(factsSources, certAliasSources))
+	return fields
+}
 
-	return &framework.Path{
-		Pattern: "config",
-		Fields:  fields,
-		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.ReadOperation: &framework.PathOperation{
-				Callback: b.handleConfigRead,
-				Summary:  "Read certificate auth configuration",
-			},
-			logical.UpdateOperation: &framework.PathOperation{
-				Callback: b.handleConfigWrite,
-				Summary:  "Configure certificate authentication",
-			},
-		},
-		HelpSynopsis: "Configure certificate authentication",
-		HelpDescription: `This endpoint configures the certificate authentication method.
+const configHelp = `This endpoint configures the certificate authentication method.
 
 Set 'trusted_ca_pem' to the CA bundle that signs client certificates and
 'principal_claim' to the identity field (cn, dns_san, email_san, uri_san, or
@@ -73,9 +106,7 @@ serial).
 'facts' maps certificate fields to the fact names the mount publishes beyond
 its built-in facts (ca, cn, dns_san, email_san, org, ou, serial, uri_san; ca
 is the SHA-256 fingerprint of each trust anchor the certificate verified to); a
-write replaces the whole map.`,
-	}
-}
+write replaces the whole map.`
 
 // handleConfigRead handles reading the configuration
 func (b *certAuthBackend) handleConfigRead(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
@@ -135,9 +166,11 @@ func (b *certAuthBackend) handleConfigWrite(ctx context.Context, req *logical.Re
 	_, aliasSent := d.GetOk("alias_name_source")
 	factsTouched := factsSent || kindSent || aliasSent
 
-	// Copy existing config if present
+	// Copy existing config if present. A replace write starts from an empty
+	// config instead, so a field it leaves out takes its default, as on a
+	// fresh mount.
 	b.configMu.RLock()
-	if b.config != nil {
+	if b.config != nil && !req.Replace {
 		// Stored facts that do not compile would fail a write that leaves
 		// them in place, whatever else it changes; say how to replace them.
 		if !factsTouched {

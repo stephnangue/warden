@@ -15,8 +15,53 @@ import (
 
 const maskedSecret = "*************"
 
+// Description is what the kubernetes method says about itself without a
+// backend (helper.Description).
+func Description() helper.Description {
+	return helper.Description{
+		ConfigFields:           configFields(),
+		SensitiveFields:        sensitiveConfigFields(),
+		StoredConfigKey:        "config",
+		ConfigDecidesAdmission: true,
+		BuiltinFacts:           kubernetesBuiltinFacts(),
+		TakesRawCredential:     true,
+		AliasPolicy:            kubernetesAliasPolicy,
+		PinFields:              []string{"bound_audiences", "max_age", "token_ttl"},
+		SingleWorkloadAliases:  kubernetesSingleWorkloadAliases(),
+	}
+}
+
+// sensitiveConfigFields are the kubernetes config fields holding a secret:
+// token_reviewer_jwt, a hub-side service-account token. CA certificates and
+// host URLs are public material.
+func sensitiveConfigFields() []string { return []string{"token_reviewer_jwt"} }
+
+// kubernetesSingleWorkloadAliases are the alias sources that name one
+// workload: a service account's username and its UID.
+func kubernetesSingleWorkloadAliases() []string { return []string{factUsername, factServiceAccountUID} }
+
 // pathConfig returns the /config path definition.
 func (b *kubernetesAuthBackend) pathConfig() *framework.Path {
+	return &framework.Path{
+		Pattern: "config",
+		Fields:  configFields(),
+		Operations: map[logical.Operation]framework.OperationHandler{
+			logical.ReadOperation: &framework.PathOperation{
+				Callback: b.handleConfigRead,
+				Summary:  "Read kubernetes auth configuration",
+			},
+			logical.UpdateOperation: &framework.PathOperation{
+				Callback: b.handleConfigWrite,
+				Summary:  "Configure kubernetes authentication",
+			},
+		},
+		HelpSynopsis:    "Configure the kubernetes auth method",
+		HelpDescription: configHelp,
+	}
+}
+
+// configFields are the fields of the /config path, fresh on each call.
+func configFields() map[string]*framework.FieldSchema {
 	fields := map[string]*framework.FieldSchema{
 		"kubernetes_host": {
 			Type:        framework.TypeString,
@@ -54,22 +99,10 @@ func (b *kubernetesAuthBackend) pathConfig() *framework.Path {
 		"max_age": helper.MaxAgeFieldSchema(),
 	}
 	maps.Copy(fields, helper.FactsFieldSchemas(factsSources, kubernetesAliasSources))
+	return fields
+}
 
-	return &framework.Path{
-		Pattern: "config",
-		Fields:  fields,
-		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.ReadOperation: &framework.PathOperation{
-				Callback: b.handleConfigRead,
-				Summary:  "Read kubernetes auth configuration",
-			},
-			logical.UpdateOperation: &framework.PathOperation{
-				Callback: b.handleConfigWrite,
-				Summary:  "Configure kubernetes authentication",
-			},
-		},
-		HelpSynopsis: "Configure the kubernetes auth method",
-		HelpDescription: `Configures the connection to the kube-apiserver used for TokenReview calls, plus optional issuer pinning. The token_reviewer_jwt is masked on read.
+const configHelp = `Configures the connection to the kube-apiserver used for TokenReview calls, plus optional issuer pinning. The token_reviewer_jwt is masked on read.
 
 'entity_kind' (agent or human, default agent) names what the mount admits.
 'facts' maps TokenReview fields to the fact names the mount publishes beyond its
@@ -78,9 +111,7 @@ service_account_uid, username, groups, aud); a write replaces the whole map.
 'bound_audiences' are the audiences each TokenReview checks; when empty, the
 API server checks its own audience.
 'max_age' bounds a workload token's age at admission, from its iat: a token
-older than it, or without an iat, is not admitted.`,
-	}
-}
+older than it, or without an iat, is not admitted.`
 
 // handleConfigRead returns the current configuration with token_reviewer_jwt
 // masked. Fields not yet set are returned as their zero values.
@@ -126,7 +157,7 @@ func (b *kubernetesAuthBackend) handleConfigRead(_ context.Context, _ *logical.R
 // that is refused or cannot be stored leaves the mount authenticating
 // against what storage holds. Writes are serialized, so each merges onto
 // the configuration the previous one left.
-func (b *kubernetesAuthBackend) handleConfigWrite(ctx context.Context, _ *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+func (b *kubernetesAuthBackend) handleConfigWrite(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	b.configWriteMu.Lock()
 	defer b.configWriteMu.Unlock()
 
@@ -144,8 +175,10 @@ func (b *kubernetesAuthBackend) handleConfigWrite(ctx context.Context, _ *logica
 	_, aliasSent := d.GetOk("alias_name_source")
 	factsTouched := factsSent || kindSent || aliasSent
 
+	// A replace write starts from an empty config, so a field it leaves out
+	// takes its default, as on a fresh mount.
 	b.configMu.RLock()
-	if b.config != nil {
+	if b.config != nil && !req.Replace {
 		// Stored facts that do not compile would fail a write that leaves
 		// them in place, whatever else it changes; say how to replace them.
 		if !factsTouched {

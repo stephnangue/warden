@@ -24,9 +24,15 @@ func (b *SystemBackend) maskMountConfig(ctx context.Context, entry *MountEntry, 
 		return nil
 	}
 
-	// Get backend and check for SensitiveFieldsProvider
+	// Get backend and check for SensitiveFieldsProvider. An auth method is
+	// routed under auth/: its own path would find no backend, or a provider
+	// mounted at the same name, and mask nothing.
+	route := entry.Path
+	if entry.Class == mountClassAuth {
+		route = authRoutePrefix + entry.Path
+	}
 	var sensitiveFields []string
-	if backend := b.core.router.MatchingBackend(ctx, entry.Path); backend != nil {
+	if backend := b.core.router.MatchingBackend(ctx, route); backend != nil {
 		if provider, ok := backend.(logical.SensitiveFieldsProvider); ok {
 			sensitiveFields = provider.SensitiveConfigFields()
 		}

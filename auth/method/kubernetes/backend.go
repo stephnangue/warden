@@ -272,11 +272,10 @@ func (b *kubernetesAuthBackend) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// SensitiveConfigFields returns the config fields that should be masked
-// on GET /config. token_reviewer_jwt is a hub-side service-account token
-// and is treated as a secret; CA certs and host URLs are public material.
+// SensitiveConfigFields returns the config fields masked in output: the
+// description's list (see Description).
 func (b *kubernetesAuthBackend) SensitiveConfigFields() []string {
-	return []string{"token_reviewer_jwt"}
+	return sensitiveConfigFields()
 }
 
 // buildKubernetesClient constructs the *http.Client used for TokenReview

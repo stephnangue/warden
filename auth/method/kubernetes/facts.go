@@ -87,7 +87,7 @@ func (b *kubernetesAuthBackend) PinningGaps() []string {
 	}
 	gaps = append(gaps, helper.AgePinningGaps(cfg.MaxAge, cfg.TokenTTL)...)
 	if n := b.mountFacts.Load(); n != nil {
-		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, factUsername, factServiceAccountUID)...)
+		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, kubernetesSingleWorkloadAliases()...)...)
 	}
 	return gaps
 }

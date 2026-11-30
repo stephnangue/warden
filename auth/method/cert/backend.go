@@ -267,11 +267,10 @@ func (b *certAuthBackend) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// SensitiveConfigFields returns the list of config fields that should be masked
+// SensitiveConfigFields returns the config fields masked in output: the
+// description's list (see Description).
 func (b *certAuthBackend) SensitiveConfigFields() []string {
-	return []string{
-		"trusted_ca_pem",
-	}
+	return sensitiveConfigFields()
 }
 
 // principalClaimAllowedValues converts validPrincipalClaims to []interface{} for FieldSchema.AllowedValues

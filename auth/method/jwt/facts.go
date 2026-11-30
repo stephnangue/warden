@@ -65,7 +65,7 @@ func (b *jwtAuthBackend) PinningGaps() []string {
 	}
 	gaps = append(gaps, helper.AgePinningGaps(cfg.MaxAge, cfg.TokenTTL)...)
 	if n := b.mountFacts.Load(); n != nil {
-		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, "sub")...)
+		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, jwtSingleWorkloadAliases()...)...)
 	}
 	return gaps
 }

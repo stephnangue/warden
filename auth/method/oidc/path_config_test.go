@@ -1,17 +1,22 @@
 package oidc
 
 import (
+	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -36,12 +41,11 @@ func TestConfigWrite_Refusals(t *testing.T) {
 		"bad key":              {map[string]any{"client_auth": "private_key_jwt", "client_secret": nil, "private_key": "x"}, "private_key"},
 		"certificate of another key": {map[string]any{"client_auth": "private_key_jwt", "client_secret": nil, "private_key": keyPEM,
 			"client_certificate": otherCert}, "does not certify private_key"},
-		"none with secret":      {map[string]any{"client_auth": "none"}, "neither"},
-		"unknown client auth":   {map[string]any{"client_auth": "basic"}, "client_auth must be"},
-		"no openid scope":       {map[string]any{"scopes": []string{"profile"}}, `must include "openid"`},
-		"alias not published":   {map[string]any{"alias_name_source": "email"}, "alias_name_source"},
-		"33 mapped facts":       {map[string]any{"facts": manyFacts(33)}, "at most 32"},
-		"discovery unreachable": {map[string]any{"oidc_discovery_url": "https://127.0.0.1:1"}, "discovery"},
+		"none with secret":    {map[string]any{"client_auth": "none"}, "neither"},
+		"unknown client auth": {map[string]any{"client_auth": "basic"}, "client_auth must be"},
+		"no openid scope":     {map[string]any{"scopes": []string{"profile"}}, `must include "openid"`},
+		"alias not published": {map[string]any{"alias_name_source": "email"}, "alias_name_source"},
+		"33 mapped facts":     {map[string]any{"facts": manyFacts(33)}, "at most 32"},
 	}
 	for name, tc := range cases {
 		resp := e.configure(tc.over)
@@ -54,6 +58,132 @@ func TestConfigWrite_Refusals(t *testing.T) {
 	e.mustConfigure(map[string]any{"facts": map[string]any{"sub": "sub", "oid": "oid"}})
 	e.mustConfigure(map[string]any{"client_auth": "private_key_jwt", "client_secret": nil, "private_key": keyPEM,
 		"client_certificate": certPEM})
+}
+
+// A provider that can't be reached answers 502, which a caller retries: a
+// refused connection, the request's deadline, a 5xx from discovery. A wrong
+// URL (a 404) or a document that doesn't parse stays 400. Either way the
+// stored config is unchanged.
+func TestConfigWrite_IdPUnreachable(t *testing.T) {
+	e := newEnv(t)
+	e.mustConfigure(nil)
+	stored := func() []byte {
+		entry, err := e.storage.Get(e.ctx, "config")
+		require.NoError(t, err)
+		return entry.Value
+	}
+	before := stored()
+	serve := func(status int, body string) (string, string) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+	}
+
+	for name, over := range map[string]map[string]any{
+		"refused": {"oidc_discovery_url": "https://127.0.0.1:1"},
+		"5xx":     nil,
+	} {
+		if over == nil {
+			u, ca := serve(http.StatusServiceUnavailable, "")
+			over = map[string]any{"oidc_discovery_url": u, "oidc_discovery_ca_pem": ca}
+		}
+		resp := e.configure(over)
+		require.Error(t, resp.Err, name)
+		assert.Equal(t, http.StatusBadGateway, resp.StatusCode, name)
+		assert.ErrorContains(t, resp.Err, "discovery at", name)
+		assert.ErrorIs(t, resp.Err, helper.ErrIdPUnreachable, name)
+	}
+
+	data := e.baseConfig()
+	ctx, cancel := context.WithDeadline(e.ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	resp, err := e.b.HandleRequest(ctx, &logical.Request{Operation: logical.UpdateOperation, Path: "config", Data: data})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadGateway, resp.StatusCode, "the request's deadline")
+
+	notFound, notFoundCA := serve(http.StatusNotFound, "")
+	garbled, garbledCA := serve(http.StatusOK, "not a discovery document")
+	for name, over := range map[string]map[string]any{
+		"404":     {"oidc_discovery_url": notFound, "oidc_discovery_ca_pem": notFoundCA},
+		"garbled": {"oidc_discovery_url": garbled, "oidc_discovery_ca_pem": garbledCA},
+		"bad url": {"oidc_discovery_url": "ftp://login.example.com"},
+		"bad ca":  {"oidc_discovery_ca_pem": "not a pem"},
+	} {
+		resp := e.configure(over)
+		require.Error(t, resp.Err, name)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, name)
+	}
+	assert.Equal(t, before, stored(), "nothing was written")
+}
+
+// A replace write starts from an empty config: a field it leaves out reads
+// as on a fresh mount configured with the same write, so dpop_enabled is
+// true again and mfa_options is gone. A write without Replace still merges.
+func TestConfigWrite_Replace(t *testing.T) {
+	e := newEnv(t)
+	all := map[string]any{"dpop_enabled": false, "session_ttl": "2h", "scopes": []string{"openid", "groups"},
+		"facts": mfaFacts(e), "mfa_options": map[string]any{"reauthenticate_after": "15m"}}
+	e.mustConfigure(all)
+	write := func(b *oidcAuthBackend, data map[string]any, replace bool) {
+		t.Helper()
+		resp, err := b.HandleRequest(e.ctx, &logical.Request{Operation: logical.UpdateOperation, Path: "config",
+			Data: data, Replace: replace, MountAccessor: testAccessor, MountPoint: testMountPoint})
+		require.NoError(t, err)
+		require.NoError(t, resp.Err)
+	}
+	read := func(b *oidcAuthBackend) map[string]any {
+		t.Helper()
+		r, err := b.HandleRequest(e.ctx, &logical.Request{Operation: logical.ReadOperation, Path: "config"})
+		require.NoError(t, err)
+		return r.Data
+	}
+
+	write(e.b, map[string]any{"session_ttl": "1h"}, false)
+	assert.Equal(t, false, read(e.b)["dpop_enabled"], "a write without Replace merges")
+
+	subset := e.baseConfig()
+	write(e.b, subset, true)
+	got := read(e.b)
+	assert.Equal(t, true, got["dpop_enabled"], "the default, not the stored false")
+	assert.Equal(t, map[string]any{}, got["mfa_options"], "gone")
+
+	fresh := newEnv(t)
+	write(fresh.b, fresh.baseConfig(), false)
+	want := read(fresh.b)
+	for _, k := range []string{"oidc_discovery_url", "oidc_discovery_ca_pem"} {
+		delete(got, k)
+		delete(want, k)
+	}
+	assert.Equal(t, want, got, "what a fresh mount holds after the same write")
+}
+
+// The description agrees with the backend: its config fields are the live
+// config path's, its sensitive fields what the backend masks, its alias
+// policy the one its facts compile under, and it is the one method that
+// admits people only and takes no raw credential.
+func TestDescription(t *testing.T) {
+	e := newEnv(t)
+	d := Description()
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(e.b.pathConfig().Fields)), slices.Collect(maps.Keys(d.ConfigFields)))
+	assert.Equal(t, []string{"client_secret", "private_key"}, d.SensitiveFields)
+	assert.Equal(t, d.SensitiveFields, e.b.SensitiveConfigFields())
+	assert.Equal(t, aliasPolicy, d.AliasPolicy)
+	assert.Equal(t, builtinFacts(), d.BuiltinFacts)
+	assert.True(t, d.PeopleOnly)
+	assert.True(t, d.ConfigDecidesAdmission)
+	assert.True(t, d.ProvesKey, "a ticket bound to a key")
+	_, raw := any(e.b).(logical.CredentialFormatProvider)
+	assert.Equal(t, raw, d.TakesRawCredential)
+	assert.False(t, d.TakesRawCredential)
+	assert.Empty(t, d.PinFields)
+
+	e.mustConfigure(nil)
+	entry, err := e.storage.Get(e.ctx, d.StoredConfigKey)
+	require.NoError(t, err)
+	assert.NotNil(t, entry, "the config write stores its config at StoredConfigKey")
 }
 
 // A discovery document whose issuer is not the URL it is served at is

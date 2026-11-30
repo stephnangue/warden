@@ -3,10 +3,7 @@ package jwt
 import (
 	"context"
 	"crypto"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -206,19 +203,19 @@ func buildJWTConfig(ctx context.Context, conf map[string]any) (*JWTAuthConfig, e
 	switch {
 	case hasOIDC:
 		if err := verifyOIDCDiscoveryURLReachable(ctx, config.OIDCDiscoveryURL, config.OIDCDiscoveryCA); err != nil {
-			return nil, fmt.Errorf("oidc_discovery_url is not reachable: %v", err)
+			return nil, fmt.Errorf("oidc_discovery_url is not reachable: %w", err)
 		}
 		keySet, err = jwt.NewOIDCDiscoveryKeySet(ctx, config.OIDCDiscoveryURL, config.OIDCDiscoveryCA)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create OIDC discovery keyset: %v", err)
+			return nil, fmt.Errorf("failed to create OIDC discovery keyset: %w", err)
 		}
 	case hasJWKS:
 		if err := verifyJWKSURLReachable(ctx, config.JWKSURL, config.JWKSCA); err != nil {
-			return nil, fmt.Errorf("jwks_url is not reachable: %v", err)
+			return nil, fmt.Errorf("jwks_url is not reachable: %w", err)
 		}
 		keySet, err = jwt.NewJSONWebKeySet(ctx, config.JWKSURL, config.JWKSCA)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create JWKS keyset: %v", err)
+			return nil, fmt.Errorf("failed to create JWKS keyset: %w", err)
 		}
 	case hasPubKeys:
 		pubKeys := make([]crypto.PublicKey, 0, len(config.JWTValidationPubKeys))
@@ -298,53 +295,15 @@ func (b *jwtAuthBackend) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// SensitiveConfigFields returns the list of config fields that should be masked in output.
-// All current JWT auth config fields are public material — CA certs validate TLS servers
-// during the handshake, and static public keys are public by definition — so nothing is masked.
+// SensitiveConfigFields returns the config fields masked in output: the
+// description's list (see Description).
 func (b *jwtAuthBackend) SensitiveConfigFields() []string {
-	return nil
+	return sensitiveConfigFields()
 }
 
-// verifyURLReachable checks that a URL is reachable and returns HTTP 200
-func verifyURLReachable(ctx context.Context, url string, caPEM string) error {
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
-	// Configure TLS if CA certificate is provided
-	if caPEM != "" {
-		caCertPool := x509.NewCertPool()
-		if !caCertPool.AppendCertsFromPEM([]byte(caPEM)) {
-			return fmt.Errorf("failed to parse CA certificate")
-		}
-		client.Transport = &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs: caCertPool,
-			},
-		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to connect: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-
-	return nil
-}
-
-// verifyJWKSURLReachable checks that the JWKS URL is reachable
+// verifyJWKSURLReachable checks that the JWKS URL is reachable (helper.ProbeURL).
 func verifyJWKSURLReachable(ctx context.Context, jwksURL string, caPEM string) error {
-	return verifyURLReachable(ctx, jwksURL, caPEM)
+	return helper.ProbeURL(ctx, jwksURL, caPEM)
 }
 
 // verifyOIDCDiscoveryURLReachable checks that the OIDC discovery endpoint is reachable.
@@ -352,7 +311,7 @@ func verifyJWKSURLReachable(ctx context.Context, jwksURL string, caPEM string) e
 // appends /.well-known/openid-configuration to match what the cap/jwt library does.
 func verifyOIDCDiscoveryURLReachable(ctx context.Context, oidcDiscoveryURL string, caPEM string) error {
 	wellKnown := strings.TrimSuffix(oidcDiscoveryURL, "/") + "/.well-known/openid-configuration"
-	return verifyURLReachable(ctx, wellKnown, caPEM)
+	return helper.ProbeURL(ctx, wellKnown, caPEM)
 }
 
 // Compile-time assertion: the metadata endpoint reaches this backend only

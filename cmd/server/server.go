@@ -27,6 +27,7 @@ import (
 	"github.com/spf13/cobra"
 	wardenapi "github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/audit"
+	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/auth/method/cert"
 	"github.com/stephnangue/warden/auth/method/jwt"
 	authk8s "github.com/stephnangue/warden/auth/method/kubernetes"
@@ -235,6 +236,17 @@ Usage: warden server [options]
 		"kubernetes": authk8s.Factory,
 		"spiffe":     spiffe.Factory,
 		"oidc":       authoidc.Factory,
+	}
+
+	// authMethodDescriptions describe each auth method without a backend:
+	// what its config takes and what a bootstrap block's checks read. One
+	// for every method in authMethods.
+	authMethodDescriptions = map[string]func() authhelper.Description{
+		"jwt":        jwt.Description,
+		"cert":       cert.Description,
+		"kubernetes": authk8s.Description,
+		"spiffe":     spiffe.Description,
+		"oidc":       authoidc.Description,
 	}
 
 	storageBackends = map[string]physical.Factory{
