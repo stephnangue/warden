@@ -284,6 +284,20 @@ func (b *Backend) Route(path string) *Path {
 	return result
 }
 
+// PathDeclaresField reports whether the path that would serve path, matched
+// as Route matches it, declares the field name. Unlike Route it captures
+// nothing, so it allocates nothing: a request's authentication may ask it.
+func (b *Backend) PathDeclaresField(path, name string) bool {
+	b.once.Do(b.init)
+	for i, re := range b.pathsRe {
+		if re.MatchString(path) {
+			_, ok := b.Paths[i].Fields[name]
+			return ok
+		}
+	}
+	return false
+}
+
 func (b *Backend) init() {
 	b.pathsRe = make([]*regexp.Regexp, len(b.Paths))
 	for i, p := range b.Paths {

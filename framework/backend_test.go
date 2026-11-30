@@ -308,6 +308,21 @@ func TestBackend_Route(t *testing.T) {
 	})
 }
 
+// PathDeclaresField answers for the path Route would pick, and allocates
+// nothing: a request's authentication asks it.
+func TestBackend_PathDeclaresField(t *testing.T) {
+	b := testBackend()
+	assert.True(t, b.PathDeclaresField("config", "name"))
+	assert.False(t, b.PathDeclaresField("config", "role"), "a field the path doesn't declare")
+	assert.True(t, b.PathDeclaresField("items/my-item", "name"))
+	assert.False(t, b.PathDeclaresField("nonexistent", "name"), "no path serves it")
+
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(100, func() { b.PathDeclaresField("items/my-item", "name") })
+		assert.Zero(t, allocs)
+	}
+}
+
 func TestBackend_ExtractTokens(t *testing.T) {
 	t.Run("default extractor", func(t *testing.T) {
 		b := &Backend{}

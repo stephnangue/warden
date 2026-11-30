@@ -461,6 +461,34 @@ func TestTicketRequest_SysPath(t *testing.T) {
 		})
 	}
 
+	t.Run("role= on a path whose handler declares role filters, and selects nothing", func(t *testing.T) {
+		p := testParsePolicy(t, `path "sys/identity/group" { capabilities = ["list", "sudo"] }`)
+		p.Name, p.Type = "groups-list", PolicyTypeCBP
+		require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
+		_, err := e.c.roleStore.Create(e.ctx, &logical.Role{Name: "lister", Policies: []string{"groups-list"}})
+		require.NoError(t, err)
+		_, err = e.c.identityStore.CreateGroup(e.ctx, &logical.Group{
+			Name: "listers", Type: logical.GroupTypeVirtual, Roles: []string{"lister"},
+			Rules: []logical.GroupRule{{"mount": {"auth/oidc/"}, "kind": {"human"}, "roles": {"Warden.Operator"}}},
+		})
+		require.NoError(t, err)
+
+		// The filter names operator, which the ticket's person holds too: had
+		// it selected, the request would run as operator, whose policy lists
+		// no groups.
+		hr := httptest.NewRequest(http.MethodGet, "/v1/sys/identity/group?list=true&role=operator", nil)
+		hr.Header.Set(logical.HeaderWardenToken, e.value)
+		hr.Header.Set("X-Warden-Role", "lister")
+		req := &logical.Request{Path: "sys/identity/group", Operation: logical.ListOperation, HTTPRequest: hr,
+			RequestID: "req-ticket", Data: map[string]any{"role": "operator"}}
+		resp, err := e.c.HandleRequest(context.Background(), req)
+		assert.Equal(t, "lister", req.RequestedRole, "X-Warden-Role selects")
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Nil(t, resp.Err)
+		assert.Equal(t, []string{"humans"}, resp.Data["keys"], "role= filters: the groups granting operator")
+	})
+
 	t.Run("no role selected is 400", func(t *testing.T) {
 		resp, _, err := e.do("sys/providers", wardenToken(e.value))
 		require.NoError(t, err)
