@@ -5,10 +5,57 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core"
+	"github.com/stephnangue/warden/internal/playground"
 )
+
+// devIdPPath is where dev mode serves its identity provider on the dev
+// listener. The API answers nothing outside /v1/, so it shadows no route.
+const devIdPPath = "/dev/idp"
+
+// devPerson is the one person dev mode's identity provider signs in.
+const devPerson = "dev"
+
+// devIdPIssuer is the issuer of dev mode's identity provider: the dev
+// listener as a client on this host reaches it, so the server's own discovery
+// and the browser use one URL. In a container, -p 127.0.0.1:8400:8400 makes
+// that URL the host's too.
+func devIdPIssuer(ln config.ListenerBlock) string {
+	scheme := "https"
+	if ln.TLSDisable {
+		scheme = "http"
+	}
+	return devClientAddr(scheme, ln.Address) + devIdPPath
+}
+
+// devHandler serves dev mode's identity provider under /dev/idp/ and every
+// other request with api. The provider signs its one person in with no page,
+// prompt=none included, so warden login against dev mode needs no browser.
+// Anyone who reaches the dev listener can sign in as that person.
+func devHandler(api http.Handler, ln config.ListenerBlock) (http.Handler, error) {
+	idp, err := playground.NewIdP(devIdPIssuer(ln))
+	if err != nil {
+		return nil, fmt.Errorf("dev identity provider: %w", err)
+	}
+	as, err := playground.NewLoginServer(playground.LoginServerConfig{
+		IdP: idp, Person: devPerson, Claims: map[string]any{"preferred_username": devPerson}, Silent: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dev identity provider: %w", err)
+	}
+	idpHandler := http.StripPrefix(devIdPPath, as.Handler())
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, devIdPPath+"/") {
+			idpHandler.ServeHTTP(w, r)
+			return
+		}
+		api.ServeHTTP(w, r)
+	}), nil
+}
 
 // devModeInit performs auto-initialization and auto-unseal for dev mode.
 // If customRootToken is non-empty, the generated root token is replaced with it.

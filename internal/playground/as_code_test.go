@@ -29,6 +29,25 @@ type codeFixture struct {
 
 func newCodeFixture(t *testing.T, people map[string]map[string]any, edits ...func(*AuthServerConfig)) *codeFixture {
 	t.Helper()
+	return serveCodeFixture(t, func(idp *IdP) (*AuthServer, error) {
+		cfg := AuthServerConfig{
+			IdP:           idp,
+			WardenIssuer:  "https://warden.test",
+			WardenJWKSURL: "https://warden.test/jwks",
+			Audiences:     []string{"bank"},
+			People:        people,
+		}
+		for _, edit := range edits {
+			edit(&cfg)
+		}
+		return NewAuthServer(cfg)
+	})
+}
+
+// serveCodeFixture serves the authorization server build makes from an IdP
+// whose issuer is the URL it is served at.
+func serveCodeFixture(t *testing.T, build func(*IdP) (*AuthServer, error)) *codeFixture {
+	t.Helper()
 	var h atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.Load().(http.Handler).ServeHTTP(w, r)
@@ -36,17 +55,7 @@ func newCodeFixture(t *testing.T, people map[string]map[string]any, edits ...fun
 	t.Cleanup(srv.Close)
 	idp, err := NewIdP(srv.URL)
 	require.NoError(t, err)
-	cfg := AuthServerConfig{
-		IdP:           idp,
-		WardenIssuer:  "https://warden.test",
-		WardenJWKSURL: "https://warden.test/jwks",
-		Audiences:     []string{"bank"},
-		People:        people,
-	}
-	for _, edit := range edits {
-		edit(&cfg)
-	}
-	as, err := NewAuthServer(cfg)
+	as, err := build(idp)
 	require.NoError(t, err)
 	h.Store(as.Handler())
 	return &codeFixture{srv: srv, as: as}
@@ -362,6 +371,56 @@ func TestCodeFlow_Metadata(t *testing.T) {
 	assert.Equal(t, f.srv.URL+"/authorize", m["authorization_endpoint"])
 	assert.Contains(t, m["grant_types_supported"], "authorization_code")
 	assert.Contains(t, m["code_challenge_methods_supported"], "S256")
+}
+
+// A login server signs its one person in, with prompt=none when Silent, and
+// does nothing else: another person is refused, and so is the token exchange,
+// which its metadata doesn't list.
+func TestLoginServer(t *testing.T) {
+	_, err := NewLoginServer(LoginServerConfig{Person: "dev"})
+	assert.ErrorContains(t, err, "an IdP is required")
+	idp, err := NewIdP("https://idp.test")
+	require.NoError(t, err)
+	_, err = NewLoginServer(LoginServerConfig{IdP: idp})
+	assert.ErrorContains(t, err, "a person is required")
+
+	f := serveCodeFixture(t, func(idp *IdP) (*AuthServer, error) {
+		return NewLoginServer(LoginServerConfig{IdP: idp, Person: "dev",
+			Claims: map[string]any{"preferred_username": "dev"}, Silent: true})
+	})
+	p := f.provider(t)
+	v, err := capoidc.NewCodeVerifier()
+	require.NoError(t, err)
+	req, err := capoidc.NewRequest(time.Minute, testRedirect, capoidc.WithPKCE(v))
+	require.NoError(t, err)
+	authURL, err := p.AuthURL(context.Background(), req)
+	require.NoError(t, err)
+	q := authorize(t, authURL+"&prompt=none")
+	require.Empty(t, q.Get("error"), q.Get("error_description"))
+	tk, err := p.Exchange(context.Background(), req, q.Get("state"), q.Get("code"))
+	require.NoError(t, err)
+	var claims map[string]any
+	require.NoError(t, tk.IDToken().Claims(&claims))
+	assert.Equal(t, "dev", claims["sub"])
+	assert.Equal(t, "dev", claims["preferred_username"])
+
+	q = authorize(t, authURL+"&login_hint="+url.QueryEscape(DefaultPerson))
+	assert.Equal(t, "access_denied", q.Get("error"), "no other person")
+
+	resp, err := http.PostForm(f.srv.URL+"/token", exchangeForm("x", "bank"))
+	require.NoError(t, err)
+	var refusal oauthError
+	require.NoError(t, jsonDecode(resp, &refusal))
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Equal(t, "unsupported_grant_type", refusal.Error)
+
+	resp, err = http.Get(f.srv.URL + "/.well-known/openid-configuration")
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, jsonDecode(resp, &m))
+	_ = resp.Body.Close()
+	assert.Equal(t, []any{"authorization_code"}, m["grant_types_supported"])
 }
 
 func pkceChallenge(verifier string) string {
