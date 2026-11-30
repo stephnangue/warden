@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 )
@@ -563,6 +564,78 @@ func TestEntities_AliasChangeGuard(t *testing.T) {
 	assert.NoError(t, err, "another path of the mount")
 	err, _ = guard(logical.UpdateOperation, "auth/k8s/config", map[string]any{"alias_name_source": "uid"})
 	assert.NoError(t, err, "another mount, with nothing claimed")
+}
+
+// A claim that ends the roles a group of the bootstrap block grants a native
+// identity needs force, on an entity create carrying aliases and on an alias
+// claim: virtual groups never apply to a claimed identity. The writer's own
+// identity is refused first. With force the claim passes, says so, and
+// sys/bootstrap says what the group grants nothing to, read at once, with no
+// run between; releasing the claim gives the grant back and the note goes. A
+// claim made before the group exists shows once it does. An identity no
+// owned rule names, or one an API group names, is claimed as before.
+func TestEntities_ClaimEndsBlockGrant(t *testing.T) {
+	e := newBootstrapEnv(t)
+	pipeline := adminGroup("terraform-apply", "ci")
+	pipeline.Rules[0]["sub"] = []string{"pipeline"}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{pipeline}})
+	_, _ = e.apply()
+	_, err := e.c.identityStore.CreateGroup(e.ctx, &logical.Group{Name: "api-group", Type: logical.GroupTypeVirtual,
+		Roles: []string{"deploy"}, Rules: []logical.GroupRule{{"mount": {"auth/ci/"}, "sub": {"api-pinned"}}}})
+	require.NoError(t, err)
+	alias := func(name string) []any { return []any{map[string]any{"mount": "auth/ci/", "name": name}} }
+
+	const refusal = `this claim ends the roles the bootstrap group "terraform-apply" grants native identity (auth/ci/, pipeline); pass force=true to claim it anyway`
+	resp := entityRequest(t, e.c, logical.CreateOperation, "entity/bot", map[string]any{"aliases": alias("pipeline")})
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	assert.ErrorContains(t, resp.Err, "aliases[0]: "+refusal)
+	require.Equal(t, http.StatusCreated, entityRequest(t, e.c, logical.CreateOperation, "entity/bot", map[string]any{"kind": "agent"}).StatusCode)
+	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot/alias", map[string]any{"mount": "auth/ci/", "name": "pipeline"})
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	assert.EqualError(t, resp.Err, refusal)
+
+	// The writer's own identity comes first.
+	acc := accessorOf(t, e.c, "ci/")
+	writer := &logical.TokenEntry{Admission: &logical.Admission{MountAccessor: acc, AliasName: "pipeline"}}
+	resp = tokenRequest(t, e.c, e.ctx, writer, logical.CreateOperation, "identity/entity/bot/alias", map[string]any{"mount": "auth/ci/", "name": "pipeline"})
+	assert.ErrorContains(t, resp.Err, "is the writer's own")
+
+	for _, name := range []string{"unpinned", "api-pinned"} {
+		resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot/alias", map[string]any{"mount": "auth/ci/", "name": name})
+		require.Nil(t, resp.Err, "%s is claimed as before", name)
+		require.Nil(t, entityRequest(t, e.c, logical.CreateOperation, "entity/bot/alias/remove", map[string]any{"mount": "auth/ci/", "name": name}).Err)
+	}
+
+	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot/alias", map[string]any{"mount": "auth/ci/", "name": "pipeline", "force": true})
+	require.Nil(t, resp.Err)
+	assert.Contains(t, respWarnings(resp), `forced: native identity (auth/ci/, pipeline) is claimed, and the bootstrap group "terraform-apply" grants it nothing while it is`)
+	note := func(group string) string {
+		t.Helper()
+		resp := roleRequest(t, e.c, e.ctx, logical.ReadOperation, "bootstrap", nil)
+		require.Nil(t, resp.Err)
+		for _, o := range resp.Data["objects"].([]*bootstrapObject) {
+			if o.Kind == bootstrapKindGroup && o.Name == group {
+				return o.Note
+			}
+		}
+		return ""
+	}
+	assert.Equal(t, `grants nothing to (auth/ci/, pipeline): claimed by entity "bot"`, note("terraform-apply"))
+
+	require.Nil(t, entityRequest(t, e.c, logical.CreateOperation, "entity/bot/alias/remove", map[string]any{"mount": "auth/ci/", "name": "pipeline"}).Err)
+	assert.Empty(t, note("terraform-apply"), "the claim released, the grant is back")
+
+	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot/alias", map[string]any{"mount": "auth/ci/", "name": "later"})
+	require.Nil(t, resp.Err, "no group pins it yet")
+	later := adminGroup("later-group", "ci")
+	later.Rules[0]["sub"] = []string{"later"}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{pipeline, later}})
+	_, _ = e.apply()
+	assert.Equal(t, `grants nothing to (auth/ci/, later): claimed by entity "bot"`, note("later-group"), "a claim made before the group")
+
+	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot2", map[string]any{"aliases": alias("pipeline"), "force": true})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	assert.Contains(t, respWarnings(resp), `forced: native identity (auth/ci/, pipeline) is claimed, and the bootstrap group "terraform-apply" grants it nothing while it is`)
 }
 
 // An auth mount with claimed native identities cannot be disabled, unless

@@ -35,6 +35,11 @@ Usage: warden identity entity create <name> [options]
   entity claims is refused ('warden identity alias move' takes it). A mount
   admitting humans cannot be claimed by an agent.
 
+  A claim ends the roles virtual groups grant the identity. One that would
+  end the roles a group of the server's bootstrap block grants it (a
+  pipeline's way in, say) is refused unless -force ("force": true in a
+  -json payload).
+
   Two input modes (mutually exclusive):
 
     Full JSON payload (agent-friendly):

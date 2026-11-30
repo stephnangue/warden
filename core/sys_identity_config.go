@@ -197,6 +197,9 @@ func (b *SystemBackend) handleIdentityConfigWrite(ctx context.Context, req *logi
 	data := b.identityConfigToMap(cfg)
 	appendWarnings(data, forced...)
 	appendWarnings(data, b.identityConfigWarnings(ctx, cfg)...)
+	// Accepted, but said: under deny a group of the bootstrap block that
+	// grants through a mount the config doesn't exempt grants nobody.
+	appendWarnings(data, b.core.denyWarnings(ctx, cfg)...)
 	return b.respondSuccess(data), nil
 }
 
