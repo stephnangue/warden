@@ -5,12 +5,48 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/go-hclog"
+	phy "github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/config"
 	wardenlogical "github.com/stephnangue/warden/logical"
 )
+
+// The storage backend is built with connection_url resolved when it is a
+// reference, and any other value byte for byte. A reference that doesn't
+// resolve stops the start before the backend is built, so before any
+// connection, even when WARDEN_PG_CONNECTION_URL would override the field.
+func TestBuildStorage_ConnectionURLReference(t *testing.T) {
+	var got []map[string]string
+	storageBackends["capture"] = func(conf map[string]string, _ hclog.Logger) (phy.Backend, error) {
+		got = append(got, conf)
+		return nil, nil
+	}
+	t.Cleanup(func() { delete(storageBackends, "capture") })
+	logger := buildGatedLogger(&config.Config{})
+	conf := &config.Config{Storage: &config.StorageBlock{Type: "capture"}}
+
+	t.Setenv("WARDEN_TEST_PG_URL", "postgres://u:pw@db:5432/warden\n")
+	conf.Storage.ConnectionUrl = "env://WARDEN_TEST_PG_URL"
+	_, err := buildStorage(conf, logger)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "postgres://u:pw@db:5432/warden", got[0]["connection_url"])
+
+	conf.Storage.ConnectionUrl = "host=db user=u password=p%w:x dbname=warden"
+	_, err = buildStorage(conf, logger)
+	require.NoError(t, err)
+	assert.Equal(t, "host=db user=u password=p%w:x dbname=warden", got[1]["connection_url"], "byte for byte")
+
+	t.Setenv("WARDEN_PG_CONNECTION_URL", "postgres://override")
+	conf.Storage.ConnectionUrl = "env://WARDEN_TEST_PG_UNSET"
+	_, err = buildStorage(conf, logger)
+	require.Error(t, err)
+	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
+	assert.Len(t, got, 2, "the backend is not built")
+}
 
 func TestResolveDevSpiffeTLS(t *testing.T) {
 	tests := []struct {

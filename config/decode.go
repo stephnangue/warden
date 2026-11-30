@@ -51,13 +51,40 @@ func decodeConfig(filename string, src []byte, warner Warner) (*Config, error) {
 		return nil, fmt.Errorf("internal: unexpected HCL body type %T", file.Body)
 	}
 
+	// The bootstrap block is decoded strictly, apart from the rest.
+	bootstrap, diags := takeBootstrap(body)
+	diags = append(diags, nearBootstrapDiags(body)...)
+	if diags.HasErrors() {
+		return nil, diags
+	}
+
 	pruneBody(body, warner)
 
 	var cfg Config
 	if diags := gohcl.DecodeBody(body, nil, &cfg); diags.HasErrors() {
 		return nil, diags
 	}
+	cfg.Bootstrap = bootstrap
 	return &cfg, nil
+}
+
+// nearBootstrapDiags refuses each unknown top-level block whose name is a
+// near-miss of "bootstrap", which pruneBody would otherwise drop with only a
+// warning.
+func nearBootstrapDiags(body *hclsyntax.Body) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	for _, blk := range body.Blocks {
+		if _, known := nestedSchemas[blk.Type]; known || !nearBootstrap(blk.Type) {
+			continue
+		}
+		diags = append(diags, &hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  fmt.Sprintf("Unknown block %q", blk.Type),
+			Detail:   `Did you mean "bootstrap"? An unknown block is dropped, and a dropped bootstrap block would declare nothing.`,
+			Subject:  blk.DefRange().Ptr(),
+		})
+	}
+	return diags
 }
 
 // pruneBody walks body against the schemas derived from the Config struct
