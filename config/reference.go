@@ -18,6 +18,11 @@ const (
 	referenceEnv  = "env://"
 )
 
+// ErrReferenceEmpty is wrapped in the error of a reference that resolves to
+// nothing once trimmed. Unlike one that doesn't resolve, which a check of a
+// config in CI may tolerate, it is wrong wherever it is checked.
+var ErrReferenceEmpty = errors.New("empty")
+
 // IsReference reports whether value is a reference.
 func IsReference(value string) bool {
 	_, _, ok := splitReference(value)
@@ -74,7 +79,7 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 	}
 	resolved = strings.TrimSpace(raw)
 	if resolved == "" {
-		return "", true, fmt.Errorf("%s: %s %s: empty", field, scheme, target)
+		return "", true, fmt.Errorf("%s: %s %s: %w", field, scheme, target, ErrReferenceEmpty)
 	}
 	return resolved, true, nil
 }

@@ -114,6 +114,10 @@ var (
 	configPath string
 	configDir  string
 
+	// flagValidateConfig checks the config, its bootstrap block included,
+	// and exits, building nothing.
+	flagValidateConfig bool
+
 	flagDev              bool
 	flagDevRootToken     string
 	flagDevListenAddress string
@@ -259,6 +263,9 @@ Usage: warden server [options]
 func init() {
 	ServerCmd.Flags().StringVarP(&configPath, "config", "c", "", "Path to configuration file (e.g., path/to/warden.hcl)")
 	ServerCmd.Flags().StringVar(&configDir, "config-dir", "", "Path to a directory of .hcl configuration files, merged in lexical order")
+	ServerCmd.Flags().BoolVar(&flagValidateConfig, "validate-config", false,
+		"Check the config, its bootstrap block included, print every finding and exit: 0 when it is valid. "+
+			"A reference that doesn't resolve here is a warning")
 	ServerCmd.Flags().BoolVar(&flagDev, "dev", false, "Enable dev mode: inmem storage, auto-init, auto-unseal")
 	ServerCmd.Flags().StringVar(&flagDevRootToken, "dev-root-token", "", "Custom root token for dev mode (any string)")
 	ServerCmd.Flags().StringVar(&flagDevListenAddress, "dev-listen-address", "", "Address the dev mode listener binds (default 127.0.0.1:8400, or "+envDevListenAddress+" when set)")
@@ -374,6 +381,10 @@ func run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("a config file path or config dir is required. Use -c/-config or -config-dir")
 	}
 
+	if flagValidateConfig {
+		return validateConfig(conf, cmd.OutOrStdout())
+	}
+
 	// Configure TLS for dev mode
 	var devTLSCertDir string
 	if flagDevTLS {
@@ -433,17 +444,6 @@ func run(cmd *cobra.Command, args []string) error {
 	// construct the logger with gate closed during initialization
 	logger := buildGatedLogger(conf)
 
-	// The block is decoded and checked for its form, and nothing more yet.
-	if conf.Bootstrap != nil {
-		logger.Warn("the bootstrap block is not applied by this build")
-	}
-
-	// craft the storage
-	storage, err := buildStorage(conf, logger)
-	if err != nil {
-		return fmt.Errorf("failed to construct the storage: %w", err)
-	}
-
 	infoKeys := make([]string, 0, 10)
 	info := make(map[string]string)
 	info["log level"] = conf.LogLevel
@@ -477,6 +477,27 @@ func run(cmd *cobra.Command, args []string) error {
 	// Check error here
 	if err != nil {
 		return fmt.Errorf("failed to set seal: %w", err)
+	}
+
+	// The bootstrap block is checked against the seal just built, before
+	// storage is touched or a listener starts. Nothing applies it yet.
+	if conf.Bootstrap != nil {
+		pf := preflightBootstrap(conf, barrierSeal.BarrierType() == wardenseal.WrapperTypeShamir, false)
+		for _, f := range pf.Findings {
+			if f.Warning {
+				logger.Warn(f.String())
+			}
+		}
+		if err := pf.Err(); err != nil {
+			return err
+		}
+		logger.Warn("the bootstrap block is not applied by this build")
+	}
+
+	// craft the storage
+	storage, err := buildStorage(conf, logger)
+	if err != nil {
+		return fmt.Errorf("failed to construct the storage: %w", err)
 	}
 
 	for _, seal := range seals {
@@ -785,6 +806,62 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 	gatedLogger, _ := log.NewGatedLogger(logConfig, gateConfig)
 
 	return gatedLogger
+}
+
+// preflightBootstrap checks conf's bootstrap block against the registered
+// auth methods, the config's listeners and audit devices, and the seal.
+// validateOnly is -validate-config, where a reference that doesn't resolve is
+// a warning.
+func preflightBootstrap(conf *config.Config, sealShamir, validateOnly bool) *core.BootstrapPreflight {
+	methods := make(map[string]authhelper.Description, len(authMethodDescriptions))
+	for typ, describe := range authMethodDescriptions {
+		methods[typ] = describe()
+	}
+	return core.PreflightBootstrap(core.BootstrapPreflightInput{
+		Block:        conf.Bootstrap,
+		Methods:      methods,
+		Listeners:    conf.Listeners,
+		Audits:       len(conf.Audits),
+		SealShamir:   sealShamir,
+		ValidateOnly: validateOnly,
+	})
+}
+
+// configSealShamir reports whether the seal setSeal would build from conf is
+// Shamir, without building it: no enabled seal block, or one of type shamir,
+// the type WARDEN_SEAL_TYPE may override. -validate-config reads it; a real
+// start reads the seal it built.
+func configSealShamir(conf *config.Config) bool {
+	for _, s := range conf.Seals {
+		if s.IsDisabled() {
+			continue
+		}
+		sealType := s.Type
+		if v := wardenapi.ReadWardenVariable("WARDEN_SEAL_TYPE"); v != "" {
+			sealType = v
+		}
+		return sealType == wardenseal.WrapperTypeShamir.String()
+	}
+	return true
+}
+
+// validateConfig is -validate-config: it checks conf, its bootstrap block
+// included, prints every finding, and fails on an error. It builds nothing:
+// no storage, no seal, no listener.
+func validateConfig(conf *config.Config, out io.Writer) error {
+	if conf.Bootstrap == nil {
+		fmt.Fprintln(out, "the config is valid")
+		return nil
+	}
+	pf := preflightBootstrap(conf, configSealShamir(conf), true)
+	for _, f := range pf.Findings {
+		fmt.Fprintln(out, f.String())
+	}
+	if err := pf.Err(); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "the config is valid")
+	return nil
 }
 
 func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, error) {

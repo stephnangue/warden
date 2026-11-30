@@ -1,18 +1,33 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
 	"maps"
+	"math/big"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 	phy "github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/core"
 	wardenlogical "github.com/stephnangue/warden/logical"
 )
 
@@ -196,5 +211,492 @@ func TestProviderSkills_NamedForProviderType(t *testing.T) {
 		if !wardenlogical.ValidSkillName(m[1]) {
 			t.Errorf("%s: skill.md name %q is not a valid skill name", typ, m[1])
 		}
+	}
+}
+
+// --- Preflight of the bootstrap block ---
+
+// preflightBase is the rest of a config that preflight tests: storage, one
+// listener with TLS off, and an audit device.
+const preflightBase = `
+storage "inmem" {}
+
+listener "tcp" {
+  address     = ":8400"
+  tls_disable = true
+}
+
+audit "file" "file" {
+  options = { file_path = "/dev/null" }
+}
+`
+
+// Blocks of a bootstrap block: an oidc mount, and the config fields that pin
+// a jwt and a kubernetes mount.
+const (
+	pfOIDC = `auth "oidc" "operators" {
+    config = {
+      oidc_discovery_url    = "https://login.example.com"
+      client_id             = "warden"
+      client_auth           = "none"
+      allowed_redirect_uris = ["http://localhost:8251/oidc/callback"]
+      facts                 = { groups = "idp_groups" }
+    }
+  }
+  group "platform-admins" {
+    roles = ["warden-admin"]
+    rules = [{ mount = ["auth/operators/"], idp_groups = ["platform"] }]
+  }`
+	pfJWTPins = `jwks_url        = "https://issuer.example.com/keys"
+      bound_issuer    = "https://issuer.example.com"
+      bound_audiences = ["warden"]
+      max_age         = "10m"
+      token_ttl       = "10m"`
+	pfK8sPins = `kubernetes_host = "https://10.0.0.1:6443"
+      tls_skip_verify = true
+      bound_audiences = ["warden"]
+      max_age         = "10m"
+      token_ttl       = "10m"`
+	pfSub = "repo:acme/infra:ref:refs/heads/main"
+)
+
+// pfJWT is a block whose auto_auth_path is a jwt mount at ci/ configured with
+// config, and a group granting role through rule, beside the oidc mount.
+func pfJWT(config, role, rule string) string {
+	return fmt.Sprintf(`bootstrap {
+  auto_auth_path = "auth/ci/"
+  %s
+  auth "jwt" "ci" {
+    config = {
+      %s
+    }
+  }
+  group "terraform" {
+    roles = [%q]
+    rules = [%s]
+  }
+}
+`, pfOIDC, config, role, rule)
+}
+
+// pfLoad loads preflightBase with extra and runs preflight on its block.
+func pfLoad(t *testing.T, extra string, validateOnly bool) *core.BootstrapPreflight {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "warden.hcl")
+	require.NoError(t, os.WriteFile(path, []byte(preflightBase+extra), 0o600))
+	conf, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	return preflightBootstrap(conf, false, validateOnly)
+}
+
+// pfMessages returns the errors and the warnings of pf, as their messages.
+func pfMessages(pf *core.BootstrapPreflight) (errs, warnings []string) {
+	for _, f := range pf.Findings {
+		if f.Warning {
+			warnings = append(warnings, f.Message)
+		} else {
+			errs = append(errs, f.Message)
+		}
+	}
+	return errs, warnings
+}
+
+// pfCA writes a CA certificate to a file and returns its path, its PEM and
+// its SHA-256 fingerprint, as the cert method's ca fact names it.
+func pfCA(t *testing.T, name string) (path, pemText, fingerprint string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	pemText = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	path = filepath.Join(t.TempDir(), name+".pem")
+	require.NoError(t, os.WriteFile(path, []byte(pemText), 0o600))
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return path, pemText, authhelper.CertFingerprint(cert)
+}
+
+// A block every check passes: a pinned jwt mount as auto_auth_path, with an
+// exact sub, granting warden-admin (token_ttl equal to max_age). Its one
+// warning is the API's for an operator role through a mount admitting
+// agents.
+func TestPreflight_Passes(t *testing.T) {
+	pf := pfLoad(t, pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`), false)
+	errs, warnings := pfMessages(pf)
+	assert.Empty(t, errs)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], `mount "auth/ci/" admits agents; an unclaimed agent would hold the operator role "warden-admin"`)
+	require.NotNil(t, pf.Checked)
+	require.NoError(t, pf.Err())
+}
+
+// Each error, alone in a block that otherwise passes.
+func TestPreflight_Errors(t *testing.T) {
+	jwtRule := `{ mount = ["auth/ci/"], sub = ["` + pfSub + `"] }`
+	pinsWithout := func(field string) string {
+		var lines []string
+		for _, l := range strings.Split(pfJWTPins, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(l), field+" ") {
+				lines = append(lines, l)
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
+	_, twoCAs, _ := pfCA(t, "one")
+	_, other, _ := pfCA(t, "two")
+	twoAnchors := strings.ReplaceAll(twoCAs+other, "\n", `\n`)
+	groups := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, "group \"g%d\" {\n roles = [\"warden-viewer\"]\n rules = [{ mount = [\"auth/operators/\"], idp_groups = [\"x\"] }]\n}\n", i)
+		}
+		return b.String()
+	}
+
+	for name, tc := range map[string]struct{ block, want string }{
+		"an unknown auth type": {`bootstrap {
+  auth "nope" "x" { config = {} }
+}`, `bootstrap: auth "x": "nope" is not a registered auth method`},
+		"a path holding *": {`bootstrap {
+  auth "jwt" "c*" { config = {} }
+}`, `bootstrap: auth "c*": each segment of a path holds letters`},
+		"auth0":     {"bootstrap {\n auth \"jwt\" \"auth0\" { config = {} }\n}", `bootstrap: auth "auth0": path cannot start with reserved prefix: auth`},
+		"system":    {"bootstrap {\n auth \"jwt\" \"system\" { config = {} }\n}", `bootstrap: auth "system": path cannot start with reserved prefix: sys`},
+		"_x":        {"bootstrap {\n auth \"jwt\" \"_x\" { config = {} }\n}", `bootstrap: auth "_x": path cannot start with hyphen or underscore`},
+		"a prefix":  {"bootstrap {\n auth \"jwt\" \"ci\" { config = {} }\n auth \"jwt\" \"ci/sub\" { config = {} }\n}", `bootstrap: auth "ci/sub": its path is under the declared path "ci"`},
+		"33 groups": {"bootstrap {\n" + pfOIDC + "\n" + groups(32) + "}", "bootstrap: 33 group blocks; a bootstrap block holds at most 32"},
+		// 17 groups of 16 rules of 2 selectors, beside platform-admins: 546.
+		"513 selectors": {"bootstrap {\n" + pfOIDC + "\n" + func() string {
+			var b strings.Builder
+			for i := range 17 {
+				fmt.Fprintf(&b, "group \"wide%d\" {\n roles = [\"warden-viewer\"]\n rules = [%s]\n}\n", i,
+					strings.Repeat(`{ mount = ["auth/operators/"], idp_groups = ["x"] },`, 16))
+			}
+			return b.String()
+		}() + "}", "546 selectors across the groups' rules; a bootstrap block holds at most 512"},
+		"a spiffe mount":          {"bootstrap {\n auth \"spiffe\" \"svid\" { config = {} }\n}", `bootstrap: auth "svid": a spiffe mount admits through paths the block can't declare`},
+		"an unknown config field": {pfJWT(pfJWTPins+"\n      jwks_uri = \"x\"", "warden-admin", jwtRule), `bootstrap: auth "ci": config.jwks_uri: the jwt method has no such field`},
+		"a value that doesn't convert": {pfJWT(strings.Replace(pfJWTPins, `max_age         = "10m"`, `max_age = "forever"`, 1), "warden-admin", jwtRule),
+			`bootstrap: auth "ci": config.max_age: the value doesn't convert to a`},
+		"a non-built-in role":     {pfJWT(pfJWTPins, "deploy", jwtRule), `bootstrap: group "terraform": roles: "deploy" is not a built-in role`},
+		"a rule without mount":    {pfJWT(pfJWTPins, "warden-admin", `{ sub = ["`+pfSub+`"] }`), `rules[0]: a rule names the mounts it trusts in "mount"`},
+		"a rule with only mount":  {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"] }`), `rules[0]: a rule selecting only mount and kind grants its roles to everyone the mount admits`},
+		"a glob in mount":         {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/*/"], sub = ["`+pfSub+`"] }`), `rules[0].mount: "auth/*/" is not exactly auth/<path>/ of an auth block`},
+		"an undeclared mount":     {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/nope/"], sub = ["`+pfSub+`"] }`), `rules[0].mount: "auth/nope/" is not exactly auth/<path>/`},
+		"a fact not published":    {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"], repository = ["acme/infra"] }`), `rules[0].repository: no mount the rule trusts publishes the fact "repository"`},
+		"an empty selector value": {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = [""] }`), `rules[0]: selector "sub": empty value`},
+		"a bad valid_until": {"bootstrap {\n" + pfOIDC + "\n group \"g\" {\n roles = [\"warden-viewer\"]\n rules = [{ mount = [\"auth/operators/\"], idp_groups = [\"x\"] }]\n valid_until = \"tomorrow\"\n }\n}",
+			`bootstrap: group "g": valid_until: not an RFC 3339 instant`},
+		"warden-root with no valid_until": {"bootstrap {\n" + pfOIDC + "\n group \"g\" {\n roles = [\"warden-root\"]\n rules = [{ mount = [\"auth/operators/\"], idp_groups = [\"x\"] }]\n }\n}",
+			`bootstrap: group "g": valid_until: a group granting warden-root ends on its own`},
+		"warden-root more than 7 days ahead": {"bootstrap {\n" + pfOIDC + "\n group \"g\" {\n roles = [\"warden-root\"]\n rules = [{ mount = [\"auth/operators/\"], idp_groups = [\"x\"] }]\n valid_until = \"" +
+			time.Now().Add(8*24*time.Hour).UTC().Format(time.RFC3339) + "\"\n }\n}", `is more than 7 days after this node's time`},
+
+		"entity_kind human on a jwt mount": {pfJWT(pfJWTPins+"\n      entity_kind = \"human\"", "warden-admin", jwtRule), `config.entity_kind: "human" on a jwt mount removes its controls`},
+		"auto_auth_path naming oidc": {strings.Replace(pfJWT(pfJWTPins, "warden-viewer", `{ mount = ["auth/operators/"], idp_groups = ["x"] }`), `"auth/ci/"`, `"auth/operators/"`, 1),
+			`bootstrap: auto_auth_path: the oidc mount "auth/operators/" takes no raw credential`},
+		"auto_auth_path undeclared": {strings.Replace(pfJWT(pfJWTPins, "warden-admin", jwtRule), `auto_auth_path = "auth/ci/"`, `auto_auth_path = "auth/nope/"`, 1),
+			`bootstrap: auto_auth_path: "auth/nope/" is not exactly auth/<path>/`},
+		"auto_auth_path without its slash": {strings.Replace(pfJWT(pfJWTPins, "warden-admin", jwtRule), `auto_auth_path = "auth/ci/"`, `auto_auth_path = "auth/ci"`, 1),
+			`bootstrap: auto_auth_path: "auth/ci" is not exactly auth/<path>/`},
+		"a jwt mount auto_auth_path doesn't name": {strings.Replace(pfJWT(pfJWTPins, "warden-admin", jwtRule), `auto_auth_path = "auth/ci/"`, ``, 1),
+			`rules[0].mount: auth/ci/ takes a raw credential, which reaches control paths only through auto_auth_path`},
+		"warden-admin through oidc without dpop": {strings.Replace(pfJWT(pfJWTPins, "warden-admin", jwtRule), `client_auth           = "none"`, "client_auth = \"none\"\n      dpop_enabled = false", 1),
+			`bootstrap: group "platform-admins": rules[0]: "warden-admin" is granted through the oidc mount auth/operators/ with dpop_enabled = false`},
+		"warden-root through jwt": {strings.Replace(pfJWT(pfJWTPins, "warden-root", jwtRule), `rules = [{ mount = ["auth/ci/"]`, `valid_until = "`+time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)+`"
+    rules = [{ mount = ["auth/ci/"]`, 1), `warden-root is granted through the jwt mount auth/ci/, whose credential is a bearer token and never proves a key`},
+		"a jwt rule without sub":              {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], iss = ["https://issuer.example.com"] }`), `a rule through the jwt mount auth/ci/ selects its alias fact "sub" with exact values`},
+		"a jwt rule with a glob in sub":       {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["repo:org/*"] }`), `rules[0].sub: a glob in a rule through a workload mount names a class`},
+		"a glob in another selector":          {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"], iss = ["https://*"] }`), `rules[0].iss: a glob in a rule through a workload mount`},
+		"a jwt mount without bound_issuer":    {pfJWT(pinsWithout("bound_issuer"), "warden-admin", jwtRule), `config.bound_issuer: a group trusts this mount, so it sets bound_issuer`},
+		"a jwt mount without bound_audiences": {pfJWT(pinsWithout("bound_audiences"), "warden-admin", jwtRule), `config.bound_audiences: a group trusts this mount, so it sets bound_audiences`},
+		"a jwt mount without max_age":         {pfJWT(pinsWithout("max_age"), "warden-admin", jwtRule), `config.max_age: a group trusts this mount, so it sets max_age`},
+		"a jwt mount without token_ttl":       {pfJWT(pinsWithout("token_ttl"), "warden-admin", jwtRule), `config.token_ttl: a group trusts this mount, so it sets token_ttl`},
+		"token_ttl longer than max_age":       {pfJWT(strings.Replace(pfJWTPins, `token_ttl       = "10m"`, `token_ttl = "1h"`, 1), "warden-admin", jwtRule), `config.token_ttl: longer than max_age`},
+		"a jwt alias from a mapped claim": {pfJWT(pfJWTPins+"\n      facts = { repository = \"repo\" }\n      alias_name_source = \"repo\"", "warden-admin", `{ mount = ["auth/ci/"], repo = ["acme/infra"] }`),
+			`config.alias_name_source: "repo" can name more than one workload`},
+		"a cert mount with two anchors and a rule without ca": {strings.Replace(pfJWT(`trusted_ca_pem = "`+twoAnchors+`"
+      alias_name_source = "serial"`, "warden-admin", `{ mount = ["auth/ci/"], serial = ["1"] }`), `auth "jwt" "ci"`, `auth "cert" "ci"`, 1),
+			`the cert mount auth/ci/ holds 2 anchors; a rule through it pins ca`},
+		"a cert mount with two anchors and a cn alias": {strings.Replace(pfJWT(`trusted_ca_pem = "`+twoAnchors+`"`, "warden-admin", `{ mount = ["auth/ci/"], cn = ["terraform"], ca = ["x"] }`), `auth "jwt" "ci"`, `auth "cert" "ci"`, 1),
+			`config.alias_name_source: "cn" on a mount with 2 anchors`},
+		"a ca matching no anchor": {strings.Replace(pfJWT(`trusted_ca_pem = "`+twoAnchors+`"
+      alias_name_source = "serial"`, "warden-admin", `{ mount = ["auth/ci/"], serial = ["1"], ca = ["abc"] }`), `auth "jwt" "ci"`, `auth "cert" "ci"`, 1),
+			`rules[0].ca: "abc" is the SHA-256 of no anchor in auth/ci/'s trusted_ca_pem`},
+	} {
+		errs, _ := pfMessages(pfLoad(t, tc.block, false))
+		assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, tc.want) }),
+			"%s: want an error containing %q, got %q", name, tc.want, errs)
+	}
+}
+
+// kubernetes: an alias that names one workload, exact, with its pins.
+func TestPreflight_Kubernetes(t *testing.T) {
+	block := func(config, rule string) string {
+		return strings.Replace(pfJWT(config, "warden-admin", rule), `auth "jwt" "ci"`, `auth "kubernetes" "ci"`, 1)
+	}
+	errs, _ := pfMessages(pfLoad(t, block(pfK8sPins+"\n      alias_name_source = \"service_account_uid\"",
+		`{ mount = ["auth/ci/"], service_account_uid = ["1f0e"] }`), false))
+	assert.Empty(t, errs, "an alias from service_account_uid")
+
+	for name, tc := range map[string]struct{ config, rule, want string }{
+		"no exact username": {pfK8sPins, `{ mount = ["auth/ci/"], service_account_namespace = ["ci"] }`,
+			`selects its alias fact "username" with exact values`},
+		"an alias from service_account_name": {pfK8sPins + "\n      facts = { service_account_name = \"sa\" }\n      alias_name_source = \"sa\"",
+			`{ mount = ["auth/ci/"], sa = ["terraform"] }`, `config.alias_name_source: "sa" can name more than one workload`},
+		"no bound_audiences": {strings.Replace(pfK8sPins, `bound_audiences = ["warden"]`, ``, 1), `{ mount = ["auth/ci/"], username = ["system:serviceaccount:ci:tf"] }`,
+			`config.bound_audiences: a group trusts this mount, so it sets bound_audiences`},
+	} {
+		errs, _ := pfMessages(pfLoad(t, block(tc.config, tc.rule), false))
+		assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, tc.want) }),
+			"%s: want an error containing %q, got %q", name, tc.want, errs)
+	}
+	root := strings.Replace(strings.Replace(pfJWT(pfK8sPins, "warden-root", `{ mount = ["auth/ci/"], username = ["system:serviceaccount:ci:tf"] }`),
+		`auth "jwt" "ci"`, `auth "kubernetes" "ci"`, 1), `rules = [{ mount = ["auth/ci/"]`,
+		`valid_until = "`+time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)+`"
+    rules = [{ mount = ["auth/ci/"]`, 1)
+	errs, _ = pfMessages(pfLoad(t, root, false))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "whose credential is a bearer token") }), "%q", errs)
+}
+
+// warden-root through the auto_auth_path cert mount needs a listener that
+// hands over the certificate in the TLS handshake and holds its anchor,
+// compared by content: two paths to one file pass. Without warden-root, a
+// certificate that proves no key is a warning.
+func TestPreflight_CertHandshake(t *testing.T) {
+	caPath, _, _ := pfCA(t, "terraform-ca")
+	link := filepath.Join(t.TempDir(), "same.pem")
+	require.NoError(t, os.Symlink(caPath, link))
+	until := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	block := func(role string) string {
+		return fmt.Sprintf(`bootstrap {
+  auto_auth_path = "auth/terraform/"
+  %s
+  auth "cert" "terraform" {
+    config = {
+      trusted_ca_pem    = "file://%s"
+      alias_name_source = "serial"
+    }
+  }
+  group "break-glass" {
+    roles       = [%q]
+    valid_until = %q
+    rules       = [{ mount = ["auth/terraform/"], serial = ["42"] }]
+  }
+}
+`, pfOIDC, caPath, role, until)
+	}
+	listener := func(attrs string) string {
+		return fmt.Sprintf("listener \"tcp\" {\n  address = \":8443\"\n  tls_cert_file = \"/c\"\n  tls_key_file = \"/k\"\n  %s\n}\n", attrs)
+	}
+	errsOf := func(extra string) ([]string, []string) { return pfMessages(pfLoad(t, extra, false)) }
+
+	errs, _ := errsOf(block("warden-root"))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool {
+		return strings.Contains(e, "no listener hands over a certificate in the TLS handshake")
+	}), "%q", errs)
+
+	_, otherPEMPath, _ := func() (string, string, string) { p, _, f := pfCA(t, "other"); return "", p, f }()
+	errs, _ = errsOf(listener(`tls_client_ca_file = "`+otherPEMPath+`"`) + block("warden-root"))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "is in no listener's tls_client_ca_file") }), "%q", errs)
+
+	errs, _ = errsOf(listener(`tls_client_ca_file = "`+link+`"`) + block("warden-root"))
+	assert.Empty(t, errs, "the listener names the anchor's file by another path")
+
+	_, warnings := errsOf(listener(`trusted_proxies = ["10.0.0.0/8"]`+"\n  tls_disable = true") + block("warden-admin"))
+	assert.True(t, slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "the certificate proves no key") }), "%q", warnings)
+}
+
+// The warnings: no oidc mount, listeners that all require a client
+// certificate, no warden-admin, no audit device, a mount no group trusts, a
+// valid_until in the past.
+func TestPreflight_Warnings(t *testing.T) {
+	has := func(ws []string, want string) bool {
+		return slices.ContainsFunc(ws, func(w string) bool { return strings.Contains(w, want) })
+	}
+	_, warnings := pfMessages(pfLoad(t, pfJWT(pfJWTPins, "warden-viewer", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`), false))
+	assert.False(t, has(warnings, "no oidc mount"))
+
+	noOIDC := strings.Replace(pfJWT(pfJWTPins, "warden-viewer", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`), pfOIDC, "", 1)
+	_, warnings = pfMessages(pfLoad(t, noOIDC, false))
+	assert.True(t, has(warnings, "bootstrap: no oidc mount is declared"), "%q", warnings)
+	assert.True(t, has(warnings, "bootstrap: no group grants warden-admin"), "%q", warnings)
+
+	caPath, _, _ := pfCA(t, "clients")
+	mtlsOnly := strings.Replace(preflightBase, "tls_disable = true", `tls_cert_file = "/c"
+  tls_key_file = "/k"
+  tls_client_ca_file = "`+caPath+`"`, 1)
+	path := filepath.Join(t.TempDir(), "warden.hcl")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(mtlsOnly, `audit "file"`, `audit_x "file"`, 1)+
+		pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`)+
+		"\n"), 0o600))
+	conf, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	_, warnings = pfMessages(preflightBootstrap(conf, false, false))
+	assert.True(t, has(warnings, `bootstrap: auth "operators": every listener requires a client certificate`), "%q", warnings)
+	assert.True(t, has(warnings, "bootstrap: no audit device is declared"), "%q", warnings)
+
+	unused := strings.Replace(pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`), `group "terraform"`,
+		"auth \"jwt\" \"spare\" { config = {} }\n  group \"terraform\"", 1)
+	_, warnings = pfMessages(pfLoad(t, unused, false))
+	assert.True(t, has(warnings, `bootstrap: auth "spare": no group trusts it`), "%q", warnings)
+
+	past := "bootstrap {\n" + pfOIDC + "\n group \"old\" {\n roles = [\"warden-viewer\"]\n rules = [{ mount = [\"auth/operators/\"], idp_groups = [\"x\"] }]\n valid_until = \"2020-01-01T00:00:00Z\"\n }\n}"
+	_, warnings = pfMessages(pfLoad(t, past, false))
+	assert.True(t, has(warnings, `bootstrap: group "old": valid_until is in the past`), "%q", warnings)
+}
+
+// References: a sensitive field takes one only, and the finding never holds
+// the literal; any other value may take one, resolved, and is what the
+// checks see and what is kept; a sensitive one is kept as written. A
+// reference that doesn't resolve, or resolves to nothing, names the field
+// and the reference. A reference in a label is an invalid name.
+func TestPreflight_References(t *testing.T) {
+	has := func(xs []string, want string) bool {
+		return slices.ContainsFunc(xs, func(x string) bool { return strings.Contains(x, want) })
+	}
+	secret := func(v string) string {
+		return strings.Replace(pfJWT(pfJWTPins, "warden-viewer", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`),
+			`client_auth           = "none"`, `client_auth = "client_secret"
+      client_secret = "`+v+`"`, 1)
+	}
+	t.Setenv("PF_SECRET", "p%ssw0rd")
+	for _, literal := range []string{"p%ss", "env:secret", `{{ env "PF_SECRET" }}`} {
+		pf := pfLoad(t, secret(literal), false)
+		errs, _ := pfMessages(pf)
+		assert.True(t, has(errs, `bootstrap: auth "operators": config.client_secret: a secret is given by reference only`), "%s: %q", literal, errs)
+		for _, f := range pf.Findings {
+			assert.NotContains(t, f.String(), "p%ss", "the finding never holds the literal")
+			assert.NotContains(t, f.String(), "env:secret")
+		}
+	}
+
+	pf := pfLoad(t, secret("env://PF_SECRET"), false)
+	errs, _ := pfMessages(pf)
+	assert.Empty(t, errs)
+	require.NotNil(t, pf.Checked)
+	assert.Equal(t, "env://PF_SECRET", pf.Checked.Auths[0].Config["client_secret"], "a sensitive value is kept as its reference")
+	for _, f := range pf.Findings {
+		assert.NotContains(t, f.String(), "p%ssw0rd")
+	}
+
+	// A non-sensitive reference is resolved, checked and kept.
+	t.Setenv("PF_SUB", pfSub)
+	t.Setenv("PF_AUDIENCES", "warden,other")
+	pf = pfLoad(t, pfJWT(strings.Replace(pfJWTPins, `bound_audiences = ["warden"]`, `bound_audiences = "env://PF_AUDIENCES"`, 1),
+		"warden-admin", `{ mount = ["auth/ci/"], sub = ["env://PF_SUB"] }`), false)
+	errs, _ = pfMessages(pf)
+	assert.Empty(t, errs)
+	require.NotNil(t, pf.Checked)
+	assert.Equal(t, []string{pfSub}, pf.Checked.Groups[1].Rules[0]["sub"])
+	assert.Equal(t, "warden,other", pf.Checked.Auths[1].Config["bound_audiences"], "a comma list, parsed by the method")
+
+	t.Setenv("PF_FALSE", "false")
+	errs, _ = pfMessages(pfLoad(t, strings.Replace(pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`),
+		`client_auth           = "none"`, "client_auth = \"none\"\n      dpop_enabled = \"env://PF_FALSE\"", 1), false))
+	assert.True(t, has(errs, "with dpop_enabled = false"), "a referenced bool is read as the method reads it: %q", errs)
+
+	t.Setenv("PF_UNTIL", time.Now().Add(8*24*time.Hour).UTC().Format(time.RFC3339))
+	errs, _ = pfMessages(pfLoad(t, "bootstrap {\n"+pfOIDC+"\n group \"root\" {\n roles = [\"warden-root\"]\n rules = [{ mount = [\"auth/operators/\"], idp_groups = [\"x\"] }]\n valid_until = \"env://PF_UNTIL\"\n }\n}", false))
+	assert.True(t, has(errs, "is more than 7 days after this node's time"), "a referenced valid_until is held to the cap: %q", errs)
+
+	caPath, caPEM, _ := pfCA(t, "kept")
+	pf = pfLoad(t, fmt.Sprintf(`bootstrap {
+  %s
+  auth "cert" "pki" {
+    config = { trusted_ca_pem = "file://%s" }
+  }
+}
+`, pfOIDC, caPath), false)
+	require.NotNil(t, pf.Checked, "%v", pf.Err())
+	assert.Equal(t, strings.TrimSpace(caPEM), pf.Checked.Auths[1].Config["trusted_ca_pem"], "a file:// CA is resolved and kept")
+
+	// Unresolved, empty, missing: errors naming the field and the reference.
+	t.Setenv("PF_EMPTY", "  ")
+	for ref, want := range map[string]string{
+		"env://PF_UNSET":                       `config.client_secret: env PF_UNSET: not set`,
+		"env://PF_EMPTY":                       `config.client_secret: env PF_EMPTY: empty`,
+		"file://" + filepath.Join(caPath, "x"): `config.client_secret: file ` + filepath.Join(caPath, "x") + `: `,
+		"env://":                               `config.client_secret: a reference names nothing after its prefix`,
+	} {
+		errs, _ := pfMessages(pfLoad(t, secret(ref), false))
+		assert.True(t, has(errs, want), "%s: %q", ref, errs)
+	}
+
+	// A label is never a reference: it is an invalid name.
+	errs, _ = pfMessages(pfLoad(t, "bootstrap {\n auth \"jwt\" \"env://X\" { config = {} }\n group \"env://Y\" {\n roles = [\"warden-viewer\"]\n rules = [{ mount = [\"auth/x/\"], a = [\"b\"] }]\n }\n}", false))
+	assert.True(t, has(errs, `bootstrap: auth "env://X": each segment of a path`), "%q", errs)
+	assert.True(t, has(errs, `bootstrap: group "env://Y": invalid group name`), "%q", errs)
+}
+
+// Under -validate-config a reference that doesn't resolve is a warning, and
+// the exit status is 0; one malformed or empty is still an error. A Shamir
+// seal, read from the config, is an error.
+func TestPreflight_ValidateConfig(t *testing.T) {
+	block := strings.Replace(pfJWT(pfJWTPins, "warden-viewer", `{ mount = ["auth/ci/"], sub = ["env://PF_NOT_IN_CI"] }`),
+		`client_auth           = "none"`, `client_auth = "client_secret"
+      client_secret = "file:///run/secrets/oidc"`, 1)
+	errs, warnings := pfMessages(pfLoad(t, block, true))
+	assert.Empty(t, errs)
+	assert.Contains(t, strings.Join(warnings, "\n"), "env PF_NOT_IN_CI: not set; the checks that need it are skipped")
+	assert.Contains(t, strings.Join(warnings, "\n"), "file /run/secrets/oidc: no such file; the checks that need it are skipped")
+
+	path := filepath.Join(t.TempDir(), "warden.hcl")
+	require.NoError(t, os.WriteFile(path, []byte(preflightBase+`seal "static" {
+  current_key_id = "k1"
+  current_key    = "file:///k"
+}
+`+block), 0o600))
+	conf, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	require.NoError(t, validateConfig(conf, &out), "exit status 0")
+	assert.Contains(t, out.String(), "warning: ")
+	assert.Contains(t, out.String(), "the config is valid")
+
+	t.Setenv("PF_BLANK", " ")
+	for name, ref := range map[string]string{"malformed": "env://", "empty": "env://PF_BLANK"} {
+		errs, _ := pfMessages(pfLoad(t, strings.Replace(block, "env://PF_NOT_IN_CI", ref, 1), true))
+		assert.NotEmpty(t, errs, name)
+	}
+
+	conf.Seals = nil
+	out.Reset()
+	err = validateConfig(conf, &out)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bootstrap: the seal in use is Shamir")
+}
+
+// The seal -validate-config reads is the one setSeal would build: Shamir
+// with no seal block, with only a disabled one, or when WARDEN_SEAL_TYPE
+// says so.
+func TestConfigSealShamir(t *testing.T) {
+	assert.True(t, configSealShamir(&config.Config{}))
+	static := config.KMS{Type: "static"}
+	assert.False(t, configSealShamir(&config.Config{Seals: []config.KMS{static}}))
+	// Disabled holds the seal-migration sentinel (TestKMS_IsDisabled).
+	disabled := config.KMS{Type: "static", Disabled: "awskms"}
+	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{disabled}}))
+	t.Setenv("WARDEN_SEAL_TYPE", "shamir")
+	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{static}}))
+}
+
+// Every finding is reported in one pass.
+func TestPreflight_OnePass(t *testing.T) {
+	errs, _ := pfMessages(pfLoad(t, `bootstrap {
+  auth "nope" "a" { config = {} }
+  auth "jwt" "_b" { config = {} }
+  group "g" {
+    roles = ["deploy"]
+    rules = [{ mount = ["auth/missing/"], x = [""] }]
+  }
+}
+`, false))
+	for _, want := range []string{`"nope" is not a registered auth method`, `path cannot start with hyphen or underscore`,
+		`"deploy" is not a built-in role`, `"auth/missing/" is not exactly`, `rules[0]: selector "x": empty value`} {
+		assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }), "%s in %q", want, errs)
 	}
 }
