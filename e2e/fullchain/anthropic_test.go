@@ -378,22 +378,23 @@ func TestAnthropic_UnpairedProfileConfigRefused(t *testing.T) {
 	}
 }
 
-// TestAnthropic_OperatorTokenOutranksNativeChannel is the mirror of
-// TestNewRelic_NativeChannelOutranksOperatorToken, and the reason both exist:
-// anthropic consults X-Warden-Token *first* and x-api-key second, so the same
-// pair of headers resolves the other way round. See that test for why neither
-// request can succeed and why the failure shape is the observable.
+// TestAnthropic_TicketOutranksNativeChannel pins that an operator's ticket on
+// X-Warden-Token is the caller, whatever a JWT in x-api-key says. Core admits
+// a ticket before the provider's extractor runs, so the extractor's own order
+// (TestExtractTokens) never sees it; TestNewRelic_TicketOutranksNativeChannel
+// shows the same on a provider whose extractor reads its native channel first.
 //
-// Here the operator token wins the agent slot. It resolves, so the request gets
-// as far as the mint and dies there for want of a bound credential spec — a 400,
-// where newrelic's unresolvable JWT produces a 403.
-func TestAnthropic_OperatorTokenOutranksNativeChannel(t *testing.T) {
+// Neither credential can produce a successful request, which is why the failure
+// shape is the observable. The role has no credential spec and only the ticket
+// is granted it, so the request gets as far as the mint and dies there — a
+// 400. Had the JWT won instead, it would have been refused the role — a 403.
+func TestAnthropic_TicketOutranksNativeChannel(t *testing.T) {
 	ensureEnv(t)
 	useJWTAgentLeg(t, anthropicEnv)
 
 	status, body, _ := h.ChainRequest(t, leaderPort, anthropicEnv, h.ChainOpts{
-		WardenToken: h.RootToken(t),
-		Role:        anthropicEnv.JWTAgentRole(),
+		WardenToken: h.OperatorTicket(t, leaderPort, anthropicEnv),
+		Role:        anthropicEnv.TicketRole(),
 		Headers:     map[string]string{"x-api-key": h.GetDefaultJWT(t)},
 	})
 
@@ -401,8 +402,8 @@ func TestAnthropic_OperatorTokenOutranksNativeChannel(t *testing.T) {
 		Status:        400,
 		UpstreamCalls: 0,
 	})
-	// The operator token got far enough to be resolved — which is what says it,
-	// and not the x-api-key JWT, occupied the agent slot.
+	// The ticket got as far as the mint — which is what says it, and not the
+	// x-api-key JWT, was the caller.
 	if !strings.Contains(string(body), "credential spec") {
 		t.Errorf("want the mint to fail for a missing credential spec, got: %s", body)
 	}
