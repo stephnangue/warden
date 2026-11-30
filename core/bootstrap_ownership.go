@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 )
@@ -54,6 +57,94 @@ func bootstrapWrite(ctx context.Context) (bootstrapMarker, bool) {
 // the server's bootstrap block owns.
 func ownedRefusal(what string) error {
 	return logical.ErrBadRequestf("%s is owned by the server's bootstrap block; edit the server config and restart instead", what)
+}
+
+// bootstrapNames are the names this node's bootstrap block declares in the
+// root namespace: what an API create may not take. An object that doesn't
+// exist yet carries no mark, so the marks' refusals can't cover it while a
+// run waits on its IdP or a group is blocked. Built once from the config at
+// process start and never changed; nil without a block.
+type bootstrapNames struct {
+	// mounts are the auth mounts' paths, each with one trailing slash, as the
+	// mount table compares them.
+	mounts []string
+	groups map[string]struct{}
+}
+
+func newBootstrapNames(b *config.BootstrapBlock) *bootstrapNames {
+	if b == nil {
+		return nil
+	}
+	n := &bootstrapNames{groups: make(map[string]struct{}, len(b.Groups))}
+	for _, a := range b.Auths {
+		n.mounts = append(n.mounts, strings.TrimSuffix(a.Path, "/")+"/")
+	}
+	for _, g := range b.Groups {
+		n.groups[g.Name] = struct{}{}
+	}
+	return n
+}
+
+// declaredNames returns the names the bootstrap block declares, nil without a
+// block: a pointer load, and nothing more for a server without one.
+func (c *Core) declaredNames() *bootstrapNames {
+	if c.bootstrap == nil {
+		return nil
+	}
+	return c.bootstrap.names
+}
+
+// declaredRefusal is the refusal of an API create of what, which the
+// bootstrap block declares.
+func declaredRefusal(what string) error {
+	return logical.ErrBadRequestf("%s is declared by the server's bootstrap block, which creates it; edit the server config and restart instead", what)
+}
+
+// refuseDeclaredMount refuses an API create of an auth mount at path (with one
+// trailing slash) in the root namespace of ctx when the bootstrap block
+// declares that path, or one under or above it: the mount table refuses a
+// path that overlaps another, so an API mount there would keep the declared
+// one out for good. The bootstrap's own create passes.
+func (c *Core) refuseDeclaredMount(ctx context.Context, path string) error {
+	n := c.declaredNames()
+	if n == nil {
+		return nil
+	}
+	if ns, err := namespace.FromContext(ctx); err != nil || ns.ID != namespace.RootNamespaceID {
+		return nil
+	}
+	for _, d := range n.mounts {
+		if !strings.HasPrefix(path, d) && !strings.HasPrefix(d, path) {
+			continue
+		}
+		if _, ok := bootstrapWrite(ctx); ok {
+			return nil
+		}
+		if d == path {
+			return declaredRefusal(fmt.Sprintf("auth mount %q", authRoutePrefix+path))
+		}
+		return logical.ErrBadRequestf("auth mount %q overlaps %q, which the server's bootstrap block declares and creates; "+
+			"edit the server config and restart instead", authRoutePrefix+path, authRoutePrefix+d)
+	}
+	return nil
+}
+
+// refuseDeclaredGroup refuses an API create of the group name in namespace
+// ns when it is root and the bootstrap block declares the name. A group of
+// the same name in another namespace is another object. The bootstrap's own
+// create passes.
+func (c *Core) refuseDeclaredGroup(ctx context.Context, ns *namespace.Namespace, name string) error {
+	n := c.declaredNames()
+	if n == nil || ns.ID != namespace.RootNamespaceID {
+		return nil
+	}
+	if _, ok := n.groups[name]; !ok {
+		return nil
+	}
+	if _, ok := bootstrapWrite(ctx); ok {
+		return nil
+	}
+	return declaredRefusal(fmt.Sprintf("group %q", name))
 }
 
 // The ownership of an auth mount, as its entry's ownership holds it.

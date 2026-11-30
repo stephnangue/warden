@@ -356,6 +356,14 @@ func (c *Core) mount(ctx context.Context, entry *MountEntry) error {
 		}
 	}
 
+	// A path the server's bootstrap block declares is the block's to create,
+	// and so is one that overlaps it.
+	if entry.Class == mountClassAuth {
+		if err := c.refuseDeclaredMount(ctx, entry.Path); err != nil {
+			return err
+		}
+	}
+
 	// Mount internally
 	if err := c.mountInternal(ctx, entry, MountTableUpdateStorage); err != nil {
 		return err

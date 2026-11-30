@@ -132,6 +132,12 @@ func (s *IdentityStore) CreateGroup(ctx context.Context, g *logical.Group) ([]st
 	if err != nil {
 		return nil, ErrNamespaceNotInContext
 	}
+	// A name the server's bootstrap block declares is the block's to create.
+	if g != nil && s.core != nil {
+		if err := s.core.refuseDeclaredGroup(ctx, ns, g.Name); err != nil {
+			return nil, err
+		}
+	}
 	cg, warnings, err := s.validateGroup(ctx, ns, g)
 	if err != nil {
 		return nil, err

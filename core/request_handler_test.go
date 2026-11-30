@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/profiles"
 	"github.com/stephnangue/warden/internal/namespace"
@@ -4778,6 +4779,27 @@ func TestAuthMountWrite_Allocations(t *testing.T) {
 		require.NoError(t, f(), name)
 		assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = f() }), name)
 	}
+}
+
+// The declared-names check costs a create a pointer load without a block, and
+// a map lookup or a few prefix compares with one; it allocates nothing unless
+// it refuses.
+func TestDeclaredNames_Allocations(t *testing.T) {
+	c := createTestCore(t)
+	ctx := rootCtx()
+	check := func() {
+		_ = c.refuseDeclaredMount(ctx, "other/")
+		_ = c.refuseDeclaredGroup(ctx, namespace.RootNamespace, "other")
+	}
+	require.NoError(t, c.refuseDeclaredMount(ctx, "operators/"))
+	assert.Zero(t, testing.AllocsPerRun(1000, check), "no block")
+
+	c.bootstrap = newBootstrapper(c, &config.BootstrapBlock{
+		Auths:  []*config.BootstrapAuth{{Type: "jwt", Path: "operators"}},
+		Groups: []*config.BootstrapGroup{{Name: "admins"}},
+	}, nil)
+	require.Error(t, c.refuseDeclaredMount(ctx, "operators/"))
+	assert.Zero(t, testing.AllocsPerRun(1000, check), "a block, other names")
 }
 
 func BenchmarkAuthMountWrite(b *testing.B) {

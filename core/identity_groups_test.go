@@ -11,6 +11,7 @@ import (
 	"time"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -821,6 +822,43 @@ func TestGroups_Ownership(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, stored.Declarative)
 	assert.Nil(t, stored.Declared, "an API group from now on")
+}
+
+// A group name the bootstrap block declares can't be created through the API
+// in root, by the handler or the store; any other name can, the same name in
+// another namespace too, and the bootstrap's own create passes. An API group
+// that already held the name (a conflict) can be updated and deleted, and
+// then not created again: the next run creates it.
+func TestGroups_DeclaredNames(t *testing.T) {
+	c := createTestCore(t)
+	ctx := rootCtx()
+	_, err := c.identityStore.CreateGroup(ctx, virtualGroup("held", "deploy"))
+	require.NoError(t, err)
+	c.bootstrap = newBootstrapper(c, &config.BootstrapBlock{Groups: []*config.BootstrapGroup{{Name: "platform-admins"}, {Name: "held"}}}, nil)
+
+	const refusal = `group "platform-admins" is declared by the server's bootstrap block, which creates it; edit the server config and restart instead`
+	resp := groupRequest(t, c, logical.CreateOperation, "group/platform-admins", deployersBody())
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.EqualError(t, resp.Err, refusal)
+	_, err = c.identityStore.CreateGroup(ctx, virtualGroup("platform-admins"))
+	assert.EqualError(t, err, refusal)
+
+	_, err = c.identityStore.CreateGroup(ctx, virtualGroup("platform-admins-2"))
+	assert.NoError(t, err)
+	other := namespace.ContextWithNamespace(context.Background(), &namespace.Namespace{ID: "other-ns", UUID: "other-ns-uuid", Path: "other/"})
+	_, err = c.identityStore.CreateGroup(other, virtualGroup("platform-admins"))
+	assert.NoError(t, err, "another namespace's group of the same name")
+	_, err = c.identityStore.CreateGroup(withBootstrapWrite(ctx, "h"), virtualGroup("platform-admins"))
+	assert.NoError(t, err, "the bootstrap's own create")
+
+	held := virtualGroup("held", "deploy")
+	held.Description = "still mine"
+	_, err = c.identityStore.UpdateGroup(ctx, held, "")
+	require.NoError(t, err, "a conflict object stays writable")
+	_, err = c.identityStore.DeleteGroup(ctx, "held", "", "", false)
+	require.NoError(t, err)
+	_, err = c.identityStore.CreateGroup(ctx, virtualGroup("held", "deploy"))
+	assert.ErrorContains(t, err, `group "held" is declared by the server's bootstrap block`)
 }
 
 // readUsage reads sys/identity/usage in the root namespace and returns its
