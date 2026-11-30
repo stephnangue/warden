@@ -1190,7 +1190,8 @@ func TestClient_WithRole(t *testing.T) {
 }
 
 // The auth namespace is set, read and cleared on the client, read from
-// WARDEN_AUTH_NAMESPACE, and sent on every request as X-Warden-Auth-Namespace.
+// WARDEN_AUTH_NAMESPACE, and sent as X-Warden-Auth-Namespace on a request
+// with no Warden token and to no gateway, which the server refuses it on.
 func TestClient_AuthNamespace(t *testing.T) {
 	t.Setenv(EnvWardenAuthNamespace, "/")
 	var got []string
@@ -1230,6 +1231,21 @@ func TestClient_AuthNamespace(t *testing.T) {
 	send()
 	if want := []string{"/", "acme", ""}; !slices.Equal(got, want) {
 		t.Errorf("sent %q, want %q", got, want)
+	}
+
+	got = nil
+	client.SetAuthNamespace("acme")
+	for _, path := range []string{"/v1/vault/gateway/v1/secret", "/v1/vault/role/r/gateway/v1/secret"} {
+		resp, err := client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	client.SetToken("a-ticket")
+	send()
+	if want := []string{"", "", ""}; !slices.Equal(got, want) {
+		t.Errorf("on a gateway and with a token, sent %q, want %q", got, want)
 	}
 }
 

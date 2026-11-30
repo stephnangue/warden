@@ -58,6 +58,12 @@ func NodeURL(port int) string {
 	return fmt.Sprintf("https://127.0.0.1:%d", port)
 }
 
+// DirectPort is the port of the second listener of the node whose API port
+// is port (e2e/configs/node*.hcl). It has no trusted_proxies, so a client
+// certificate from the TLS handshake proves its key there; on the first,
+// which trusts 127.0.0.1, one only names the client.
+func DirectPort(port int) int { return port + 3 }
+
 // --- HTTP Helpers ---
 
 // applyHeaders copies a header map onto req.

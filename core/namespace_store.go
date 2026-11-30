@@ -391,6 +391,13 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 			if isRoutingSegment(segment) {
 				return wlogical.ErrBadRequestf("namespace path %q contains the reserved segment %q: it marks the shape of a gateway path", entry.Path, segment)
 			}
+			// The namespace above routes its auth mounts and its system
+			// paths under these: a child of that name would shadow them, and
+			// every auth mount the parent then declares would be a conflict.
+			if segment == "auth" || segment == "sys" {
+				return wlogical.ErrBadRequestf("namespace path %q contains the reserved segment %q: the namespace above it routes "+
+					"its %s paths there", entry.Path, segment, segment)
+			}
 		}
 		id, err := ns.assignIdentifier(entry.Path)
 		if err != nil {

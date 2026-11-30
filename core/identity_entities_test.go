@@ -528,6 +528,58 @@ func assertEntityIndexMatchesStorage(t *testing.T, c *Core) {
 	require.Equal(t, aliases, ents.aliasCount(), "every alias key belongs to a stored entity")
 }
 
+// A config write that turns off the key binding of a mount's tickets is
+// refused while a group grants, through the mount, a built-in role that needs
+// a key proof, unless force, which names the groups: from the next sign-in
+// nobody signing in there would hold it. A group granting warden-viewer, one
+// past its valid_until, and a mount already keyless don't count. A group
+// write granting such a role through a keyless mount warns.
+func TestEntities_KeyProofOffGuard(t *testing.T) {
+	c := createTestCore(t)
+	b := &keyProofBackend{factsBackend: &factsBackend{typ: "people-fake", names: []string{"sub"}, kind: logical.EntityKindHuman}, binds: true}
+	c.authMethods["people-fake"] = func(context.Context, *logical.BackendConfig) (logical.Backend, error) { return b, nil }
+	require.NoError(t, c.mount(rootCtx(), &MountEntry{Class: mountClassAuth, Type: "people-fake", Path: "operators/"}))
+	guard := func(data map[string]any) ([]string, error) {
+		return c.guardAuthConfigWrite(rootCtx(), &logical.Request{Operation: logical.UpdateOperation, Path: "auth/operators/config", Data: data})
+	}
+	group := func(name, role string, until time.Time) {
+		t.Helper()
+		_, err := c.identityStore.CreateGroup(rootCtx(), &logical.Group{Name: name, Type: logical.GroupTypeVirtual,
+			Roles: []string{role}, ValidUntil: until, Rules: []logical.GroupRule{{"mount": {"auth/operators/"}, "sub": {"alice"}}}})
+		require.NoError(t, err)
+	}
+
+	_, err := guard(map[string]any{"dpop_enabled": false})
+	assert.NoError(t, err, "no group grants through the mount")
+	group("viewers", "warden-viewer", time.Time{})
+	group("expired-admins", "warden-admin", time.Now().Add(-time.Hour))
+	_, err = guard(map[string]any{"dpop_enabled": false})
+	assert.NoError(t, err, "warden-viewer needs no key proof, and an expired group grants nothing")
+
+	group("admins", "warden-admin", time.Time{})
+	group("break-glass", "warden-security-admin", time.Time{})
+	_, err = guard(map[string]any{"dpop_enabled": false})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, logical.GetErrorCode(err))
+	assert.Contains(t, err.Error(), "after this write the tickets auth/operators/ issues prove no key, and the groups admins, break-glass grant")
+	_, err = guard(map[string]any{"session_ttl": "2h"})
+	assert.NoError(t, err, "a write that leaves the binding as it is")
+
+	warnings, err := guard(map[string]any{"dpop_enabled": false, "force": true})
+	require.NoError(t, err)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "forced: the tickets auth/operators/ issues prove no key from the next sign-in; the groups admins, break-glass")
+
+	b.binds = false
+	_, err = guard(map[string]any{"dpop_enabled": false})
+	assert.NoError(t, err, "already keyless: nothing changes")
+	w, err := c.identityStore.CreateGroup(rootCtx(), &logical.Group{Name: "more-admins", Type: logical.GroupTypeVirtual,
+		Roles: []string{"warden-admin"}, Rules: []logical.GroupRule{{"mount": {"auth/operators/"}, "sub": {"bob"}}}})
+	require.NoError(t, err)
+	assert.Contains(t, w, `rules[0]: the tickets mount "auth/operators/" issues are bound to no key, so they prove none, `+
+		`and nobody signing in there holds "warden-admin" through this rule`)
+}
+
 // A config write that changes how a mount derives aliases is refused while
 // native identities are claimed on it, unless force; a write deriving them as
 // before passes. The derivation itself (kind, fact, raw key) is the auth
@@ -536,7 +588,7 @@ func TestEntities_AliasChangeGuard(t *testing.T) {
 	c := setupEntityMounts(t)
 	guard := func(op logical.Operation, path string, data map[string]any) (error, map[string]any) {
 		req := &logical.Request{Operation: op, Path: path, Data: data}
-		_, err := c.refuseAliasChange(rootCtx(), req)
+		_, err := c.guardAuthConfigWrite(rootCtx(), req)
 		return err, req.Data
 	}
 	err, _ := guard(logical.UpdateOperation, "auth/jwt/config", map[string]any{"alias_name_source": "repo"})
@@ -636,6 +688,17 @@ func TestEntities_ClaimEndsBlockGrant(t *testing.T) {
 	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot2", map[string]any{"aliases": alias("pipeline"), "force": true})
 	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
 	assert.Contains(t, respWarnings(resp), `forced: native identity (auth/ci/, pipeline) is claimed, and the bootstrap group "terraform-apply" grants it nothing while it is`)
+
+	// A rule's value is read as the claim guard reads it: an escaped one is
+	// the literal it stands for.
+	escaped := adminGroup("escaped-group", "ci")
+	escaped.Rules[0]["sub"] = []string{`a\\b`}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{pipeline, later, escaped}})
+	_, _ = e.apply()
+	resp = entityRequest(t, e.c, logical.CreateOperation, "entity/bot3", map[string]any{"aliases": alias(`a\b`), "force": true})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	assert.Contains(t, respWarnings(resp), `forced: native identity (auth/ci/, a\b) is claimed, and the bootstrap group "escaped-group" grants it nothing while it is`)
+	assert.Equal(t, `grants nothing to (auth/ci/, a\b): claimed by entity "bot3"`, note("escaped-group"))
 }
 
 // An auth mount with claimed native identities cannot be disabled, unless

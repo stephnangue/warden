@@ -141,7 +141,7 @@ func TestAutoInit_HalfInitialized(t *testing.T) {
 		require.Error(t, a.Pass(ctx))
 	}
 	assert.True(t, c.Sealed())
-	assert.Equal(t, 1, strings.Count(logs.String(), "storage is half-initialized: an earlier first boot stopped between "+
+	assert.Equal(t, 1, strings.Count(logs.String(), "storage is half-initialized: an earlier first boot stopped or failed between "+
 		"writing the keyring and the unseal key. Nothing else was written. Wipe the storage and start again."), "once")
 
 	require.NoError(t, c.seal.SetBarrierConfig(ctx, &SealConfig{SecretShares: 1, SecretThreshold: 1, StoredShares: 1}))
@@ -154,15 +154,18 @@ func TestAutoInit_HalfInitialized(t *testing.T) {
 	assert.True(t, c.Sealed())
 }
 
-// Three nodes started together on one storage each run their first boot: one
-// initializes, whatever error the others get, and all end up unsealed, with
-// no root token anywhere.
+// Three nodes started together on one storage each run their first boot:
+// exactly one initializes, whatever error the others get, and all end up
+// unsealed, with no root token anywhere.
 func TestAutoInit_ThreeNodesTogether(t *testing.T) {
 	ctx := context.Background()
+	logs := &lockedBuffer{}
+	log, _ := logger.NewGatedLogger(&logger.Config{Level: logger.InfoLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
 	phys, ha := newInmemHABackends(t)
 	cores := make([]*Core, 3)
 	for i := range cores {
-		cores[i], _ = autoSealCore(t, phys, ha, fmt.Sprintf("http://node%d:8400", i+1), nil)
+		cores[i], _ = autoSealCore(t, phys, ha, fmt.Sprintf("http://node%d:8400", i+1), log)
 	}
 	var wg sync.WaitGroup
 	for _, c := range cores {
@@ -184,4 +187,115 @@ func TestAutoInit_ThreeNodesTogether(t *testing.T) {
 		assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "node %d", i+1)
 	}
 	require.NotNil(t, waitForActiveNode(t, cores, 5*time.Second))
+	assert.Equal(t, 1, strings.Count(logs.String(), "initialized from the bootstrap block"), "one node initialized")
+}
+
+// setInitLockWait shortens how long a node waits for the HA init lock, for
+// the length of the test.
+func setInitLockWait(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := initLockWait
+	initLockWait = d
+	t.Cleanup(func() { initLockWait = prev })
+}
+
+// holdInitLock takes the HA init lock on ha as another node's init would, and
+// returns the function that lets it go.
+func holdInitLock(t *testing.T, ha physical.HABackend) func() {
+	t.Helper()
+	lock, err := ha.LockWith(CoreInitLockPath, "an init in progress")
+	require.NoError(t, err)
+	held, err := lock.Lock(nil)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+	return func() { require.NoError(t, lock.Unlock()) }
+}
+
+// A node whose storage another node is initializing waits for that init to
+// end before it unseals: the storage looks initialized from the moment the
+// stored key is written, while the init still writes the first mount tables,
+// and a node unsealed then could become active beside it. It stays sealed
+// while the init lock is held, and unseals once it is free.
+func TestAutoInit_WaitsForAnInitInProgress(t *testing.T) {
+	ctx := context.Background()
+	phys, ha := newInmemHABackends(t)
+	// Both built before either unseals: a logger built while another core
+	// becomes active trips the race detector (zerolog's global stack
+	// marshaler, set by every logger).
+	first, _ := autoSealCore(t, phys, ha, "http://node1:8400", nil)
+	second, _ := autoSealCore(t, phys, ha, "http://node2:8400", nil)
+	require.NoError(t, first.NewAutoInit().Pass(ctx))
+
+	release := holdInitLock(t, ha)
+	assert.ErrorContains(t, second.NewAutoInit().Pass(ctx), "another node is initializing the storage")
+	assert.True(t, second.Sealed())
+
+	release()
+	start := time.Now()
+	require.NoError(t, second.NewAutoInit().Pass(ctx))
+	assert.False(t, second.Sealed())
+	assert.Less(t, time.Since(start), initLockWait, "the lock is read, not taken: a free one costs no wait")
+}
+
+// An init that can't take the HA init lock in time gives up with
+// ErrParallelInit and writes nothing: a lock whose wait was stopped is not a
+// lock taken.
+func TestInitialize_InitLockNotTaken(t *testing.T) {
+	ctx := context.Background()
+	phys, ha := newInmemHABackends(t)
+	c, _ := autoSealCore(t, phys, ha, "http://node1:8400", nil)
+	setInitLockWait(t, 100*time.Millisecond)
+	release := holdInitLock(t, ha)
+	defer release()
+
+	_, err := c.Initialize(ctx, &InitParams{BarrierConfig: &SealConfig{SecretShares: 1, SecretThreshold: 1, StoredShares: 1},
+		RecoveryConfig: &SealConfig{}, SkipRootToken: true})
+	assert.ErrorIs(t, err, ErrParallelInit)
+	init, err := c.Initialized(ctx)
+	require.NoError(t, err)
+	assert.False(t, init, "nothing written")
+}
+
+// Two inits queued on the HA init lock: the first initializes, the second
+// finds the storage initialized once it has the lock, and lets it go, so the
+// next node to read it (every node's unseal, refuseWhileInitializing) finds
+// it free.
+func TestInitialize_InitLockReleasedWhenAlreadyInitialized(t *testing.T) {
+	ctx := context.Background()
+	phys, ha := newInmemHABackends(t)
+	cores := make([]*Core, 2)
+	for i := range cores {
+		cores[i], _ = autoSealCore(t, phys, ha, fmt.Sprintf("http://node%d:8400", i+1), nil)
+	}
+	release := holdInitLock(t, ha)
+	errs := make([]error, len(cores))
+	var wg sync.WaitGroup
+	for i, c := range cores {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = c.Initialize(ctx, &InitParams{BarrierConfig: &SealConfig{SecretShares: 1, SecretThreshold: 1, StoredShares: 1},
+				RecoveryConfig: &SealConfig{}, SkipRootToken: true})
+		}()
+	}
+	// Both have checked the storage, uninitialized while the lock is held,
+	// and wait for the lock.
+	time.Sleep(200 * time.Millisecond)
+	release()
+	wg.Wait()
+	succeeded, already := 0, 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, ErrAlreadyInit):
+			already++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	assert.Equal(t, 1, succeeded)
+	assert.Equal(t, 1, already)
+
+	assert.NoError(t, cores[0].refuseWhileInitializing(), "the init lock is free")
 }

@@ -2,9 +2,11 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
@@ -125,8 +127,9 @@ func TestConfigWrite_AliasNameSource(t *testing.T) {
 
 // PinningGaps names what a kubernetes mount's config leaves unpinned for
 // holding an operator role with no key proof: the audiences, a max_age with
-// token_ttl inside it. Its aliases always name one service account (the
-// method refuses any other source), and a rule pins the alias alone.
+// token_ttl inside it, and a TokenReview channel that is authenticated. Its
+// aliases always name one service account (the method refuses any other
+// source), and a rule pins the alias alone.
 func TestPinningGaps(t *testing.T) {
 	b, _ := newTestBackend(t)
 	assert.Equal(t, []string{"the mount is not configured"}, b.PinningGaps())
@@ -136,9 +139,13 @@ func TestPinningGaps(t *testing.T) {
 		"bound_audiences": "warden",
 	})
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
-	assert.Equal(t, []string{"max_age is not set"}, b.PinningGaps())
+	assert.Equal(t, []string{"max_age is not set", "tls_skip_verify is on"}, b.PinningGaps())
 
-	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"max_age": "10m"}).StatusCode)
+	apiServer := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(apiServer.Close)
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: apiServer.Certificate().Raw}))
+	resp = writeConfig(b, map[string]any{"tls_skip_verify": false, "kubernetes_ca_cert": caPEM, "max_age": "10m"})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
 	assert.Equal(t, []string{"token_ttl (1h0m0s) is longer than max_age (10m0s)"}, b.PinningGaps())
 
 	require.Equal(t, http.StatusOK, writeConfig(b, map[string]any{"token_ttl": "10m", "alias_name_source": "service_account_uid"}).StatusCode)

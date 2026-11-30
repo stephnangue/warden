@@ -67,6 +67,8 @@ func (b *jwtAuthBackend) PinningGaps() []string {
 	if n := b.mountFacts.Load(); n != nil {
 		gaps = append(gaps, helper.AliasPinningGaps(n.AliasSource, jwtSingleWorkloadAliases()...)...)
 	}
+	gaps = append(gaps, helper.ChannelPinningGaps(map[string]string{
+		"oidc_discovery_url": cfg.OIDCDiscoveryURL, "jwks_url": cfg.JWKSURL}, "", false)...)
 	return gaps
 }
 

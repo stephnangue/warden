@@ -273,9 +273,20 @@ func TestSystemBackend_AuthMountOwnership(t *testing.T) {
 	require.NoError(t, err, "the bootstrap's own write")
 	assert.Nil(t, resp.Err)
 
+	// Released, while this server's block declares it: its run takes it
+	// back, so an API write is refused, as a create of a declared name is.
 	ownAuthMount(t, e.c, e.ctx, "jwt/", false, &logical.DeclaredMark{Hash: "second-declaration", ReleasedAt: time.Now().UTC()})
+	noBlock := e.c.bootstrap
+	e.c.bootstrap = newBootstrapper(e.c, &config.BootstrapBlock{Auths: []*config.BootstrapAuth{{Type: "jwt", Path: "jwt"}}}, nil)
+	resp, _ = send(rootCtx(), http.MethodPut, "auth/jwt/config", root, `{"bound_audiences": "mine"}`)
+	assert.Equal(t, http.StatusBadRequest, status(resp))
+	require.NotNil(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), `auth mount "auth/jwt/" is declared by the server's bootstrap block, whose run takes it back from its release`)
+	assert.Equal(t, mountReleased, entry.ownershipState(), "the mark is kept")
+	e.c.bootstrap = noBlock
+
 	resp, err = send(rootCtx(), http.MethodPut, "auth/jwt/config", root, `{"bound_audiences": "mine"}`)
-	require.NoError(t, err, "a released mount is written through the API")
+	require.NoError(t, err, "a released mount no block here declares is written through the API")
 	assert.Nil(t, resp.Err)
 	assert.Equal(t, mountAPI, entry.ownershipState())
 	assert.Nil(t, entry.Declared)

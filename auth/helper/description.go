@@ -63,4 +63,24 @@ type Description struct {
 	// not a class of them: a bootstrap group may trust a mount only when its
 	// alias comes from one of them.
 	SingleWorkloadAliases []string
+
+	// ExactlyOneOf are config fields of which a mount sets exactly one, its
+	// key source: with none it admits nobody, and its config write refuses
+	// two.
+	ExactlyOneOf []string
+
+	// KeyChannel is how a mount learns whom to trust from a server: the
+	// URLs it fetches keys or verdicts from. A bootstrap group may trust a
+	// mount only when that channel is authenticated (ChannelPinningGaps).
+	KeyChannel KeyChannel
+}
+
+// KeyChannel names the config fields of a mount's key channel.
+type KeyChannel struct {
+	// URLFields hold the URLs the method fetches keys or verdicts from.
+	URLFields []string
+
+	// SkipVerifyField, when set, is the bool field that turns off the
+	// verification of those servers' certificates.
+	SkipVerifyField string
 }

@@ -37,6 +37,17 @@ listener "tcp" {
     trusted_proxies         = ["127.0.0.1/32", "172.16.0.0/12", "192.168.0.0/16"]
 }
 
+# Direct and passthrough clients: no trusted_proxies, so a certificate from
+# the TLS handshake proves its key, and nobody here speaks for the client
+# through headers.
+listener "tcp" {
+    address                 = "0.0.0.0:8523"
+    tls_cert_file           = "../.certs/server.crt"
+    tls_key_file            = "../.certs/server.key"
+    tls_client_ca_file      = "../.certs/client-ca.crt"
+    tls_require_client_cert = false
+}
+
 audit "file" "default" {
   description = "e2e node 3 file audit"
   options = {

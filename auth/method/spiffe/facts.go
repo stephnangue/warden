@@ -84,6 +84,30 @@ func (b *spiffeAuthBackend) AliasChange(data map[string]any) (from, to string) {
 	})
 }
 
+var _ logical.WorkloadPinning = (*spiffeAuthBackend)(nil)
+
+// PinningGaps implements logical.WorkloadPinning: a JWT-SVID, a bearer, is
+// pinned by the audiences it must carry and a max_age with token_ttl inside
+// it. Its alias is always the SPIFFE ID, which names one workload, and its
+// issuers are the trust domains, checked at every admission.
+func (b *spiffeAuthBackend) PinningGaps() []string {
+	b.configMu.RLock()
+	cfg := b.config
+	b.configMu.RUnlock()
+	if cfg == nil {
+		return []string{"the mount is not configured"}
+	}
+	var gaps []string
+	if len(cfg.BoundAudiences) == 0 {
+		gaps = append(gaps, "bound_audiences is not set")
+	}
+	return append(gaps, helper.AgePinningGaps(cfg.MaxAge, cfg.TokenTTL)...)
+}
+
+// PinnedRuleFacts implements logical.WorkloadPinning: a rule pins the SPIFFE
+// ID alone.
+func (b *spiffeAuthBackend) PinnedRuleFacts() []string { return nil }
+
 var _ logical.CredentialFormatProvider = (*spiffeAuthBackend)(nil)
 
 // CredentialFormat implements logical.CredentialFormatProvider: the mount

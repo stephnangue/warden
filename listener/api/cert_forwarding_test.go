@@ -629,10 +629,11 @@ func TestParseSSLClientCertHeader(t *testing.T) {
 	}
 }
 
-// Only a certificate taken from the connection's own handshake is recorded as
-// one: a trusted proxy's header never is, even when the connection also
-// presents a certificate. Nobody outside the cluster can claim otherwise, so
-// the internal marker is removed from every request, whoever sent it.
+// Only a certificate taken from the handshake of a connection whose peer is
+// not a trusted proxy is recorded as one: a trusted proxy's header never is,
+// nor its connection's own certificate, which may be the proxy's. Nobody
+// outside the cluster can claim otherwise, so the internal marker is removed
+// from every request, whoever sent it.
 func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 	headerPEM, _ := generateTestCert(t, "header-cert")
 	_, tlsCert := generateTestCert(t, "tls-cert")
@@ -648,10 +649,12 @@ func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 		wantHandshake bool
 	}{
 		{name: "direct mTLS", peer: untrustedPeer, tls: true, wantCN: "tls-cert", wantHandshake: true},
-		{name: "passthrough from a trusted peer", peer: trustedPeer, tls: true, wantCN: "tls-cert", wantHandshake: true},
+		// A trusted peer's own TLS certificate may be the proxy's, not the
+		// client's: taken as the client's, it proves no key.
+		{name: "passthrough from a trusted peer", peer: trustedPeer, tls: true, wantCN: "tls-cert"},
 		{name: "trusted proxy's header", peer: trustedPeer, header: encodedHeader, wantCN: "header-cert"},
 		{name: "trusted proxy's header over its own TLS", peer: trustedPeer, header: encodedHeader, tls: true, wantCN: "header-cert"},
-		{name: "unusable header over TLS", peer: trustedPeer, header: "not-a-cert", tls: true, wantCN: "tls-cert", wantHandshake: true},
+		{name: "unusable header over TLS", peer: trustedPeer, header: "not-a-cert", tls: true, wantCN: "tls-cert"},
 		{name: "untrusted peer's header", peer: untrustedPeer, header: encodedHeader},
 		{name: "untrusted peer's header over TLS", peer: untrustedPeer, header: encodedHeader, tls: true, wantCN: "tls-cert", wantHandshake: true},
 		{name: "no certificate", peer: untrustedPeer},

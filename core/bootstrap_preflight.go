@@ -299,14 +299,15 @@ func (p *preflight) tree(rng hcl.Range, field string, v any, sensitive bool) (ke
 }
 
 // strictMountPath reports whether each segment of path holds letters, digits,
-// "_", "-" and "." only. The API takes more; a "*" or "?" in a declared path
-// would turn a group's mount selector into a glob.
+// "_", "-" and "." only, and is not "." or "..". The API takes more; a "*" or
+// "?" in a declared path would turn a group's mount selector into a glob, and
+// a dot segment names a mount no URL reaches.
 func strictMountPath(path string) bool {
 	if path == "" {
 		return false
 	}
 	for _, seg := range strings.Split(path, "/") {
-		if seg == "" {
+		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
 		for _, r := range seg {
@@ -379,6 +380,17 @@ func (p *preflight) auth(a *config.BootstrapAuth) *config.BootstrapAuth {
 	if kind, _ := check["entity_kind"].(string); kind == string(logical.EntityKindHuman) && !desc.PeopleOnly {
 		p.errorf(rng, "%s: config.entity_kind: \"human\" on a %s mount removes its controls, and implicit auth never admits through it",
 			where, a.Type)
+	}
+	if one := desc.ExactlyOneOf; len(one) > 0 && pa.resolved(one...) {
+		n := 0
+		for _, f := range one {
+			if pa.set(f) {
+				n++
+			}
+		}
+		if n != 1 {
+			p.errorf(rng, "%s: config: set exactly one of %s, its key source (%d set)", where, strings.Join(one, ", "), n)
+		}
 	}
 	pa.facts = slices.Clone(desc.BuiltinFacts)
 	if facts, ok := check["facts"].(map[string]any); ok {
@@ -494,6 +506,10 @@ func (p *preflight) group(g *config.BootstrapGroup) *config.BootstrapGroup {
 	}
 	rulesRange := attrRange(g.Attrs, "rules", g.DefRange)
 	rulesKnown := true
+	// unknown[i] holds the keys of rule i with a value that didn't resolve:
+	// the checks that read them wait for the start that resolves them, the
+	// others run now.
+	unknown := make([]map[string]bool, len(g.Rules))
 	for i, rule := range g.Rules {
 		r := make(map[string][]string, len(rule))
 		for _, k := range slices.Sorted(maps.Keys(rule)) {
@@ -501,6 +517,10 @@ func (p *preflight) group(g *config.BootstrapGroup) *config.BootstrapGroup {
 				rv, ok := p.value(rulesRange, fmt.Sprintf("%s: rules[%d].%s[%d]", where, i, k, j), v, false)
 				if !ok {
 					rv, rulesKnown = v, false
+					if unknown[i] == nil {
+						unknown[i] = map[string]bool{}
+					}
+					unknown[i][k] = true
 				}
 				r[k] = append(r[k], rv)
 			}
@@ -542,7 +562,7 @@ func (p *preflight) group(g *config.BootstrapGroup) *config.BootstrapGroup {
 	case len(out.Rules) > logical.MaxGroupRules:
 		p.errorf(rulesRange, "%s: rules: a group has at most %d rules, got %d", where, logical.MaxGroupRules, len(out.Rules))
 	}
-	structural := !rulesKnown
+	structural := false
 	for i, rule := range out.Rules {
 		if len(rule[selector.NameMount]) == 0 {
 			p.errorf(rulesRange, "%s: rules[%d]: a rule names the mounts it trusts in \"mount\"", where, i)
@@ -550,21 +570,23 @@ func (p *preflight) group(g *config.BootstrapGroup) *config.BootstrapGroup {
 		}
 	}
 	if !structural && len(out.Rules) > 0 {
-		// The API's own checks of the selectors (names, values, globs), then
-		// the block's, which run even when a value is refused: every finding
-		// in one pass.
+		// The API's own checks of the selectors (names, values, globs), once
+		// every value is known, then the block's, which run even when a value
+		// is refused or unknown: every finding in one pass.
 		lg := &logical.Group{Name: g.Name, Type: logical.GroupTypeVirtual, Roles: roles}
 		for _, r := range out.Rules {
 			lg.Rules = append(lg.Rules, r)
 		}
-		_, err := compileGroup(lg)
-		if err != nil {
-			p.errorf(rulesRange, "%s: rules: %v", where, err)
+		var err error
+		if rulesKnown {
+			if _, err = compileGroup(lg); err != nil {
+				p.errorf(rulesRange, "%s: rules: %v", where, err)
+			}
 		}
 		for i, rule := range out.Rules {
-			p.rule(rulesRange, fmt.Sprintf("%s: rules[%d]", where, i), rule, roles)
+			p.rule(rulesRange, fmt.Sprintf("%s: rules[%d]", where, i), rule, roles, unknown[i])
 		}
-		if err == nil {
+		if rulesKnown && err == nil {
 			p.groupWarnings(rulesRange, where, lg)
 		}
 	}
@@ -595,22 +617,35 @@ func (p *preflight) validUntil(g *config.BootstrapGroup, where, v string, ok, ro
 }
 
 // rule checks one rule of a group granting roles: the mounts it trusts, its
-// selectors, and the key proof its roles need.
-func (p *preflight) rule(rng hcl.Range, where string, rule map[string][]string, roles []string) {
-	// An empty value, as an unset {{ env }} renders, is refused by the
-	// selectors' own check (compileGroup).
-	selectsOnly := true
-	for k := range rule {
-		if k != selector.NameMount && k != selector.NameKind {
-			selectsOnly = false
+// selectors, and the key proof its roles need. unknown holds the keys whose
+// values didn't resolve: a check that reads one of them is left to the start
+// that resolves it.
+func (p *preflight) rule(rng hcl.Range, where string, rule map[string][]string, roles []string, unknown map[string]bool) {
+	// A rule must narrow its mounts' callers. mount and kind don't; iss and
+	// aud are the same for every caller of one mount (an oidc mount's issuer
+	// and client, a jwt mount's bound ones); a selector one of whose values is
+	// made of wildcards alone matches anyone. An empty value, as an unset
+	// {{ env }} renders, is refused by the selectors' own check (compileGroup).
+	narrows := false
+	for k, values := range rule {
+		if k == selector.NameMount || k == selector.NameKind || k == "iss" || k == "aud" {
+			continue
+		}
+		if unknown[k] || (len(values) > 0 && !slices.ContainsFunc(values, matchesAnyone)) {
+			narrows = true
 		}
 	}
-	if selectsOnly {
-		p.errorf(rng, "%s: a rule selecting only mount and kind grants its roles to everyone the mount admits", where)
+	if !narrows {
+		p.errorf(rng, "%s: the rule grants its roles to everyone the mount admits: it selects on nothing but mount, kind, iss "+
+			"and aud, or only with a value made of wildcards; select who, with sub or another fact", where)
 	}
 
 	var trusted []*preflightAuth
-	for _, m := range rule[selector.NameMount] {
+	mounts := rule[selector.NameMount]
+	if unknown[selector.NameMount] {
+		mounts = nil
+	}
+	for _, m := range mounts {
 		pa := p.auths[m]
 		if pa == nil {
 			p.errorf(rng, "%s.mount: %q is not exactly auth/<path>/ of an auth block of this bootstrap", where, m)
@@ -644,19 +679,19 @@ func (p *preflight) rule(rng hcl.Range, where string, rule map[string][]string, 
 		}
 		// A workload mount: the rule names identities, as a static group
 		// does, so it selects the mount's alias fact exactly.
-		if values := rule[pa.alias]; pa.resolved("alias_name_source") && (len(values) == 0 || slices.ContainsFunc(values, hasGlob)) {
+		if values := rule[pa.alias]; !unknown[pa.alias] && pa.resolved("alias_name_source") && (len(values) == 0 || slices.ContainsFunc(values, hasGlob)) {
 			p.errorf(rng, "%s: a rule through the %s mount %s selects its alias fact %q with exact values",
 				where, pa.block.Type, pa.path, pa.alias)
 		}
 		for _, k := range slices.Sorted(maps.Keys(rule)) {
-			if slices.ContainsFunc(rule[k], hasGlob) {
+			if !unknown[k] && slices.ContainsFunc(rule[k], hasGlob) {
 				p.errorf(rng, "%s.%s: a glob in a rule through a workload mount names a class, not a workload", where, k)
 			}
 		}
 		if len(pa.anchors) > 1 && len(rule["ca"]) == 0 {
 			p.errorf(rng, "%s: the cert mount %s holds %d anchors; a rule through it pins ca", where, pa.path, len(pa.anchors))
 		}
-		if pa.anchors != nil {
+		if pa.anchors != nil && !unknown["ca"] {
 			for _, v := range rule["ca"] {
 				if !slices.ContainsFunc(pa.anchors, func(c *x509.Certificate) bool { return authhelper.CertFingerprint(c) == v }) {
 					p.errorf(rng, "%s.ca: %q is the SHA-256 of no anchor in %s's trusted_ca_pem", where, v, pa.path)
@@ -696,6 +731,10 @@ func (p *preflight) dpop(pa *preflightAuth) bool {
 }
 
 func hasGlob(v string) bool { return strings.ContainsAny(v, "*?") }
+
+// matchesAnyone reports whether a selector value is made of wildcards alone:
+// "*", "**", "?*".
+func matchesAnyone(v string) bool { return v != "" && strings.Trim(v, "*?") == "" }
 
 // groupWarnings are the warnings a group write through the API gives for a
 // built-in granted through a mount admitting agents, in the same words.
@@ -746,11 +785,15 @@ func (pa *preflightAuth) set(field string) bool {
 // then checks how a certificate reaches the auto_auth_path cert mount.
 func (p *preflight) mounts() {
 	for _, pa := range p.order {
-		if !pa.trusted || !pa.workload() {
+		if !pa.trusted || !pa.known {
 			continue
 		}
 		where := fmt.Sprintf("bootstrap: auth %q", pa.block.Path)
 		rng := attrRange(pa.block.Attrs, "config", pa.block.DefRange)
+		p.keyChannel(pa, where, rng)
+		if !pa.workload() {
+			continue
+		}
 		if pa.resolved("alias_name_source") && !slices.Contains(pa.desc.SingleWorkloadAliases, pa.alias) {
 			p.errorf(rng, "%s: config.alias_name_source: %q can name more than one workload; a group trusts a mount whose alias is one of %q",
 				where, pa.alias, pa.desc.SingleWorkloadAliases)
@@ -775,13 +818,39 @@ func (p *preflight) mounts() {
 	}
 }
 
+// keyChannel refuses a trusted mount whose key channel isn't authenticated:
+// a URL it fetches keys or verdicts from that is plain http to a host other
+// than loopback, or the servers' certificate checks turned off. The pins
+// (issuer, audience, age, alias) assume what that server answers is its own.
+func (p *preflight) keyChannel(pa *preflightAuth, where string, rng hcl.Range) {
+	ch := pa.desc.KeyChannel
+	urls := map[string]string{}
+	for _, f := range ch.URLFields {
+		if !pa.resolved(f) || !pa.set(f) {
+			continue
+		}
+		if s, ok := pa.data.Get(f).(string); ok {
+			urls[f] = s
+		}
+	}
+	skip := false
+	if f := ch.SkipVerifyField; f != "" && pa.resolved(f) {
+		if v, ok, err := pa.data.GetOkErr(f); err == nil && ok {
+			skip, _ = v.(bool)
+		}
+	}
+	for _, gap := range authhelper.ChannelPinningGaps(urls, ch.SkipVerifyField, skip) {
+		p.errorf(rng, "%s: a group trusts this mount, and %s: whoever answers in that server's place is admitted as anyone", where, gap)
+	}
+}
+
 // handshake checks that a certificate admitted through the auto_auth_path
 // cert mount reaches Warden in a TLS handshake, the only way it proves its
 // key. warden-root needs that proof: without it, a group granting it is an
 // error. The other operator roles don't: it is a warning.
 func (p *preflight) handshake(pa *preflightAuth) {
 	where := fmt.Sprintf("bootstrap: auth %q", pa.block.Path)
-	listenerCAs, spiffe, handshake := listenerCAs(p.in.Listeners)
+	listenerCAs, spiffe, handshake, unreadable := listenerCAs(p.in.Listeners)
 	var missing []string
 	if !spiffe {
 		for _, a := range pa.anchors {
@@ -789,6 +858,13 @@ func (p *preflight) handshake(pa *preflightAuth) {
 				missing = append(missing, authhelper.CertFingerprint(a))
 			}
 		}
+	}
+	// -validate-config runs where the listener's files may not be, a CI job:
+	// an anchor missing from files it couldn't read is checked at start.
+	if p.in.ValidateOnly && len(missing) > 0 && len(unreadable) > 0 {
+		p.warnf(pa.block.DefRange, "%s: the listener's tls_client_ca_file %s can't be read here; whether it holds the mount's "+
+			"anchors is checked at start", where, unreadable[0])
+		missing = nil
 	}
 	switch {
 	case pa.rootGrant && !handshake:
@@ -806,9 +882,9 @@ func (p *preflight) handshake(pa *preflightAuth) {
 // listenerCAs returns the certificates of every listener's
 // tls_client_ca_file, compared by content so two names for one file are one;
 // whether a listener has tls_spiffe, which hands over a certificate without
-// verifying it against a file; and whether any listener hands over a
-// certificate in the handshake at all.
-func listenerCAs(listeners []config.ListenerBlock) (ders [][]byte, spiffe, handshake bool) {
+// verifying it against a file; whether any listener hands over a certificate
+// in the handshake at all; and the files that couldn't be read.
+func listenerCAs(listeners []config.ListenerBlock) (ders [][]byte, spiffe, handshake bool, unreadable []string) {
 	for _, l := range listeners {
 		if l.TLSDisable {
 			continue
@@ -822,13 +898,14 @@ func listenerCAs(listeners []config.ListenerBlock) (ders [][]byte, spiffe, hands
 		handshake = true
 		b, err := os.ReadFile(l.TLSClientCAFile)
 		if err != nil {
+			unreadable = append(unreadable, l.TLSClientCAFile)
 			continue
 		}
 		for _, c := range parseAnchors(string(b)) {
 			ders = append(ders, c.Raw)
 		}
 	}
-	return ders, spiffe, handshake
+	return ders, spiffe, handshake, unreadable
 }
 
 // requiresClientCert reports whether a listener refuses a connection without

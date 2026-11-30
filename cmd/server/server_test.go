@@ -254,7 +254,7 @@ const (
       max_age         = "10m"
       token_ttl       = "10m"`
 	pfK8sPins = `kubernetes_host = "https://10.0.0.1:6443"
-      tls_skip_verify = true
+      kubernetes_ca_cert = "-----BEGIN CERTIFICATE-----"
       bound_audiences = ["warden"]
       max_age         = "10m"
       token_ttl       = "10m"`
@@ -332,6 +332,11 @@ func TestPreflight_Passes(t *testing.T) {
 	assert.Contains(t, warnings[0], `mount "auth/ci/" admits agents; an unclaimed agent would hold the operator role "warden-admin"`)
 	require.NotNil(t, pf.Checked)
 	require.NoError(t, pf.Err())
+
+	// Plain http to loopback is no network: a sidecar, a test's IdP.
+	errs, _ = pfMessages(pfLoad(t, pfJWT(strings.Replace(pfJWTPins, `"https://issuer.example.com/keys"`, `"http://127.0.0.1:4444/keys"`, 1),
+		"warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"] }`), false))
+	assert.Empty(t, errs, "loopback")
 }
 
 // Each error, alone in a block that otherwise passes.
@@ -361,6 +366,8 @@ func TestPreflight_Errors(t *testing.T) {
 		"an unknown auth type": {`bootstrap {
   auth "nope" "x" { config = {} }
 }`, `bootstrap: auth "x": "nope" is not a registered auth method`},
+		"a dot segment": {"bootstrap {\n auth \"jwt\" \"a/../b\" { config = {} }\n}", `bootstrap: auth "a/../b": each segment of a path holds letters`},
+		"a single dot":  {"bootstrap {\n auth \"jwt\" \".\" { config = {} }\n}", `bootstrap: auth ".": each segment of a path holds letters`},
 		"a path holding *": {`bootstrap {
   auth "jwt" "c*" { config = {} }
 }`, `bootstrap: auth "c*": each segment of a path holds letters`},
@@ -382,9 +389,27 @@ func TestPreflight_Errors(t *testing.T) {
 		"an unknown config field": {pfJWT(pfJWTPins+"\n      jwks_uri = \"x\"", "warden-admin", jwtRule), `bootstrap: auth "ci": config.jwks_uri: the jwt method has no such field`},
 		"a value that doesn't convert": {pfJWT(strings.Replace(pfJWTPins, `max_age         = "10m"`, `max_age = "forever"`, 1), "warden-admin", jwtRule),
 			`bootstrap: auth "ci": config.max_age: the value doesn't convert to a`},
-		"a non-built-in role":     {pfJWT(pfJWTPins, "deploy", jwtRule), `bootstrap: group "terraform": roles: "deploy" is not a built-in role`},
-		"a rule without mount":    {pfJWT(pfJWTPins, "warden-admin", `{ sub = ["`+pfSub+`"] }`), `rules[0]: a rule names the mounts it trusts in "mount"`},
-		"a rule with only mount":  {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"] }`), `rules[0]: a rule selecting only mount and kind grants its roles to everyone the mount admits`},
+		"a non-built-in role":    {pfJWT(pfJWTPins, "deploy", jwtRule), `bootstrap: group "terraform": roles: "deploy" is not a built-in role`},
+		"a rule without mount":   {pfJWT(pfJWTPins, "warden-admin", `{ sub = ["`+pfSub+`"] }`), `rules[0]: a rule names the mounts it trusts in "mount"`},
+		"a rule with only mount": {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"] }`), `rules[0]: the rule grants its roles to everyone the mount admits`},
+		"an oidc rule on aud alone": {"bootstrap {\n" + strings.Replace(pfOIDC, `idp_groups = ["platform"]`, `aud = ["warden"]`, 1) + "\n}",
+			`bootstrap: group "platform-admins": rules[0]: the rule grants its roles to everyone the mount admits`},
+		"an oidc rule on iss alone": {"bootstrap {\n" + strings.Replace(pfOIDC, `idp_groups = ["platform"]`, `iss = ["https://login.example.com"]`, 1) + "\n}",
+			`bootstrap: group "platform-admins": rules[0]: the rule grants its roles to everyone the mount admits`},
+		"an oidc rule on a wildcard": {"bootstrap {\n" + strings.Replace(pfOIDC, `idp_groups = ["platform"]`, `sub = ["*"]`, 1) + "\n}",
+			`bootstrap: group "platform-admins": rules[0]: the rule grants its roles to everyone the mount admits`},
+		"a wildcard among an oidc rule's values": {"bootstrap {\n" + strings.Replace(pfOIDC, `idp_groups = ["platform"]`, `idp_groups = ["platform", "?*"]`, 1) + "\n}",
+			`bootstrap: group "platform-admins": rules[0]: the rule grants its roles to everyone the mount admits`},
+		"an oidc discovery url over plain http": {"bootstrap {\n" + strings.Replace(pfOIDC, `"https://login.example.com"`, `"http://login.example.com"`, 1) + "\n}",
+			`bootstrap: auth "operators": a group trusts this mount, and oidc_discovery_url is plain http to a host that isn't loopback`},
+		"a jwks_url over plain http": {pfJWT(strings.Replace(pfJWTPins, `"https://issuer.example.com/keys"`, `"http://issuer.example.com/keys"`, 1), "warden-admin", jwtRule),
+			`bootstrap: auth "ci": a group trusts this mount, and jwks_url is plain http to a host that isn't loopback`},
+		"a jwt mount with no key source": {pfJWT(pinsWithout("jwks_url"), "warden-admin", jwtRule),
+			`bootstrap: auth "ci": config: set exactly one of oidc_discovery_url, jwks_url, jwt_validation_pubkeys, its key source (0 set)`},
+		"a jwt mount with two key sources": {pfJWT(pfJWTPins+"\n      oidc_discovery_url = \"https://issuer.example.com\"", "warden-admin", jwtRule),
+			`config: set exactly one of oidc_discovery_url, jwks_url, jwt_validation_pubkeys, its key source (2 set)`},
+		"a cert mount without trusted_ca_pem": {strings.Replace(pfJWT(`alias_name_source = "serial"`, "warden-admin", `{ mount = ["auth/ci/"], serial = ["1"] }`), `auth "jwt" "ci"`, `auth "cert" "ci"`, 1),
+			`config.trusted_ca_pem: a group trusts this mount, so it sets trusted_ca_pem`},
 		"a glob in mount":         {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/*/"], sub = ["`+pfSub+`"] }`), `rules[0].mount: "auth/*/" is not exactly auth/<path>/ of an auth block`},
 		"an undeclared mount":     {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/nope/"], sub = ["`+pfSub+`"] }`), `rules[0].mount: "auth/nope/" is not exactly auth/<path>/`},
 		"a fact not published":    {pfJWT(pfJWTPins, "warden-admin", `{ mount = ["auth/ci/"], sub = ["`+pfSub+`"], repository = ["acme/infra"] }`), `rules[0].repository: no mount the rule trusts publishes the fact "repository"`},
@@ -450,6 +475,10 @@ func TestPreflight_Kubernetes(t *testing.T) {
 			`{ mount = ["auth/ci/"], sa = ["terraform"] }`, `config.alias_name_source: "sa" can name more than one workload`},
 		"no bound_audiences": {strings.Replace(pfK8sPins, `bound_audiences = ["warden"]`, ``, 1), `{ mount = ["auth/ci/"], username = ["system:serviceaccount:ci:tf"] }`,
 			`config.bound_audiences: a group trusts this mount, so it sets bound_audiences`},
+		"tls_skip_verify": {pfK8sPins + "\n      tls_skip_verify = true", `{ mount = ["auth/ci/"], username = ["system:serviceaccount:ci:tf"] }`,
+			`bootstrap: auth "ci": a group trusts this mount, and tls_skip_verify is on: whoever answers in that server's place is admitted`},
+		"a host over plain http": {strings.Replace(pfK8sPins, `"https://10.0.0.1:6443"`, `"http://10.0.0.1:6443"`, 1),
+			`{ mount = ["auth/ci/"], username = ["system:serviceaccount:ci:tf"] }`, `kubernetes_host is plain http to a host that isn't loopback`},
 	} {
 		errs, _ := pfMessages(pfLoad(t, block(tc.config, tc.rule), false))
 		assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, tc.want) }),
@@ -509,6 +538,16 @@ func TestPreflight_CertHandshake(t *testing.T) {
 
 	_, warnings := errsOf(listener(`trusted_proxies = ["10.0.0.0/8"]`+"\n  tls_disable = true") + block("warden-admin"))
 	assert.True(t, slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "the certificate proves no key") }), "%q", warnings)
+
+	// -validate-config, in a CI job without the listener's files: whether
+	// the anchor is in them waits for the start.
+	missingFile := listener(`tls_client_ca_file = "` + filepath.Join(t.TempDir(), "not-here.pem") + `"`)
+	errs, warnings = pfMessages(pfLoad(t, missingFile+block("warden-root"), true))
+	assert.Empty(t, errs)
+	assert.True(t, slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "can't be read here") }), "%q", warnings)
+	errs, _ = errsOf(missingFile + block("warden-root"))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "is in no listener's tls_client_ca_file") }),
+		"at start, still an error: %q", errs)
 }
 
 // The warnings: no oidc mount, listeners that all require a client
@@ -645,6 +684,13 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	assert.Contains(t, strings.Join(warnings, "\n"), "env PF_NOT_IN_CI: not set; the checks that need it are skipped")
 	assert.Contains(t, strings.Join(warnings, "\n"), "file /run/secrets/oidc: no such file; the checks that need it are skipped")
 
+	// An unresolved value skips only the checks that read it: the mount the
+	// rule trusts is still held to its pins, every finding in one pass.
+	errs, _ = pfMessages(pfLoad(t, strings.Replace(block, `bound_issuer    = "https://issuer.example.com"`, ``, 1), true))
+	assert.True(t, slices.ContainsFunc(errs, func(e string) bool {
+		return strings.Contains(e, "config.bound_issuer: a group trusts this mount, so it sets bound_issuer")
+	}), "%q", errs)
+
 	path := filepath.Join(t.TempDir(), "warden.hcl")
 	require.NoError(t, os.WriteFile(path, []byte(preflightBase+`seal "static" {
   current_key_id = "k1"
@@ -668,7 +714,20 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	out.Reset()
 	err = validateConfig(conf, &out)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "bootstrap: the seal in use is Shamir")
+	assert.Equal(t, "the config is not valid: 1 errors, printed above", err.Error(), "the findings are printed once")
+	assert.Equal(t, 1, strings.Count(out.String(), "bootstrap: the seal in use is Shamir"))
+
+	// The storage's connection_url reference: unresolved here, a warning;
+	// empty, an error.
+	conf.Seals = []config.KMS{{Type: "static"}}
+	conf.Storage = &config.StorageBlock{Type: "postgres", ConnectionUrl: "env://PF_DB_NOT_IN_CI"}
+	out.Reset()
+	require.NoError(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), "warning: storage.connection_url: env PF_DB_NOT_IN_CI: not set; it is resolved at start")
+	conf.Storage.ConnectionUrl = "env://PF_BLANK"
+	out.Reset()
+	require.Error(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), "error: storage.connection_url: env PF_BLANK: empty")
 }
 
 // The seal -validate-config reads is the one setSeal would build: Shamir
@@ -683,6 +742,12 @@ func TestConfigSealShamir(t *testing.T) {
 	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{disabled}}))
 	t.Setenv("WARDEN_SEAL_TYPE", "shamir")
 	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{static}}))
+
+	// WARDEN_SEAL_TYPE names an auto-unseal seal: what setSeal builds with
+	// no seal block too, but not over a migration's disabled first seal.
+	t.Setenv("WARDEN_SEAL_TYPE", "awskms")
+	assert.False(t, configSealShamir(&config.Config{}))
+	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{disabled}}))
 }
 
 // Every finding is reported in one pass.

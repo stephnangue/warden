@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -478,6 +479,10 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to set seal: %w", err)
 	}
+	// Before the bootstrap preflight, which reads the barrier seal's type.
+	if barrierSeal == nil {
+		return fmt.Errorf("could not create barrier seal! Most likely proper Seal configuration information was not set, but no error was generated")
+	}
 
 	// The bootstrap block is checked against the seal just built, before
 	// storage is touched or a listener starts. The active node applies the
@@ -516,10 +521,6 @@ func run(cmd *cobra.Command, args []string) error {
 				fmt.Fprintf(cmd.OutOrStdout(), "error finalizing seals: %v\n", err)
 			}
 		}(&seal)
-	}
-
-	if barrierSeal == nil {
-		return fmt.Errorf("could not create barrier seal! Most likely proper Seal configuration information was not set, but no error was generated")
 	}
 
 	// prepare a secure random reader for core
@@ -837,38 +838,69 @@ func describeAuthMethods() map[string]authhelper.Description {
 	return methods
 }
 
-// configSealShamir reports whether the seal setSeal would build from conf is
-// Shamir, without building it: no enabled seal block, or one of type shamir,
-// the type WARDEN_SEAL_TYPE may override. -validate-config reads it; a real
-// start reads the seal it built.
+// configSealShamir reports whether the barrier seal setSeal would build from
+// conf is Shamir, without building it, through the same two rules setSeal
+// follows: the seals with the default added, and each seal's type.
+// -validate-config reads it; a real start reads the seal it built.
 func configSealShamir(conf *config.Config) bool {
-	for _, s := range conf.Seals {
-		if s.IsDisabled() {
-			continue
+	seals := withDefaultSeal(slices.Clone(conf.Seals))
+	barrier := ""
+	for _, s := range seals {
+		if !s.IsDisabled() {
+			barrier = effectiveSealType(seals, s)
 		}
-		sealType := s.Type
-		if v := wardenapi.ReadWardenVariable("WARDEN_SEAL_TYPE"); v != "" {
-			sealType = v
-		}
-		return sealType == wardenseal.WrapperTypeShamir.String()
 	}
-	return true
+	return barrier == wardenseal.WrapperTypeShamir.String()
 }
 
-// validateConfig is -validate-config: it checks conf, its bootstrap block
-// included, prints every finding, and fails on an error. It builds nothing:
-// no storage, no seal, no listener.
+// withDefaultSeal returns seals with the Shamir seal a config implies added:
+// none, or only a disabled one, which is a migration to Shamir whose
+// destination wasn't written.
+func withDefaultSeal(seals []config.KMS) []config.KMS {
+	if len(seals) == 0 || (len(seals) == 1 && seals[0].IsDisabled()) {
+		seals = append(seals, config.KMS{Type: wardenseal.WrapperTypeShamir.String()})
+	}
+	return seals
+}
+
+// effectiveSealType is the type s is built as: WARDEN_SEAL_TYPE overrides
+// every seal's type, unless the first seal is disabled (a migration).
+func effectiveSealType(seals []config.KMS, s config.KMS) string {
+	if !seals[0].IsDisabled() {
+		if v := wardenapi.ReadWardenVariable("WARDEN_SEAL_TYPE"); v != "" {
+			return v
+		}
+	}
+	return s.Type
+}
+
+// validateConfig is -validate-config: it checks conf, its storage reference
+// and its bootstrap block, prints every finding once, and fails on an error.
+// It builds nothing: no storage, no seal, no listener. A reference that
+// doesn't resolve here is a warning, as in the block: CI holds no secret.
 func validateConfig(conf *config.Config, out io.Writer) error {
-	if conf.Bootstrap == nil {
-		fmt.Fprintln(out, "the config is valid")
-		return nil
+	errs := 0
+	if conf.Storage != nil {
+		if _, err := conf.Storage.ResolvedConfig(); err != nil {
+			if errors.Is(err, config.ErrReferenceEmpty) {
+				errs++
+				fmt.Fprintf(out, "error: %v\n", err)
+			} else {
+				fmt.Fprintf(out, "warning: %v; it is resolved at start\n", err)
+			}
+		}
 	}
-	pf := preflightBootstrap(conf, configSealShamir(conf), true)
-	for _, f := range pf.Findings {
-		fmt.Fprintln(out, f.String())
+	if conf.Bootstrap != nil {
+		pf := preflightBootstrap(conf, configSealShamir(conf), true)
+		for _, f := range pf.Findings {
+			fmt.Fprintln(out, f.String())
+			if !f.Warning {
+				errs++
+			}
+		}
 	}
-	if err := pf.Err(); err != nil {
-		return err
+	if errs > 0 {
+		return fmt.Errorf("the config is not valid: %d errors, printed above", errs)
 	}
 	fmt.Fprintln(out, "the config is valid")
 	return nil
@@ -1112,24 +1144,12 @@ func setSeal(conf *config.Config, logger *log.GatedLogger, infoKeys *[]string, i
 		return barrierSeal, nil, nil, nil, nil, nil
 	}
 
-	// Handle the case where no seal is provided
-	switch len(conf.Seals) {
-	case 0:
-		conf.Seals = append(conf.Seals, config.KMS{Type: wardenseal.WrapperTypeShamir.String()})
-	case 1:
-		// If there's only one seal and it's disabled assume they want to
-		// migrate to a shamir seal and simply didn't provide it
-		if conf.Seals[0].IsDisabled() {
-			conf.Seals = append(conf.Seals, config.KMS{Type: wardenseal.WrapperTypeShamir.String()})
-		}
-	}
+	// No seal, or only a disabled one: the Shamir seal it implies.
+	conf.Seals = withDefaultSeal(conf.Seals)
 	createdSeals := make([]core.Seal, len(conf.Seals))
 	for _, configSeal := range conf.Seals {
-		sealType := configSeal.Type
-		if !conf.Seals[0].IsDisabled() && wardenapi.ReadWardenVariable("WARDEN_SEAL_TYPE") != "" {
-			sealType = wardenapi.ReadWardenVariable("WARDEN_SEAL_TYPE")
-			configSeal.Type = sealType
-		}
+		sealType := effectiveSealType(conf.Seals, configSeal)
+		configSeal.Type = sealType
 
 		var seal core.Seal
 		sealLogger := logger.WithSystem(fmt.Sprintf("seal.%s", sealType))

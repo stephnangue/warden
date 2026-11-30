@@ -1135,12 +1135,19 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 				authRole := operationsRole(req)
 				var err error
 				if mount == nil {
-					err = autoAuthUnresolvable(req, authRole, named)
+					err = autoAuthUnresolvable(req, authRole)
 				} else {
 					err = c.performImplicitAuth(authCtx, req, authRoutePrefix+mount.Path, authRole)
 				}
 				if err != nil {
-					c.logger.Warn("transparent operations auth failed",
+					// No credential, or no role: a scanner or a health check
+					// in a namespace with an auto_auth_path, as a permission
+					// denial is, kept out of the operational log's warnings.
+					log := c.logger.Warn
+					if errors.Is(err, errNoImplicitCredential) || errors.Is(err, errNoRoleSelected) {
+						log = c.logger.Debug
+					}
+					log("transparent operations auth failed",
 						logger.Err(err),
 						logger.String("path", req.Path),
 						logger.String("auth_namespace", ns.Path),
@@ -1517,30 +1524,32 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		}
 	}
 
-	// A change to how an auth mount derives aliases is refused while native
-	// identities are claimed on the mount; the backend cannot know. Only a
-	// write to an auth path can be one: gateway and streaming traffic skips
-	// it on the first test. It runs after CheckToken, so only an authorized
-	// writer learns that identities are claimed on the mount.
-	var forcedWarning string
+	// A config write the backend can't judge alone is guarded here: a change
+	// to how an auth mount derives aliases while native identities are
+	// claimed on it, or turning off its tickets' key binding while groups
+	// grant through it roles that need one. Only a write to an auth path can
+	// be one: gateway and streaming traffic skips it on the first test. It
+	// runs after CheckToken, so only an authorized writer learns what the
+	// guards read.
+	var forcedWarnings []string
 	if !req.Streamed && strings.HasPrefix(req.Path, authRoutePrefix) {
-		w, err := c.refuseAliasChange(ctx, req)
+		ws, err := c.guardAuthConfigWrite(ctx, req)
 		if err != nil {
 			return logical.ErrorResponse(err), auth, nil
 		}
-		forcedWarning = w
+		forcedWarnings = ws
 	}
 
 	// Route the request
 	resp, routeErr := c.doRouting(ctx, req)
 
-	// A forced alias change says so on the write's response, when the write
-	// went through.
-	if forcedWarning != "" && routeErr == nil && resp != nil && !resp.IsError() {
+	// A forced guard says so on the write's response, when the write went
+	// through.
+	if len(forcedWarnings) > 0 && routeErr == nil && resp != nil && !resp.IsError() {
 		if resp.Data == nil {
 			resp.Data = map[string]any{}
 		}
-		appendWarnings(resp.Data, forcedWarning)
+		appendWarnings(resp.Data, forcedWarnings...)
 	}
 
 	// A provider's config read also says, ahead of time, when its user leg
@@ -3256,16 +3265,23 @@ func noRoleRefusal(req *logical.Request) error {
 	return errNoRoleSelected
 }
 
+// errAutoAuthUnresolvable refuses a request on a namespace whose
+// auto_auth_path names a mount that isn't there any more. It names no path:
+// the caller presented no verified credential yet, and the log line says
+// which.
+var errAutoAuthUnresolvable = errors.New("the namespace's auto_auth_path names no auth mount now " +
+	"(disabled, or enabled again as another mount); set it again")
+
 // autoAuthUnresolvable refuses a request on a namespace whose auto_auth_path
 // names a mount that isn't there any more: disabled, or replaced by a mount of
 // another accessor at the same path, which is never adopted by its path. A
 // request that selects no role is refused first, as performImplicitAuth
 // refuses it.
-func autoAuthUnresolvable(req *logical.Request, authRole, named string) error {
+func autoAuthUnresolvable(req *logical.Request, authRole string) error {
 	if authRole == "" {
 		return noRoleRefusal(req)
 	}
-	return fmt.Errorf("the namespace's auto_auth_path %q names no auth mount now (disabled, or enabled again as another mount); set it again", named)
+	return errAutoAuthUnresolvable
 }
 
 // performImplicitAuth performs implicit authentication for the PRIMARY principal

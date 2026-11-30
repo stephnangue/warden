@@ -332,6 +332,12 @@ func (c *Core) moveLegacyAutoAuthPaths(ctx context.Context) {
 		}
 		moved, err := c.moveLegacyAutoAuthPath(ctx, ns, value)
 		switch {
+		case err != nil && moved:
+			// The config names it: only the key is left behind, and the next
+			// unseal removes it.
+			c.logger.Warn("moved the namespace's auto_auth_path into its identity config, but its custom_metadata "+
+				"still holds the key; it is removed at the next unseal",
+				logger.String("namespace", ns.Path), logger.String("auto_auth_path", value), logger.Err(err))
 		case err != nil:
 			c.logger.Warn("the auto_auth_path in the namespace's custom_metadata is not moved into its identity config, "+
 				"and admits no one; set auto_auth_path with sys/identity/config inside the namespace, then remove the key",

@@ -326,6 +326,92 @@ func TestBootstrap_Conflicts(t *testing.T) {
 	assert.Equal(t, bootstrapConflict, objects[objKey("group", "deployers")].Status)
 }
 
+// A group moved onto a mount the API holds keeps what it stores while that
+// mount is a conflict: it still grants through the mount the block owns, and
+// that mount stays owned, blocked by it. Here a rename, operators to sso, is
+// rolled back after an API write made the released operators the API's: the
+// admin group keeps warden-admin through sso, and rolled forward again, it is
+// applied through sso. Moved straight onto an API mount, the same.
+func TestBootstrap_GroupMovedOntoConflict(t *testing.T) {
+	e := newBootstrapEnv(t)
+	file := func(path string) *config.BootstrapBlock {
+		return &config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth(path)},
+			Groups: []*config.BootstrapGroup{adminGroup("admins", path)}}
+	}
+	keeps := func(step, path string) {
+		t.Helper()
+		g, _, err := e.c.identityStore.GetGroup(e.ctx, "admins")
+		require.NoError(t, err, step)
+		assert.Equal(t, []string{"warden-admin"}, g.Roles, step)
+		assert.Equal(t, []string{"auth/" + path + "/"}, g.Rules[0]["mount"], step)
+		_, state, _ := e.c.rootAuthMount(path + "/")
+		assert.Equal(t, mountOwned, state, "%s: the mount it grants through stays owned", step)
+	}
+
+	e.declare(file("operators"))
+	e.apply()
+	e.declare(file("sso"))
+	objects, _ := e.apply()
+	require.Equal(t, bootstrapApplied, objects[objKey("group", "admins")].Status)
+	ownAuthMount(t, e.c, e.ctx, "operators/", false, nil) // an API write to the released mount
+
+	e.declare(file("operators"))
+	objects, retry := e.apply()
+	assert.False(t, retry)
+	assert.Equal(t, bootstrapConflict, objects[objKey("auth", "operators")].Status)
+	admins := objects[objKey("group", "admins")]
+	assert.Equal(t, bootstrapBlocked, admins.Status)
+	assert.Equal(t, "auth/operators/", admins.BlockedOn)
+	assert.Empty(t, admins.Note)
+	assert.Equal(t, bootstrapBlocked, objects[objKey("auth", "sso")].Status)
+	assert.Equal(t, "group admins", objects[objKey("auth", "sso")].BlockedOn)
+	keeps("rolled back", "sso")
+
+	e.declare(file("sso"))
+	objects, _ = e.apply()
+	assert.Equal(t, bootstrapApplied, objects[objKey("group", "admins")].Status)
+	keeps("rolled forward", "sso")
+
+	require.NoError(t, e.c.mount(e.ctx, &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "elsewhere/"}))
+	e.declare(file("elsewhere"))
+	objects, _ = e.apply()
+	assert.Equal(t, bootstrapConflict, objects[objKey("auth", "elsewhere")].Status)
+	assert.Equal(t, bootstrapBlocked, objects[objKey("group", "admins")].Status)
+	keeps("moved onto an API mount", "sso")
+}
+
+// A group the file narrows while its mount's new config fails: the roles the
+// file removed go at once, its rules stay as stored until the mount is
+// applied, since a rule the file loosened may count on the mount's new config.
+func TestBootstrap_BlockedGroupNarrowed(t *testing.T) {
+	e := newBootstrapEnv(t)
+	group := &config.BootstrapGroup{Name: "deployers", Roles: []string{"warden-admin", "warden-viewer"},
+		Rules: []map[string][]string{{"mount": {"auth/ci/"}, "sub": {"deployer"}}}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{group}})
+	e.apply()
+
+	bad := &config.BootstrapAuth{Type: "jwt", Path: "ci", Config: map[string]any{"jwt_validation_pubkeys": []any{"not a key"}}}
+	narrowed := &config.BootstrapGroup{Name: "deployers", Roles: []string{"warden-viewer"},
+		Rules: []map[string][]string{{"mount": {"auth/ci/"}, "sub": {"deployer", "someone-else"}}}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{bad}, Groups: []*config.BootstrapGroup{narrowed}})
+	objects, _ := e.apply()
+	require.Equal(t, bootstrapFailed, objects[objKey("auth", "ci")].Status)
+	deployers := objects[objKey("group", "deployers")]
+	assert.Equal(t, bootstrapBlocked, deployers.Status)
+	assert.Equal(t, "roles the file removed are removed; its rules change once its mount is applied", deployers.Note)
+	g, _, err := e.c.identityStore.GetGroup(e.ctx, "deployers")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"warden-viewer"}, g.Roles)
+	assert.Equal(t, []string{"deployer"}, g.Rules[0]["sub"], "the rules as stored")
+
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}, Groups: []*config.BootstrapGroup{narrowed}})
+	objects, _ = e.apply()
+	assert.Equal(t, bootstrapApplied, objects[objKey("group", "deployers")].Status)
+	g, _, err = e.c.identityStore.GetGroup(e.ctx, "deployers")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"deployer", "someone-else"}, g.Rules[0]["sub"], "the mount applied, the declared rules")
+}
+
 // storeGroupRaw stores g in root as it is, marks included or not, past the
 // store's checks and its ownership stamp: what a write while no refusal was
 // in force leaves, by an older binary for one.
@@ -1001,6 +1087,110 @@ func TestBootstrap_StopWaitsForTheRun(t *testing.T) {
 		t.Fatal("stopBootstrap returned before the run stopped")
 	}
 	assert.Nil(t, e.c.bootstrap.term)
+}
+
+// A final failure is tried again, with the transient backoff, while no group
+// grants warden-admin or warden-root, since nobody can call sys/bootstrap/apply then:
+// a first boot whose IdP sits behind an ingress answering 404 until the IdP is
+// up ends applied with no restart. Once a group grants warden-admin, someone
+// can call apply, and a final failure waits for it.
+func TestBootstrap_FinalRetriedWhileNobodyCanApply(t *testing.T) {
+	e := newBootstrapEnv(t)
+	var up atomic.Bool
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			w.WriteHeader(http.StatusNotFound) // the ingress, before the IdP
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	t.Cleanup(idp.Close)
+	auth := &config.BootstrapAuth{Type: "jwt", Path: "ci", Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{auth}, Groups: []*config.BootstrapGroup{adminGroup("deployers", "ci")}})
+	objects, retry := e.apply()
+	require.Equal(t, bootstrapFailed, objects[objKey("auth", "ci")].Status)
+	require.False(t, objects[objKey("auth", "ci")].transient, "a 404 is final")
+	require.False(t, retry)
+	require.False(t, e.c.operatorGranted(e.ctx))
+
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	time.Sleep(50 * time.Millisecond)
+	up.Store(true)
+	require.Eventually(t, func() bool {
+		r := e.c.bootstrap.last.Load()
+		return r != nil && reportStatus(r, "group", "deployers") == bootstrapApplied
+	}, 5*time.Second, 10*time.Millisecond, "tried again with no apply")
+	assert.True(t, e.c.operatorGranted(e.ctx))
+	e.c.stopBootstrap()
+
+	up.Store(false)
+	bad := &config.BootstrapAuth{Type: "jwt", Path: "other", Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}}
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{auth, bad},
+		Groups: []*config.BootstrapGroup{adminGroup("deployers", "ci")}})
+	e.c.startBootstrap(context.Background())
+	require.Eventually(t, func() bool { return e.c.bootstrap.last.Load() != nil }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, bootstrapFailed, reportStatus(e.c.bootstrap.last.Load(), "auth", "other"))
+	e.writes()
+	time.Sleep(200 * time.Millisecond) // five times retryMax
+	assert.Empty(t, e.writes(), "a group grants warden-admin: the failure waits for apply")
+}
+
+// A run whose term ends stops at the next object and reports nothing: what
+// it didn't send would fail for that reason alone. A term starts with no
+// report of this node's from an earlier term, which the status cache, another
+// node's maybe, may have outdated.
+func TestBootstrap_RunStoppedWithTheTerm(t *testing.T) {
+	e := newBootstrapEnv(t)
+	entered := make(chan struct{}, 1)
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(idp.Close)
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{
+		{Type: "jwt", Path: "slow", Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}},
+		e.jwtAuth("next"),
+	}})
+	e.c.bootstrap.last.Store(&bootstrapReport{Hash: "an earlier term's"})
+	e.c.startBootstrap(context.Background())
+	assert.Nil(t, e.c.bootstrap.last.Load(), "a new term shows the status cache, not an earlier term's report")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run never reached the IdP")
+	}
+	e.c.stopBootstrap()
+	assert.Nil(t, e.c.bootstrap.last.Load(), "no report")
+	assert.Nil(t, e.c.readBootstrapStatus(e.ctx), "nothing cached")
+	entry, _, _ := e.c.rootAuthMount("next/")
+	assert.Nil(t, entry, "the next object was never tried")
+}
+
+// A run that panics is logged and tried again with backoff: the worker, and
+// the term's retries, go on.
+func TestBootstrap_PanicTriedAgain(t *testing.T) {
+	e := newBootstrapEnv(t)
+	logs := &lockedBuffer{}
+	e.c.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.ErrorLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	e.declare(&config.BootstrapBlock{})
+	e.c.bootstrap.block.Auths = []*config.BootstrapAuth{nil} // r.auth(nil) panics
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	term := e.c.bootstrap.term
+	require.Eventually(t, func() bool {
+		return strings.Count(logs.String(), "bootstrap: the run stopped on a panic; it is tried again") >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+	select {
+	case <-term.done:
+		t.Fatal("the worker stopped")
+	default:
+	}
 }
 
 // storedConfigString is the stored config entry of root's auth mount at path.

@@ -26,6 +26,7 @@ func Description() helper.Description {
 		TakesRawCredential:     true,
 		ProvesKey:              true,
 		AliasPolicy:            certAliasPolicy,
+		PinFields:              []string{"trusted_ca_pem"},
 		SingleWorkloadAliases:  certSingleWorkloadAliases(),
 	}
 }

@@ -26,6 +26,8 @@ func Description() helper.Description {
 		AliasPolicy:            jwtAliasPolicy,
 		PinFields:              []string{"bound_issuer", "bound_audiences", "max_age", "token_ttl"},
 		SingleWorkloadAliases:  jwtSingleWorkloadAliases(),
+		ExactlyOneOf:           []string{"oidc_discovery_url", "jwks_url", "jwt_validation_pubkeys"},
+		KeyChannel:             helper.KeyChannel{URLFields: []string{"oidc_discovery_url", "jwks_url"}},
 	}
 }
 

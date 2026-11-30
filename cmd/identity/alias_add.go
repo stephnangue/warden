@@ -11,7 +11,7 @@ var (
 	aliasAddFlags  aliasFlags
 	aliasMoveFlags aliasFlags
 
-	claimCommand = aliasCommand{entityKey: "to"}
+	claimCommand = aliasCommand{entityKey: "to", force: true}
 
 	AliasAddCmd = &cobra.Command{
 		Use:           "add",
@@ -28,6 +28,11 @@ Usage: warden identity alias add [options]
   'warden identity alias move'), unless that entity is retired. A mount
   admitting humans cannot be claimed by an agent. Requires a token with
   sudo on sys/identity/entity.
+
+  A claim ends the roles virtual groups grant the identity. One that would
+  end the roles a group of the server's bootstrap block grants it (a
+  pipeline's way in, say) is refused unless -force ("force": true in a
+  -json payload).
 
       $ warden identity alias add -json '{
           "mount": "auth/jwt/",
@@ -54,7 +59,8 @@ Usage: warden identity alias move [options]
 
   Claim a native identity for an entity, taking it from the entity that
   claims it now, if any. The entity it was taken from is named in the
-  output. Requires a token with sudo on sys/identity/entity.
+  output. Requires a token with sudo on sys/identity/entity. Claiming one
+  no entity claims yet takes -force as 'alias add' does.
 
       $ warden identity alias move -json '{
           "mount": "auth/cert/",
@@ -89,10 +95,13 @@ func runAliasClaim(cmd *cobra.Command, f *aliasFlags, move bool) error {
 		if move {
 			body["move"] = true
 		}
+		if f.force {
+			body["force"] = true
+		}
 		return helpers.DryRun(c, "POST", "sys/identity/entity/{entity}/alias", body)
 	}
 
-	claim, err := c.Sys().ClaimAlias(entity, ref, move)
+	claim, err := c.Sys().ClaimAlias(entity, ref, move, f.force)
 	if err != nil {
 		return fmt.Errorf("error claiming native identity %q on %s for entity %q: %w", ref.Name, ref.Mount, entity, err)
 	}

@@ -26,6 +26,7 @@ import (
 
 	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -232,6 +233,10 @@ func (c *Core) startBootstrap(activeCtx context.Context) {
 	t := &bootstrapTerm{ctx: ctx, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
 	t.running.Store(true)
 	b.term = t
+	// A report of this node's from an earlier term is older than the status
+	// cache, which another node's run may have written since: until this
+	// term's first run ends, sys/bootstrap shows the cache.
+	b.last.Store(nil)
 	go b.work(t)
 }
 
@@ -307,14 +312,20 @@ func (c *Core) stopBootstrap() {
 // objects, and nothing else. With one, a run, then, for the rest of the term,
 // a retry with backoff while an object waits on a transient failure, and a
 // run of everything at each kick of sys/bootstrap/apply, which also cuts a
-// retry's wait short.
+// retry's wait short. While an object ended final and nobody holds an
+// operator role, so that nobody can call apply, everything is tried again,
+// with the same backoff: on a first boot, an IdP behind an ingress that
+// answers 404 until the IdP is up would otherwise leave the cluster with no
+// operator until a restart.
 func (b *bootstrapper) work(t *bootstrapTerm) {
-	defer close(t.done)
 	defer func() {
-		t.running.Store(false)
 		if r := recover(); r != nil {
-			b.c.logger.Error("bootstrap: the run stopped on a panic", logger.Any("panic", r))
+			b.c.logger.Error("bootstrap: the worker stopped on a panic", logger.Any("panic", r))
 		}
+		// done first: an apply that finds running cleared then finds the
+		// worker gone, and starts another, rather than kicking this one.
+		close(t.done)
+		t.running.Store(false)
 	}()
 	ctx := namespace.ContextWithNamespace(t.ctx, namespace.RootNamespace)
 	if b.block == nil {
@@ -324,16 +335,22 @@ func (b *bootstrapper) work(t *bootstrapTerm) {
 	var prev *bootstrapReport
 	wait := b.retryBase
 	for {
-		report, retry := b.run(ctx, prev)
+		report, retry := b.runOnce(ctx, prev)
 		t.running.Store(false)
 		if ctx.Err() != nil {
 			return
 		}
+		retryAll := report.hasFinal() && !b.c.operatorGranted(ctx)
 		var retryC <-chan time.Time
 		var timer *time.Timer
-		if retry {
+		if retry || retryAll {
 			d := jitter(wait, bootstrapRetryJitter)
-			b.c.logger.Info("bootstrap: a transient failure is retried", logger.Duration("in", d))
+			if retryAll {
+				b.c.logger.Warn("bootstrap: no group grants warden-admin or warden-root, so nobody can call "+
+					"sys/bootstrap/apply: everything is tried again", logger.Duration("in", d))
+			} else {
+				b.c.logger.Info("bootstrap: a transient failure is retried", logger.Duration("in", d))
+			}
 			timer = time.NewTimer(d)
 			retryC = timer.C
 		}
@@ -347,14 +364,72 @@ func (b *bootstrapper) work(t *bootstrapTerm) {
 			// A kick that set running first runs next; this one runs anyway.
 			t.running.Store(true)
 			prev, wait = report, min(2*wait, b.retryMax)
+			if retryAll {
+				prev = nil // what apply would do, since nobody can call it
+			}
 		case <-t.kick:
-			// apply: everything tried again, final failures included.
+			// apply: everything tried again, final failures included. The
+			// kick may outlive the run it was sent for, which cleared running.
+			t.running.Store(true)
 			if timer != nil {
 				timer.Stop()
 			}
 			prev, wait = nil, b.retryBase
 		}
 	}
+}
+
+// runOnce is run with a panic recovered: logged, and treated as a transient
+// failure of the whole run, tried again with backoff. A panic no longer ends
+// the term's retries.
+func (b *bootstrapper) runOnce(ctx context.Context, prev *bootstrapReport) (report *bootstrapReport, retry bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			b.c.logger.Error("bootstrap: the run stopped on a panic; it is tried again", logger.Any("panic", r))
+			report, retry = prev, true
+		}
+	}()
+	return b.run(ctx, prev)
+}
+
+// hasFinal reports whether an object of r ended final. A nil report has none.
+func (r *bootstrapReport) hasFinal() bool {
+	if r == nil {
+		return false
+	}
+	for _, o := range r.Objects {
+		if o.final() {
+			return true
+		}
+	}
+	return false
+}
+
+// operatorGranted reports whether anyone can call sys/bootstrap/apply: a root
+// token exists, or a group of root, owned or not, grants warden-admin or
+// warden-root and hasn't passed its valid_until. Whether its members exist is
+// not known; a group that grants the role is enough to stop the retries.
+func (c *Core) operatorGranted(ctx context.Context) bool {
+	if c.tokenStore != nil && c.tokenStore.rootTokenManager.HasRootToken() {
+		return true
+	}
+	if c.identityStore == nil {
+		return false
+	}
+	groups, _, err := c.identityStore.ListGroups(ctx, "")
+	if err != nil {
+		return true // unknown: no retries on a guess
+	}
+	now := time.Now()
+	for _, g := range groups {
+		if !g.ValidUntil.IsZero() && now.After(g.ValidUntil) {
+			continue
+		}
+		if slices.Contains(g.Roles, "warden-admin") || slices.Contains(g.Roles, builtinRootRole) {
+			return true
+		}
+	}
+	return false
 }
 
 // jitter returns d spread by up to frac either way.
@@ -424,13 +499,18 @@ type bootstrapRun struct {
 // transient failure. prev is the last run's report in this term, nil for the
 // first. An object it ended final is carried over untried, since retrying it
 // would call the IdP and write an audit entry at every retry;
-// sys/bootstrap/apply tries everything again. A removal it reported stays in
-// the report: it is done, and the retry finds nothing left to remove.
+// sys/bootstrap/apply tries everything again, and so does the worker while
+// nobody can call it (work). A removal it reported stays in the report: it is
+// done, and the retry finds nothing left to remove.
 //
 // The order: revoke the owned groups the block no longer declares, so a
 // removed grant is gone first; the auth mounts; root's auto_auth_path; the
 // groups; then release the owned mounts, and auto_auth_path, the block no
 // longer declares.
+//
+// A run whose context ends stops at the next object and reports nothing, a
+// nil report: what it didn't send would fail for that reason alone, and a
+// report of those failures would outlive the term.
 func (b *bootstrapper) run(ctx context.Context, prev *bootstrapReport) (*bootstrapReport, bool) {
 	r := &bootstrapRun{b: b, c: b.c, ctx: ctx, id: randomHex(3), prev: map[string]*bootstrapObject{}, mounts: map[string]*bootstrapObject{}}
 	if prev != nil {
@@ -451,13 +531,27 @@ func (b *bootstrapper) run(ctx context.Context, prev *bootstrapReport) (*bootstr
 	}
 	r.revokeGroups(declaredGroups)
 	for _, a := range b.block.Auths {
+		if ctx.Err() != nil {
+			break
+		}
 		r.auth(a)
 	}
-	r.autoAuthPath()
+	if ctx.Err() == nil {
+		r.autoAuthPath()
+	}
 	for _, g := range b.block.Groups {
+		if ctx.Err() != nil {
+			break
+		}
 		r.group(g)
 	}
-	r.releaseMounts()
+	if ctx.Err() == nil {
+		r.releaseMounts()
+	}
+	if ctx.Err() != nil {
+		b.c.logger.Info("bootstrap: the run stopped with the term", logger.Int("writes", r.seq))
+		return nil, false
+	}
 	if prev != nil {
 		seen := make(map[string]bool, len(r.objects))
 		for _, o := range r.objects {
@@ -781,10 +875,8 @@ func (r *bootstrapRun) autoAuthPath() {
 // group applies one declared group, a virtual group of the root namespace:
 // created owned, compared by content hash, updated in full with the hash it
 // was compared against, re-adopted when the block released it untouched. A
-// group is blocked while a mount it trusts isn't applied: one that exists is
-// left as it is when the mount failed, or keeps its old type, and loses its
-// roles when the mount is a conflict the block doesn't own, since the API
-// controls that mount's config.
+// group is blocked while a mount it trusts isn't applied; the declared group
+// isn't written then, and what is stored is judged instead (keepBlocked).
 func (r *bootstrapRun) group(g *config.BootstrapGroup) {
 	o := &bootstrapObject{Kind: bootstrapKindGroup, Name: g.Name}
 	if p := r.carried(o); p != nil {
@@ -798,43 +890,86 @@ func (r *bootstrapRun) group(g *config.BootstrapGroup) {
 		return
 	}
 
-	// notOwned is a trusted mount in conflict that the block doesn't own: the
-	// API controls its config. One still owned (its type changed in the file)
-	// keeps its old config, and its groups are left as for a failed mount.
-	notOwned := false
+	// A trusted mount in conflict that the block doesn't own is not retried:
+	// the API controls its config until the file or the mount changes. One
+	// still owned (its type changed in the file) keeps its old config.
+	lost := false
 	for _, rule := range g.Rules {
-		for _, m := range rule["mount"] {
-			mo := r.mounts[strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/")+"/"]
+		for _, m := range rule[selector.NameMount] {
+			mo := r.mounts[ruleMountPath(m)]
 			if mo == nil || mo.Status == bootstrapApplied {
 				continue
 			}
-			lost := mo.Status == bootstrapConflict && !mo.ownedMount
-			if o.BlockedOn == "" || lost {
-				o.BlockedOn = authRoutePrefix + strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/") + "/"
+			conflict := mo.Status == bootstrapConflict && !mo.ownedMount
+			if o.BlockedOn == "" || conflict {
+				o.BlockedOn = authRoutePrefix + ruleMountPath(m)
 			}
 			o.transient = o.transient || mo.transient
-			notOwned = notOwned || lost
+			lost = lost || conflict
 		}
 	}
-	if notOwned {
-		// An owned group must not grant through a mount whose config the API
-		// controls: it is kept without its roles until the mount is applied.
+	if o.BlockedOn == "" {
+		r.writeGroup(o, want, bootstrapHash(bootstrapKindGroup, groupBody(want)), "")
+		return
+	}
+	o.Status = bootstrapBlocked
+	if lost {
 		o.transient = false
-		want.Roles = nil
 	}
-	// The mark holds the hash of what is written: emptied of roles, the
-	// group's return to its roles is no drift.
-	hash := bootstrapHash(bootstrapKindGroup, groupBody(want))
-	if o.BlockedOn != "" {
-		o.Status = bootstrapBlocked
-		if existing, _, err := r.c.identityStore.GetGroup(r.ctx, g.Name); notOwned && err == nil && existing.Declarative {
-			r.writeGroup(o, want, hash, "roles removed: its mount is not owned")
-			return
-		}
+	r.keepBlocked(o, want)
+}
+
+// keepBlocked judges what is stored of a group whose declared form can't be
+// written yet, since a mount it trusts isn't applied. Only an owned group is
+// touched, and only ever narrowed. One whose stored rules name a mount the
+// block doesn't own loses its roles, its rules kept: the API controls that
+// mount's config. One that grants through owned mounts only keeps its rules,
+// and those of its roles the file still declares: a role the file removed goes
+// at once. Its rules change once its mount is applied, since a rule the file
+// loosened may count on that mount's new config. The mounts its stored rules
+// name stay owned meanwhile (mountUsers).
+func (r *bootstrapRun) keepBlocked(o *bootstrapObject, want *logical.Group) {
+	existing, _, err := r.c.identityStore.GetGroup(r.ctx, want.Name)
+	if err != nil || !existing.Declarative {
 		r.record(o)
 		return
 	}
-	r.writeGroup(o, want, hash, "")
+	kept := existing.Clone()
+	var note string
+	if r.ownsRuleMounts(existing) {
+		kept.Roles = slices.DeleteFunc(slices.Clone(existing.Roles), func(role string) bool {
+			return !slices.Contains(want.Roles, role)
+		})
+		if len(kept.Roles) == len(existing.Roles) {
+			r.record(o)
+			return
+		}
+		note = "roles the file removed are removed; its rules change once its mount is applied"
+	} else {
+		kept.Roles, note = nil, "roles removed: its mount is not owned"
+	}
+	// The mark holds the hash of what is written: emptied of roles, the
+	// group's return to its roles is no drift.
+	r.writeGroup(o, kept, bootstrapHash(bootstrapKindGroup, groupBody(kept)), note)
+}
+
+// ownsRuleMounts reports whether every mount g's rules name is an auth mount
+// of root the block owns.
+func (r *bootstrapRun) ownsRuleMounts(g *logical.Group) bool {
+	for _, rule := range g.Rules {
+		for _, m := range rule[selector.NameMount] {
+			if _, state, _ := r.c.rootAuthMount(ruleMountPath(m)); state != mountOwned {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ruleMountPath is the mount a rule's mount value names, as a path of the
+// auth table: "auth/ci/" and "auth/ci" are "ci/".
+func ruleMountPath(m string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/") + "/"
 }
 
 // writeGroup makes the group stored as want, comparing first; status is
@@ -916,6 +1051,9 @@ func (r *bootstrapRun) revokeGroups(declared map[string]bool) {
 		return
 	}
 	for _, g := range groups {
+		if r.ctx.Err() != nil {
+			return
+		}
 		if !g.Declarative || declared[g.Name] {
 			continue
 		}
@@ -1000,6 +1138,9 @@ func (r *bootstrapRun) releaseMounts() {
 		users = r.mountUsers()
 	}
 	for _, e := range release {
+		if r.ctx.Err() != nil {
+			return
+		}
 		o := &bootstrapObject{Kind: bootstrapKindAuth, Name: strings.TrimSuffix(e.Path, "/"), Type: e.Type}
 		if u := users[e.Path]; u != nil {
 			o.Status, o.BlockedOn, o.transient = bootstrapBlocked, u.Kind+" "+u.Name, u.transient
@@ -1064,7 +1205,7 @@ func (r *bootstrapRun) mountUsers() map[string]*bootstrapObject {
 		}
 		for _, rule := range g.Rules {
 			for _, m := range rule["mount"] {
-				if path := strings.TrimSuffix(strings.TrimPrefix(m, authRoutePrefix), "/") + "/"; out[path] == nil {
+				if path := ruleMountPath(m); out[path] == nil {
 					out[path] = reported(bootstrapKindGroup, g.Name)
 				}
 			}

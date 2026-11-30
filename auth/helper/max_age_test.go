@@ -93,6 +93,22 @@ func TestParseMaxAge(t *testing.T) {
 	}
 }
 
+// A key channel is unauthenticated when a URL it fetches from is plain http
+// to a host other than loopback, or its certificate checks are off. https,
+// loopback by name or address, an empty field and a URL that doesn't parse
+// are no gap.
+func TestChannelPinningGaps(t *testing.T) {
+	assert.Equal(t, []string{"jwks_url is plain http to a host that isn't loopback",
+		"oidc_discovery_url is plain http to a host that isn't loopback"},
+		ChannelPinningGaps(map[string]string{"oidc_discovery_url": "http://login.example.com", "jwks_url": "HTTP://10.0.0.1/keys"}, "", false))
+	for _, u := range []string{"https://login.example.com", "http://localhost:4444", "http://127.0.0.1:8200/keys",
+		"http://[::1]:4444", "", "://bad"} {
+		assert.Empty(t, ChannelPinningGaps(map[string]string{"jwks_url": u}, "", false), u)
+	}
+	assert.Equal(t, []string{"tls_skip_verify is on"},
+		ChannelPinningGaps(map[string]string{"kubernetes_host": "https://10.0.0.1:6443"}, "tls_skip_verify", true))
+}
+
 func TestMaxAgeFieldSchema(t *testing.T) {
 	s := MaxAgeFieldSchema()
 	assert.Equal(t, framework.TypeDurationSecond, s.Type)
