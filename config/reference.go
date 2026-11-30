@@ -25,6 +25,11 @@ const (
 // config in CI may tolerate, it is wrong wherever it is checked.
 var ErrReferenceEmpty = errors.New("empty")
 
+// ErrReferenceToReference is wrapped in the error of a reference whose value
+// is itself one, which a seal's library would resolve again. Like an empty
+// one, it is wrong wherever it is checked.
+var ErrReferenceToReference = errors.New("names a value that is itself a reference, which the seal would resolve again")
+
 // IsReference reports whether value is a reference.
 func IsReference(value string) bool {
 	_, _, ok := splitReference(value)

@@ -140,9 +140,8 @@ seal:
 
     # Vault token. Reference an existing Secret (recommended) or pass
     # a literal token (chart creates a Secret). The chart mounts only that
-    # key, read-only, at /secrets/seal/<tokenKey>. The seal reads it byte
-    # for byte: write it without a trailing newline (--from-literal, or a
-    # file made with printf), or the server refuses to start.
+    # key, read-only, at /secrets/seal/<tokenKey>; the server trims
+    # surrounding whitespace, a trailing newline included.
     existingSecret: ""
     tokenKey: token
     token: ""
@@ -151,7 +150,9 @@ seal:
     # Used only when seal.type=static. Reference a Secret whose
     # named key contains the raw seal-key bytes. The chart projects
     # that Secret as a file at /seal/key and points the HCL at it
-    # via current_key = "file:///seal/key".
+    # via current_key = "file:///seal/key". The key is read byte for
+    # byte, never trimmed, since a raw key may end in any byte: a hex or
+    # base64 key file must not end in a newline.
     existingSecret: ""
     keyId: ""
     currentKeyKey: current_key

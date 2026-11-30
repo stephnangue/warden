@@ -135,3 +135,29 @@ func TestValidateConfig_SignerBlock(t *testing.T) {
 		})
 	}
 }
+
+// The signer's token is resolved and trimmed when it is a reference; the
+// transit client would otherwise send the reference itself as the token. No
+// token stays none: the client falls back to VAULT_TOKEN.
+func TestSignerBlock_ResolvedToken(t *testing.T) {
+	t.Setenv("WARDEN_TEST_SIGNER_TOKEN", "s.signer\n")
+	s := &SignerBlock{Type: "transit", Token: "env://WARDEN_TEST_SIGNER_TOKEN"}
+	token, err := s.ResolvedToken()
+	require.NoError(t, err)
+	assert.Equal(t, "s.signer", token)
+
+	s.Token = "s.literal"
+	token, err = s.ResolvedToken()
+	require.NoError(t, err)
+	assert.Equal(t, "s.literal", token)
+
+	s.Token = ""
+	token, err = s.ResolvedToken()
+	require.NoError(t, err)
+	assert.Empty(t, token)
+
+	s.Token = "env://WARDEN_TEST_SIGNER_UNSET"
+	_, err = s.ResolvedToken()
+	require.Error(t, err)
+	assert.Equal(t, `signer "transit": token: env WARDEN_TEST_SIGNER_UNSET: not set`, err.Error())
+}
