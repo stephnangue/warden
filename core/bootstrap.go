@@ -190,6 +190,13 @@ func newBootstrapper(c *Core, block *config.BootstrapBlock, methods map[string]a
 	}
 }
 
+// BootstrapConfigured reports whether the server config holds a bootstrap
+// block, an empty one included: such a server initializes itself, and
+// sys/init is closed on it.
+func (c *Core) BootstrapConfigured() bool {
+	return c.bootstrap != nil && c.bootstrap.block != nil
+}
+
 // bootstrapPrincipal is the authority the bootstrap block is applied with.
 // It is built for one request and never stored, cached or returned: no token
 // value exists for it, so nothing outside the process can present it. Its

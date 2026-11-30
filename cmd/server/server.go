@@ -1225,14 +1225,27 @@ func auditConfigToMountEntries(blocks []config.AuditBlock) []*core.MountEntry {
 	return out
 }
 
+// runUnseal unseals c from its stored key, retrying every 5 s. A server whose
+// config holds a bootstrap block also initializes uninitialized storage,
+// with no root token, and treats every error as "try again on the next
+// pass": nothing else would ever initialize it.
 func runUnseal(cmdContext context.Context, c *core.Core, ctx context.Context) {
+	var autoInit *core.AutoInit
+	if c.BootstrapConfigured() {
+		autoInit = c.NewAutoInit()
+	}
 	for {
-		err := c.UnsealWithStoredKeys(ctx)
+		var err error
+		if autoInit != nil {
+			err = autoInit.Pass(ctx)
+		} else {
+			err = c.UnsealWithStoredKeys(ctx)
+		}
 		if err == nil {
 			return
 		}
 
-		if core.IsFatalError(err) {
+		if autoInit == nil && core.IsFatalError(err) {
 			c.Logger().Error("error unsealing core",
 				log.Err(err),
 			)

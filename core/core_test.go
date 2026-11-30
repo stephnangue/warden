@@ -1,8 +1,18 @@
 package core
 
 import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/config"
@@ -40,4 +50,138 @@ func TestNewCore_CacheBudgetsFromConfig(t *testing.T) {
 	c = newConfiguredCore(t, &config.Config{})
 	assert.Equal(t, DefaultTokenStoreConfig().CacheMaxCost, c.tokenStore.byID.MaxCost(), "the default")
 	assert.Zero(t, c.credentialCacheMaxBytes(), "0 keeps the credential manager's default")
+}
+
+// autoSealCore builds a core on phys (ha nil for none) sealed by a test
+// auto-unseal seal, the same key for every core of a test, whose config holds
+// an empty bootstrap block: it initializes itself. setErr makes the seal fail,
+// nil to recover. log nil keeps the default logger.
+func autoSealCore(t *testing.T, phys physical.Backend, ha physical.HABackend, addr string, log *logger.GatedLogger) (*Core, func(error)) {
+	t.Helper()
+	access, wrapper := NewTestSeal(&TestSealOpts{Secret: []byte("bootstrap-test-seal")})
+	as, err := NewAutoSeal(access)
+	require.NoError(t, err)
+	c := createHACoreWith(t, phys, ha, addr, func(conf *CoreConfig) {
+		conf.Seal = as
+		conf.Bootstrap = &config.BootstrapBlock{}
+		if log != nil {
+			conf.Logger = log
+		}
+	})
+	t.Cleanup(func() { _ = c.Shutdown() })
+	return c, wrapper.SetError
+}
+
+// Initialized with SkipRootToken, a core has no root token, in its result or
+// its token store. The first boot's pass initializes uninitialized storage so
+// and unseals the node; sealed again, the next pass unseals the storage it
+// initialized and leaves it as it is.
+func TestAutoInit_FirstBoot(t *testing.T) {
+	ctx := context.Background()
+	phys, _ := newInmemHABackends(t)
+	c, _ := autoSealCore(t, phys, nil, "http://node1:8400", nil)
+	result, err := c.Initialize(ctx, &InitParams{BarrierConfig: &SealConfig{SecretShares: 1, SecretThreshold: 1},
+		RecoveryConfig: &SealConfig{}, SkipRootToken: true})
+	require.NoError(t, err)
+	assert.Empty(t, result.RootToken)
+	assert.False(t, c.tokenStore.rootTokenManager.HasRootToken())
+
+	phys, _ = newInmemHABackends(t)
+	c, _ = autoSealCore(t, phys, nil, "http://node1:8400", nil)
+	require.NoError(t, c.NewAutoInit().Pass(ctx))
+	assert.False(t, c.Sealed())
+	assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "no root token")
+	require.NoError(t, c.barrier.Put(ctx, &sdklogical.StorageEntry{Key: "test/marker", Value: []byte("kept")}))
+
+	require.NoError(t, c.Seal())
+	require.NoError(t, c.NewAutoInit().Pass(ctx))
+	assert.False(t, c.Sealed())
+	e, err := c.barrier.Get(ctx, "test/marker")
+	require.NoError(t, err)
+	require.NotNil(t, e, "the storage it initialized, left as it is")
+	assert.Equal(t, "kept", string(e.Value))
+}
+
+// A seal that can't encrypt fails the init before anything is written: the
+// storage holds no keyring, and a later pass, the seal back, initializes.
+func TestAutoInit_SealFailsBeforeAnyWrite(t *testing.T) {
+	ctx := context.Background()
+	phys, _ := newInmemHABackends(t)
+	c, setErr := autoSealCore(t, phys, nil, "http://node1:8400", nil)
+	setErr(errors.New("kms unreachable"))
+	a := c.NewAutoInit()
+	assert.ErrorContains(t, a.Pass(ctx), "the seal can't encrypt, so nothing was written")
+	init, err := c.barrier.Initialized(ctx)
+	require.NoError(t, err)
+	assert.False(t, init, "no keyring")
+
+	setErr(nil)
+	require.NoError(t, a.Pass(ctx))
+	assert.False(t, c.Sealed())
+}
+
+// Storage a first boot left between the keyring and the stored key never
+// unseals, and is reported once, as an error, once it has lasted: a keyring
+// alone, and a keyring with its seal config and no stored key. Shorter, it
+// is another node's init passing through, and nothing is reported.
+func TestAutoInit_HalfInitialized(t *testing.T) {
+	ctx := context.Background()
+	logs := &lockedBuffer{}
+	log, _ := logger.NewGatedLogger(&logger.Config{Level: logger.ErrorLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	phys, _ := newInmemHABackends(t)
+	c, _ := autoSealCore(t, phys, nil, "http://node1:8400", log)
+	key, err := c.barrier.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	require.NoError(t, c.barrier.Initialize(ctx, key, nil, rand.Reader))
+
+	a := c.NewAutoInit()
+	a.halfAfter = 0
+	for range 3 {
+		require.Error(t, a.Pass(ctx))
+	}
+	assert.True(t, c.Sealed())
+	assert.Equal(t, 1, strings.Count(logs.String(), "storage is half-initialized: an earlier first boot stopped between "+
+		"writing the keyring and the unseal key. Nothing else was written. Wipe the storage and start again."), "once")
+
+	require.NoError(t, c.seal.SetBarrierConfig(ctx, &SealConfig{SecretShares: 1, SecretThreshold: 1, StoredShares: 1}))
+	a = c.NewAutoInit()
+	assert.ErrorContains(t, a.Pass(ctx), "holds no stored unseal key yet")
+	assert.Equal(t, 1, strings.Count(logs.String(), "storage is half-initialized"), "not yet a minute: not reported")
+	a.halfAfter = 0
+	require.Error(t, a.Pass(ctx))
+	assert.Equal(t, 2, strings.Count(logs.String(), "storage is half-initialized"))
+	assert.True(t, c.Sealed())
+}
+
+// Three nodes started together on one storage each run their first boot: one
+// initializes, whatever error the others get, and all end up unsealed, with
+// no root token anywhere.
+func TestAutoInit_ThreeNodesTogether(t *testing.T) {
+	ctx := context.Background()
+	phys, ha := newInmemHABackends(t)
+	cores := make([]*Core, 3)
+	for i := range cores {
+		cores[i], _ = autoSealCore(t, phys, ha, fmt.Sprintf("http://node%d:8400", i+1), nil)
+	}
+	var wg sync.WaitGroup
+	for _, c := range cores {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a := c.NewAutoInit()
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+				if a.Pass(ctx) == nil {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+	for i, c := range cores {
+		assert.False(t, c.Sealed(), "node %d", i+1)
+		assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "node %d", i+1)
+	}
+	require.NotNil(t, waitForActiveNode(t, cores, 5*time.Second))
 }

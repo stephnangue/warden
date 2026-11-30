@@ -23,6 +23,12 @@ type InitParams struct {
 	BarrierConfig   *SealConfig
 	RecoveryConfig  *SealConfig
 	RootTokenPGPKey string
+
+	// SkipRootToken initializes with no root token: none is minted, so none
+	// is returned, printed, stored or revoked. A server whose config holds a
+	// bootstrap block initializes itself so: operator access comes from the
+	// block.
+	SkipRootToken bool
 }
 
 // InitResult is used to provide the key parts back after
@@ -73,11 +79,15 @@ func (c *Core) InitializedLocally(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if sealConf == nil {
-		return false, errors.New("core: barrier reports initialized but no seal configuration found")
+		return false, errBarrierWithoutSealConfig
 	}
 
 	return true, nil
 }
+
+// errBarrierWithoutSealConfig is a keyring with no seal config: an init
+// between its first two writes, or one that stopped there.
+var errBarrierWithoutSealConfig = errors.New("core: barrier reports initialized but no seal configuration found")
 
 // Initialize is used to initialize Warden with the given
 // configurations.
@@ -233,6 +243,17 @@ func (c *Core) initializeInternal(ctx context.Context, initParams *InitParams) (
 		return nil, fmt.Errorf("error initializing seal: %w", err)
 	}
 
+	// Ask the seal before the first write. The keyring and the seal config
+	// are written before the seal encrypts the stored key, so a seal that
+	// failed only then would leave a keyring nobody can open; one that fails
+	// here leaves storage uninitialized, and the next attempt starts over.
+	if as, ok := c.seal.(*autoSeal); ok {
+		if _, err := as.Encrypt(ctx, []byte("a"), nil); err != nil {
+			c.logger.Error("the seal can't encrypt; nothing was written", logger.Err(err))
+			return nil, fmt.Errorf("the seal can't encrypt, so nothing was written: %w", err)
+		}
+	}
+
 	barrierKey, barrierKeyShares, err := c.generateShares(barrierConfig)
 	if err != nil {
 		c.logger.Error("error generating shares",
@@ -379,18 +400,22 @@ func (c *Core) initializeInternal(ctx context.Context, initParams *InitParams) (
 		}
 	}
 
-	// Generate a new root token
-	rootToken, err := c.tokenStore.GenerateRootToken()
-	if err != nil {
-		c.logger.Error("root token generation failed",
-			logger.Err(err),
-		)
-		return nil, err
+	// Generate a new root token, unless asked for none.
+	if initParams.SkipRootToken {
+		c.logger.Info("initialized with no root token")
+	} else {
+		rootToken, err := c.tokenStore.GenerateRootToken()
+		if err != nil {
+			c.logger.Error("root token generation failed",
+				logger.Err(err),
+			)
+			return nil, err
+		}
+		results.RootToken = rootToken
+		c.logger.Info("root token generated")
 	}
-	results.RootToken = rootToken
-	c.logger.Info("root token generated")
 
-	if initParams.RootTokenPGPKey != "" {
+	if initParams.RootTokenPGPKey != "" && results.RootToken != "" {
 		_, encryptedVals, err := pgpkeys.EncryptShares([][]byte{[]byte(results.RootToken)}, []string{initParams.RootTokenPGPKey})
 		if err != nil {
 			c.logger.Error("root token encryption failed",
@@ -505,4 +530,92 @@ func (c *Core) UnsealWithStoredKeys(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// AutoInit is the first boot of a server whose config holds a bootstrap
+// block, run by its unseal loop: one Pass every few seconds until the node is
+// unsealed. The nodes of a cluster all start at once, and any of them may
+// initialize; the HA init lock lets one through.
+type AutoInit struct {
+	c *Core
+
+	// halfSince is when storage was first found with a keyring and no way to
+	// unseal it (no seal config, or no stored key); zero while it isn't.
+	// halfAfter is how long that lasts before it is reported: another node's
+	// init passes through it for a moment. reported is set once it is.
+	halfSince time.Time
+	halfAfter time.Duration
+	reported  bool
+}
+
+// NewAutoInit returns the first boot of c, for its unseal loop.
+func (c *Core) NewAutoInit() *AutoInit {
+	return &AutoInit{c: c, halfAfter: time.Minute}
+}
+
+// Pass is one pass of the unseal loop: storage not initialized is
+// initialized, with no recovery key and no root token, which unseals the
+// node; initialized storage is unsealed from its stored key. nil once the
+// node is unsealed. Every error means "try again on the next pass", never
+// "give up": another node initializing at the same moment, a seal or an IdP
+// that isn't reachable yet. Storage left half-initialized by a first boot
+// that stopped between the keyring and the stored key is reported once, as an
+// error, and never unseals: repairing it is not automatic.
+func (a *AutoInit) Pass(ctx context.Context) error {
+	c := a.c
+	if !c.Sealed() {
+		return nil
+	}
+	if c.seal.BarrierType() == seal.WrapperTypeShamir {
+		return errors.New("a Shamir seal is unsealed by hand: a server that initializes itself needs an auto-unseal seal")
+	}
+	init, err := c.Initialized(ctx)
+	switch {
+	case errors.Is(err, errBarrierWithoutSealConfig):
+		a.half()
+		return err
+	case err != nil:
+		return err
+	case !init:
+		a.halfSince = time.Time{}
+		_, err := c.Initialize(ctx, &InitParams{
+			BarrierConfig:  &SealConfig{SecretShares: 1, SecretThreshold: 1, StoredShares: 1},
+			RecoveryConfig: &SealConfig{},
+			SkipRootToken:  true,
+		})
+		if err != nil {
+			return err
+		}
+		c.logger.Info("initialized from the bootstrap block: no root token was minted")
+		if c.Sealed() {
+			return errors.New("initialized; unsealing on the next pass")
+		}
+		return nil
+	}
+	if keys, err := c.seal.GetStoredKeys(ctx); err == nil && len(keys) == 0 {
+		a.half()
+		return errors.New("storage is initialized and holds no stored unseal key yet")
+	}
+	a.halfSince = time.Time{}
+	if err := c.UnsealWithStoredKeys(ctx); err != nil {
+		return err
+	}
+	if c.Sealed() {
+		return errors.New("still sealed after using the stored unseal key")
+	}
+	return nil
+}
+
+// half notes a pass that found a keyring and no way to unseal it, and
+// reports it once it has lasted halfAfter.
+func (a *AutoInit) half() {
+	now := time.Now()
+	if a.halfSince.IsZero() {
+		a.halfSince = now
+	}
+	if !a.reported && now.Sub(a.halfSince) >= a.halfAfter {
+		a.reported = true
+		a.c.logger.Error("storage is half-initialized: an earlier first boot stopped between writing the keyring and " +
+			"the unseal key. Nothing else was written. Wipe the storage and start again.")
+	}
 }

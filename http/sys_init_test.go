@@ -12,8 +12,14 @@ import (
 
 	"strings"
 
+	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stephnangue/warden/audit"
+	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/core"
+	"github.com/stephnangue/warden/logger"
 )
 
 // =============================================================================
@@ -359,6 +365,37 @@ func TestHandleSysInit_MethodNotAllowed(t *testing.T) {
 			_ = req // Would be used in actual handler test
 		})
 	}
+}
+
+// A server whose config holds a bootstrap block, an empty one included,
+// initializes itself: sys/init refuses PUT and POST, and answers GET as
+// before. Without a block, PUT initializes as before.
+func TestHandleSysInit_ClosedWithABootstrapBlock(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	phys, err := inmem.NewInmem(nil, nil)
+	require.NoError(t, err)
+	c, err := core.NewCore(&core.CoreConfig{Physical: phys, Logger: log, Bootstrap: &config.BootstrapBlock{},
+		AuditDevices: map[string]audit.Factory{"file": &audit.FileDeviceFactory{}}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Shutdown() })
+	handler := handleSysInit(c, log)
+
+	for _, method := range []string{http.MethodPut, http.MethodPost} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(method, "/v1/sys/init", strings.NewReader(`{"secret_shares": 1, "secret_threshold": 1}`)))
+		assert.Equal(t, http.StatusBadRequest, w.Code, method)
+		assert.Contains(t, w.Body.String(), "this server initializes itself from its bootstrap block", method)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/sys/init", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"initialized":false`)
+
+	plain, log := createTestCoreForHTTP(t)
+	w = httptest.NewRecorder()
+	handleSysInit(plain, log).ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/v1/sys/init",
+		strings.NewReader(`{"secret_shares": 1, "secret_threshold": 1}`)))
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
 
 // =============================================================================

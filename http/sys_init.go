@@ -104,6 +104,14 @@ func handleSysInitGet(c *core.Core, w http.ResponseWriter, r *http.Request, log 
 
 // handleSysInitPut handles PUT/POST /v1/sys/init to initialize Warden
 func handleSysInitPut(c *core.Core, w http.ResponseWriter, r *http.Request, log *logger.GatedLogger) {
+	// A server whose config holds a bootstrap block initializes itself, with
+	// no root token. Open, an uninitialized node would hand one to whoever
+	// called first, on a cluster whose operators believe there is none.
+	if c.BootstrapConfigured() {
+		respondError(w, http.StatusBadRequest, "this server initializes itself from its bootstrap block")
+		return
+	}
+
 	// Check if already initialized
 	initialized, err := c.Initialized(r.Context())
 	if err != nil {
