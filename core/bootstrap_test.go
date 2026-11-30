@@ -1038,10 +1038,9 @@ func TestBootstrap_Status(t *testing.T) {
 }
 
 // apply answers 400 without a block. Otherwise it starts one run, everything
-// tried again, and a second apply during that run starts none. What preflight
-// resolved at the start is what every run applies, never read again: a
-// rewritten CA file changes nothing, while a rewritten secret is written by
-// the next run.
+// tried again. What preflight resolved at the start is what every run
+// applies, never read again: a rewritten CA file changes nothing, while a
+// rewritten secret is written by the next run.
 func TestBootstrap_Apply(t *testing.T) {
 	e := newBootstrapEnv(t)
 	e.declare(nil)
@@ -1084,10 +1083,7 @@ func TestBootstrap_Apply(t *testing.T) {
 	require.Len(t, e.writes(), 2, "the activation's run creates and configures the mount")
 
 	before := e.c.bootstrap.last.Load()
-	first, second := apply(), apply()
-	assert.Equal(t, true, first["started"])
-	assert.Equal(t, false, second["started"])
-	assert.Contains(t, respWarnings(&logical.Response{Data: second}), "a run is going on; none was started: read sys/bootstrap once it ends")
+	assert.Equal(t, true, apply()["started"])
 	ran(before)
 	assert.Empty(t, e.writes(), "nothing changed")
 
@@ -1104,6 +1100,35 @@ func TestBootstrap_Apply(t *testing.T) {
 	ran(before)
 	assert.Len(t, e.writes(), 1, "a secret is read at every run")
 	assert.Contains(t, storedConfigString(t, e.c, "k8s/"), "reviewer-2")
+}
+
+// An apply while a run is going on starts none, and says so. The run is held
+// at the IdP the declared jwt mount names, so the apply lands during it.
+func TestBootstrap_ApplyDuringARun(t *testing.T) {
+	e := newBootstrapEnv(t)
+	entered := make(chan struct{}, 1)
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(idp.Close)
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{{Type: "jwt", Path: "ci",
+		Config: map[string]any{"jwks_url": idp.URL, "bound_audiences": "warden"}}}})
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run never reached the IdP")
+	}
+
+	resp := roleRequest(t, e.c, e.ctx, logical.UpdateOperation, "bootstrap/apply", nil)
+	require.Nil(t, resp.Err)
+	assert.Equal(t, false, resp.Data["started"])
+	assert.Contains(t, respWarnings(resp), "a run is going on; none was started: read sys/bootstrap once it ends")
 }
 
 // The status cache carries the last run to the log line of the next run and
