@@ -133,21 +133,35 @@ func TestSystemBackend_HandleAuthDelete(t *testing.T) {
 	}
 	err := core.mount(ctx, entry)
 	require.NoError(t, err)
+	// The namespace's auto_auth_path names another mount: no warning here.
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "ci/"}))
+	setAutoAuthPath(t, core, ctx, "auth/ci/")
 
 	// Now delete it
 	schema := backend.pathAuth()[0].Fields
-	raw := map[string]interface{}{
-		"path": "test-auth",
+	del := func(path string) *logical.Response {
+		raw := map[string]interface{}{"path": path}
+		resp, err := backend.handleAuthDelete(ctx, createTestRequest(logical.DeleteOperation, "auth/"+path, raw), createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		return resp
 	}
 
-	req := createTestRequest(logical.DeleteOperation, "auth/test-auth", raw)
-	fieldData := createFieldData(schema, raw)
-
-	resp, err := backend.handleAuthDelete(ctx, req, fieldData)
-	require.NoError(t, err)
-	require.NotNil(t, resp)
+	resp := del("test-auth")
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Contains(t, resp.Data["message"], "Successfully unmounted")
+	assert.Empty(t, respWarnings(resp))
+
+	// Disabling the namespace's auto_auth_path warns, and leaves the config
+	// naming it: the mount is not refused, and the config is not written.
+	resp = del("ci")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, []string{"auth/ci/ is the namespace's auto_auth_path: no raw credential is admitted on the " +
+		"namespace's own paths until auto_auth_path is set again with sys/identity/config (a mount enabled again " +
+		"at the same path is a new mount, not named until then)"}, respWarnings(resp))
+	cfg, err := core.identityStore.IdentityConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
 }
 
 func TestSystemBackend_HandleAuthList(t *testing.T) {

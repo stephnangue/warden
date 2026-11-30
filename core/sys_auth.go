@@ -216,6 +216,7 @@ func (b *SystemBackend) handleAuthDelete(ctx context.Context, req *logical.Reque
 
 	// Counted before the unmount, from the identity snapshot it does not touch.
 	listed := b.core.groupsListingAuthMount(ctx, path)
+	autoAuth := b.core.isNamespaceAutoAuthMount(ctx, path)
 
 	// An auth method, and only an auth method: a provider at the same path is
 	// not this route's to disable.
@@ -228,6 +229,9 @@ func (b *SystemBackend) handleAuthDelete(ctx context.Context, req *logical.Reque
 	}
 	if listed > 0 {
 		appendWarnings(data, mountDisableGroupsWarning(path, listed))
+	}
+	if autoAuth {
+		appendWarnings(data, mountDisableAutoAuthWarning(path))
 	}
 	if forced != "" {
 		appendWarnings(data, forced)
@@ -247,6 +251,34 @@ func (c *Core) groupsListingAuthMount(ctx context.Context, path string) int {
 		path += "/"
 	}
 	return len(c.grantIndex(ns.ID).candidates(authRoutePrefix + path))
+}
+
+// isNamespaceAutoAuthMount reports whether the auth mount at path (relative to
+// the namespace and to auth/, as sys/auth takes it) is the auto_auth_path of
+// ctx's namespace.
+func (c *Core) isNamespaceAutoAuthMount(ctx context.Context, path string) bool {
+	ns, err := namespace.FromContext(ctx)
+	if err != nil || ns == nil {
+		return false
+	}
+	if !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	e, _ := c.namespaceAuthMount(ctx, ns)
+	return e != nil && e.Path == path
+}
+
+// mountDisableAutoAuthWarning is the warning for disabling the auth mount at
+// path while it is the namespace's auto_auth_path. The config keeps naming
+// it, and a mount enabled again at the same path is a new mount it doesn't
+// name.
+func mountDisableAutoAuthWarning(path string) string {
+	if !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	return fmt.Sprintf("%s%s is the namespace's auto_auth_path: no raw credential is admitted on the namespace's "+
+		"own paths until auto_auth_path is set again with sys/identity/config (a mount enabled again at the same "+
+		"path is a new mount, not named until then)", authRoutePrefix, path)
 }
 
 // mountDisableGroupsWarning is the warning for disabling the auth mount at

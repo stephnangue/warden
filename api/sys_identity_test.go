@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -110,6 +111,22 @@ func TestSys_IdentityConfigAutoAuthPath(t *testing.T) {
 	cfg, err = client.Sys().ReadIdentityConfig()
 	require.NoError(t, err)
 	assert.Equal(t, "auth/ci/", cfg.AutoAuthPath)
+}
+
+// A reset sends force as a query parameter only when the options set it.
+func TestSys_ResetIdentityConfigForce(t *testing.T) {
+	client, rec := newRoleServer(t, http.StatusOK, `{"data":{"unknown_aliases":"observe","exempt_mounts":[]}}`)
+
+	_, err := client.Sys().ResetIdentityConfig()
+	require.NoError(t, err)
+	assert.Equal(t, http.MethodDelete, rec.method)
+	assert.Equal(t, "/v1/sys/identity/config", rec.path)
+	assert.Empty(t, rec.query.Get("force"))
+
+	_, err = client.Sys().ResetIdentityConfigWithOptions(context.Background(), &ResetIdentityConfigOptions{Force: true})
+	require.NoError(t, err)
+	assert.Equal(t, "true", rec.query.Get("force"))
+	assert.Nil(t, rec.body)
 }
 
 func TestSys_SponsorSurface(t *testing.T) {
