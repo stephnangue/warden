@@ -71,14 +71,15 @@ docker compose -f deploy/docker-compose.quickstart.yml up -d
 ### 2. Start Warden (dev mode)
 
 ```bash
-warden server -dev -dev-root-token=root
+warden server -dev
 ```
 
 ### 3. Configure Warden
 
 ```bash
 export WARDEN_ADDR="http://127.0.0.1:8400"
-export WARDEN_TOKEN="root"
+# Dev mode signs you in at once, as warden-admin: no browser.
+warden login
 
 # Enable JWT auth
 warden auth enable jwt
