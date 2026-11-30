@@ -125,14 +125,15 @@ func checkPlaygroundTrust(certPEM, wardenAddr string) error {
 // playgroundRoles are the roles the self-check expects discovery to list.
 var playgroundRoles = []string{playground.RoleATM, playground.RoleAssistant, playground.RoleTeller, playground.RoleGitHub}
 
-// bootstrapPlayground wires Warden to the playground as the root token, then
-// checks discovery shows what the scenarios tell a newcomer to expect. Either
-// failing stops startup: a playground that half works teaches the wrong thing.
-func bootstrapPlayground(ctx context.Context, c *core.Core, rootToken string, pg *playground.Playground) error {
+// bootstrapPlayground wires Warden to the playground, as an in-process caller
+// with no token value, then checks discovery shows what the scenarios tell a
+// newcomer to expect. Either failing stops startup: a playground that half
+// works teaches the wrong thing.
+func bootstrapPlayground(ctx context.Context, c *core.Core, pg *playground.Playground) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := c.RunDevBootstrap(ctx, rootToken, pg.Bootstrap()); err != nil {
+	if err := c.RunDevBootstrap(ctx, pg.Bootstrap()); err != nil {
 		return fmt.Errorf("dev playground: %w", err)
 	}
 	if err := c.CheckDevPlaygroundDiscovery(ctx, playgroundRoles); err != nil {

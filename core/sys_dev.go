@@ -315,11 +315,21 @@ func (c *Core) CheckDevPlaygroundDiscovery(ctx context.Context, wantRoles []stri
 	return nil
 }
 
-// RunDevBootstrap makes the dev playground's bootstrap writes, in order, as the
-// root token. Each goes through HandleRequest with a JSON body, exactly as the
-// same write from the CLI would, so a step that works here works by hand. The
-// first failure stops the bootstrap and names the step.
-func (c *Core) RunDevBootstrap(ctx context.Context, rootToken string, steps []playground.Step) error {
+// devPlaygroundPrincipalID and devTokenType name the playground setup's writes
+// in the audit. No token type registers the second, so no caller can produce
+// it.
+const (
+	devPlaygroundPrincipalID = "warden-dev-playground"
+	devTokenType             = "dev"
+)
+
+// RunDevBootstrap makes the dev playground's bootstrap writes, in order, as an
+// in-process caller with the root policy and no token value (internalPrincipal).
+// Its writes carry no bootstrap marker: what they create stays an ordinary API
+// object, which no bootstrap block owns. Each goes through HandleRequest with a
+// JSON body, exactly as the same write from the CLI would, so a step that works
+// here works by hand. The first failure stops the bootstrap and names the step.
+func (c *Core) RunDevBootstrap(ctx context.Context, steps []playground.Step) error {
 	for i, step := range steps {
 		method := http.MethodPost
 		op := logical.CreateOperation
@@ -332,18 +342,19 @@ func (c *Core) RunDevBootstrap(ctx context.Context, rootToken string, steps []pl
 		}
 		httpReq := httptest.NewRequest(method, "/v1/"+step.Path, bytes.NewReader(body)).WithContext(ctx)
 		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("X-Warden-Token", rootToken)
 		// The bootstrap runs in-process; the audit names it as such rather than
 		// as httptest's placeholder peer.
 		httpReq.RemoteAddr = "127.0.0.1:0"
 
-		resp, err := c.HandleRequest(ctx, &logical.Request{
+		req := &logical.Request{
 			Path:        step.Path,
 			Operation:   op,
 			HTTPRequest: httpReq,
 			ClientIP:    "127.0.0.1",
 			RequestID:   fmt.Sprintf("playground-bootstrap-%02d", i+1),
-		})
+		}
+		req.SetTokenEntry(internalPrincipal(devPlaygroundPrincipalID, devTokenType))
+		resp, err := c.HandleRequest(ctx, req)
 		if err != nil {
 			return fmt.Errorf("playground bootstrap %s: %w", step.Path, err)
 		}
