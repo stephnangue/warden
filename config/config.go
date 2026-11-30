@@ -120,6 +120,16 @@ type SignerBlock struct {
 	TlsSkipVerify string `hcl:"tls_skip_verify,optional"`
 }
 
+// ResolvedToken returns the signer's token, resolved and trimmed when it is a
+// reference ("env://X" or "file:///path"); the transit client would otherwise
+// send the reference itself as the token. An empty token stays empty: the
+// client then falls back to VAULT_TOKEN. An error names the signer and the
+// variable or the file, never the token.
+func (s *SignerBlock) ResolvedToken() (string, error) {
+	token, _, err := ResolveValue(fmt.Sprintf("signer %q: token", s.Type), s.Token)
+	return token, err
+}
+
 type KMS struct {
 	Type       string   `hcl:"type,label"`
 	UnusedKeys []string `hcl:"unused_keys,optional"`
@@ -368,6 +378,62 @@ func (k *KMS) Config() map[string]string {
 	}
 
 	return config
+}
+
+// kmsCredentialFields are, per seal type, the single-line credentials the
+// seal's library resolves as references itself, keeping their whitespace
+// (go-kms-wrapping's ParsePaths): a token file ending in a newline would stop
+// the start. Warden resolves them first, trimmed, as it does every reference.
+// Never a field whose whitespace can matter or that isn't a single line:
+// static's keys (raw bytes), a TLS key, gcpckms's credentials (paths).
+var kmsCredentialFields = map[string][]string{
+	"transit":       {"token"},
+	"awskms":        {"access_key", "secret_key", "session_token"},
+	"azurekeyvault": {"tenant_id", "client_id", "client_secret"},
+	"alicloudkms":   {"access_key", "secret_key"},
+}
+
+// ResolvedConfig is Config with the seal's single-line credentials resolved
+// when they are references ("env://X" or "file:///path"), trimmed. Any other
+// value reaches the seal exactly as it is written. An error names the seal,
+// the field and the variable or the file, never the value.
+func (k *KMS) ResolvedConfig() (map[string]string, error) {
+	conf := k.Config()
+	for _, field := range kmsCredentialFields[k.Type] {
+		v, ok := conf[field]
+		if !ok {
+			continue
+		}
+		name := fmt.Sprintf("seal %q: %s", k.Type, field)
+		resolved, isRef, err := ResolveValue(name, v)
+		if err != nil {
+			return nil, err
+		}
+		if !isRef {
+			continue
+		}
+		if sealLibraryReference(resolved) {
+			return nil, fmt.Errorf("%s: %s %w", name, v, ErrReferenceToReference)
+		}
+		conf[field] = resolved
+	}
+	return conf, nil
+}
+
+// sealLibraryReference reports whether the seal's library would read v as a
+// reference of its own and resolve it: it goes by the URL scheme, in any case
+// and with no "//" needed (parseutil.ParsePath), so "env:X" and "ENV://X" are
+// its references, and "string://x" its escape for a literal.
+func sealLibraryReference(v string) bool {
+	u, err := url.Parse(strings.TrimSpace(v))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "file", "env", "string":
+		return true
+	}
+	return false
 }
 
 func (k *KMS) IsDisabled() bool {

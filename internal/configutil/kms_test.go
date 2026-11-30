@@ -85,6 +85,44 @@ seal "transit" {
 	assert.Equal(t, "transit/", info["Transit Mount Path"])
 }
 
+// A transit token read from a file that ends in a newline reaches the wrapper
+// trimmed, where the wrapper alone would refuse it ("non-printable
+// characters"); a reference that doesn't resolve stops before any request.
+func TestGetTransitKMS_TokenReference(t *testing.T) {
+	clearTransitEnv(t)
+
+	var gotToken string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("X-Vault-Token")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"ciphertext":"vault:v1:Y2lwaGVy"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("s.test\n"), 0o600))
+
+	seal := func(token string) string {
+		return fmt.Sprintf(`
+seal "transit" {
+  address         = %q
+  token           = %q
+  key_name        = "warden-unseal"
+  mount_path      = "transit/"
+  disable_renewal = "true"
+}
+`, srv.URL, token)
+	}
+	_, _, err := GetTransitKMSFunc(loadSeal(t, seal("file://"+tokenFile)))
+	require.NoError(t, err)
+	assert.Equal(t, "s.test", gotToken)
+
+	gotToken = ""
+	_, _, err = GetTransitKMSFunc(loadSeal(t, seal("env://WARDEN_TEST_TRANSIT_UNSET")))
+	require.Error(t, err)
+	assert.Equal(t, `seal "transit": token: env WARDEN_TEST_TRANSIT_UNSET: not set`, err.Error())
+	assert.Empty(t, gotToken, "no request made")
+}
+
 func TestGetTransitKMS_MissingKeyName(t *testing.T) {
 	clearTransitEnv(t)
 
