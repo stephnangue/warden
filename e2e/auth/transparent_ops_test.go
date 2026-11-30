@@ -186,26 +186,48 @@ func TestTransparentOps_NoCredentialReturnsError(t *testing.T) {
 	}
 }
 
-// TestTransparentOps_InvalidAuthPath verifies that transparent ops with an invalid
-// auto_auth_path on the namespace returns an error (T-TO08).
+// TestTransparentOps_InvalidAuthPath verifies that an invalid auto_auth_path is
+// refused when it is written, so a namespace never runs with one (T-TO08): a
+// path that names no auth mount, a mount that takes no raw credential, and
+// the key in a namespace's custom_metadata, where it no longer lives. Each
+// refusal writes nothing, and the namespace admits no raw credential on its
+// own paths.
 func TestTransparentOps_InvalidAuthPath(t *testing.T) {
 	port := h.GetLeaderPort(t)
-	jwt := h.GetDefaultJWT(t)
+	ns := h.UniqueMount("e2e-to08")
+	oidc := h.UniqueMount("oidc-to08")
 
-	// Create namespace with invalid auto_auth_path, then attempt transparent ops.
-	// Since namespace creation requires server-side config that e2e may not support
-	// for arbitrary namespaces, we test via the gateway path which uses the provider's
-	// auto_auth_path. A misconfigured provider would fail at config write time.
-	// This test verifies the gateway rejects requests when auth fails.
-	u := fmt.Sprintf("%s/v1/vault/gateway/v1/secret/data/e2e/nonexistent-path", h.NodeURL(port))
-	headers := map[string]string{
-		"Authorization": "Bearer " + jwt,
-		"X-Warden-Role": "nonexistent-role",
+	status, body := h.APIRequest(t, "POST", "sys/namespaces/"+ns, port,
+		`{"custom_metadata":{"auto_auth_path":"auth/jwt/"}}`)
+	if status != 400 || !strings.Contains(string(body), "custom_metadata.auto_auth_path was moved") {
+		t.Fatalf("T-TO08: namespace create with the key: expected 400 naming the move, got %d: %s", status, body)
 	}
-	status, _ := h.DoRequest(t, "GET", u, headers, "")
+	h.MustNS(t, port, "", "POST", "sys/namespaces/"+ns, "")
+	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/namespaces/"+ns) })
+	h.EnableAuth(t, port, ns, oidc, "oidc", nil)
 
-	if status != 401 && status != 403 && status != 404 && status != 400 {
-		t.Fatalf("T-TO08: expected error status for bad role, got %d", status)
+	for path, want := range map[string]string{
+		"auth/missing/":       "no auth mount",
+		h.AuthMountPath(oidc): "takes no raw credential",
+	} {
+		status, body := h.NSAPIRequest(t, "POST", "sys/identity/config", ns, port, `{"auto_auth_path":"`+path+`"}`)
+		if status != 400 || !strings.Contains(string(body), want) {
+			t.Fatalf("T-TO08: auto_auth_path %s: expected 400 containing %q, got %d: %s", path, want, status, body)
+		}
+	}
+	status, body = h.NSAPIRequest(t, "GET", "sys/identity/config", ns, port, "")
+	if status != 200 || !strings.Contains(string(body), `"auto_auth_path":""`) {
+		t.Fatalf("T-TO08: the refused writes left an auto_auth_path: %d: %s", status, body)
+	}
+
+	// No auto_auth_path: the bearer is not a raw credential here.
+	u := fmt.Sprintf("%s/v1/%s/sys/providers?warden-list=true", h.NodeURL(port), ns)
+	status, body = h.DoRequest(t, "GET", u, map[string]string{
+		"Authorization": "Bearer " + h.GetDefaultJWT(t),
+		"X-Warden-Role": "e2e-reader",
+	}, "")
+	if status != 403 {
+		t.Fatalf("T-TO08: a JWT in a namespace with no auto_auth_path: expected 403, got %d: %s", status, body)
 	}
 }
 
