@@ -50,6 +50,25 @@ if [ ! -f "$WARDEN_CERT_DIR/client-ca.crt" ]; then
   openssl ecparam -genkey -name prime256v1 -noout -out "$WARDEN_CERT_DIR/client-ca.key" 2>/dev/null
   openssl req -x509 -new -key "$WARDEN_CERT_DIR/client-ca.key" -out "$WARDEN_CERT_DIR/client-ca.crt" \
     -days 365 -subj "/CN=E2E mTLS Client CA/O=Warden E2E" 2>/dev/null
+  rm -f "$WARDEN_CERT_DIR/operator.crt"
+fi
+
+# The e2e operator's client certificate, from the client CA: the bootstrap
+# block's cert mount trusts that CA, and its group grants warden-root to this
+# CN. The cluster mints no root token; the suites and the tools act as this
+# certificate on each node's direct listener, where the handshake proves the
+# key.
+if [ ! -f "$WARDEN_CERT_DIR/operator.crt" ]; then
+  echo "Generating the e2e operator's client certificate..."
+  openssl ecparam -genkey -name prime256v1 -noout -out "$WARDEN_CERT_DIR/operator.key" 2>/dev/null
+  openssl req -new -key "$WARDEN_CERT_DIR/operator.key" -out "$WARDEN_CERT_DIR/operator.csr" \
+    -subj "/CN=e2e-operator/O=Warden E2E" 2>/dev/null
+  openssl x509 -req -sha256 -in "$WARDEN_CERT_DIR/operator.csr" \
+    -CA "$WARDEN_CERT_DIR/client-ca.crt" -CAkey "$WARDEN_CERT_DIR/client-ca.key" \
+    -CAcreateserial -CAserial "$WARDEN_CERT_DIR/client-ca.srl" \
+    -out "$WARDEN_CERT_DIR/operator.crt" -days 365 \
+    -extfile <(printf "extendedKeyUsage=clientAuth") 2>/dev/null
+  rm -f "$WARDEN_CERT_DIR/operator.csr"
 fi
 
 # Step 0b: Generate TLS certificates for nginx load balancer
@@ -178,74 +197,79 @@ if [ ! -f "$SCRIPT_DIR/configs/seal.key" ]; then
   openssl rand 32 > "$SCRIPT_DIR/configs/seal.key"
 fi
 
-# Step 4: Start 3 Warden nodes
+# Step 4: Render the nodes' configs and start 3 Warden nodes. Each config is
+# the tracked e2e/configs/node<N>.hcl plus a bootstrap block, rendered into
+# .configs/ (gitignored), since the block names the CA by its absolute path
+# and the operator group's date changes with every run. A node started from
+# it on empty storage initializes itself, minting no root token, and applies
+# the block.
 echo ""
 echo "[4/10] Starting 3 Warden nodes..."
-mkdir -p "$PIDS_DIR" "$LOGS_DIR"
+mkdir -p "$PIDS_DIR" "$LOGS_DIR" "$SCRIPT_DIR/.configs"
 
-# Clean up any leftover PIDs
-rm -f "$PIDS_DIR"/*.pid
+# Clean up any leftover PIDs, and the root token an earlier setup kept.
+rm -f "$PIDS_DIR"/*.pid "$SCRIPT_DIR/.root_token"
+
+# warden-root's group may last at most seven days: six leaves a margin for a
+# node restarted later, whose preflight checks the date against its start.
+OPERATOR_VALID_UNTIL=$(date -u -v+6d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+6 days' +%Y-%m-%dT%H:%M:%SZ)
+echo "$OPERATOR_VALID_UNTIL" > "$SCRIPT_DIR/.configs/operator-valid-until"
+for i in 1 2 3; do
+  {
+    cat "$SCRIPT_DIR/configs/node${i}.hcl"
+    cat <<EOF
+
+# Rendered by setup.sh. The e2e operator: a client certificate, CN
+# e2e-operator, from the e2e client CA, granted warden-root until
+# $OPERATOR_VALID_UNTIL. Run setup.sh again to renew it.
+bootstrap {
+  auto_auth_path = "auth/e2e-operator/"
+
+  auth "cert" "e2e-operator" {
+    config = {
+      trusted_ca_pem = "file://$WARDEN_CERT_DIR/client-ca.crt"
+    }
+  }
+
+  group "e2e-operator" {
+    roles       = ["warden-root"]
+    rules       = [{ mount = ["auth/e2e-operator/"], cn = ["e2e-operator"] }]
+    valid_until = "$OPERATOR_VALID_UNTIL"
+  }
+}
+EOF
+  } > "$SCRIPT_DIR/.configs/node${i}.hcl"
+done
 
 cd "$SCRIPT_DIR/configs"
 for i in 1 2 3; do
   echo "  Starting node $i..."
-  "$BIN_DIR/warden" server --config="$SCRIPT_DIR/configs/node${i}.hcl" \
+  "$BIN_DIR/warden" server --config="$SCRIPT_DIR/.configs/node${i}.hcl" \
     > "$LOGS_DIR/node${i}.log" 2>&1 &
   echo $! > "$PIDS_DIR/node${i}.pid"
   echo "  Node $i started (PID: $(cat "$PIDS_DIR/node${i}.pid"))"
 done
 
-# Step 5: Initialize the cluster (only if not already initialized)
+# Step 5: Wait for the nodes to initialize and unseal themselves
 echo ""
-echo "[5/10] Checking initialization status..."
+echo "[5/10] Waiting for the cluster to initialize itself..."
 
 export WARDEN_ADDR="https://127.0.0.1:8500"
 export WARDEN_SKIP_VERIFY="true"
 
-# Wait for at least one node to respond (not 000/unreachable)
-echo "  Waiting for a node to become reachable..."
-for attempt in $(seq 1 30); do
-  HEALTH_CODE=$(curl -sk -o /dev/null -w "%{http_code}" "https://127.0.0.1:8500/v1/sys/health" 2>/dev/null || true)
-  if [ -n "$HEALTH_CODE" ] && [ "$HEALTH_CODE" != "000" ]; then
+for attempt in $(seq 1 60); do
+  HEALTH_CODE=$(curl -sk -o /dev/null -w "%{http_code}" "https://127.0.0.1:8500/v1/sys/health?standbyok=true" 2>/dev/null || true)
+  if [ "$HEALTH_CODE" = "200" ]; then
     break
   fi
-  if [ "$attempt" -eq 30 ]; then
-    echo "  ERROR: No node reachable after 30 attempts. Check logs:"
+  if [ "$attempt" -eq 60 ]; then
+    echo "  ERROR: node 1 not unsealed after 60 attempts (health: $HEALTH_CODE). Check logs:"
     tail -20 "$LOGS_DIR/node1.log" 2>/dev/null || true
     exit 1
   fi
   sleep 1
 done
-echo "  Node reachable (health: $HEALTH_CODE)"
-
-if [ "$HEALTH_CODE" = "501" ]; then
-  echo "  Cluster not initialized. Running operator init..."
-  INIT_OUTPUT=$("$BIN_DIR/warden" operator init -o table --secret-shares=1 --secret-threshold=1 2>&1)
-  echo "$INIT_OUTPUT"
-
-  # Extract root token from init output
-  ROOT_TOKEN=$(echo "$INIT_OUTPUT" | grep -A1 "Root Token:" | tail -1 | tr -d '[:space:]')
-  if [ -z "$ROOT_TOKEN" ]; then
-    echo "ERROR: Could not extract root token from init output"
-    echo "Full output:"
-    echo "$INIT_OUTPUT"
-    exit 1
-  fi
-
-  echo "$ROOT_TOKEN" > "$SCRIPT_DIR/.root_token"
-  echo "  Root token saved to $SCRIPT_DIR/.root_token"
-
-  # Wait for auto-unseal and leader election after init
-  echo "  Waiting for auto-unseal and leader election..."
-  sleep 5
-else
-  echo "  Cluster already initialized (health: $HEALTH_CODE)."
-  if [ ! -f "$SCRIPT_DIR/.root_token" ]; then
-    echo "  WARNING: .root_token file not found. You may need to provide it manually."
-  else
-    echo "  Using existing root token from $SCRIPT_DIR/.root_token"
-  fi
-fi
+echo "  Unsealed, no root token minted."
 
 # Step 6: Verify cluster health
 echo ""
@@ -285,22 +309,36 @@ fi
 
 echo "  Cluster healthy (1 leader + 2 standbys)"
 
-# Read root token for remaining setup steps
-WARDEN_TOKEN=$(cat "$SCRIPT_DIR/.root_token" 2>/dev/null || echo "")
-if [ -z "$WARDEN_TOKEN" ]; then
-  echo "ERROR: No root token available for Vault/provider setup"
-  exit 1
-fi
-
-# Helper: make authenticated Warden API request
+# Helper: make a Warden API request as the e2e operator: its certificate on
+# node 1's direct listener, which forwards to the active node, under
+# warden-root.
 warden_api() {
   local method="$1" path="$2" body="${3:-}"
-  local args=(-sk -X "$method" "https://127.0.0.1:8500/v1/${path}" -H "X-Warden-Token: $WARDEN_TOKEN")
+  local args=(-sk -X "$method" "https://127.0.0.1:8503/v1/${path}"
+    --cert "$WARDEN_CERT_DIR/operator.crt" --key "$WARDEN_CERT_DIR/operator.key"
+    -H "X-Warden-Role: warden-root")
   if [ -n "$body" ]; then
     args+=(-H "Content-Type: application/json" -d "$body")
   fi
   curl "${args[@]}" 2>/dev/null
 }
+
+# The block's first run grants the operator: wait until every object it
+# declares is applied.
+echo "  Waiting for the bootstrap block's first run..."
+for attempt in $(seq 1 30); do
+  if warden_api GET "sys/bootstrap" | python3 -c "import sys,json; o=json.load(sys.stdin)['data']['objects']; assert o and all(x['status']=='applied' for x in o)" 2>/dev/null; then
+    break
+  fi
+  if [ "$attempt" -eq 30 ]; then
+    echo "  ERROR: the bootstrap block is not applied after 30 attempts:"
+    warden_api GET "sys/bootstrap"
+    echo ""
+    exit 1
+  fi
+  sleep 1
+done
+echo "  Bootstrap block applied: the e2e operator holds warden-root until $OPERATOR_VALID_UNTIL."
 
 # Helper: make Vault API request with root token
 vault_api() {
@@ -841,6 +879,9 @@ echo ""
 echo "Vault integration:"
 echo "  curl -k -H 'Authorization: Bearer <jwt>' https://127.0.0.1:8500/v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/app-config"
 echo "  Get JWT:         bash e2e/tools/get_jwt.sh"
+echo ""
+echo "Operator (warden-root until $OPERATOR_VALID_UNTIL; no root token exists):"
+echo "  bash e2e/tools/api_request.sh GET sys/bootstrap"
 echo ""
 echo "To start chaos testing:"
 echo "  cd $SCRIPT_DIR && claude --dangerously-skip-permissions \"Begin the chaos testing loop\""

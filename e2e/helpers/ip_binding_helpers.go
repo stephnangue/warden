@@ -15,12 +15,13 @@ import (
 
 var ipBindingRe = regexp.MustCompile(`ip_binding_policy\s*=\s*"[^"]*"`)
 
-// SetIPBindingPolicy modifies all 3 node configs to use the given policy,
-// restarts the cluster, and waits for it to become healthy.
+// SetIPBindingPolicy modifies all 3 node configs (the rendered ones the nodes
+// start from) to use the given policy, restarts the cluster, and waits for it
+// to become healthy.
 func SetIPBindingPolicy(t *testing.T, policy string) {
 	t.Helper()
 	replacement := fmt.Sprintf(`ip_binding_policy = "%s"`, policy)
-	configsDir := filepath.Join(E2EDir(), "configs")
+	configsDir := RenderedConfigsDir()
 
 	for i := 1; i <= 3; i++ {
 		cfgPath := filepath.Join(configsDir, fmt.Sprintf("node%d.hcl", i))

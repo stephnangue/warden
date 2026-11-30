@@ -232,6 +232,30 @@ func rollOut(c *h.BootstrapCluster, block *h.BootstrapBlock, msg string) (int, m
 	return active, c.WaitLog(active, msg, before[active])
 }
 
+// Manual init stays for one more release: a cluster whose config holds no
+// bootstrap block starts uninitialized, sys/init initializes it and mints a
+// root token, the nodes unseal from the stored key, and the token
+// administers the cluster.
+func TestBootstrapCluster_ManualInit(t *testing.T) {
+	c := h.NewBootstrapCluster(t, nil)
+	c.Start()
+	port := c.Port(1)
+	require.Eventually(t, func() bool { return c.Health(1) == http.StatusNotImplemented }, 30*time.Second, 200*time.Millisecond,
+		"uninitialized, with no block to initialize from")
+
+	status, body := h.DoRequest(t, http.MethodPut, h.NodeURL(port)+"/v1/sys/init", nil,
+		`{"secret_shares": 1, "secret_threshold": 1}`)
+	require.Equal(t, http.StatusOK, status, "sys/init: %s", body)
+	root := h.JSONString(t, body, "root_token")
+	require.True(t, strings.HasPrefix(root, "wds."), "a root token: %.4s...", root)
+
+	c.WaitUnsealed()
+	leader := c.WaitActive()
+	status, body = h.DoRequest(t, http.MethodGet, h.NodeURL(leader)+"/v1/sys/auth?warden-list=true",
+		map[string]string{"X-Warden-Token": root}, "")
+	assert.Equal(t, http.StatusOK, status, "the root token administers the cluster: %s", body)
+}
+
 // Nodes whose files differ: the node that becomes active applies its own
 // file, and the last activation wins. A standby restarted with a block that
 // adds a group applies it once it takes over, and says over which run; failing

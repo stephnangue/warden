@@ -45,7 +45,19 @@ func mountAccessor(t *testing.T, port int, mount string) string {
 	return accessor
 }
 
-// cli runs the warden CLI against the node at port with the root token and
+// rootIdentityDefaults is root's identity config with its settings at their
+// defaults: what a test that changed them writes back. The bootstrap block
+// owns root's auto_auth_path, so the config is never deleted or reset, which
+// would clear it.
+const rootIdentityDefaults = `{"unknown_aliases": "observe", "exempt_mounts": []}`
+
+// resetRootIdentityConfigBestEffort writes rootIdentityDefaults, ignoring the
+// outcome, for a cleanup.
+func resetRootIdentityConfigBestEffort(port int) {
+	h.TryRequest("POST", fmt.Sprintf("%s/v1/sys/identity/config", h.NodeURL(port)), h.OperatorHeaders(nil), rootIdentityDefaults)
+}
+
+// cli runs the warden CLI against the node at port as the e2e operator and
 // returns its stdout, failing the test unless it succeeded.
 func cli(t *testing.T, port int, args ...string) string {
 	t.Helper()
@@ -56,11 +68,11 @@ func cli(t *testing.T, port int, args ...string) string {
 	return stdout
 }
 
-// cliResult runs the warden CLI against the node at port with the root token
+// cliResult runs the warden CLI against the node at port as the e2e operator
 // and returns its stdout, stderr and error.
 func cliResult(t *testing.T, port int, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
-	return h.WardenCLISplitWithPort(t, port, map[string]string{"WARDEN_TOKEN": h.RootToken(t)}, args...)
+	return h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), args...)
 }
 
 // cliJSON runs the warden CLI with -o json and decodes its stdout into out.

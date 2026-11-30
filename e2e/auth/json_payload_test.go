@@ -21,9 +21,7 @@ func TestJSON_AuthEnableWithJSON(t *testing.T) {
 		h.APIRequest(t, "DELETE", "sys/auth/"+path, port, "")
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "auth", "enable", "jwt",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable", "jwt",
 		"-path", path,
 		"-json", `{"type":"jwt","description":"e2e -json auth enable"}`,
 		"-o", "json")
@@ -62,9 +60,7 @@ func TestJSON_AuthEnableWithPathFlag(t *testing.T) {
 		h.APIRequest(t, "DELETE", "sys/auth/"+path, port, "")
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "auth", "enable",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable",
 		"-path", path,
 		"-o", "json",
 		"jwt")
@@ -90,9 +86,7 @@ func TestJSON_AuthEnableWithPathFlag(t *testing.T) {
 func TestJSON_AuthEnableRejectsPayloadTypeMismatch(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "auth", "enable", "jwt",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable", "jwt",
 		"-json", `{"type":"oidc"}`,
 		"-o", "json")
 	if err == nil {
@@ -111,9 +105,7 @@ func TestJSON_AuthEnableRejectsPayloadTypeMismatch(t *testing.T) {
 func TestJSON_AuthEnableDryRunWithMatchingType(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "auth", "enable", "jwt",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable", "jwt",
 		"-json", `{"type":"jwt"}`,
 		"-dry-run",
 		"-o", "json")

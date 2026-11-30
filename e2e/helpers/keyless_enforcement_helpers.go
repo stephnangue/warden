@@ -16,12 +16,13 @@ import (
 var keylessEnforcementRe = regexp.MustCompile(`keyless_enforcement_level\s*=\s*"[^"]*"`)
 
 // SetKeylessEnforcementLevel rewrites keyless_enforcement_level in all 3 node
-// configs, restarts the cluster, and waits for it to become healthy. The level
-// is read once at startup, so a restart is the only way to change it.
+// configs (the rendered ones the nodes start from), restarts the cluster, and
+// waits for it to become healthy. The level is read once at startup, so a
+// restart is the only way to change it.
 func SetKeylessEnforcementLevel(t *testing.T, level string) {
 	t.Helper()
 	replacement := fmt.Sprintf(`keyless_enforcement_level = "%s"`, level)
-	configsDir := filepath.Join(E2EDir(), "configs")
+	configsDir := RenderedConfigsDir()
 
 	for i := 1; i <= 3; i++ {
 		cfgPath := filepath.Join(configsDir, fmt.Sprintf("node%d.hcl", i))

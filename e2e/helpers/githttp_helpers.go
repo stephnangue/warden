@@ -323,10 +323,8 @@ func GitSmartHTTPPath() string {
 // TeardownGitEnvBestEffort removes everything SetupGitEnv created. Best-effort
 // throughout: cleanup must not fail a run that already passed.
 func TeardownGitEnvBestEffort(port int) {
-	token := rootTokenBestEffort()
 	del := func(path string) {
-		TryRequest("DELETE", fmt.Sprintf("%s/v1/%s", NodeURL(port), path),
-			map[string]string{"X-Warden-Token": token}, "")
+		TryRequest("DELETE", fmt.Sprintf("%s/v1/%s", NodeURL(port), path), OperatorHeaders(nil), "")
 	}
 	RevokeRoleBestEffort(port, "auth/cert/", GitAgentCertRole)
 	RevokeRoleBestEffort(port, "auth/jwt/", GitAgentJWTRole)

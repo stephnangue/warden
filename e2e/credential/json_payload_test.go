@@ -50,9 +50,7 @@ func TestJSON_CreateCredSourceWithJSONFile(t *testing.T) {
 		t.Fatalf("write payload file: %v", err)
 	}
 
-	out, stderr, err := h.WardenCLISplitWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "source", "create", name, "--json", "@"+tmp, "-o", "json")
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "cred", "source", "create", name, "--json", "@"+tmp, "-o", "json")
 	if err != nil {
 		t.Fatalf("warden cred source create --json failed: %v\nOutput:\n%s%s", err, stderr, out)
 	}
@@ -87,9 +85,7 @@ func TestJSON_CreateCredSourceWithJSONFile(t *testing.T) {
 func TestJSON_RejectsCombiningWithTypedFlags(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "source", "create", "e2e-json-conflict",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "cred", "source", "create", "e2e-json-conflict",
 		"--type=aws",
 		"--json", `{"type":"aws"}`,
 		"-o", "json",
@@ -116,9 +112,7 @@ func TestJSON_DryRunValidatesPayload(t *testing.T) {
 	defer h.APIRequest(t, "DELETE", "sys/cred/sources/"+name, port, "")
 
 	payload := `{"type":"aws","config":{"region":"us-east-1"},"rotation_period":86400}`
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "source", "create", name, "--json", payload, "--dry-run", "-o", "json")
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "cred", "source", "create", name, "--json", payload, "--dry-run", "-o", "json")
 	if err != nil {
 		t.Fatalf("dry-run with --json failed: %v\nOutput:\n%s", err, out)
 	}
@@ -145,9 +139,7 @@ func TestJSON_DryRunRejectsBadPayload(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
 	bad := `{"type":"aws","totally_made_up_field":"oops","rotation_period":86400}`
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "source", "create", "e2e-json-bad-field", "--json", bad, "--dry-run", "-o", "json")
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "cred", "source", "create", "e2e-json-bad-field", "--json", bad, "--dry-run", "-o", "json")
 	if err == nil {
 		t.Fatalf("expected non-zero exit for unknown field in --json; got success.\nOutput:\n%s", out)
 	}
@@ -174,9 +166,7 @@ func TestJSON_UpdateCredSourceWithJSON(t *testing.T) {
 	})
 
 	// Update only the rotation_period via --json.
-	out, stderr, err := h.WardenCLISplitWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "source", "update", name,
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "cred", "source", "update", name,
 		"--json", `{"config":{"vault_address":"http://127.0.0.1:8200","tls_skip_verify":true,"auth_method":"approle","role_id":"e2e-approle-role-id-1234","secret_id":"e2e-approle-secret-id-5678","approle_mount":"e2e_approle","role_name":"warden-e2e-role","tls_skip_verify":true}}`,
 		"-o", "json")
 	if err != nil {
@@ -204,9 +194,7 @@ func TestJSON_CreateCredSpecWithJSON(t *testing.T) {
 	})
 
 	payload := `{"type":"vault_token","source":"vault-e2e","min_ttl":3600,"max_ttl":86400,"config":{"mint_method":"vault_token","token_role":"e2e-secrets-reader"}}`
-	out, stderr, err := h.WardenCLISplitWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "spec", "create", name, "--json", payload, "-o", "json")
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "cred", "spec", "create", name, "--json", payload, "-o", "json")
 	if err != nil {
 		t.Fatalf("spec create --json failed: %v\nOutput:\n%s%s", err, stderr, out)
 	}
@@ -241,9 +229,7 @@ func TestJSON_UpdateCredSpecWithJSON(t *testing.T) {
 	})
 
 	// Bump max_ttl via --json (sent as int seconds, like the typed-flag path).
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "cred", "spec", "update", name,
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "cred", "spec", "update", name,
 		"--json", `{"max_ttl":172800}`, // 48h
 		"-o", "json")
 	if err != nil {
