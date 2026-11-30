@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -268,7 +269,10 @@ func init() {
 		"Check the config, its bootstrap block included, print every finding and exit: 0 when it is valid. "+
 			"A reference that doesn't resolve here is a warning")
 	ServerCmd.Flags().BoolVar(&flagDev, "dev", false, "Enable dev mode: inmem storage, auto-init, auto-unseal")
-	ServerCmd.Flags().StringVar(&flagDevRootToken, "dev-root-token", "", "Custom root token for dev mode (any string)")
+	// Gone: dev mode mints no root token. Kept, hidden, so passing it names the
+	// way in rather than "unknown flag".
+	ServerCmd.Flags().StringVar(&flagDevRootToken, "dev-root-token", "", "Gone: sign in with warden login")
+	_ = ServerCmd.Flags().MarkHidden("dev-root-token")
 	ServerCmd.Flags().StringVar(&flagDevListenAddress, "dev-listen-address", "", "Address the dev mode listener binds (default 127.0.0.1:8400, or "+envDevListenAddress+" when set)")
 	ServerCmd.Flags().BoolVar(&flagDevTLS, "dev-tls", false, "Enable TLS for dev mode listener (auto-generates self-signed cert)")
 	ServerCmd.Flags().StringVar(&flagDevTLSCertDir, "dev-tls-cert-dir", "", "Directory to write the auto-generated dev TLS cert and key to, kept after shutdown (default: a temp dir removed on exit)")
@@ -291,8 +295,8 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Validate flag combinations
-	if flagDevRootToken != "" && !flagDev {
-		return fmt.Errorf("-dev-root-token can only be used with -dev")
+	if cmd.Flags().Changed("dev-root-token") {
+		return checkDevFlags(devFlags{rootTokenSet: true})
 	}
 	if flagDev && configPath != "" {
 		return fmt.Errorf("-config cannot be used with -dev (dev mode always uses inmem storage)")
@@ -345,12 +349,17 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 	flagDevTLSSpiffe = resolvedSpiffe
 
-	if err := checkPlaygroundFlags(playgroundFlags{
-		playground:        flagDevPlayground,
-		addrSet:           cmd.Flags().Changed("dev-playground-as-addr") || cmd.Flags().Changed("dev-playground-bank-addr"),
+	if err := checkPlaygroundFlags(flagDevPlayground,
+		cmd.Flags().Changed("dev-playground-as-addr") || cmd.Flags().Changed("dev-playground-bank-addr")); err != nil {
+		return err
+	}
+	if err := checkDevFlags(devFlags{
+		dev:               flagDev,
 		spiffe:            flagDevTLSSpiffe,
 		requireClientCert: flagDevTLSRequireClientCert,
 		clientCAFile:      flagDevTLSCACertFile,
+		listenAddr:        cmp.Or(devListenAddr, config.DevConfig().Listeners[0].Address),
+		tls:               flagDevTLS,
 	}); err != nil {
 		return err
 	}
@@ -417,12 +426,17 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Configure SPIFFE serving TLS for dev mode (server-auth). The Workload API
-	// must be reachable; source construction below fails closed if it is not.
-	if flagDevTLSSpiffe {
-		conf.Listeners[0].TLSDisable = false
-		conf.Listeners[0].TLSSPIFFE = true
-		conf.Listeners[0].TLSSPIFFESocket = flagDevTLSSpiffeSocket
+	// Dev mode declares its bootstrap block in code: people sign in at the
+	// identity provider it serves on the dev listener, and no root token is
+	// minted. The block goes through the same preflight and apply as one read
+	// from a file. Under TLS, the oidc mounts trust the listener's certificate.
+	var devCA string
+	if flagDev {
+		var err error
+		if devCA, err = devListenerCA(conf.Listeners[0]); err != nil {
+			return err
+		}
+		conf.Bootstrap = devBootstrapBlock(devIdPIssuer(conf.Listeners[0]), devCA)
 	}
 
 	// The playground's fixtures start before the core, which serves its sys/dev
@@ -430,7 +444,7 @@ func run(cmd *cobra.Command, args []string) error {
 	var pg *playground.Playground
 	if flagDevPlayground {
 		var err error
-		pg, err = startPlayground(conf.Listeners[0])
+		pg, err = startPlayground(conf.Listeners[0], devCA)
 		if err != nil {
 			return err
 		}
@@ -489,7 +503,7 @@ func run(cmd *cobra.Command, args []string) error {
 	// block as checked: its non-sensitive references resolved, once.
 	var bootstrap *config.BootstrapBlock
 	if conf.Bootstrap != nil {
-		pf := preflightBootstrap(conf, barrierSeal.BarrierType() == wardenseal.WrapperTypeShamir, false)
+		pf := preflightBootstrap(conf, barrierSeal.BarrierType() == wardenseal.WrapperTypeShamir, false, flagDev)
 		for _, f := range pf.Findings {
 			if f.Warning {
 				logger.Warn(f.String())
@@ -555,27 +569,6 @@ func run(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(cmd.OutOrStdout(), "A non-fatal error occurred during initialization. Please check the logs for more information: %v\n", newCoreError)
 	}
 
-	// Dev mode: auto-initialize and auto-unseal
-	var devInitResult *core.InitResult
-	if flagDev {
-		var err error
-		devInitResult, err = devModeInit(newCore, flagDevRootToken)
-		if err != nil {
-			return fmt.Errorf("dev mode initialization failed: %w", err)
-		}
-	}
-
-	// Wire Warden to the playground, then check discovery sees what a first-time
-	// user will be told to expect.
-	if pg != nil {
-		if err := bootstrapPlayground(cmd.Context(), newCore, pg); err != nil {
-			// Shut the core down before the deferred cleanup removes the audit
-			// directory, so the audit device closes its file first.
-			_ = newCore.Shutdown()
-			return err
-		}
-	}
-
 	// Compile server information for output later
 	info["storage"] = conf.Storage.Type
 	infoKeys = append(infoKeys, "storage")
@@ -624,13 +617,14 @@ func run(cmd *cobra.Command, args []string) error {
 	defer closeSpiffeSources()
 
 	// Dev mode serves its identity provider on the dev listener, beside the
-	// API; production builds no such route.
+	// API, which it opens once it has started; production builds no such route.
 	apiHandler := httpHandler
+	var devHandler *devMux
 	if flagDev {
-		apiHandler, err = devHandler(httpHandler, conf.Listeners[0])
-		if err != nil {
+		if devHandler, err = newDevMux(httpHandler, conf.Listeners[0]); err != nil {
 			return err
 		}
+		apiHandler = devHandler
 		info["dev identity provider"] = devIdPIssuer(conf.Listeners[0])
 		infoKeys = append(infoKeys, "dev identity provider")
 	}
@@ -677,7 +671,8 @@ func run(cmd *cobra.Command, args []string) error {
 	// OpenBao cluster with multiple servers is configured with auto-unseal but is
 	// uninitialized. Once one server initializes the storage backend, this
 	// goroutine will pick up the unseal keys and unseal this instance.
-	// Skip in dev mode since devModeInit already unsealed the core.
+	// Dev mode initializes and unseals in order instead, once its listener
+	// serves (devStart).
 	if !flagDev {
 		go runUnseal(cmd.Context(), newCore, context.Background())
 	}
@@ -703,6 +698,18 @@ func run(cmd *cobra.Command, args []string) error {
 	var listenerErrsMu sync.Mutex
 	totalListeners := len(lns)
 
+	// Dev mode binds its listeners first, so a bind error stops the start and
+	// the identity provider answers the first bootstrap run.
+	if flagDev {
+		for _, ln := range lns {
+			if b, ok := ln.(interface{ Bind() error }); ok {
+				if err := b.Bind(); err != nil {
+					return fmt.Errorf("dev listener %s: %w", ln.Addr(), err)
+				}
+			}
+		}
+	}
+
 	for _, ln := range lns {
 		wg.Go(func() {
 			if err := ln.Start(ctx); err != nil {
@@ -712,14 +719,26 @@ func run(cmd *cobra.Command, args []string) error {
 		})
 	}
 
-	// Print dev mode banner before opening the log gate
-	if flagDev && devInitResult != nil {
-		printDevBanner(cmd.OutOrStdout(), devInitResult, conf.Listeners[0].Address, devTLSCertDir, flagDevTLSSpiffe)
+	// Dev mode starts in order, then opens the API and prints its banner,
+	// before the log gate opens. A failed start stops the listeners, then the
+	// core, before the deferred cleanup removes the playground's audit
+	// directory, so the audit device closes its file first.
+	if flagDev {
+		if err := devStart(ctx, newCore, pg); err != nil {
+			cancel()
+			cleanupGuard.Do(listenerCloseFunc)
+			wg.Wait()
+			_ = newCore.Shutdown()
+			logger.OpenGate()
+			return err
+		}
+		devHandler.ready.Store(true)
+		scheme := "http"
+		if !conf.Listeners[0].TLSDisable {
+			scheme = "https"
+		}
+		printDevBanner(cmd.OutOrStdout(), conf.Listeners[0].Address, scheme, devTLSCertDir)
 		if pg != nil {
-			scheme := "http"
-			if !conf.Listeners[0].TLSDisable {
-				scheme = "https"
-			}
 			printPlaygroundBanner(cmd.OutOrStdout(), pg, devClientAddr(scheme, conf.Listeners[0].Address))
 		}
 	}
@@ -827,8 +846,8 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 // preflightBootstrap checks conf's bootstrap block against the registered
 // auth methods, the config's listeners and audit devices, and the seal.
 // validateOnly is -validate-config, where a reference that doesn't resolve is
-// a warning.
-func preflightBootstrap(conf *config.Config, sealShamir, validateOnly bool) *core.BootstrapPreflight {
+// a warning; dev is dev mode's own block.
+func preflightBootstrap(conf *config.Config, sealShamir, validateOnly, dev bool) *core.BootstrapPreflight {
 	return core.PreflightBootstrap(core.BootstrapPreflightInput{
 		Block:        conf.Bootstrap,
 		Methods:      describeAuthMethods(),
@@ -836,6 +855,7 @@ func preflightBootstrap(conf *config.Config, sealShamir, validateOnly bool) *cor
 		Audits:       len(conf.Audits),
 		SealShamir:   sealShamir,
 		ValidateOnly: validateOnly,
+		Dev:          dev,
 	})
 }
 
@@ -923,7 +943,7 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 		checkReference(err)
 	}
 	if conf.Bootstrap != nil {
-		pf := preflightBootstrap(conf, configSealShamir(conf), true)
+		pf := preflightBootstrap(conf, configSealShamir(conf), true, false)
 		for _, f := range pf.Findings {
 			fmt.Fprintln(out, f.String())
 			if !f.Warning {

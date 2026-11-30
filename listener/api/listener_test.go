@@ -408,6 +408,53 @@ func TestApiListener_PlainHTTP_Serves(t *testing.T) {
 	assert.Equal(t, "plain-ok", string(body))
 }
 
+// Bind binds the socket before Start: a request sent in between waits, and
+// Start serves it. A bind error comes from Bind, and Stop closes a socket
+// Start never served.
+func TestApiListener_Bind(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "bound-ok") })
+	addr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
+	ln, err := NewApiListener(ApiListenerConfig{Logger: log, Address: addr, TLSDisable: true}, handler)
+	require.NoError(t, err)
+	require.NoError(t, ln.Bind())
+	require.NoError(t, ln.Bind(), "a second Bind keeps the socket")
+
+	other, err := NewApiListener(ApiListenerConfig{Logger: log, Address: addr, TLSDisable: true}, handler)
+	require.NoError(t, err)
+	assert.Error(t, other.Bind(), "the address is taken")
+
+	got := make(chan string, 1)
+	go func() {
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/")
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		got <- string(body)
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ln.Start(ctx)
+	select {
+	case body := <-got:
+		assert.Equal(t, "bound-ok", body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request sent before Start was never served")
+	}
+	require.NoError(t, ln.Stop())
+
+	never, err := NewApiListener(ApiListenerConfig{Logger: log, Address: fmt.Sprintf("127.0.0.1:%d", getFreePort(t)), TLSDisable: true}, handler)
+	require.NoError(t, err)
+	require.NoError(t, never.Bind())
+	require.NoError(t, never.Stop())
+	again, err := net.Listen("tcp", never.Addr())
+	require.NoError(t, err, "Stop closed the socket Start never served")
+	_ = again.Close()
+}
+
 // TestApiListener_ForwardingHeadersTrust drives a real listener: forwarding
 // headers sent by a caller that is not a trusted proxy say nothing — not the
 // client certificate it would be logged in as, not the IP its token is bound

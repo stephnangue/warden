@@ -1086,6 +1086,39 @@ func TestBootstrap_StopWaitsForTheRun(t *testing.T) {
 		t.Fatal("stopBootstrap returned before the run stopped")
 	}
 	assert.Nil(t, e.c.bootstrap.term)
+
+	// WaitBootstrap, on a run held at the IdP, ends with its context.
+	e.c.startBootstrap(context.Background())
+	t.Cleanup(e.c.stopBootstrap)
+	<-entered
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, e.c.WaitBootstrap(ctx), context.DeadlineExceeded)
+}
+
+// WaitBootstrap returns once the term's first run has ended: nil when it
+// applied every object, else an error naming each other one. Without a block
+// it returns at once; with one and no term, it says so.
+func TestBootstrap_WaitBootstrap(t *testing.T) {
+	ctx := context.Background()
+	e := newBootstrapEnv(t)
+	e.declare(nil)
+	require.NoError(t, e.c.WaitBootstrap(ctx), "no block")
+
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci")}})
+	assert.ErrorContains(t, e.c.WaitBootstrap(ctx), "no bootstrap run: the node isn't active")
+	e.c.startBootstrap(ctx)
+	require.NoError(t, e.c.WaitBootstrap(ctx))
+	e.c.stopBootstrap()
+
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{e.jwtAuth("ci"), {Type: "jwt", Path: "down",
+		Config: map[string]any{"jwks_url": "http://127.0.0.1:1/keys", "bound_audiences": "warden"}}}})
+	e.c.startBootstrap(ctx)
+	t.Cleanup(e.c.stopBootstrap)
+	err := e.c.WaitBootstrap(ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the bootstrap block was not applied:\nauth down: failed: ")
+	assert.NotContains(t, err.Error(), "auth ci", "applied")
 }
 
 // A final failure is tried again, with the transient backoff, while no group

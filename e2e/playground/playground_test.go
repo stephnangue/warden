@@ -34,12 +34,12 @@ import (
 	"github.com/stephnangue/warden/internal/playground"
 )
 
-const rootToken = "root"
-
-// env is a running playground.
+// env is a running playground, signed in.
 type env struct {
-	addr string      // Warden, e.g. http://127.0.0.1:41234
-	out  *syncBuffer // the server's output, banner included
+	addr     string      // Warden, e.g. http://127.0.0.1:41234
+	out      *syncBuffer // the server's output, banner included
+	sessions string      // the session directory warden login kept the session in
+	login    string      // what warden login printed on stderr
 }
 
 // freeAddr returns a loopback address with a port free at the time of asking.
@@ -52,12 +52,12 @@ func freeAddr(t *testing.T) string {
 }
 
 // startPlayground runs a playground server on free ports, so the suite never
-// collides with a developer's dev server or the e2e cluster.
+// collides with a developer's dev server or the e2e cluster, and signs in to
+// it as a reader does: warden login, with no browser and no root token.
 func startPlayground(t *testing.T) *env {
 	t.Helper()
 	listen := freeAddr(t)
 	cmd := exec.Command(helpers.WardenBin(), "server", "-dev-playground",
-		"-dev-root-token="+rootToken,
 		"-dev-listen-address="+listen,
 		"-dev-playground-as-addr="+freeAddr(t),
 		"-dev-playground-bank-addr="+freeAddr(t),
@@ -82,16 +82,17 @@ func startPlayground(t *testing.T) *env {
 		}
 	})
 
-	e := &env{addr: "http://" + listen, out: out}
+	e := &env{addr: "http://" + listen, out: out, sessions: t.TempDir()}
 	deadline := time.After(60 * time.Second)
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		// Health answers once the listener is up, which happens after the
-		// bootstrap and its self-check have passed.
+		// Health answers 503 until dev mode has started: its bootstrap block
+		// applied, and the playground set up and checked.
 		if resp, err := http.Get(e.addr + "/v1/sys/health"); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
+				e.signIn(t)
 				return e
 			}
 		}
@@ -124,11 +125,30 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// cliEnv is the environment of a CLI command against the playground: its
+// address and the session of e's own directory, never a token from the
+// developer's environment.
+func (e *env) cliEnv() []string {
+	return append(os.Environ(), "WARDEN_ADDR="+e.addr, "WARDEN_SESSION_DIR="+e.sessions, "WARDEN_TOKEN=", "WARDEN_ROLE=",
+		"WARDEN_NAMESPACE=")
+}
+
+// signIn runs warden login against the playground, as its banner says.
+func (e *env) signIn(t *testing.T) {
+	t.Helper()
+	cmd := exec.Command(helpers.WardenBin(), "login")
+	cmd.Env = e.cliEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	require.NoError(t, cmd.Run(), "warden login: %s", stderr.String())
+	e.login = stderr.String()
+}
+
 // cli runs the warden CLI against the playground and returns its stdout.
 func (e *env) cli(t *testing.T, stdin string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command(helpers.WardenBin(), args...)
-	cmd.Env = append(os.Environ(), "WARDEN_ADDR="+e.addr, "WARDEN_TOKEN="+rootToken)
+	cmd.Env = e.cliEnv()
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -143,9 +163,8 @@ func (e *env) cli(t *testing.T, stdin string, args ...string) string {
 func (e *env) sh(t *testing.T, line string) string {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", line)
-	cmd.Env = append(os.Environ(),
-		"PATH="+filepath.Dir(helpers.WardenBin())+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"WARDEN_ADDR="+e.addr, "WARDEN_TOKEN="+rootToken)
+	cmd.Env = append(e.cliEnv(),
+		"PATH="+filepath.Dir(helpers.WardenBin())+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	require.NoError(t, cmd.Run(), "%s: %s", line, stderr.String())
@@ -305,6 +324,16 @@ func TestPlayground(t *testing.T) {
 		for _, line := range []string{"Identity provider:", "Bank (MCP + REST):", "GitHub MCP:         " + playground.GitHubMCPURL, "Audit log:"} {
 			assert.Contains(t, banner, line)
 		}
+	})
+
+	t.Run("0 the reader signs in with no browser and no root token", func(t *testing.T) {
+		banner := e.out.String()
+		assert.Contains(t, banner, "  $ export WARDEN_SESSION_DIR=$(mktemp -d)\n  $ warden login\n")
+		for _, gone := range []string{"Root Token", "Unseal Key", "WARDEN_TOKEN"} {
+			assert.NotContains(t, banner, gone)
+		}
+		assert.Contains(t, e.login, "with no browser")
+		assert.Contains(t, e.login, `Using role "warden-admin"`)
 	})
 
 	t.Run("0 the tour prints commands for this server", func(t *testing.T) {
