@@ -152,6 +152,9 @@ func (b *SystemBackend) paths() []*framework.Path {
 	// The namespace's identity verdict settings
 	paths = append(paths, b.pathIdentityConfig()...)
 
+	// The bootstrap block's status, and its apply
+	paths = append(paths, b.pathBootstrap()...)
+
 	// Audit paths
 	paths = append(paths, b.pathAudit()...)
 	paths = append(paths, b.pathAuditHash()...)

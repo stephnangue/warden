@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+
 	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/internal/namespace"
@@ -75,25 +77,26 @@ const (
 	bootstrapRemoved = "removed"
 )
 
-// bootstrapObject is one object's outcome in a run. It holds names, types and
-// the handlers' messages, never a config value.
+// bootstrapObject is one object's outcome in a run, as sys/bootstrap shows it
+// and the status cache keeps it. It holds names, types and the handlers'
+// messages, never a config value.
 type bootstrapObject struct {
-	Kind string
-	Name string
+	Kind string `json:"kind"`
+	Name string `json:"name"`
 	// Type is an auth mount's method.
-	Type   string
-	Status string
-	// Since is when the object entered Status.
-	Since time.Time
+	Type   string `json:"type,omitempty"`
+	Status string `json:"status"`
+	// Since is when the object entered Status; zero while it is pending.
+	Since time.Time `json:"since,omitzero"`
 	// Error says why it failed, or what the conflict is.
-	Error string
+	Error string `json:"error,omitempty"`
 	// BlockedOn is what a blocked object waits on: the mount it trusts,
 	// auth/<path>/; or, for a mount kept owned because something owned still
 	// goes through it, that object by kind and name ("group admins").
-	BlockedOn string
-	Note      string
+	BlockedOn string `json:"blocked_on,omitempty"`
+	Note      string `json:"note,omitempty"`
 	// Warnings are the ones the object's last write returned, word for word.
-	Warnings []string
+	Warnings []string `json:"warnings,omitempty"`
 
 	// transient marks a failure a retry may fix: an IdP that can't be
 	// reached, a 5xx, a reference that doesn't resolve. A blocked object is
@@ -114,11 +117,30 @@ func (o *bootstrapObject) final() bool {
 	return o.Status == bootstrapConflict || (o.Status == bootstrapFailed && !o.transient)
 }
 
-// bootstrapReport is a run's outcome.
+// bootstrapReport is a run's outcome: the hash of the block it applied, when
+// it ended, the node that ran it (its api_addr; Warden has no node name), and
+// each object's outcome.
 type bootstrapReport struct {
-	Hash    string
-	At      time.Time
-	Objects []*bootstrapObject
+	Hash    string             `json:"applied_hash"`
+	At      time.Time          `json:"applied_at"`
+	By      string             `json:"applied_by"`
+	Objects []*bootstrapObject `json:"objects"`
+}
+
+// The status cache: the last run's report, kept in storage so that a node
+// that becomes active shows it until its own run ends, and names it in the
+// log line of that run. It decides nothing: ownership, removal and drift are
+// read from the objects. A missing or unreadable entry, or one of a format
+// this binary doesn't know, costs that log line's second half, and the next
+// run that changes something writes it again.
+const (
+	bootstrapStatusPath   = "core/bootstrap/status"
+	bootstrapStatusFormat = 1
+)
+
+type bootstrapStatusCache struct {
+	Format int `json:"format"`
+	bootstrapReport
 }
 
 // bootstrapper applies the bootstrap block on the active node, one worker per
@@ -142,10 +164,19 @@ type bootstrapper struct {
 	last atomic.Pointer[bootstrapReport]
 }
 
-// bootstrapTerm is the worker of one active term.
+// bootstrapTerm is the worker of one active term. It lives for the term: once
+// a run ends it waits for its retry timer, or for sys/bootstrap/apply's kick.
 type bootstrapTerm struct {
+	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
+
+	// kick asks the worker for a run now, everything tried again.
+	kick chan struct{}
+
+	// running is set while a run is going, or about to: a start while it is
+	// set starts nothing.
+	running atomic.Bool
 }
 
 func newBootstrapper(c *Core, block *config.BootstrapBlock, methods map[string]authhelper.Description) *bootstrapper {
@@ -187,9 +218,46 @@ func (c *Core) startBootstrap(activeCtx context.Context) {
 		return
 	}
 	ctx, cancel := context.WithCancel(activeCtx)
-	t := &bootstrapTerm{cancel: cancel, done: make(chan struct{})}
+	t := &bootstrapTerm{ctx: ctx, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
+	t.running.Store(true)
 	b.term = t
-	go b.work(ctx, t.done)
+	go b.work(t)
+}
+
+// applyBootstrap asks the term's worker for a run now, with the block this
+// node loaded, every object tried again, final failures included: what
+// sys/bootstrap/apply does when the IdP is back and the retry timer is far
+// off. The run lives on the term's context, never the request's, so it
+// outlives the response. A run already going is left alone, and started is
+// false.
+func (c *Core) applyBootstrap() (started bool, err error) {
+	b := c.bootstrap
+	if b == nil || b.block == nil {
+		return false, logical.ErrBadRequest("this server's config has no bootstrap block: there is nothing to apply")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	t := b.term
+	if t == nil || t.ctx.Err() != nil {
+		return false, logical.ErrServiceUnavailable("a bootstrap run starts on the active node once it serves requests")
+	}
+	if !t.running.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	select {
+	case <-t.done:
+		// The worker stopped on a panic: a new one, on the same term.
+		next := &bootstrapTerm{ctx: t.ctx, cancel: t.cancel, done: make(chan struct{}), kick: make(chan struct{}, 1)}
+		next.running.Store(true)
+		b.term = next
+		go b.work(next)
+	default:
+		select {
+		case t.kick <- struct{}{}:
+		default:
+		}
+	}
+	return true, nil
 }
 
 // stopBootstrap stops the term's worker, if any: it cancels the run and its
@@ -225,16 +293,19 @@ func (c *Core) stopBootstrap() {
 }
 
 // work is the term's worker: without a block, one warning naming the owned
-// objects; with one, a run, then a retry with backoff for as long as an
-// object waits on a transient failure, until the term ends.
-func (b *bootstrapper) work(ctx context.Context, done chan struct{}) {
-	defer close(done)
+// objects, and nothing else. With one, a run, then, for the rest of the term,
+// a retry with backoff while an object waits on a transient failure, and a
+// run of everything at each kick of sys/bootstrap/apply, which also cuts a
+// retry's wait short.
+func (b *bootstrapper) work(t *bootstrapTerm) {
+	defer close(t.done)
 	defer func() {
+		t.running.Store(false)
 		if r := recover(); r != nil {
 			b.c.logger.Error("bootstrap: the run stopped on a panic", logger.Any("panic", r))
 		}
 	}()
-	ctx = namespace.ContextWithNamespace(ctx, namespace.RootNamespace)
+	ctx := namespace.ContextWithNamespace(t.ctx, namespace.RootNamespace)
 	if b.block == nil {
 		b.warnOwned(ctx)
 		return
@@ -243,20 +314,35 @@ func (b *bootstrapper) work(ctx context.Context, done chan struct{}) {
 	wait := b.retryBase
 	for {
 		report, retry := b.run(ctx, prev)
-		if !retry || ctx.Err() != nil {
+		t.running.Store(false)
+		if ctx.Err() != nil {
 			return
 		}
-		prev = report
-		d := jitter(wait, bootstrapRetryJitter)
-		b.c.logger.Info("bootstrap: a transient failure is retried", logger.Duration("in", d))
-		timer := time.NewTimer(d)
+		var retryC <-chan time.Time
+		var timer *time.Timer
+		if retry {
+			d := jitter(wait, bootstrapRetryJitter)
+			b.c.logger.Info("bootstrap: a transient failure is retried", logger.Duration("in", d))
+			timer = time.NewTimer(d)
+			retryC = timer.C
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
 			return
-		case <-timer.C:
+		case <-retryC:
+			// A kick that set running first runs next; this one runs anyway.
+			t.running.Store(true)
+			prev, wait = report, min(2*wait, b.retryMax)
+		case <-t.kick:
+			// apply: everything tried again, final failures included.
+			if timer != nil {
+				timer.Stop()
+			}
+			prev, wait = nil, b.retryBase
 		}
-		wait = min(2*wait, b.retryMax)
 	}
 }
 
@@ -311,6 +397,10 @@ type bootstrapRun struct {
 	id  string
 	seq int
 
+	// flipped is set when the run released or re-adopted a mount, which no
+	// request does.
+	flipped bool
+
 	// prev is the last run's outcome in this term, by key.
 	prev    map[string]*bootstrapObject
 	objects []*bootstrapObject
@@ -337,7 +427,12 @@ func (b *bootstrapper) run(ctx context.Context, prev *bootstrapReport) (*bootstr
 			r.prev[o.key()] = o
 		}
 	}
-	b.c.logger.Info("bootstrap: applying " + shortHash(b.hash))
+	if last := b.c.readBootstrapStatus(ctx); last != nil {
+		b.c.logger.Info(fmt.Sprintf("bootstrap: applying %s over %s (applied by %s at %s)", shortHash(b.hash),
+			shortHash(last.Hash), last.By, last.At.UTC().Format(time.RFC3339)))
+	} else {
+		b.c.logger.Info("bootstrap: applying " + shortHash(b.hash))
+	}
 
 	declaredGroups := make(map[string]bool, len(b.block.Groups))
 	for _, g := range b.block.Groups {
@@ -364,8 +459,11 @@ func (b *bootstrapper) run(ctx context.Context, prev *bootstrapReport) (*bootstr
 		}
 	}
 
-	report := &bootstrapReport{Hash: b.hash, At: time.Now().UTC(), Objects: r.objects}
+	report := &bootstrapReport{Hash: b.hash, At: time.Now().UTC(), By: b.c.redirectAddr, Objects: r.objects}
 	b.last.Store(report)
+	if r.seq > 0 || r.flipped {
+		b.c.writeBootstrapStatus(ctx, report)
+	}
 	counts := map[string]int{}
 	retry := false
 	for _, o := range r.objects {
@@ -557,7 +655,7 @@ func (r *bootstrapRun) auth(a *config.BootstrapAuth) {
 			r.conflict(o, "exists and was not created by the bootstrap block")
 			return
 		}
-		o.Note = "re-adopted"
+		o.Note, r.flipped = "re-adopted", true
 		_, _, mark = r.c.rootAuthMount(path)
 	}
 
@@ -896,7 +994,7 @@ func (r *bootstrapRun) releaseMounts() {
 		case err != nil:
 			r.failTransient(o, err)
 		case released:
-			o.Status, o.Note = bootstrapRemoved, "released"
+			o.Status, o.Note, r.flipped = bootstrapRemoved, "released", true
 			r.record(o)
 		}
 	}
@@ -977,6 +1075,33 @@ func (c *Core) rootAuthMount(path string) (*MountEntry, uint32, *logical.Declare
 		return nil, mountAPI, nil
 	}
 	return e, e.ownershipState(), e.Declared
+}
+
+// readBootstrapStatus returns the last run's report from the status cache;
+// nil when there is none, it can't be read, or a binary of another format
+// wrote it.
+func (c *Core) readBootstrapStatus(ctx context.Context) *bootstrapReport {
+	e, err := c.barrier.Get(ctx, bootstrapStatusPath)
+	if err != nil || e == nil {
+		return nil
+	}
+	var cache bootstrapStatusCache
+	if err := json.Unmarshal(e.Value, &cache); err != nil || cache.Format != bootstrapStatusFormat {
+		return nil
+	}
+	return &cache.bootstrapReport
+}
+
+// writeBootstrapStatus keeps report in the status cache, over whatever it
+// held. A failure is logged: it costs the next run's log line, nothing else.
+func (c *Core) writeBootstrapStatus(ctx context.Context, report *bootstrapReport) {
+	raw, err := json.Marshal(bootstrapStatusCache{Format: bootstrapStatusFormat, bootstrapReport: *report})
+	if err == nil {
+		err = c.barrier.Put(ctx, &sdklogical.StorageEntry{Key: bootstrapStatusPath, Value: raw})
+	}
+	if err != nil {
+		c.logger.Warn("bootstrap: the status cache can't be written", logger.Err(err))
+	}
 }
 
 // storedAuthConfig returns the bytes of the entry the auth mount at path
