@@ -59,6 +59,11 @@ Usage: warden login [options]
   you in to that namespace's mount; a session of a parent namespace also
   serves its children.
 
+  Before opening a browser, warden login asks the identity provider to sign
+  you in with no page (prompt=none). One that needs no page, such as dev
+  mode's, does, and no browser opens: in a script or a container too. Any
+  other answers that it can't, and the browser opens as usual.
+
   The identity provider sends the browser back to
   http://localhost:8251/oidc/callback: register that redirect URI at the
   provider. -callback-port changes the port; -callback-port=0 picks a free one,
@@ -244,9 +249,9 @@ func keepSession(cmd *cobra.Command, client *api.Client, s *helpers.Session, req
 }
 
 // signIn runs the login against the oidc mount at auth/<mount>/: auth_url,
-// the browser, the loopback redirect, then callback. It returns the session
-// with its token, mount and expiry, and the key its ticket is bound to, or nil
-// for a bearer ticket.
+// a silent sign-in or else the browser and the loopback redirect, then
+// callback. It returns the session with its token, mount and expiry, and the
+// key its ticket is bound to, or nil for a bearer ticket.
 //
 // It offers a new key (its thumbprint, dpop_jkt) unless -no-store asks for a
 // token to hand to another tool, which could not use a bound one, and proves
@@ -256,11 +261,20 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	l, err := newCallbackListener(flagPort)
-	if err != nil {
-		return nil, nil, err
+	// The redirect URI goes in auth_url. With a fixed port it is known before
+	// anything listens, so the port is bound only when the browser is needed:
+	// a silent sign-in needs no listener, and parallel ones don't collide.
+	// Port 0 binds first, to learn which port it got.
+	var l *callbackListener
+	redirectURI := callbackRedirectURI(flagPort)
+	if flagPort == 0 {
+		var err error
+		if l, err = newCallbackListener(flagPort); err != nil {
+			return nil, nil, err
+		}
+		defer l.Close()
+		redirectURI = l.RedirectURI()
 	}
-	defer l.Close()
 
 	binding, proof, err := newBinding()
 	if err != nil {
@@ -268,7 +282,7 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	}
 	base := "auth/" + mount + "/"
 	start := map[string]any{
-		"redirect_uri":  l.RedirectURI(),
+		"redirect_uri":  redirectURI,
 		"login_binding": binding,
 	}
 	var key *dpop.Key
@@ -291,22 +305,36 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	if authURL == "" || state == "" {
 		return nil, nil, errors.New("starting the sign-in: the server returned no authorization URL")
 	}
-	l.Serve(state)
-
-	if flagNoBrowser {
-		fmt.Fprintf(stderr, "Open this URL in a browser to sign in through %s:\n\n  %s\n\n", base, authURL)
-	} else {
-		fmt.Fprintf(stderr, "Opening the browser to sign in through %s…\n", base)
-		if err := openBrowser(authURL); err != nil {
-			fmt.Fprintf(stderr, "Could not open a browser; open this URL to sign in:\n\n  %s\n\n", authURL)
-		}
+	if err := checkAuthURL(authURL); err != nil {
+		return nil, nil, err
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, flagTimeout)
-	defer cancel()
-	r, err := l.Wait(waitCtx)
-	if err != nil {
-		return nil, nil, err
+	r, silent := silentSignIn(ctx, client, authURL, redirectURI, state)
+	if silent {
+		fmt.Fprintf(stderr, "Signed in through %s with no browser: the identity provider needed no page.\n", base)
+	} else {
+		if l == nil {
+			if l, err = newCallbackListener(flagPort); err != nil {
+				return nil, nil, err
+			}
+			defer l.Close()
+		}
+		l.Serve(state)
+
+		if flagNoBrowser {
+			fmt.Fprintf(stderr, "Open this URL in a browser to sign in through %s:\n\n  %s\n\n", base, authURL)
+		} else {
+			fmt.Fprintf(stderr, "Opening the browser to sign in through %s…\n", base)
+			if err := openBrowser(authURL); err != nil {
+				fmt.Fprintf(stderr, "Could not open a browser; open this URL to sign in:\n\n  %s\n\n", authURL)
+			}
+		}
+
+		waitCtx, cancel := context.WithTimeout(ctx, flagTimeout)
+		defer cancel()
+		if r, err = l.Wait(waitCtx); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	data := map[string]any{"state": state, "code": r.Code, "login_proof": proof}

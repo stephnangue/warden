@@ -131,6 +131,29 @@ func TestCodeFlow_LoginHintPicksThePerson(t *testing.T) {
 	assert.Equal(t, req.State(), q.Get("state"))
 }
 
+// prompt=none gets login_required, as from an identity provider whose sign-in
+// needs a page, unless the server is Silent: then the person is signed in as
+// for any other request, and the code redeems.
+func TestCodeFlow_PromptNone(t *testing.T) {
+	for silent, want := range map[bool]string{false: "login_required", true: ""} {
+		f := newCodeFixture(t, nil, func(c *AuthServerConfig) { c.Silent = silent })
+		p := f.provider(t)
+		v, _ := capoidc.NewCodeVerifier()
+		req, err := capoidc.NewRequest(time.Minute, testRedirect, capoidc.WithPKCE(v))
+		require.NoError(t, err)
+		authURL, err := p.AuthURL(context.Background(), req)
+		require.NoError(t, err)
+
+		q := authorize(t, authURL+"&prompt=none")
+		assert.Equal(t, want, q.Get("error"), "silent=%v", silent)
+		assert.Equal(t, req.State(), q.Get("state"))
+		if silent {
+			_, err := p.Exchange(context.Background(), req, q.Get("state"), q.Get("code"))
+			require.NoError(t, err)
+		}
+	}
+}
+
 func TestCodeFlow_Refusals(t *testing.T) {
 	f := newCodeFixture(t, nil)
 	base := url.Values{
