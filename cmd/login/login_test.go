@@ -2,16 +2,23 @@ package login
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +64,17 @@ type fakeWarden struct {
 	// onRoles runs on every sys/introspect/roles, as the role picker lists
 	// the roles.
 	onRoles func()
+
+	// The identity provider's authorization endpoint, at /authorize on the
+	// same address, as dev mode serves its own. It answers prompt=none with
+	// login_required, as a real identity provider answers a request carrying
+	// no session, unless silent, when it signs in at once; authorize, when
+	// set, answers instead. authURL, when set, is the authorization URL
+	// auth_url returns. authorizeSeen is every request it received.
+	silent        bool
+	authorize     http.HandlerFunc
+	authURL       string
+	authorizeSeen []*http.Request
 }
 
 const fakeTicket = "wdt.fake-ticket"
@@ -70,6 +88,35 @@ func newFakeWarden(t *testing.T, roles ...string) *fakeWarden {
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// newFakeWardenTLS is newFakeWarden over TLS, with the file holding its CA,
+// as -dev-tls writes one.
+func newFakeWardenTLS(t *testing.T, roles ...string) (*fakeWarden, string) {
+	t.Helper()
+	f := &fakeWarden{t: t, mount: "oidc"}
+	for _, r := range roles {
+		f.roles = append(f.roles, map[string]any{"name": r, "description": "the " + r + " role"})
+	}
+	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f, writeCA(t, f.srv)
+}
+
+// writeCA writes srv's certificate, its own CA, to a PEM file.
+func writeCA(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE",
+		Bytes: srv.Certificate().Raw}), 0o600))
+	return path
+}
+
+// silentRequests returns the requests the authorization endpoint received.
+func (f *fakeWarden) silentRequests() []*http.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.authorizeSeen)
 }
 
 func (f *fakeWarden) serve(w http.ResponseWriter, r *http.Request) {
@@ -121,8 +168,27 @@ func (f *fakeWarden) serve(w http.ResponseWriter, r *http.Request) {
 		assert.Empty(f.t, r.Header.Get("X-Warden-Token"), "the login sends no credential")
 		assert.Empty(f.t, r.Header.Get("Authorization"), "not even a JWT from WARDEN_TOKEN")
 		assert.Empty(f.t, r.Header.Get(api.RoleHeaderName))
-		reply(http.StatusOK, map[string]any{"data": map[string]any{
-			"auth_url": "https://idp.example/authorize?state=st-1", "state": "st-1"}})
+		authURL := f.authURL
+		if authURL == "" {
+			authURL = f.srv.URL + "/authorize?state=st-1"
+		}
+		reply(http.StatusOK, map[string]any{"data": map[string]any{"auth_url": authURL, "state": "st-1"}})
+	case "/authorize":
+		f.authorizeSeen = append(f.authorizeSeen, r.Clone(context.Background()))
+		if f.authorize != nil {
+			f.authorize(w, r)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("prompt") != "none" {
+			_, _ = io.WriteString(w, "<html>sign in</html>")
+			return
+		}
+		back := url.Values{"state": {q.Get("state")}, "error": {"login_required"}}
+		if f.silent {
+			back = url.Values{"state": {q.Get("state")}, "code": {"code-1"}}
+		}
+		http.Redirect(w, r, f.redirectURI+"?"+back.Encode(), http.StatusFound)
 	case base + "callback":
 		f.callback = body
 		assert.Empty(f.t, r.Header.Get("Authorization"))
@@ -389,7 +455,175 @@ func TestLogin_NoBrowserPrintsURL(t *testing.T) {
 	})
 	require.NoError(t, run.err)
 	assert.False(t, opened)
-	assert.Contains(t, run.stderr, "https://idp.example/authorize?state=st-1")
+	assert.Contains(t, run.stderr, f.srv.URL+"/authorize?state=st-1\n", "the URL as the server returned it, prompt=none not added")
+	require.Len(t, f.silentRequests(), 1, "a silent sign-in was tried first")
+}
+
+// An identity provider that needs no page signs the person in from the CLI
+// itself, with prompt=none and no browser: the request carries nothing of
+// Warden's and no cookie, and the callback gets the code and the state. It
+// needs no loopback listener, so a fixed port already in use doesn't stop it.
+func TestLogin_SilentSignIn(t *testing.T) {
+	useSessions(t)
+	f := newFakeWarden(t, "operator")
+	f.silent = true
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	run := login(t, f, nil, func() {
+		flagPort = busy.Addr().(*net.TCPAddr).Port
+		openBrowser = func(string) error { t.Error("no browser opens"); return nil }
+	})
+	require.NoError(t, run.err, run.stderr)
+	assert.Contains(t, run.stderr, "Signed in through auth/oidc/ with no browser")
+	assert.Equal(t, fakeTicket, savedSession(t, f, "").Token)
+
+	seen := f.silentRequests()
+	require.Len(t, seen, 1)
+	assert.Equal(t, "none", seen[0].URL.Query().Get("prompt"))
+	assert.Equal(t, "st-1", seen[0].URL.Query().Get("state"), "the rest of the URL as the server wrote it")
+	for _, h := range []string{"X-Warden-Token", "Authorization", api.NamespaceHeaderName, api.RoleHeaderName, dpop.HeaderName, "Cookie"} {
+		assert.Empty(t, seen[0].Header.Get(h), h)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Equal(t, "code-1", f.callback["code"])
+	assert.Equal(t, "st-1", f.callback["state"])
+}
+
+// Anything but a redirect to the callback carrying a code and the login's
+// state falls back to the browser, which gets the URL as the server returned
+// it, and the same state still finishes the sign-in. The CLI follows no
+// redirect itself.
+func TestLogin_SilentFallsBack(t *testing.T) {
+	for name, answer := range map[string]func(f *fakeWarden) http.HandlerFunc{
+		"login_required": nil,
+		"a page": func(*fakeWarden) http.HandlerFunc {
+			return func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "<html>sign in</html>") }
+		},
+		"another state": func(f *fakeWarden) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, f.redirectURI+"?state=other&code=code-1", http.StatusFound)
+			}
+		},
+		"an error with a code": func(f *fakeWarden) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, f.redirectURI+"?state=st-1&code=code-1&error=interaction_required", http.StatusFound)
+			}
+		},
+		"a redirect elsewhere, not followed": func(f *fakeWarden) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, f.srv.URL+"/authorize?followed=yes", http.StatusFound)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useSessions(t)
+			f := newFakeWarden(t, "operator")
+			if answer != nil {
+				f.authorize = answer(f)
+			}
+			var opened string
+			run := login(t, f, nil, func() {
+				land := f.browser("state=st-1&code=code-1")
+				openBrowser = func(u string) error { opened = u; return land(u) }
+			})
+			require.NoError(t, run.err, run.stderr)
+			assert.Equal(t, f.srv.URL+"/authorize?state=st-1", opened)
+			assert.Len(t, f.silentRequests(), 1, "one attempt, no redirect followed")
+			assert.Equal(t, fakeTicket, savedSession(t, f, "").Token)
+		})
+	}
+}
+
+// A URL that already asks for a fresh sign-in (prompt=login, a mount's
+// reauthenticate_after) is never tried silently.
+func TestLogin_SilentSkippedWhenPromptSet(t *testing.T) {
+	useSessions(t)
+	f := newFakeWarden(t, "operator")
+	f.silent = true
+	f.authURL = f.srv.URL + "/authorize?state=st-1&prompt=login"
+	run := login(t, f, nil, nil)
+	require.NoError(t, run.err, run.stderr)
+	assert.Empty(t, f.silentRequests())
+}
+
+// An authorization URL that isn't http or https is refused before anything
+// fetches or opens it.
+func TestLogin_AuthURLMustBeHTTP(t *testing.T) {
+	for _, u := range []string{"file:///etc/passwd", "javascript:alert(1)", "ssh://host/x", "/authorize"} {
+		useSessions(t)
+		f := newFakeWarden(t, "operator")
+		f.authURL = u
+		run := login(t, f, nil, func() {
+			openBrowser = func(string) error { t.Error("no browser opens"); return nil }
+		})
+		require.Error(t, run.err, u)
+		assert.Contains(t, run.err.Error(), "isn't an http or https URL", u)
+	}
+}
+
+// An identity provider that doesn't answer in time costs silentTimeout, and
+// the browser takes over.
+func TestLogin_SilentTimeout(t *testing.T) {
+	useSessions(t)
+	timeout := silentTimeout
+	silentTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { silentTimeout = timeout })
+	f := newFakeWarden(t, "operator")
+	f.authorize = func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	start := time.Now()
+	run := login(t, f, nil, nil)
+	require.NoError(t, run.err, run.stderr)
+	assert.Less(t, time.Since(start), 3*time.Second)
+}
+
+// -no-browser tries the silent sign-in first, and prints no URL when it
+// works.
+func TestLogin_SilentNoBrowser(t *testing.T) {
+	useSessions(t)
+	f := newFakeWarden(t, "operator")
+	f.silent = true
+	run := login(t, f, nil, func() { flagNoBrowser = true })
+	require.NoError(t, run.err, run.stderr)
+	assert.NotContains(t, run.stderr, "Open this URL")
+	assert.Equal(t, fakeTicket, savedSession(t, f, "").Token)
+}
+
+// The roots the CLI trusts for Warden (WARDEN_CACERT, the dev CA of
+// -dev-tls) are trusted for the silent sign-in at Warden's own address only,
+// where dev mode serves its identity provider. Elsewhere the system's roots
+// decide, so an identity provider the CA would vouch for is not reached, and
+// the browser takes over.
+func TestLogin_SilentTrustsWardensCAAtWardensAddressOnly(t *testing.T) {
+	t.Run("at Warden's address", func(t *testing.T) {
+		useSessions(t)
+		f, ca := newFakeWardenTLS(t, "operator")
+		f.silent = true
+		run := login(t, f, map[string]string{api.EnvWardenCACert: ca}, func() {
+			openBrowser = func(string) error { t.Error("no browser opens"); return nil }
+		})
+		require.NoError(t, run.err, run.stderr)
+		assert.Len(t, f.silentRequests(), 1)
+	})
+
+	t.Run("elsewhere", func(t *testing.T) {
+		useSessions(t)
+		f := newFakeWarden(t, "operator")
+		var reached atomic.Bool
+		idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reached.Store(true)
+			f.mu.Lock()
+			redirect := f.redirectURI
+			f.mu.Unlock()
+			http.Redirect(w, r, redirect+"?state=st-1&code=code-1", http.StatusFound)
+		}))
+		t.Cleanup(idp.Close)
+		f.authURL = idp.URL + "/authorize?state=st-1"
+		run := login(t, f, map[string]string{api.EnvWardenCACert: writeCA(t, idp)}, nil)
+		require.NoError(t, run.err, run.stderr)
+		assert.False(t, reached.Load(), "the handshake failed: the CA is Warden's, not this provider's")
+	})
 }
 
 func TestLogin_IdPErrorRelayed(t *testing.T) {
