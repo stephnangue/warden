@@ -833,9 +833,32 @@ func TestRoles_ClearNamespace(t *testing.T) {
 	assert.NoError(t, err, "other namespaces keep their roles")
 }
 
+// asRoot, passed where a test helper takes a token, sends the request as root
+// with no token value: the helper presets testRootPrincipal on it, and sends
+// no token. It never reaches the server as a header.
+const asRoot = "<as-root>"
+
+// testRootPrincipal is what tests act as root with: an in-process caller with
+// the root policy and no token value (internalPrincipal), not the root token.
+func testRootPrincipal() *logical.TokenEntry {
+	return internalPrincipal("warden-test", "test")
+}
+
+// presentCredential sends token on hr as X-Warden-Token, or presets
+// testRootPrincipal on req for asRoot; "" sends nothing.
+func presentCredential(req *logical.Request, hr *http.Request, token string) {
+	switch token {
+	case "":
+	case asRoot:
+		req.SetTokenEntry(testRootPrincipal())
+	default:
+		hr.Header.Set(logical.HeaderWardenToken, token)
+	}
+}
+
 // roleHTTP sends one request through the core request path, as the HTTP layer
 // does: query parameters and the JSON body are parsed by core, and the token is
-// checked.
+// checked (presentCredential).
 func roleHTTP(t *testing.T, c *Core, token, method, target string, body map[string]any) *logical.Response {
 	t.Helper()
 	var rd io.Reader
@@ -848,7 +871,6 @@ func roleHTTP(t *testing.T, c *Core, token, method, target string, body map[stri
 	if body != nil {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
-	httpReq.Header.Set("X-Warden-Token", token)
 
 	op := map[string]logical.Operation{
 		http.MethodGet:    logical.ReadOperation,
@@ -859,11 +881,13 @@ func roleHTTP(t *testing.T, c *Core, token, method, target string, body map[stri
 	if httpReq.URL.Query().Get("warden-list") == "true" {
 		op = logical.ListOperation
 	}
-	resp, err := c.HandleRequest(rootCtx(), &logical.Request{
+	req := &logical.Request{
 		Path:        strings.TrimPrefix(httpReq.URL.Path, "/v1/"),
 		Operation:   op,
 		HTTPRequest: httpReq,
-	})
+	}
+	presentCredential(req, httpReq, token)
+	resp, err := c.HandleRequest(rootCtx(), req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	return resp
@@ -873,8 +897,7 @@ func roleHTTP(t *testing.T, c *Core, token, method, target string, body map[stri
 // ?provider_path= reach the handlers through the request path.
 func TestRoles_HTTP_QueryParameters(t *testing.T) {
 	c := createTestCore(t)
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 
 	resp := roleHTTP(t, c, root, http.MethodPost, "/v1/sys/roles/deploy", map[string]any{
 		"policies":      []string{"deploy"},
@@ -893,7 +916,7 @@ func TestRoles_HTTP_QueryParameters(t *testing.T) {
 
 	resp = roleHTTP(t, c, root, http.MethodDelete, "/v1/sys/roles/deploy?expected_hash=stale", nil)
 	assert.Equal(t, http.StatusConflict, resp.StatusCode, "a stale expected_hash in the query refuses the delete")
-	_, _, err = c.roleStore.Get(rootCtx(), "deploy")
+	_, _, err := c.roleStore.Get(rootCtx(), "deploy")
 	require.NoError(t, err)
 
 	resp = roleHTTP(t, c, root, http.MethodDelete, "/v1/sys/roles/deploy?expected_hash="+hash, nil)
