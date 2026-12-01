@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stephnangue/warden/config"
 )
 
 func parseDevCert(t *testing.T, certPath string) *x509.Certificate {
@@ -217,4 +219,34 @@ func TestValidateDevTLSGenFlags(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// A generated certificate names the host dev mode's sign-in dials, so it
+// verifies a listener beyond loopback; devListenerCA hands it to the oidc
+// mounts. A certificate file that doesn't name the host is refused with the
+// way out, and plain http has none.
+func TestDevListenerCA(t *testing.T) {
+	ca, err := devListenerCA(config.ListenerBlock{Address: "127.0.0.1:8400", TLSDisable: true})
+	require.NoError(t, err)
+	assert.Empty(t, ca, "plain http")
+
+	assert.Equal(t, []string{"warden"}, devListenSANs("0.0.0.0:8400", []string{"warden"})[:1])
+	assert.Contains(t, devListenSANs("0.0.0.0:8400", nil), "127.0.0.1", "every interface: loopback is dialed")
+
+	certPath, keyPath, certDir, err := generateDevTLSCert("", devListenSANs("10.0.0.5:8400", nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(certDir) })
+	ln := config.ListenerBlock{Address: "10.0.0.5:8400", TLSCertFile: certPath, TLSKeyFile: keyPath}
+	ca, err = devListenerCA(ln)
+	require.NoError(t, err)
+	assert.Contains(t, ca, "BEGIN CERTIFICATE")
+
+	plainPath, _, plainDir, err := generateDevTLSCert("", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(plainDir) })
+	ln.TLSCertFile = plainPath
+	_, err = devListenerCA(ln)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not verify the dev listener at 10.0.0.5")
+	assert.Contains(t, err.Error(), "give -dev-tls-cert-file a certificate that names 10.0.0.5")
 }

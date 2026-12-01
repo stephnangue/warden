@@ -9,13 +9,19 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/cap/jwt"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/internal/remotesign"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -441,6 +447,31 @@ func TestCore_rotateOIDCKey_Remote(t *testing.T) {
 	reloaded, err := loadKeySet(ctx, NewBarrierView(core.barrier, oidcIssuerStorePrefix), fake, time.Second, core.logger)
 	require.NoError(t, err)
 	assert.Equal(t, oldNext, reloaded[oidcAlgRS256].active.kid, "the promoted active must be in storage")
+}
+
+// The signer's transit backend presents the token its config's reference
+// resolves to, read when the backend is built, never the reference.
+func TestCore_OIDCSignBackend_ResolvesTokenReference(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	var got atomic.Value
+	transit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("X-Vault-Token"))
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(transit.Close)
+	file := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(file, []byte("s.from-the-file\n"), 0o600))
+	core.rawConfig.Store(&config.Config{Signer: &config.SignerBlock{
+		Type: "transit", Address: transit.URL, Token: "file://" + file, MountPath: "transit", DisableRenewal: "true",
+	}})
+
+	backend, _, err := core.ensureOIDCSignBackend()
+	require.NoError(t, err)
+	require.NotNil(t, backend)
+	t.Cleanup(backend.Close)
+	_, _ = backend.EnsureKey(context.Background(), oidcAlgRS256)
+	assert.Equal(t, "s.from-the-file", got.Load(), "the token the file holds, trimmed")
 }
 
 // TestCore_OIDCSignBackend_ClosedOnDisableAndStop asserts the KMS backend is closed

@@ -34,9 +34,13 @@ echo ""
 WARDEN_CERT_DIR="$SCRIPT_DIR/.certs"
 mkdir -p "$WARDEN_CERT_DIR"
 
+# genkey writes a P-256 key, readable by its owner alone: the client CA's
+# key mints operators.
+genkey() { (umask 077 && openssl ecparam -genkey -name prime256v1 -noout -out "$1" 2>/dev/null); }
+
 if [ ! -f "$WARDEN_CERT_DIR/server.crt" ]; then
   echo "Generating Warden API server certificate..."
-  openssl ecparam -genkey -name prime256v1 -noout -out "$WARDEN_CERT_DIR/server.key" 2>/dev/null
+  genkey "$WARDEN_CERT_DIR/server.key"
   openssl req -new -key "$WARDEN_CERT_DIR/server.key" -out "$WARDEN_CERT_DIR/server.csr" \
     -subj "/CN=warden-e2e/O=Warden E2E" 2>/dev/null
   openssl x509 -req -in "$WARDEN_CERT_DIR/server.csr" -signkey "$WARDEN_CERT_DIR/server.key" \
@@ -47,7 +51,7 @@ fi
 
 if [ ! -f "$WARDEN_CERT_DIR/client-ca.crt" ]; then
   echo "Generating mTLS client CA certificate..."
-  openssl ecparam -genkey -name prime256v1 -noout -out "$WARDEN_CERT_DIR/client-ca.key" 2>/dev/null
+  genkey "$WARDEN_CERT_DIR/client-ca.key"
   openssl req -x509 -new -key "$WARDEN_CERT_DIR/client-ca.key" -out "$WARDEN_CERT_DIR/client-ca.crt" \
     -days 365 -subj "/CN=E2E mTLS Client CA/O=Warden E2E" 2>/dev/null
   rm -f "$WARDEN_CERT_DIR/operator.crt"
@@ -60,7 +64,7 @@ fi
 # key.
 if [ ! -f "$WARDEN_CERT_DIR/operator.crt" ]; then
   echo "Generating the e2e operator's client certificate..."
-  openssl ecparam -genkey -name prime256v1 -noout -out "$WARDEN_CERT_DIR/operator.key" 2>/dev/null
+  genkey "$WARDEN_CERT_DIR/operator.key"
   openssl req -new -key "$WARDEN_CERT_DIR/operator.key" -out "$WARDEN_CERT_DIR/operator.csr" \
     -subj "/CN=e2e-operator/O=Warden E2E" 2>/dev/null
   openssl x509 -req -sha256 -in "$WARDEN_CERT_DIR/operator.csr" \
@@ -70,6 +74,8 @@ if [ ! -f "$WARDEN_CERT_DIR/operator.crt" ]; then
     -extfile <(printf "extendedKeyUsage=clientAuth") 2>/dev/null
   rm -f "$WARDEN_CERT_DIR/operator.csr"
 fi
+# Keys an older setup.sh left readable by others.
+chmod 600 "$WARDEN_CERT_DIR"/*.key
 
 # Step 0b: Generate TLS certificates for nginx load balancer
 NGINX_CERT_DIR="$SCRIPT_DIR/loadbalancer/certs"
@@ -221,7 +227,8 @@ for i in 1 2 3; do
 
 # Rendered by setup.sh. The e2e operator: a client certificate, CN
 # e2e-operator, from the e2e client CA, granted warden-root until
-# $OPERATOR_VALID_UNTIL. Run setup.sh again to renew it.
+# $OPERATOR_VALID_UNTIL. Renew it with teardown.sh, then setup.sh: a setup
+# run over a live cluster would orphan its nodes.
 bootstrap {
   auto_auth_path = "auth/e2e-operator/"
 

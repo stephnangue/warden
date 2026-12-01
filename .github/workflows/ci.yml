@@ -283,6 +283,35 @@ jobs:
             echo "values-dev.yaml rendered no bootstrap block"; exit 1
           fi
 
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # The server's preflight on the config the dev profile renders, its
+      # bootstrap block included: a block the server would refuse fails here,
+      # not in a pod that never turns Ready. Each ConfigMap entry is a block
+      # scalar indented by four spaces; a reference to a file the pod mounts
+      # is a warning.
+      - name: preflight (dev values)
+        run: |
+          dir="$(mktemp -d)"
+          helm template warden deploy/helm/warden \
+            -f deploy/helm/warden/values-dev.yaml \
+            --set tls.existingSecret=warden-tls \
+            --set storage.connectionUrl='postgres://example' \
+            --set seal.static.existingSecret=warden-seal \
+            --set seal.static.keyId=dev \
+            --show-only templates/configmap-config.yaml \
+            | awk -v dir="$dir" '
+                /^data:/ { in_data = 1; next }
+                in_data && /^  [^ #][^:]*: \|-?$/ { file = dir "/" substr($1, 1, length($1) - 1); printf "" > file; next }
+                in_data && /^[^ ]/ { in_data = 0; file = "" }
+                file != "" { sub(/^    /, ""); print >> file }
+              '
+          test -s "$dir/30-bootstrap.hcl"
+          go run . server -validate-config -config-dir "$dir"
+
   helm-smoke:
     name: helm-smoke
     needs: [changes]

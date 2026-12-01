@@ -134,7 +134,7 @@ func (c *Core) operationsTicketSurface(ctx context.Context, req *logical.Request
 	return func() (string, bool, func(error) *logical.Response) {
 		return c.operationsRole(ctx, req), false, func(err error) *logical.Response {
 			if errors.Is(err, errNoRoleSelected) {
-				return logical.ErrorResponse(logical.ErrBadRequest(noRoleSelectedOperations))
+				return logical.ErrorResponse(logical.ErrBadRequest(noRoleOperationsMessage(req)))
 			}
 			return logical.ErrorResponse(logical.ErrForbidden(err.Error()))
 		}

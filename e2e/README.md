@@ -69,13 +69,11 @@ bash e2e/setup.sh
 
 ## Warden Vault Integration
 
-The cluster mounts a **Vault provider** at `vault/` with two modes:
-
-- **Non-transparent mode**: Authenticate with `X-Warden-Token`, Warden mints a Vault token via credential spec, proxies to Vault.
-  Path: `/v1/vault/gateway/v1/<vault-path>`
-
-- **Transparent mode**: Authenticate with `Authorization: Bearer <jwt>`, Warden validates JWT against Hydra OIDC, mints Vault credential, proxies to Vault.
-  Path: `/v1/vault/role/<role>/gateway/v1/<vault-path>`
+The cluster mounts a **Vault provider** at `vault/`, called in transparent
+mode: authenticate with `Authorization: Bearer <jwt>`, Warden validates the JWT
+against Hydra OIDC, mints a Vault credential, and proxies to Vault.
+Path: `/v1/vault/role/<role>/gateway/v1/<vault-path>`. The cluster mints no
+root token, so there is no Warden token for `X-Warden-Token`.
 
 ## Tools
 
@@ -93,8 +91,8 @@ Scripts in `e2e/tools/` for interacting with the cluster:
 | `collect_logs.sh [lines]` | Tail logs from all nodes |
 | `assert_cluster_healthy.sh` | Assert 1 leader + 2 standbys |
 | `get_jwt.sh [client_id] [client_secret]` | Fetch JWT from Hydra |
-| `vault_gateway_request.sh <method> <vault_path> [port]` | Non-transparent Vault gateway request |
-| `vault_transparent_request.sh <method> <vault_path> [role] [port]` | Transparent Vault gateway request (JWT) |
+| `vault_gateway_request.sh <method> <vault_path> [port] [body]` | Vault gateway request (JWT) as role `e2e-reader` |
+| `vault_transparent_request.sh <method> <vault_path> [role] [port] [body]` | Vault gateway request (JWT), any role |
 
 ## Chaos Test Categories
 

@@ -58,7 +58,9 @@ cleanup() {
 trap cleanup EXIT
 
 log() { printf '\033[1;36m[smoke]\033[0m %s\n' "$*" >&2; }
-fail() { printf '\033[1;31m[smoke]\033[0m %s\n' "$*" >&2; dump_state; exit 1; }
+# fail's diagnostics go to stderr: a fail inside $(wait_applied …) would
+# otherwise put them in the captured hash, and print nothing.
+fail() { printf '\033[1;31m[smoke]\033[0m %s\n' "$*" >&2; dump_state >&2; exit 1; }
 
 dump_state() {
   echo "---- failure diagnostics ----" >&2
@@ -126,12 +128,12 @@ log "asserting exactly one pod initialized the storage"
 inits=0
 for i in 0 1 2; do
   pod_logs "$i"
-  if grep -q 'initialized with no root token' "$WORK/logs-$i"; then
+  if grep -q 'initialized from the bootstrap block' "$WORK/logs-$i"; then
     inits=$((inits + 1))
   fi
 done
 [ "$inits" -eq 1 ] \
-  || fail "expected exactly one pod to log 'initialized with no root token'; got $inits"
+  || fail "expected exactly one pod to log 'initialized from the bootstrap block'; got $inits"
 
 # --- 7. Port-forward to the Service. -------------------------------
 # A port-forward is a TCP tunnel: the client certificate's handshake
@@ -206,15 +208,22 @@ DECLARATIVE_COUNT=$(printf '%s' "$AUDIT_JSON" | jq '[..|.declarative? // empty |
 
 # --- 10. No root token anywhere. -----------------------------------
 log "asserting no Secret and no pod log holds a root token"
+# A Secret's values are base64: they are decoded, so a token value is seen
+# under any key name. A service token value is wds. (cws. before) and 64
+# base64url characters.
+TOKEN_RE='root_token|(wds|cws)\.[A-Za-z0-9_-]{64}'
 kubectl -n "$NS" get secrets -o json > "$WORK/secrets.json" \
   || fail "could not list the namespace's Secrets"
-if grep -q root_token "$WORK/secrets.json"; then
-  fail "a Secret holds root_token"
+jq -r '.items[] | .metadata.name as $s | (.data // {}) | to_entries[] | "\($s)/\(.key)=\(.value | @base64d)"' \
+  "$WORK/secrets.json" > "$WORK/secrets.txt" \
+  || fail "could not decode the namespace's Secrets"
+if grep -qE "$TOKEN_RE" "$WORK/secrets.txt"; then
+  fail "a Secret holds a root token or root_token"
 fi
 for i in 0 1 2; do
   pod_logs "$i"
-  if grep -q root_token "$WORK/logs-$i"; then
-    fail "${RELEASE}-$i logged root_token"
+  if grep -qE "$TOKEN_RE" "$WORK/logs-$i"; then
+    fail "${RELEASE}-$i logged a root token or root_token"
   fi
 done
 

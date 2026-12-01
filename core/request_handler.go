@@ -1153,7 +1153,7 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 						logger.String("auth_namespace", ns.Path),
 						logger.String("auth_path", named),
 					)
-					return implicitAuthFailure(err, noRoleSelectedOperations), nil, nil
+					return implicitAuthFailure(err, noRoleOperationsMessage(req)), nil, nil
 				}
 			}
 		}
@@ -2869,6 +2869,17 @@ func (c *Core) operationsRole(ctx context.Context, req *logical.Request) string 
 		return req.HTTPRequest.Header.Get("X-Warden-Role")
 	}
 	return ""
+}
+
+// noRoleOperationsMessage is the refusal of a request off a provider's
+// transparent surface that selects no role. A role= set and still no role
+// means the path's own role field took it (operationsRole): the refusal says
+// so, rather than ask for the role= the caller sent.
+func noRoleOperationsMessage(req *logical.Request) string {
+	if role, _ := req.Data["role"].(string); role != "" {
+		return noRoleSelectedFilter
+	}
+	return noRoleSelectedOperations
 }
 
 // fieldDeclarer is a backend that can say whether the path serving a request

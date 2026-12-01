@@ -11,7 +11,13 @@ package playground
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +46,7 @@ type env struct {
 	out      *syncBuffer // the server's output, banner included
 	sessions string      // the session directory warden login kept the session in
 	login    string      // what warden login printed on stderr
+	cacert   string      // the dev TLS certificate under -dev-tls, else ""
 }
 
 // freeAddr returns a loopback address with a port free at the time of asking.
@@ -56,40 +63,65 @@ func freeAddr(t *testing.T) string {
 // it as a reader does: warden login, with no browser and no root token.
 func startPlayground(t *testing.T) *env {
 	t.Helper()
-	listen := freeAddr(t)
-	cmd := exec.Command(helpers.WardenBin(), "server", "-dev-playground",
-		"-dev-listen-address="+listen,
+	return startDev(t, "", "-dev-playground",
 		"-dev-playground-as-addr="+freeAddr(t),
 		"-dev-playground-bank-addr="+freeAddr(t),
 	)
-	out := &syncBuffer{}
+}
+
+// startServer runs warden server with args and stops it when the test ends.
+// exited is closed once the process has exited.
+func startServer(t *testing.T, args ...string) (out *syncBuffer, exited <-chan struct{}) {
+	t.Helper()
+	cmd := exec.Command(helpers.WardenBin(), append([]string{"server"}, args...)...)
+	out = &syncBuffer{}
 	cmd.Stdout, cmd.Stderr = out, out
 	require.NoError(t, cmd.Start())
 	// One Wait, started now, so a server that exits during startup is noticed
 	// at once rather than after the whole deadline.
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(exited) }()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Interrupt)
 		select {
-		case <-exited:
+		case <-done:
 		case <-time.After(10 * time.Second):
 			_ = cmd.Process.Kill()
-			<-exited
+			<-done
 		}
 		if t.Failed() {
 			t.Logf("server output:\n%s", out.String())
 		}
 	})
+	return out, done
+}
 
-	e := &env{addr: "http://" + listen, out: out, sessions: t.TempDir()}
+// startDev runs a dev server with args on a free loopback port, waits for it
+// to open its API, and signs in. With certDir it serves TLS with a
+// certificate generated there, which the CLI and the waits trust.
+func startDev(t *testing.T, certDir string, args ...string) *env {
+	t.Helper()
+	listen := freeAddr(t)
+	scheme := "http"
+	if certDir != "" {
+		scheme = "https"
+		args = append(args, "-dev-tls", "-dev-tls-cert-dir="+certDir)
+	}
+	out, exited := startServer(t, append([]string{"-dev-listen-address=" + listen}, args...)...)
+
+	// The session directory doesn't exist yet: warden login makes it 0700, as
+	// one the user's alone must be, where t.TempDir's is open to others.
+	e := &env{addr: scheme + "://" + listen, out: out, sessions: filepath.Join(t.TempDir(), "sessions")}
+	if certDir != "" {
+		e.cacert = filepath.Join(certDir, "cert.pem")
+	}
 	deadline := time.After(60 * time.Second)
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		// Health answers 503 until dev mode has started: its bootstrap block
-		// applied, and the playground set up and checked.
-		if resp, err := http.Get(e.addr + "/v1/sys/health"); err == nil {
+		// applied, and the playground, if any, set up and checked.
+		if resp, err := e.httpClient().Get(e.addr + "/v1/sys/health"); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				e.signIn(t)
@@ -98,12 +130,25 @@ func startPlayground(t *testing.T) *env {
 		}
 		select {
 		case <-exited:
-			t.Fatalf("the playground server exited during startup:\n%s", out.String())
+			t.Fatalf("the dev server exited during startup:\n%s", out.String())
 		case <-deadline:
-			t.Fatalf("the playground server did not start within 60s:\n%s", out.String())
+			t.Fatalf("the dev server did not start within 60s:\n%s", out.String())
 		case <-tick.C:
 		}
 	}
+}
+
+// httpClient is a client of the dev server: one trusting its certificate
+// under -dev-tls, once the server has written it.
+func (e *env) httpClient() *http.Client {
+	if e.cacert == "" {
+		return http.DefaultClient
+	}
+	pool := x509.NewCertPool()
+	if pem, err := os.ReadFile(e.cacert); err == nil {
+		pool.AppendCertsFromPEM(pem)
+	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
 }
 
 // syncBuffer is a bytes.Buffer the server's output goroutines and the test can
@@ -130,7 +175,7 @@ func (b *syncBuffer) String() string {
 // developer's environment.
 func (e *env) cliEnv() []string {
 	return append(os.Environ(), "WARDEN_ADDR="+e.addr, "WARDEN_SESSION_DIR="+e.sessions, "WARDEN_TOKEN=", "WARDEN_ROLE=",
-		"WARDEN_NAMESPACE=")
+		"WARDEN_NAMESPACE=", "WARDEN_CACERT="+e.cacert)
 }
 
 // signIn runs warden login against the playground, as its banner says.
@@ -328,7 +373,7 @@ func TestPlayground(t *testing.T) {
 
 	t.Run("0 the reader signs in with no browser and no root token", func(t *testing.T) {
 		banner := e.out.String()
-		assert.Contains(t, banner, "  $ export WARDEN_SESSION_DIR=$(mktemp -d)\n  $ warden login\n")
+		assert.Contains(t, banner, "  $ WARDEN_SESSION_DIR=$(mktemp -d) && export WARDEN_SESSION_DIR &&\n      warden login\n")
 		for _, gone := range []string{"Root Token", "Unseal Key", "WARDEN_TOKEN"} {
 			assert.NotContains(t, banner, gone)
 		}
@@ -656,4 +701,48 @@ func TestPlayground(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), playground.SpecGitHub, "the missing spec is named")
 	})
+}
+
+// Plain dev mode under -dev-tls signs in as its banner says: warden login,
+// trusting the generated certificate, then a bearer token from oidc-bearer
+// that curl presents with the viewer role. A listener whose key doesn't match
+// its certificate stops the start at once, naming the listener.
+func TestDevMode(t *testing.T) {
+	certDir := t.TempDir()
+	e := startDev(t, certDir, "-dev")
+
+	banner := e.out.String()
+	assert.Contains(t, banner, "  $ export WARDEN_CACERT="+e.cacert+"\n")
+	assert.Contains(t, banner, `$ curl --cacert "$WARDEN_CACERT" -H "X-Warden-Token: $TOKEN"`)
+	assert.Contains(t, e.login, "with no browser")
+	assert.Contains(t, e.login, `Using role "warden-admin"`)
+
+	token := e.cli(t, "", "login", "-path=oidc-bearer", "-no-store")
+	require.NotEmpty(t, token)
+	req, err := http.NewRequest(http.MethodGet, e.addr+"/v1/sys/bootstrap", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Warden-Token", token)
+	req.Header.Set("X-Warden-Role", "warden-viewer")
+	resp, err := e.httpClient().Do(req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "%s", body)
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	otherKey := filepath.Join(t.TempDir(), "key.pem")
+	require.NoError(t, os.WriteFile(otherKey, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), 0o600))
+	start := time.Now()
+	out, exited := startServer(t, "-dev", "-dev-listen-address="+freeAddr(t), "-dev-tls",
+		"-dev-tls-cert-file="+e.cacert, "-dev-tls-key-file="+otherKey)
+	select {
+	case <-exited:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("the start went on past a listener that can't serve:\n%s", out.String())
+	}
+	assert.Less(t, time.Since(start), 10*time.Second, "no wait on the bootstrap's request")
+	assert.Contains(t, out.String(), "dev listener failed to serve: tls: private key does not match public key")
 }

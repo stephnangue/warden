@@ -455,6 +455,50 @@ func TestApiListener_Bind(t *testing.T) {
 	_ = again.Close()
 }
 
+// Under TLS, Start serves the socket Bind bound. One whose certificate won't
+// load returns the error and closes the socket, so a client is refused rather
+// than left waiting in its backlog.
+func TestApiListener_BindTLS(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "tls-ok") })
+	certFile, keyFile, _ := generateTestCertFiles(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
+	ln, err := NewApiListener(ApiListenerConfig{Logger: log, Address: addr, TLSCertFile: certFile, TLSKeyFile: keyFile}, handler)
+	require.NoError(t, err)
+	require.NoError(t, ln.Bind())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ln.Start(ctx)
+	defer ln.Stop()
+	caPEM, err := os.ReadFile(certFile)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	resp, err := client.Get("https://" + addr + "/")
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, "tls-ok", string(body))
+
+	bad := filepath.Join(t.TempDir(), "bad.pem")
+	require.NoError(t, os.WriteFile(bad, []byte("not a certificate"), 0o600))
+	broken, err := NewApiListener(ApiListenerConfig{Logger: log, Address: fmt.Sprintf("127.0.0.1:%d", getFreePort(t)),
+		TLSCertFile: bad, TLSKeyFile: keyFile}, handler)
+	require.NoError(t, err)
+	require.NoError(t, broken.Bind())
+	started := make(chan error, 1)
+	go func() { started <- broken.Start(ctx) }()
+	select {
+	case err := <-started:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start never reported the certificate")
+	}
+	_, err = net.DialTimeout("tcp", broken.Addr(), time.Second)
+	assert.Error(t, err, "the socket is closed: the client is refused")
+}
+
 // TestApiListener_ForwardingHeadersTrust drives a real listener: forwarding
 // headers sent by a caller that is not a trusted proxy say nothing — not the
 // client certificate it would be logged in as, not the IP its token is bound

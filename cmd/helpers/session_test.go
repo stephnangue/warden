@@ -225,6 +225,39 @@ func TestSessionDir_PerShell(t *testing.T) {
 	t.Setenv(EnvSessionDir, "sessions")
 	_, err = SessionDir()
 	assert.ErrorContains(t, err, `WARDEN_SESSION_DIR must be an absolute path, not "sessions"`)
+	assert.ErrorContains(t, CheckSessionDir(), "must be an absolute path")
+}
+
+// A directory WARDEN_SESSION_DIR names must be the user's alone: one open to
+// others is refused, never chmodded, for writes and reads, and before a
+// sign-in; so is a session file in it that others may write. One that
+// doesn't exist yet is made 0700.
+func TestSessionDir_PerShellIsPrivate(t *testing.T) {
+	addr := "https://a.example:443"
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	t.Setenv(EnvSessionDir, fresh)
+	require.NoError(t, CheckSessionDir(), "not made yet")
+	require.NoError(t, SaveSession(testSession(addr, "")))
+	fi, err := os.Stat(fresh)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), fi.Mode().Perm())
+
+	shared := t.TempDir()
+	require.NoError(t, os.Chmod(shared, 0o755))
+	t.Setenv(EnvSessionDir, shared)
+	assert.ErrorContains(t, CheckSessionDir(), "not yours alone")
+	assert.ErrorContains(t, SaveSession(testSession(addr, "")), "not yours alone")
+	_, err = LoadSession(addr, "")
+	assert.ErrorContains(t, err, "not yours alone")
+	fi, err = os.Stat(shared)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm(), "left as it was")
+
+	t.Setenv(EnvSessionDir, fresh)
+	path := sessionPath(fresh, addr, "")
+	require.NoError(t, os.Chmod(path, 0o666))
+	_, err = LoadSession(addr, "")
+	assert.ErrorContains(t, err, "writable by others")
 }
 
 // With WARDEN_SESSION_DIR set the OS keystore, whose items are the user's, is

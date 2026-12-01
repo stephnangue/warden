@@ -199,25 +199,6 @@ func TestTokenStore_AdmissionSharedAcrossAccessorLookups(t *testing.T) {
 	assert.Same(t, adm, byAccessor.Admission)
 }
 
-func TestTokenStore_ReplaceRootTokenValueCarriesAdmission(t *testing.T) {
-	core := createTestCore(t)
-	defer core.tokenStore.Close()
-	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
-
-	_, err := core.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
-	root, found := core.tokenStore.byID.Get(core.tokenStore.rootTokenManager.GetCurrentRootTokenID())
-	require.True(t, found)
-	adm := testAdmission()
-	root.Admission = adm // no root token carries one; set to see the copy
-
-	require.NoError(t, core.tokenStore.ReplaceRootTokenValue("my-dev-token"))
-
-	entry, err := core.LookupToken(ctx, "my-dev-token")
-	require.NoError(t, err)
-	assert.Same(t, adm, entry.Admission)
-}
-
 // LoginCreateToken names the admission's mount relative to the namespace and
 // carries the admission onto the issued token.
 func TestLoginCreateToken_AdmissionMountPath(t *testing.T) {

@@ -9,7 +9,8 @@ min_cred_spec_rotation_period   = "5m"
 
 ip_binding_policy = "disabled"
 
-# Rewritten by SetKeylessEnforcementLevel for the enforcement test; every other
+# SetKeylessEnforcementLevel rewrites it in the rendered config (.configs/) for
+# the enforcement test, never here; every other
 # suite creates keyed sources, so the shared default must not refuse them.
 keyless_enforcement_level = "warn"
 

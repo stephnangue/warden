@@ -132,6 +132,15 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	}
 	ns := helpers.NormalizeNamespace(client.Namespace())
 
+	// A session that couldn't be saved fails the login before it starts, not
+	// once the identity provider has signed the person in and a ticket is
+	// issued.
+	if !flagNoStore {
+		if err := helpers.CheckSessionDir(); err != nil {
+			return err
+		}
+	}
+
 	// A valid session of this very namespace and mount is kept: signing in
 	// again would only issue another ticket, and the one replaced stays
 	// valid until it expires. An ancestor's session does not count (this
@@ -315,9 +324,7 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	}
 
 	r, silent := silentSignIn(ctx, client, authURL, redirectURI, state)
-	if silent {
-		fmt.Fprintf(stderr, "Signed in through %s with no browser: the identity provider needed no page.\n", base)
-	} else {
+	if !silent {
 		if l == nil {
 			if l, err = newCallbackListener(flagPort); err != nil {
 				return nil, nil, err
@@ -374,6 +381,9 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	}
 	if bound, _ := dataString(res, "dpop_bound"); bound != "true" {
 		key = nil
+	}
+	if silent {
+		fmt.Fprintf(stderr, "Signed in through %s with no browser: the identity provider needed no page.\n", base)
 	}
 	return &helpers.Session{Mount: base, Token: token, ExpiresAt: exp}, key, nil
 }

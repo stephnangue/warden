@@ -705,7 +705,7 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	assert.Contains(t, out.String(), "the config is valid")
 
 	t.Setenv("PF_BLANK", " ")
-	for name, ref := range map[string]string{"malformed": "env://", "empty": "env://PF_BLANK"} {
+	for name, ref := range map[string]string{"malformed": "env://", "empty": "env://PF_BLANK", "relative": "file://secrets/x"} {
 		errs, _ := pfMessages(pfLoad(t, strings.Replace(block, "env://PF_NOT_IN_CI", ref, 1), true))
 		assert.NotEmpty(t, errs, name)
 	}
@@ -740,6 +740,11 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	out.Reset()
 	require.Error(t, validateConfig(conf, &out))
 	assert.Contains(t, out.String(), `error: seal "transit": token: env PF_BLANK: empty`)
+	// A relative path resolves nowhere: an error, as the start says.
+	conf.Seals[0].Token = "file://secrets/token"
+	out.Reset()
+	require.Error(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), `error: seal "transit": token: file secrets/token: not an absolute path`)
 	t.Setenv("PF_SEAL_REF", "env:OTHER")
 	conf.Seals[0].Token = "env://PF_SEAL_REF"
 	out.Reset()

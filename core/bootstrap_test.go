@@ -1119,6 +1119,34 @@ func TestBootstrap_WaitBootstrap(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "the bootstrap block was not applied:\nauth down: failed: ")
 	assert.NotContains(t, err.Error(), "auth ci", "applied")
+	e.c.stopBootstrap()
+
+	// A group the block no longer declares, removed, is what the run was for.
+	b := e.c.bootstrap
+	term := func() *bootstrapTerm {
+		tm := newBootstrapTerm(context.Background(), func() {})
+		b.mu.Lock()
+		b.term = tm
+		b.mu.Unlock()
+		return tm
+	}
+	tm := term()
+	tm.first = &bootstrapReport{Objects: []*bootstrapObject{
+		{Kind: bootstrapKindAuth, Name: "ci", Status: bootstrapApplied},
+		{Kind: bootstrapKindGroup, Name: "old", Status: bootstrapRemoved},
+	}}
+	close(tm.ran)
+	require.NoError(t, e.c.WaitBootstrap(ctx))
+
+	// A worker that stopped before its first run ended fails the wait, even
+	// with an applied report from an earlier worker in hand.
+	b.last.Store(tm.first)
+	tm = term()
+	close(tm.done)
+	assert.ErrorContains(t, e.c.WaitBootstrap(ctx), "the bootstrap run stopped before it ended")
+	b.mu.Lock()
+	b.term = nil
+	b.mu.Unlock()
 }
 
 // A final failure is tried again, with the transient backoff, while no group

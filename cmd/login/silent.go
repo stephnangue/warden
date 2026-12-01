@@ -4,12 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/cmd/helpers"
 )
 
 // silentTimeout bounds the silent sign-in: an identity provider that signs a
@@ -26,13 +27,12 @@ var silentTimeout = 3 * time.Second
 // an error such as login_required, a page, a failure to connect. The state
 // is still unused then, since no answer reached Warden's callback.
 //
-// A URL that already sets prompt is never tried: prompt=login is what a
-// mount's reauthenticate_after asks for. The request carries no cookie, so it
-// can't ride a browser's session, and nothing of Warden's: no header, no
-// client certificate, since the URL is the server's choice (silentClient).
+// Some URLs are never tried (silentAllowed). The request carries no cookie,
+// so it can't ride a browser's session, and nothing of Warden's: no header,
+// no client certificate, since the URL is the server's choice (silentClient).
 func silentSignIn(ctx context.Context, client *api.Client, authURL, redirectURI, state string) (callbackResult, bool) {
 	u, err := url.Parse(authURL)
-	if err != nil || u.Query().Has("prompt") {
+	if err != nil || !silentAllowed(u) {
 		return callbackResult{}, false
 	}
 	// Appended, not re-encoded: the rest of the URL reaches the provider as
@@ -75,6 +75,25 @@ func silentSignIn(ctx context.Context, client *api.Client, authURL, redirectURI,
 	return callbackResult{Code: q.Get("code")}, true
 }
 
+// silentAllowed reports whether the sign-in may be tried silently at u. Not
+// when u asks for a fresh sign-in (prompt: prompt=login is what a mount's
+// reauthenticate_after asks for) or for a strength of authentication
+// (acr_values, claims: a mount's mfa_options), which a provider that signs
+// people in with no page would answer with a sign-in the mount then refuses,
+// at every attempt. Nor at a link-local, multicast or unspecified address:
+// no identity provider is reached there, and a cloud's metadata service is.
+func silentAllowed(u *url.URL) bool {
+	q := u.Query()
+	if q.Has("prompt") || q.Has("acr_values") || q.Has("claims") {
+		return false
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil &&
+		(ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()) {
+		return false
+	}
+	return true
+}
+
 // silentClient is the silent sign-in's own HTTP client, never the API
 // client's, which carries Warden's headers and a client certificate: it sends
 // no cookie, follows no redirect, and gives up after silentTimeout. The roots
@@ -88,6 +107,7 @@ func silentClient(client *api.Client, target *url.URL) *http.Client {
 		if tc := client.TLSConfig(); tc != nil {
 			transport.TLSClientConfig.RootCAs = tc.RootCAs
 			transport.TLSClientConfig.InsecureSkipVerify = tc.InsecureSkipVerify
+			transport.TLSClientConfig.ServerName = tc.ServerName
 		}
 	}
 	return &http.Client{
@@ -99,11 +119,16 @@ func silentClient(client *api.Client, target *url.URL) *http.Client {
 	}
 }
 
-// sameOrigin reports whether u is at Warden's address addr: the same scheme
-// and host.
+// sameOrigin reports whether u is at Warden's address addr: the same scheme,
+// host and port, a default port written or not, in any case.
 func sameOrigin(u *url.URL, addr string) bool {
 	a, err := url.Parse(addr)
-	return err == nil && strings.EqualFold(u.Scheme, a.Scheme) && strings.EqualFold(u.Host, a.Host)
+	if err != nil {
+		return false
+	}
+	x, errX := helpers.NormalizeAddr(u.Scheme + "://" + u.Host)
+	y, errY := helpers.NormalizeAddr(a.Scheme + "://" + a.Host)
+	return errX == nil && errY == nil && x == y
 }
 
 // checkAuthURL refuses an authorization URL that isn't an http or https URL

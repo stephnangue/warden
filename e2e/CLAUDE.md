@@ -30,22 +30,20 @@ PostgreSQL backend: `localhost:5433` (database: `warden`, tables: `e2e_kv_store`
 
 ### Warden Vault Integration
 
-The cluster has a **Vault provider** mounted at `vault/` with both modes configured:
-
-- **Non-transparent mode**: Authenticate with `X-Warden-Token`, Warden mints a Vault token
-  via credential spec `vault-token-reader`, proxies request to Vault.
-  Path: `/v1/vault/gateway/v1/<vault-path>`
-
-- **Transparent mode**: Authenticate with `Authorization: Bearer <jwt>`, Warden validates
-  JWT against Hydra OIDC, creates internal token, mints Vault credential, proxies to Vault.
-  Path: `/v1/vault/role/<role>/gateway/v1/<vault-path>`
+The cluster has a **Vault provider** mounted at `vault/`, called in transparent
+mode: authenticate with `Authorization: Bearer <jwt>`, Warden validates the JWT
+against Hydra OIDC, mints a Vault credential through the role's credential
+spec, and proxies the request to Vault.
+Path: `/v1/vault/role/<role>/gateway/v1/<vault-path>`. The cluster has no root
+token, so there is no Warden token to present in `X-Warden-Token`.
 
 ## Authentication
 
 - **The cluster has no root token.** It initializes from a bootstrap block, and
   its operator is a client certificate, CN `e2e-operator`, at
   `e2e/.certs/operator.crt` and `e2e/.certs/operator.key`, granted `warden-root`
-  for six days after setup (run setup.sh again to renew it).
+  for six days after setup (renew it with `bash e2e/teardown.sh`, then
+  `bash e2e/setup.sh`; setup over a live cluster orphans its nodes).
 - Operator requests present that certificate on the node's **direct listener**,
   the API port + 3 (8503, 8513, 8523), where the handshake proves the key, and
   name the role: `curl -sk --cert e2e/.certs/operator.crt --key e2e/.certs/operator.key -H "X-Warden-Role: warden-root" https://127.0.0.1:8503/v1/...`.
@@ -78,8 +76,8 @@ All tools are in `e2e/tools/`. Call them via Bash:
 | `collect_logs.sh` | Get recent logs from all nodes | `bash e2e/tools/collect_logs.sh [lines]` |
 | `assert_cluster_healthy.sh` | Full cluster health assertion | `bash e2e/tools/assert_cluster_healthy.sh` |
 | `get_jwt.sh` | Get JWT from Hydra | `bash e2e/tools/get_jwt.sh [client_id] [client_secret]` |
-| `vault_gateway_request.sh` | Non-transparent Vault gateway request | `bash e2e/tools/vault_gateway_request.sh <method> <vault_path> [port]` |
-| `vault_gateway_transparent_request.sh` | Transparent Vault gateway request (JWT) | `bash e2e/tools/vault_gateway_transparent_request.sh <method> <vault_path> [role] [port]` |
+| `vault_gateway_request.sh` | Vault gateway request (JWT) as role `e2e-reader` | `bash e2e/tools/vault_gateway_request.sh <method> <vault_path> [port] [body]` |
+| `vault_transparent_request.sh` | Vault gateway request (JWT), any role | `bash e2e/tools/vault_transparent_request.sh <method> <vault_path> [role] [port] [body]` |
 
 You can also use raw `curl` commands for more control.
 
@@ -115,16 +113,10 @@ You can also use raw `curl` commands for more control.
 
 ### Vault Gateway Endpoints (proxied to Vault dev server)
 
-**Non-transparent mode** (auth: `X-Warden-Token`):
-- `GET /v1/vault/gateway/v1/secret/data/e2e/app-config` — read KV secret
-- `GET /v1/vault/gateway/v1/secret/data/e2e/database` — read KV secret
-- `POST /v1/vault/gateway/v1/secret/data/e2e/<path>` — write KV secret (body: `{"data":{...}}`)
-- `GET /v1/vault/gateway/v1/sys/health` — Vault health (unauthenticated)
-
-**Transparent mode** (auth: `Authorization: Bearer <jwt>`):
-- `GET /v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/app-config` — read via JWT
-- `GET /v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/database` — read via JWT
-- `POST /v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/<path>` — write via JWT
+Auth: `Authorization: Bearer <jwt>`.
+- `GET /v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/app-config` — read KV secret
+- `GET /v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/database` — read KV secret
+- `POST /v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/<path>` — write KV secret (body: `{"data":{...}}`)
 
 ## The Chaos Loop
 

@@ -2998,6 +2998,15 @@ func TestTransparentOps_RoleFilterIsNotASelector(t *testing.T) {
 	resp, _ = list("sys/providers")
 	assert.Equal(t, http.StatusForbidden, status(resp), "sys/providers declares no role: role= selects reader, not granted")
 
+	// With no X-Warden-Role, the refusal says role= is the path's filter,
+	// rather than ask for the role= the caller sent.
+	hr := httptest.NewRequest(http.MethodGet, "/v1/sys/identity/group?list=true&role=reader", nil)
+	hr.Header.Set("Authorization", "Bearer "+e.jwt)
+	resp, _ = e.c.HandleRequest(context.Background(), &logical.Request{Path: "sys/identity/group",
+		Operation: logical.ListOperation, HTTPRequest: hr, Data: map[string]any{"role": "reader"}})
+	assert.Equal(t, http.StatusBadRequest, status(resp))
+	assert.ErrorContains(t, resp.Err, noRoleSelectedFilter)
+
 	req = &logical.Request{Path: "sys/identity/group", HTTPRequest: httptest.NewRequest(http.MethodGet, "/v1/sys/identity/group", nil),
 		Data: map[string]any{"role": "reader"}}
 	req.HTTPRequest.Header.Set("X-Warden-Role", "warden-admin")
@@ -3005,6 +3014,12 @@ func TestTransparentOps_RoleFilterIsNotASelector(t *testing.T) {
 	if !raceEnabled {
 		assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = e.c.operationsRole(e.ctx, req) }))
 	}
+
+	// In a child namespace too, the path relative to it.
+	acmeCtx := namespace.ContextWithNamespace(context.Background(), e.acme)
+	assert.Equal(t, "warden-admin", e.c.operationsRole(acmeCtx, req))
+	req.Path = "sys/providers"
+	assert.Equal(t, "reader", e.c.operationsRole(acmeCtx, req))
 }
 
 // TestHandleNonLoginRequest_StreamingWithoutBodyParsing tests that backends without
