@@ -5,8 +5,12 @@ package helpers
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 )
+
+// privateToUser has no owner to check off Unix: every file passes.
+func privateToUser(fs.FileInfo, bool) bool { return true }
 
 // readNoFollow reads the regular file at path. Without O_NOFOLLOW, the
 // caller's Lstat is the symbolic-link check.

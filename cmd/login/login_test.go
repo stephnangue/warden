@@ -3,12 +3,19 @@ package login
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -101,6 +108,26 @@ func newFakeWardenTLS(t *testing.T, roles ...string) (*fakeWarden, string) {
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f, writeCA(t, f.srv)
+}
+
+// clientCertFiles writes a self-signed client certificate and its key, as
+// WARDEN_CLIENT_CERT and WARDEN_CLIENT_KEY name them.
+func clientCertFiles(t *testing.T) (certFile, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "cli"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	certFile, keyFile = filepath.Join(dir, "cli.crt"), filepath.Join(dir, "cli.key")
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600))
+	return certFile, keyFile
 }
 
 // writeCA writes srv's certificate, its own CA, to a PEM file.
@@ -516,6 +543,22 @@ func TestLogin_SilentFallsBack(t *testing.T) {
 				http.Redirect(w, r, f.srv.URL+"/authorize?followed=yes", http.StatusFound)
 			}
 		},
+		// A code and the state at the wrong place are no answer: the
+		// redirect must be the callback itself.
+		"the right answer at another port": func(f *fakeWarden) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				u, _ := url.Parse(f.redirectURI)
+				u.Host = "localhost:1"
+				http.Redirect(w, r, u.String()+"?state=st-1&code=code-1", http.StatusFound)
+			}
+		},
+		"the right answer at another path": func(f *fakeWarden) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				u, _ := url.Parse(f.redirectURI)
+				u.Path = "/elsewhere"
+				http.Redirect(w, r, u.String()+"?state=st-1&code=code-1", http.StatusFound)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			useSessions(t)
@@ -536,16 +579,43 @@ func TestLogin_SilentFallsBack(t *testing.T) {
 	}
 }
 
-// A URL that already asks for a fresh sign-in (prompt=login, a mount's
-// reauthenticate_after) is never tried silently.
-func TestLogin_SilentSkippedWhenPromptSet(t *testing.T) {
+// A URL that asks for a fresh sign-in (prompt=login, a mount's
+// reauthenticate_after) or for a strength of authentication (acr_values,
+// claims: mfa_options) is never tried silently, nor one at a link-local
+// address.
+func TestLogin_SilentSkipped(t *testing.T) {
+	for _, query := range []string{"prompt=login", "acr_values=phrh", "claims=%7B%7D"} {
+		useSessions(t)
+		f := newFakeWarden(t, "operator")
+		f.silent = true
+		f.authURL = f.srv.URL + "/authorize?state=st-1&" + query
+		run := login(t, f, nil, nil)
+		require.NoError(t, run.err, run.stderr)
+		assert.Empty(t, f.silentRequests(), query)
+		assert.NotContains(t, run.stderr, "with no browser", query)
+	}
+	for _, host := range []string{"169.254.169.254", "[fe80::1]", "0.0.0.0"} {
+		u, err := url.Parse("http://" + host + "/authorize")
+		require.NoError(t, err)
+		assert.False(t, silentAllowed(u), host)
+	}
+}
+
+// With a fixed port taken, a sign-in that needs the browser says so, naming
+// -callback-port, once the silent attempt has failed.
+func TestLogin_FixedPortTakenNeedsTheBrowser(t *testing.T) {
 	useSessions(t)
 	f := newFakeWarden(t, "operator")
-	f.silent = true
-	f.authURL = f.srv.URL + "/authorize?state=st-1&prompt=login"
-	run := login(t, f, nil, nil)
-	require.NoError(t, run.err, run.stderr)
-	assert.Empty(t, f.silentRequests())
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	run := login(t, f, nil, func() {
+		flagPort = busy.Addr().(*net.TCPAddr).Port
+		openBrowser = func(string) error { t.Error("no browser opens"); return nil }
+	})
+	require.Error(t, run.err)
+	assert.Contains(t, run.err.Error(), "is in use: choose another with -callback-port")
+	assert.Len(t, f.silentRequests(), 1, "the silent attempt came first")
 }
 
 // An authorization URL that isn't http or https is refused before anything
@@ -624,6 +694,27 @@ func TestLogin_SilentTrustsWardensCAAtWardensAddressOnly(t *testing.T) {
 		require.NoError(t, run.err, run.stderr)
 		assert.False(t, reached.Load(), "the handshake failed: the CA is Warden's, not this provider's")
 	})
+}
+
+// The silent request presents no client certificate, even at Warden's own
+// address, where the API client presents WARDEN_CLIENT_CERT: the URL is the
+// server's choice.
+func TestLogin_SilentSendsNoClientCertificate(t *testing.T) {
+	useSessions(t)
+	f := &fakeWarden{t: t, mount: "oidc", silent: true,
+		roles: []map[string]any{{"name": "operator", "description": "the operator role"}}}
+	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
+	f.srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	f.srv.StartTLS()
+	t.Cleanup(f.srv.Close)
+	cert, key := clientCertFiles(t)
+	run := login(t, f, map[string]string{api.EnvWardenCACert: writeCA(t, f.srv),
+		api.EnvWardenClientCert: cert, api.EnvWardenClientKey: key}, nil)
+	require.NoError(t, run.err, run.stderr)
+	seen := f.silentRequests()
+	require.Len(t, seen, 1)
+	require.NotNil(t, seen[0].TLS)
+	assert.Empty(t, seen[0].TLS.PeerCertificates, "no client certificate on the silent request")
 }
 
 func TestLogin_IdPErrorRelayed(t *testing.T) {
@@ -970,6 +1061,19 @@ func TestLogin_SessionDirOfTheShell(t *testing.T) {
 	key, err := keyring.Get("warden", sessionKeyItem(t, f))
 	require.NoError(t, err)
 	assert.Equal(t, userKey, key)
+}
+
+// A WARDEN_SESSION_DIR the session couldn't be saved in fails the login
+// before it starts: no authorization URL is asked for, no ticket issued.
+func TestLogin_BadSessionDirFailsFirst(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	f := newFakeWarden(t, "operator")
+	run := login(t, f, map[string]string{helpers.EnvSessionDir: "sessions"}, nil)
+	require.Error(t, run.err)
+	assert.Contains(t, run.err.Error(), "must be an absolute path")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Empty(t, f.redirectURI, "auth_url was never called")
 }
 
 // Logout removes the session file even when the keystore cannot be reached,
