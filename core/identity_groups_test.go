@@ -758,8 +758,7 @@ func TestGroups_Ownership(t *testing.T) {
 	c.auditManager = rec
 	ctx := rootCtx()
 	declareGroup(t, c, ctx, humanGroup("platform-admins"))
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 
 	const refusal = `group "platform-admins" is owned by the server's bootstrap block; edit the server config and restart instead`
 	resp := roleHTTP(t, c, root, http.MethodPut, "/v1/sys/identity/group/platform-admins",
@@ -982,8 +981,7 @@ func TestIdentityUsage(t *testing.T) {
 // returns data keyed by kind.
 func TestIdentityUsage_HTTP(t *testing.T) {
 	c := createTestCore(t)
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 	require.Equal(t, http.StatusCreated,
 		roleHTTP(t, c, root, http.MethodPost, "/v1/sys/identity/group/deployers", deployersBody()).StatusCode)
 
@@ -1030,8 +1028,7 @@ func TestGroups_OldSelectorsField(t *testing.T) {
 // handlers, and the token is checked.
 func TestGroups_RoleFilterAndHTTP(t *testing.T) {
 	c := createTestCore(t)
-	root, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	root := asRoot
 
 	resp := roleHTTP(t, c, root, http.MethodPost, "/v1/sys/identity/group/deployers", deployersBody())
 	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
@@ -1067,7 +1064,7 @@ func TestGroups_RoleFilterAndHTTP(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, resp.StatusCode)
 	resp = roleHTTP(t, c, root, http.MethodDelete, "/v1/sys/identity/group/deployers?type=virtual&expected_hash="+hash, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
-	_, _, err = c.identityStore.GetGroup(rootCtx(), "deployers")
+	_, _, err := c.identityStore.GetGroup(rootCtx(), "deployers")
 	assert.ErrorIs(t, err, ErrGroupNotFound)
 }
 

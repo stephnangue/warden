@@ -1100,10 +1100,9 @@ func TestHandleRequest_OneAuditDeviceFailing(t *testing.T) {
 		d.logRequestErr, d.logResponseErr = onRequest, onResponse
 		return d
 	}
-	// handle sends a request with a root token to a backend, through a core
-	// audited by devices, and says whether it reached the backend. The
-	// request is not a streamed one, whose answer is on its way before it can
-	// be audited.
+	// handle sends a request as root to a backend, through a core audited by
+	// devices, and says whether it reached the backend. The request is not a
+	// streamed one, whose answer is on its way before it can be audited.
 	handle := func(t *testing.T, devices ...*mockAuditDevice) (resp *logical.Response, err error, reached bool) {
 		t.Helper()
 		c := createTestCore(t)
@@ -1113,14 +1112,11 @@ func TestHandleRequest_OneAuditDeviceFailing(t *testing.T) {
 		}
 		backend := &mintingBackend{mockProvider: newMockProvider()}
 		mountGateway(t, c, "mintgw/", backend)
-		root, err := c.tokenStore.GenerateRootToken()
-		require.NoError(t, err)
 
 		hr := httptest.NewRequest(http.MethodGet, "/v1/mintgw/creds", nil)
-		hr.Header.Set(logical.HeaderWardenToken, root)
-		resp, err = c.handleCancelableRequest(ctx, &logical.Request{
-			Path: "mintgw/creds", Operation: logical.ReadOperation, HTTPRequest: hr,
-		})
+		req := &logical.Request{Path: "mintgw/creds", Operation: logical.ReadOperation, HTTPRequest: hr}
+		presentCredential(req, hr, asRoot)
+		resp, err = c.handleCancelableRequest(ctx, req)
 		return resp, err, backend.handled.Load()
 	}
 
@@ -1216,15 +1212,12 @@ func TestHandleRequest_BetweenTheAuditTeardownAndTheNextLoad(t *testing.T) {
 	core, _ := newCoreForAuditPersistTest(t)
 	backend := &mintingBackend{mockProvider: newMockProvider()}
 	mountGateway(t, core, "mintgw/", backend)
-	root, err := core.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
 	handle := func() (*logical.Response, error, bool) {
 		backend.handled.Store(false)
 		hr := httptest.NewRequest(http.MethodGet, "/v1/mintgw/creds", nil)
-		hr.Header.Set(logical.HeaderWardenToken, root)
-		resp, err := core.handleCancelableRequest(ctx, &logical.Request{
-			Path: "mintgw/creds", Operation: logical.ReadOperation, HTTPRequest: hr,
-		})
+		req := &logical.Request{Path: "mintgw/creds", Operation: logical.ReadOperation, HTTPRequest: hr}
+		presentCredential(req, hr, asRoot)
+		resp, err := core.handleCancelableRequest(ctx, req)
 		return resp, err, backend.handled.Load()
 	}
 
