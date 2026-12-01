@@ -63,8 +63,8 @@ func (t *ServiceTokenType) ValidateValue(tokenValue string) bool {
 }
 
 // ComputeID returns the ID a service token value is stored under. A legacy
-// value keeps the ID prefix it was stored with; any other value, including a
-// custom dev-mode root token value, takes the current one.
+// value keeps the ID prefix it was stored with; any other value takes the
+// current one.
 func (t *ServiceTokenType) ComputeID(lookupValue string) string {
 	prefix := serviceTokenIDPrefix
 	if strings.HasPrefix(lookupValue, legacyServiceTokenValuePrefix) {
