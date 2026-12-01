@@ -19,8 +19,8 @@ HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
 echo "Step-down on port $PORT: HTTP $HTTP_CODE"
 
 # Step-down needs a sudo grant. A refusal means the caller is not authorized,
-# which no test expects (the operator's group may have expired: run setup.sh
-# again); any other code (204 accepted, 503 or 307 mid-election) is left to
+# which no test expects (the operator's group may have expired: run
+# teardown.sh, then setup.sh); any other code (204 accepted, 503 or 307 mid-election) is left to
 # the caller to judge.
 if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
   echo "ERROR: step-down refused (HTTP $HTTP_CODE)"

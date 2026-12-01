@@ -7,7 +7,7 @@ Headless service (per-pod DNS for inter-node cluster comms and direct
 operator access while pods are NotReady):
   pod-name.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local
 
-{{ if trim .Values.bootstrap.hcl -}}
+{{ if include "warden.bootstrapHCL" . -}}
 FIRST BOOT — no root token
 ==========================
 The server config holds a bootstrap block (bootstrap.hcl): the cluster
@@ -17,6 +17,10 @@ check what it applied:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "warden.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }} &
   export WARDEN_ADDR=https://127.0.0.1:{{ .Values.service.port }} WARDEN_CACERT=<the TLS Secret's ca.crt>
+{{- if .Values.tls.certManager.enabled }}
+  # cert-manager's certificate names the Service, not 127.0.0.1:
+  export WARDEN_TLS_SERVER_NAME={{ include "warden.fullname" . }}
+{{- end }}
 
   # Through an oidc mount, a person signs in:
   warden login -path=<the oidc mount>

@@ -135,9 +135,11 @@ func TestStandbyForwardTimeoutHandling(t *testing.T) {
 
 	h.SignalNode(t, leaderNode, syscall.SIGSTOP)
 
-	// A connection error, the client's timeout included, is status 0.
-	status, _ := h.TryRequest("GET", fmt.Sprintf("%s/v1/sys/namespaces?warden-list=true", h.NodeURL(standby)),
-		h.OperatorHeaders(nil), "")
+	// A connection error, the timeout included, is status 0. The request
+	// gives up within 10s, inside the HA lock's 15s TTL, so the paused
+	// leader still holds the lock: no failover answers it.
+	status, _ := h.TryRequestWithin(10*time.Second, "GET",
+		fmt.Sprintf("%s/v1/sys/namespaces?warden-list=true", h.NodeURL(standby)), h.OperatorHeaders(nil), "")
 
 	h.SignalNode(t, leaderNode, syscall.SIGCONT)
 	time.Sleep(3 * time.Second)

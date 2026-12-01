@@ -43,6 +43,8 @@ echo ""
 echo "Cleaning up generated files..."
 rm -f "$SCRIPT_DIR/configs/seal.key"
 rm -rf "$SCRIPT_DIR/.configs"
+# The root token an older setup.sh wrote.
+rm -f "$SCRIPT_DIR/.root_token"
 rm -f "$SCRIPT_DIR/.logs"/*.log
 rm -rf "$SCRIPT_DIR/loadbalancer/certs"
 rm -rf "$SCRIPT_DIR/.certs"

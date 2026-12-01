@@ -51,6 +51,8 @@ docker exec e2e-postgres-warden psql -U warden -d warden -c \
 echo ""
 echo "Cleaning up local state..."
 rm -rf "$SCRIPT_DIR/.configs"
+# The root token an older setup.sh wrote.
+rm -f "$SCRIPT_DIR/.root_token"
 rm -f "$SCRIPT_DIR/.logs"/*.log
 rm -f "$SCRIPT_DIR/configs/seal.key"
 
