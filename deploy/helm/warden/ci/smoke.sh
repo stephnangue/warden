@@ -128,12 +128,12 @@ log "asserting exactly one pod initialized the storage"
 inits=0
 for i in 0 1 2; do
   pod_logs "$i"
-  if grep -q 'initialized with no root token' "$WORK/logs-$i"; then
+  if grep -q 'initialized from the bootstrap block' "$WORK/logs-$i"; then
     inits=$((inits + 1))
   fi
 done
 [ "$inits" -eq 1 ] \
-  || fail "expected exactly one pod to log 'initialized with no root token'; got $inits"
+  || fail "expected exactly one pod to log 'initialized from the bootstrap block'; got $inits"
 
 # --- 7. Port-forward to the Service. -------------------------------
 # A port-forward is a TCP tunnel: the client certificate's handshake

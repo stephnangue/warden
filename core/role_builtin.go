@@ -160,7 +160,7 @@ EOT
 	{
 		role: &logical.Role{
 			Name: builtinRootRole,
-			Description: "Every check skipped, as for a root token: the break-glass. Granted only by a group the " +
+			Description: "Every check skipped: the break-glass. Granted only by a group the " +
 				"server's bootstrap block declares, until its valid_until, at most 7 days ahead; root namespace " +
 				"only, and with a key proof from every credential. The grant is the root policy, not a body.",
 			Policies:     []string{rootPolicyName},

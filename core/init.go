@@ -393,7 +393,7 @@ func (c *Core) initializeInternal(ctx context.Context, initParams *InitParams) (
 
 	// Generate a new root token, unless asked for none.
 	if initParams.SkipRootToken {
-		c.logger.Info("initialized with no root token")
+		c.logger.Info("initialized")
 	} else {
 		rootToken, err := c.tokenStore.GenerateRootToken()
 		if err != nil {
@@ -647,7 +647,7 @@ func (a *AutoInit) Pass(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		c.logger.Info("initialized from the bootstrap block: no root token was minted")
+		c.logger.Info("initialized from the bootstrap block")
 		if c.Sealed() {
 			return errors.New("initialized; unsealing on the next pass")
 		}

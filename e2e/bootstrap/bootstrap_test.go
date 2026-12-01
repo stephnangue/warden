@@ -107,14 +107,12 @@ func TestBootstrapCluster_FirstBoot(t *testing.T) {
 	c.Start()
 	c.WaitUnsealed()
 	leader := c.WaitActive()
-	inits, rootless := 0, 0
+	inits := 0
 	for n := 1; n <= 3; n++ {
-		assert.NotContains(t, c.Log(n), "root token generated", "node %d", n)
+		assert.NotContains(t, c.Log(n), "root token generated", "node %d: no root token is minted", n)
 		inits += len(c.LogEntries(n, "initialized from the bootstrap block"))
-		rootless += len(c.LogEntries(n, "initialized with no root token"))
 	}
 	assert.Equal(t, 1, inits, "one node initialized")
-	assert.Equal(t, 1, rootless, "and said it minted no root token")
 	run := c.WaitLog(c.Node(leader), "bootstrap: run done", 0)
 	assert.EqualValues(t, 2, run["applied"], "the mount and the group: %v", run)
 
