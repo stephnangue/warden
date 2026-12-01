@@ -1,21 +1,32 @@
 # Quickstart overrides for local development on kind / minikube / k3s.
 #
+#   kubectl create namespace warden
+#   # The TLS Secret warden-tls, and in ./dev-certs a client certificate
+#   # this profile grants warden-admin: ca.crt, dev-admin.crt, dev-admin.key.
+#   bash ./deploy/helm/dev-certs.sh warden warden ./dev-certs
+#
 #   helm install warden ./deploy/helm/warden \
-#     -n warden --create-namespace \
+#     -n warden \
 #     -f ./deploy/helm/warden/values-dev.yaml \
 #     --set tls.existingSecret=warden-tls \
 #     --set storage.connectionUrl='postgres://warden:warden@warden-postgres:5432/warden?sslmode=disable' \
 #     --set seal.static.existingSecret=warden-seal \
 #     --set seal.static.keyId=dev-2026-05-15
 #
+# The cluster initializes itself and mints no root token. Once the pod is
+# Ready, the certificate is the way in, over a port-forward, whose TLS
+# handshake reaches Warden directly:
+#
+#   kubectl -n warden port-forward svc/warden 8400:8400 &
+#   export WARDEN_ADDR=https://127.0.0.1:8400 WARDEN_CACERT=./dev-certs/ca.crt
+#   export WARDEN_CLIENT_CERT=./dev-certs/dev-admin.crt WARDEN_CLIENT_KEY=./dev-certs/dev-admin.key
+#   export WARDEN_ROLE=warden-admin
+#   warden read sys/bootstrap
+#
 # WARNING: these defaults shrink the cluster to a single replica and
 # switch to a static seal key for unattended unsealing. They are
 # explicitly NOT safe for production — see deploy/helm/warden/values.yaml
 # for the production baseline.
-#
-# This profile declares no bootstrap block, so the cluster still waits for
-# a manual sys/init (see the install notes), which is deprecated. It gets a
-# bootstrap block before manual init is removed.
 
 replicaCount: 1
 
@@ -39,6 +50,26 @@ podDisruptionBudget:
 
 # Topology spread across zones makes no sense for a 1-pod kind cluster.
 topologySpreadConstraints: []
+
+# Who may operate the dev cluster: a client certificate, CN dev-admin,
+# signed by the CA of the TLS Secret (dev-certs.sh), holds warden-admin. The
+# cert mount trusts that CA, which the chart mounts at /certs and the
+# listener already uses as its client CA, and root's auto_auth_path names
+# the mount, so the certificate needs no login. A certificate pinned to its
+# CN holds warden-admin with no key proof; over a port-forward the handshake
+# proves the key anyway.
+bootstrap:
+  hcl: |
+    auto_auth_path = "auth/dev/"
+
+    auth "cert" "dev" {
+      config = { trusted_ca_pem = "file:///certs/ca.crt" }
+    }
+
+    group "dev-admins" {
+      roles = ["warden-admin"]
+      rules = [{ mount = ["auth/dev/"], cn = ["dev-admin"] }]
+    }
 
 probes:
   startup:
