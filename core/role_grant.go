@@ -19,6 +19,9 @@ const (
 	noRoleSelectedGateway    = "no role selected: put the role in the URL (role/<name>/), set X-Warden-Role, or set the provider's default_role"
 	noRoleSelectedOperations = "no role selected: set the role query parameter (?role=<name>) or X-Warden-Role"
 	noRoleSelectedAccess     = noRoleSelectedOperations
+	// noRoleSelectedFilter answers a request whose role= a path's own role
+	// field took (operationsRole): there it filters, and selects nothing.
+	noRoleSelectedFilter = "no role selected: on this path role= is the path's own filter and selects no role; select the role with X-Warden-Role"
 )
 
 // errNoRoleSelected refuses implicit auth for a request that selects no role,

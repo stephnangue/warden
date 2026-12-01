@@ -1025,7 +1025,8 @@ func TestGroups_OldSelectorsField(t *testing.T) {
 
 // TestGroups_RoleFilterAndHTTP drives the paths through the request path:
 // LIST ?role= and ?type=, and DELETE ?type= and ?expected_hash=, reach the
-// handlers, and the token is checked.
+// handlers, and the caller is authorized: as root with no token, or by the
+// token it presents.
 func TestGroups_RoleFilterAndHTTP(t *testing.T) {
 	c := createTestCore(t)
 	root := asRoot

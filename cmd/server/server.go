@@ -488,6 +488,16 @@ func run(cmd *cobra.Command, args []string) error {
 	info[key] = strings.Join(envVarKeys, ", ")
 	infoKeys = append(infoKeys, key)
 
+	// The signer's token is read when a node becomes active, so a later edit
+	// of its file is picked up; it must resolve on every node at start, as
+	// the seals' references do, or a standby missing it fails only once it
+	// takes over.
+	if conf.Signer != nil {
+		if _, err := conf.Signer.ResolvedToken(); err != nil {
+			return err
+		}
+	}
+
 	barrierSeal, barrierWrapper, unwrapSeal, seals, sealConfigError, err := setSeal(conf, logger, &infoKeys, info)
 	// Check error here
 	if err != nil {
@@ -913,13 +923,13 @@ func effectiveSealType(seals []config.KMS, s config.KMS) string {
 // doesn't resolve here is a warning, as in the block: CI holds no secret.
 func validateConfig(conf *config.Config, out io.Writer) error {
 	errs := 0
-	// A reference that resolves to nothing, or to another reference, is wrong
-	// wherever it is checked; one that doesn't resolve here may resolve where
-	// the server runs.
+	// A reference that resolves to nothing, to another reference, or names a
+	// relative path is wrong wherever it is checked; one that doesn't resolve
+	// here may resolve where the server runs.
 	checkReference := func(err error) {
 		switch {
 		case err == nil:
-		case errors.Is(err, config.ErrReferenceEmpty), errors.Is(err, config.ErrReferenceToReference):
+		case config.ReferenceWrongEverywhere(err):
 			errs++
 			fmt.Fprintf(out, "error: %v\n", err)
 		default:

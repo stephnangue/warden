@@ -372,11 +372,15 @@ func initWithRecoveryKey(t *testing.T, c *Core) {
 	require.NoError(t, c.UnsealWithStoredKeys(ctx))
 }
 
-// A cluster initialized with a recovery key re-encrypts both its stored keys
-// and its recovery key when the seal's key rotates.
+// A cluster initialized by hand with a recovery key re-encrypts both its
+// stored keys and its recovery key when the seal's key rotates, with no
+// warning.
 func TestUpgradeKeys_RecoveryKeyFollowsTheSealKey(t *testing.T) {
 	ctx := context.Background()
-	c, w := rotatingSealCore(t, nil)
+	logs := &lockedBuffer{}
+	log, _ := logger.NewGatedLogger(&logger.Config{Level: logger.WarnLevel, Outputs: []io.Writer{logs}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	c, w := rotatingSealCore(t, log)
 	initWithRecoveryKey(t, c)
 	assert.Equal(t, "k1", storedKeyID(t, c, recoveryKeyPath))
 
@@ -385,6 +389,7 @@ func TestUpgradeKeys_RecoveryKeyFollowsTheSealKey(t *testing.T) {
 	require.NoError(t, c.UnsealWithStoredKeys(ctx))
 	assert.Equal(t, "k2", storedKeyID(t, c, StoredBarrierKeysPath))
 	assert.Equal(t, "k2", storedKeyID(t, c, recoveryKeyPath))
+	assert.NotContains(t, logs.String(), "upgrade seal keys failed")
 }
 
 // A recovery key that can't be upgraded is reported, and the stored keys are

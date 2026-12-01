@@ -30,6 +30,20 @@ var ErrReferenceEmpty = errors.New("empty")
 // one, it is wrong wherever it is checked.
 var ErrReferenceToReference = errors.New("names a value that is itself a reference, which the seal would resolve again")
 
+// ErrReferenceNotAbsolute is wrapped in the error of a "file://" reference
+// whose path is relative. Like an empty one, it is wrong wherever it is
+// checked: no server resolves it.
+var ErrReferenceNotAbsolute = errors.New("not an absolute path")
+
+// ReferenceWrongEverywhere reports whether err, a reference's error, is one
+// that no server would resolve either (empty, a reference to a reference, a
+// relative path): a check of a config in CI reports it as an error, where a
+// file or a variable absent there is a warning.
+func ReferenceWrongEverywhere(err error) bool {
+	return errors.Is(err, ErrReferenceEmpty) || errors.Is(err, ErrReferenceToReference) ||
+		errors.Is(err, ErrReferenceNotAbsolute)
+}
+
 // IsReference reports whether value is a reference.
 func IsReference(value string) bool {
 	_, _, ok := splitReference(value)
@@ -87,7 +101,7 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 	case "file":
 		b, err := readReferencedFile(target)
 		if err != nil {
-			return "", true, fmt.Errorf("%s: file %s: %s", field, target, err)
+			return "", true, fmt.Errorf("%s: file %s: %w", field, target, err)
 		}
 		raw = strings.TrimPrefix(string(b), utf8BOM)
 	case "env":
@@ -109,7 +123,7 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 // blocks), at most maxReferencedFile bytes. Its error is the reason alone.
 func readReferencedFile(path string) ([]byte, error) {
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("not an absolute path")
+		return nil, ErrReferenceNotAbsolute
 	}
 	info, err := os.Stat(path)
 	if err != nil {

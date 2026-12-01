@@ -47,6 +47,12 @@ func TestPathDev_OnlyOnAPlayground(t *testing.T) {
 		patterns = append(patterns, p.Pattern)
 	}
 	assert.ElementsMatch(t, []string{"dev/jwt", "dev/scenarios", "dev/audit"}, patterns)
+
+	// dev/audit's role is a filter of its own, so on a playground role= is
+	// no role selector there (operationsRole); dev/jwt declares none.
+	playgroundBackend := NewSystemBackend(c, c.logger)
+	assert.True(t, playgroundBackend.PathDeclaresField("dev/audit", "role"))
+	assert.False(t, playgroundBackend.PathDeclaresField("dev/jwt", "role"))
 }
 
 func TestHandleDevJWT(t *testing.T) {
@@ -263,8 +269,6 @@ func TestDevHandlers_RefuseSubNamespaces(t *testing.T) {
 	assert.Empty(t, fake.minted, "nothing was minted")
 }
 
-// The bootstrap goes through HandleRequest as the root token, with a JSON body,
-// and stops at the first failing step, naming it.
 // The playground's setup writes as an in-process caller with the root policy
 // and no token value, named in the audit, and needs no root token. The first
 // failure stops it and names the step.
@@ -296,8 +300,19 @@ func TestRunDevBootstrap(t *testing.T) {
 	assert.Equal(t, devTokenType, entry.Auth.TokenType)
 	assert.Equal(t, "playground-bootstrap-01", entry.Request.ID)
 
+	// It carries no bootstrap mark: what it creates is an ordinary API
+	// object, which the API may change.
+	group := playground.Step{Path: "sys/identity/group/pg-group", Operation: "create",
+		Data: map[string]any{"type": "virtual", "rules": []any{map[string]any{"mount": []any{"auth/none/"}, "sub": []any{"x"}}}}}
+	require.NoError(t, c.RunDevBootstrap(ctx, []playground.Step{group}))
+	g, _, err := c.identityStore.GetGroup(ctx, "pg-group")
+	require.NoError(t, err)
+	require.NotNil(t, g)
+	assert.False(t, g.Declarative, "not the bootstrap block's")
+	assert.Nil(t, g.Declared)
+
 	bad := playground.Step{Path: "sys/policies/cbp/pg-bad", Operation: "create", Data: map[string]any{"policy": "not hcl {"}}
-	err := c.RunDevBootstrap(ctx, []playground.Step{bad, policy("pg-after")})
+	err = c.RunDevBootstrap(ctx, []playground.Step{bad, policy("pg-after")})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sys/policies/cbp/pg-bad", "the failing step is named")
 	assert.False(t, exists("pg-after"), "the first failure stops the bootstrap")
