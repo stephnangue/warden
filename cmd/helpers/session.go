@@ -84,6 +84,66 @@ func SessionDir() (string, error) {
 	return filepath.Join(home, ".warden", "sessions"), nil
 }
 
+// sessionDirFromEnv reports whether WARDEN_SESSION_DIR names the session
+// directory.
+func sessionDirFromEnv() bool {
+	return sessionDirOverride == "" && os.Getenv(EnvSessionDir) != ""
+}
+
+// CheckSessionDir checks, before a sign-in, that the session directory can
+// keep its session: WARDEN_SESSION_DIR names an absolute path, and a
+// directory it names is the user's alone. A sign-in that could not save its
+// session fails before a ticket is issued.
+func CheckSessionDir() error {
+	dir, err := SessionDir()
+	if err != nil {
+		return err
+	}
+	return checkSessionDirPrivate(dir)
+}
+
+// checkSessionDirPrivate refuses a directory WARDEN_SESSION_DIR names that
+// isn't the user's alone: another user could plant a session there, which
+// this CLI would present, or read one. One that doesn't exist yet passes,
+// and SaveSession makes it 0700. The default directory, under the user's
+// home, isn't checked here: SaveSession restricts it.
+func checkSessionDirPrivate(dir string) error {
+	if !sessionDirFromEnv() {
+		return nil
+	}
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := refuseSymlink(dir); err != nil {
+		return err
+	}
+	if !privateToUser(fi, true) {
+		return fmt.Errorf("%s names %s, which is not yours alone (another user's, or open to others: %v): "+
+			"make it yours alone (chmod 700) or name another directory", EnvSessionDir, dir, fi.Mode().Perm())
+	}
+	return nil
+}
+
+// checkSessionFilePrivate refuses a session file, in a directory
+// WARDEN_SESSION_DIR names, that another user owns or may write.
+func checkSessionFilePrivate(path string) error {
+	if !sessionDirFromEnv() {
+		return nil
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !privateToUser(fi, false) {
+		return fmt.Errorf("the session file %s is not yours alone (another user's, or writable by others): remove it", path)
+	}
+	return nil
+}
+
 // NormalizeAddr returns addr in the one form a session is keyed by: scheme
 // and host lower-cased, the default port made explicit, no trailing slash. So
 // HTTPS://Host:443/ and https://host name one session.
@@ -141,7 +201,13 @@ func SaveSession(s *Session) error {
 	if err := refuseSymlink(dir); err != nil {
 		return err
 	}
-	// A directory that already existed keeps its mode through MkdirAll.
+	// One WARDEN_SESSION_DIR names is refused unless it is the user's alone,
+	// never changed: its mode is the user's choice.
+	if err := checkSessionDirPrivate(dir); err != nil {
+		return err
+	}
+	// The default directory, if it already existed, keeps its mode through
+	// MkdirAll: it is restricted to its owner.
 	if fi, err := os.Stat(dir); err == nil && fi.Mode().Perm()&^0o700 != 0 {
 		if err := os.Chmod(dir, 0o700); err != nil {
 			return fmt.Errorf("restricting the session directory to its owner: %w", err)
@@ -209,11 +275,17 @@ func LoadSession(addr, ns string) (*Session, error) {
 	if err := refuseSymlink(dir); err != nil {
 		return nil, err
 	}
+	if err := checkSessionDirPrivate(dir); err != nil {
+		return nil, err
+	}
 	path := sessionPath(dir, addr, ns)
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err := refuseSymlink(path); err != nil {
+		return nil, err
+	}
+	if err := checkSessionFilePrivate(path); err != nil {
 		return nil, err
 	}
 	data, err := readNoFollow(path)

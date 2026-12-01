@@ -328,7 +328,7 @@ func TestPlayground(t *testing.T) {
 
 	t.Run("0 the reader signs in with no browser and no root token", func(t *testing.T) {
 		banner := e.out.String()
-		assert.Contains(t, banner, "  $ export WARDEN_SESSION_DIR=$(mktemp -d)\n  $ warden login\n")
+		assert.Contains(t, banner, "  $ WARDEN_SESSION_DIR=$(mktemp -d) && export WARDEN_SESSION_DIR &&\n      warden login\n")
 		for _, gone := range []string{"Root Token", "Unseal Key", "WARDEN_TOKEN"} {
 			assert.NotContains(t, banner, gone)
 		}

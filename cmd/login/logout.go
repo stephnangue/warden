@@ -17,8 +17,9 @@ Usage: warden logout
 
   Deletes the session warden login saved for the current Warden address and
   namespace (or, when the namespace has none, the nearest parent's, which is
-  the one commands use there), and the key it keeps in the OS keystore. The
-  session token itself stays valid until it
+  the one commands use there), and the key it keeps in the OS keystore, if
+  any: with WARDEN_SESSION_DIR set, the key is in the session file, and the
+  keystore is left alone. The session token itself stays valid until it
   expires: a session cannot be revoked before; disabling its auth mount ends
   every session it issued.
 
