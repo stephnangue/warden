@@ -287,7 +287,7 @@ func pfLoad(t *testing.T, extra string, validateOnly bool) *core.BootstrapPrefli
 	require.NoError(t, os.WriteFile(path, []byte(preflightBase+extra), 0o600))
 	conf, err := config.LoadConfig(path)
 	require.NoError(t, err)
-	return preflightBootstrap(conf, false, validateOnly)
+	return preflightBootstrap(conf, false, validateOnly, false)
 }
 
 // pfMessages returns the errors and the warnings of pf, as their messages.
@@ -575,7 +575,7 @@ func TestPreflight_Warnings(t *testing.T) {
 		"\n"), 0o600))
 	conf, err := config.LoadConfig(path)
 	require.NoError(t, err)
-	_, warnings = pfMessages(preflightBootstrap(conf, false, false))
+	_, warnings = pfMessages(preflightBootstrap(conf, false, false, false))
 	assert.True(t, has(warnings, `bootstrap: auth "operators": every listener requires a client certificate`), "%q", warnings)
 	assert.True(t, has(warnings, "bootstrap: no audit device is declared"), "%q", warnings)
 

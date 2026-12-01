@@ -112,7 +112,7 @@ brd: test-unit
 	@go build -v -o warden .
 	@echo "✓ Warden built successfully"
 	@echo "Starting warden in dev mode..."
-	@./warden server --dev --dev-root-token=root
+	@./warden server --dev
 
 # Ultra-fast rebuild (code changes only - no logs)
 brd-fast:

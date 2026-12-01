@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sync/atomic"
@@ -31,6 +32,9 @@ type ApiListener struct {
 	tlsCertFile string
 	tlsKeyFile  string
 	stopped     atomic.Bool
+
+	// ln is the socket Bind bound, which Start serves; nil until then.
+	ln net.Listener
 }
 
 type ApiListenerConfig struct {
@@ -156,6 +160,23 @@ func (l *ApiListener) Type() string {
 	return "api"
 }
 
+// Bind binds the listener's TCP socket now, before Start, which then serves
+// it: a connection made in between waits in the backlog until Start serves
+// it. Dev mode binds before it initializes, since its first bootstrap run
+// reaches the identity provider on the dev listener. Not safe to call
+// concurrently with Start.
+func (l *ApiListener) Bind() error {
+	if l.ln != nil {
+		return nil
+	}
+	ln, err := net.Listen("tcp", l.server.Addr)
+	if err != nil {
+		return err
+	}
+	l.ln = ln
+	return nil
+}
+
 // Start begins the HTTP server and listens for shutdown signal
 // Returns an error channel that will receive any startup errors
 func (l *ApiListener) Start(ctx context.Context) error {
@@ -165,10 +186,18 @@ func (l *ApiListener) Start(ctx context.Context) error {
 		var err error
 		if l.tlsDisable {
 			l.logger.Info("starting HTTP server", logger.String("address", l.server.Addr))
-			err = l.server.ListenAndServe()
+			if l.ln != nil {
+				err = l.server.Serve(l.ln)
+			} else {
+				err = l.server.ListenAndServe()
+			}
 		} else {
 			l.logger.Info("starting HTTPS server", logger.String("address", l.server.Addr))
-			err = l.server.ListenAndServeTLS(l.tlsCertFile, l.tlsKeyFile)
+			if l.ln != nil {
+				err = l.server.ServeTLS(l.ln, l.tlsCertFile, l.tlsKeyFile)
+			} else {
+				err = l.server.ListenAndServeTLS(l.tlsCertFile, l.tlsKeyFile)
+			}
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errChan <- err
@@ -200,6 +229,11 @@ func (l *ApiListener) Stop() error {
 	defer cancel()
 
 	err := l.server.Shutdown(ctx)
+	if l.ln != nil {
+		// A socket Bind bound and Start never served is not the server's to
+		// close; one it served is closed already.
+		_ = l.ln.Close()
+	}
 	if err != nil {
 		l.logger.Error("error when shutting down the http server", logger.Err(err))
 		return err
