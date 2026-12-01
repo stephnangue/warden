@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1369,6 +1372,171 @@ func TestClient_RawRequestWithContext_Basic(t *testing.T) {
 		t.Fatalf("RawRequestWithContext failed: %v", err)
 	}
 	resp.Body.Close()
+}
+
+// A redirect comes back as a *RedirectError naming where it points, and is not
+// followed, by the default client or by a caller's client with no redirect
+// policy of its own: a standby that can't forward a request answers so, and a
+// followed redirect would carry the request's credentials elsewhere.
+func TestClient_RawRequestWithContext_RedirectIsAnError(t *testing.T) {
+	var followed atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Add(1)
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	for name, hc := range map[string]*http.Client{
+		"default client":             nil,
+		"caller's client, no policy": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := DefaultConfig()
+			config.Address = server.URL
+			if hc != nil {
+				config.HttpClient = hc
+			}
+			client, err := NewClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.SetToken("t")
+
+			_, err = client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodPut, "/v1/sys/policies/cbp/p"))
+			var re *RedirectError
+			if !errors.As(err, &re) {
+				t.Fatalf("expected a *RedirectError, got %v", err)
+			}
+			if re.StatusCode != http.StatusTemporaryRedirect || re.Location != target.URL+"/v1/sys/policies/cbp/p" {
+				t.Errorf("got %d to %q", re.StatusCode, re.Location)
+			}
+			if n := followed.Load(); n != 0 {
+				t.Errorf("the redirect was followed %d times", n)
+			}
+			if hc != nil && hc.CheckRedirect != nil {
+				t.Error("the caller's client was changed")
+			}
+		})
+	}
+}
+
+// A caller's own redirect policy is kept: NewClient gives the default only to
+// a client that has none.
+func TestNewClient_KeepsCallersRedirectPolicy(t *testing.T) {
+	var followed atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Add(1)
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	config.HttpClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/sys/mounts"))
+	if err != nil {
+		t.Fatalf("the caller's policy follows the redirect, got %v", err)
+	}
+	resp.Body.Close()
+	if n := followed.Load(); n != 1 {
+		t.Errorf("the redirect was followed %d times, want 1", n)
+	}
+}
+
+// A signer's error stops the request: nothing goes out unsigned, on the first
+// attempt or on a retry.
+func TestClient_RawRequestWithContext_SignerErrorSendsNothing(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	boom := errors.New("boom")
+	for name, tc := range map[string]struct{ failOn, wantHits int32 }{
+		"first attempt": {failOn: 1, wantHits: 0},
+		"retry":         {failOn: 2, wantHits: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hits.Store(0)
+			config := DefaultConfig()
+			config.Address = server.URL
+			config.MaxRetries = 1
+			config.MinRetryWait, config.MaxRetryWait = time.Millisecond, time.Millisecond
+			client, err := NewClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			client.SetRequestSigner(func(*http.Request) error {
+				if calls.Add(1) == tc.failOn {
+					return boom
+				}
+				return nil
+			})
+
+			_, err = client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/sys/mounts"))
+			var pe *ProofError
+			if !errors.As(err, &pe) || !errors.Is(err, boom) {
+				t.Fatalf("expected a *ProofError wrapping the signer's, got %v", err)
+			}
+			if got := hits.Load(); got != tc.wantHits {
+				t.Errorf("the server got %d requests, want %d", got, tc.wantHits)
+			}
+		})
+	}
+}
+
+// The With methods copy the client under its lock, so they run beside other
+// goroutines' requests and setters. The race detector checks it.
+func TestClient_WithMethodsBesideRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetSession("t0", func(*http.Request) error { return nil })
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 20 {
+				ns := fmt.Sprintf("team-%d-%d", i, j)
+				c := client.WithNamespace(ns).WithRole("operator").WithProvider("aws")
+				if got := c.Namespace(); got != ns {
+					t.Errorf("namespace %q, want %q", got, ns)
+				}
+				resp, err := c.RawRequestWithContext(context.Background(), c.NewRequest(http.MethodGet, "/v1/sys/mounts"))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				resp.Body.Close()
+				client.SetSession(fmt.Sprintf("t%d", j), nil)
+				client.SetRole(fmt.Sprintf("role-%d", j))
+				client.SetNamespace(fmt.Sprintf("ns-%d", j))
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestClient_ReadEnvironment_WardenAddress(t *testing.T) {
