@@ -65,6 +65,12 @@ type AuthServerConfig struct {
 	// past), as an identity provider whose policy ignores those requests
 	// does. For tests of the client's own checks.
 	IgnoreReauthentication bool
+	// Silent makes the authorization endpoint answer prompt=none by signing the
+	// person in, as for any other request: a dev identity provider, whose one
+	// person needs no page. Without it prompt=none gets login_required, as a
+	// real identity provider answers a request that carries no session, and the
+	// client opens the browser.
+	Silent bool
 }
 
 // AuthServer is the bank's authorization server. Its one grant is the RFC 8693
@@ -86,6 +92,7 @@ type AuthServer struct {
 	people       map[string]map[string]any
 	acrs         map[string][]string
 	ignoreReauth bool
+	silent       bool
 	codes        *codeStore
 	sessions     *sessionStore
 }
@@ -129,6 +136,7 @@ func NewAuthServer(cfg AuthServerConfig) (*AuthServer, error) {
 		people:       people,
 		acrs:         maps.Clone(cfg.ACRs),
 		ignoreReauth: cfg.IgnoreReauthentication,
+		silent:       cfg.Silent,
 		codes:        newCodeStore(),
 		sessions:     &sessionStore{started: map[string]time.Time{}},
 	}, nil

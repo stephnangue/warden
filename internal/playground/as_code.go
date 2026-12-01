@@ -195,6 +195,11 @@ func (a *AuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	case !slices.Contains(strings.Fields(q.Get("scope")), "openid"):
 		refuse("invalid_scope", "the openid scope is required")
 		return
+	case slices.Contains(strings.Fields(q.Get("prompt")), "none") && !a.silent:
+		// OpenID Connect Core 1.0, 3.1.2.6: a sign-in that needs a page is
+		// login_required when the client asks for none.
+		refuse("login_required", "this identity provider signs a person in only through the browser")
+		return
 	}
 	subject := q.Get("login_hint")
 	if subject == "" {

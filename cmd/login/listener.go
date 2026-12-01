@@ -81,7 +81,12 @@ func listenError(port int, err error) error {
 
 // RedirectURI is the redirect URI the login passes to auth_url.
 func (l *callbackListener) RedirectURI() string {
-	return fmt.Sprintf("http://localhost:%d%s", l.port, callbackPath)
+	return callbackRedirectURI(l.port)
+}
+
+// callbackRedirectURI is the redirect URI of a listener on port.
+func callbackRedirectURI(port int) string {
+	return fmt.Sprintf("http://localhost:%d%s", port, callbackPath)
 }
 
 // Serve starts answering redirects carrying state.

@@ -620,6 +620,18 @@ func (c *Client) Address() string {
 	return c.addr.String()
 }
 
+// TLSConfig returns a copy of the TLS configuration the client verifies the
+// Warden server with, nil when none was set: the roots it trusts, a client
+// certificate when one is configured, and the rest.
+func (c *Client) TLSConfig() *tls.Config {
+	c.modifyLock.RLock()
+	defer c.modifyLock.RUnlock()
+	if c.config == nil {
+		return nil
+	}
+	return c.config.TLSConfig()
+}
+
 // SetLimiter will set the rate limiter for this client.
 // This method is thread-safe.
 // rateLimit and burst are specified according to https://godoc.org/golang.org/x/time/rate#NewLimiter

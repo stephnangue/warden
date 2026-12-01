@@ -169,6 +169,27 @@ func TestOIDCLogin_EndToEnd(t *testing.T) {
 	assert.Equal(t, ticket, h.SessionTicket(t, home))
 }
 
+// An identity provider that signs a person in with no page, as dev mode's
+// will: warden login signs in from the CLI itself, with no browser and no URL
+// printed, and the session works as any other. The provider signs in its
+// default person, since a silent sign-in names nobody.
+func TestOIDCLogin_Silent(t *testing.T) {
+	e := newHumanEnv(t, func(c *playground.AuthServerConfig) {
+		c.Silent = true
+		c.People[playground.DefaultPerson] = map[string]any{"roles": []any{"Warden.Operator"}}
+	})
+	home := t.TempDir()
+
+	run := e.login(t, home, personAda, "-role="+e.role)
+	require.NoError(t, run.Err, run.Stderr)
+	assert.Contains(t, run.Stderr, "with no browser")
+	assert.NotContains(t, run.Stderr, "/authorize?", "no URL printed, no browser opened")
+	assert.Contains(t, run.Stderr, fmt.Sprintf("Using role %q", e.role))
+
+	_, stderr, err := h.SessionCLI(t, e.port, home, nil, "list", "sys/providers")
+	require.NoError(t, err, stderr)
+}
+
 // warden role use switches the role the session's commands run under, with
 // no new login.
 func TestOIDCLogin_RoleUse(t *testing.T) {
