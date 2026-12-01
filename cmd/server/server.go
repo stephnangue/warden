@@ -283,6 +283,12 @@ func init() {
 	ServerCmd.Flags().BoolVar(&flagDevTLSRequireClientCert, "dev-tls-require-client-cert", false, "Require client certificates when CA cert is configured in dev mode")
 	ServerCmd.Flags().BoolVar(&flagDevTLSSpiffe, "dev-tls-spiffe", false, "Serve dev-mode TLS using a SPIFFE Workload API X509-SVID (server-auth, auto-rotating)")
 	ServerCmd.Flags().StringVar(&flagDevTLSSpiffeSocket, "dev-tls-spiffe-socket", "", "Workload API socket for -dev-tls-spiffe (default: SPIFFE_ENDPOINT_SOCKET env var)")
+	// Dev mode's sign-in refuses these in every combination (checkDevFlags).
+	// Kept, hidden, so passing one names the way out rather than "unknown
+	// flag".
+	for _, name := range []string{"dev-tls-require-client-cert", "dev-tls-spiffe", "dev-tls-spiffe-socket"} {
+		_ = ServerCmd.Flags().MarkHidden(name)
+	}
 	ServerCmd.Flags().BoolVar(&flagDevPlayground, "dev-playground", false, "Start a dev server with a playground: an identity provider, a protected bank and scenarios to try Warden with (implies -dev)")
 	ServerCmd.Flags().StringVar(&flagDevPlaygroundASAddr, "dev-playground-as-addr", playground.DefaultASAddr, "Address the playground's identity provider and authorization server listen on")
 	ServerCmd.Flags().StringVar(&flagDevPlaygroundBankAddr, "dev-playground-bank-addr", playground.DefaultBankAddr, "Address the playground's bank listens on")
@@ -402,7 +408,8 @@ func run(cmd *cobra.Command, args []string) error {
 		if certFile == "" && keyFile == "" {
 			// Auto-generate self-signed certificate
 			var err error
-			certFile, keyFile, devTLSCertDir, err = generateDevTLSCert(flagDevTLSCertDir, flagDevTLSSANs)
+			certFile, keyFile, devTLSCertDir, err = generateDevTLSCert(flagDevTLSCertDir,
+				devListenSANs(conf.Listeners[0].Address, flagDevTLSSANs))
 			if err != nil {
 				return fmt.Errorf("failed to generate dev TLS certificate: %w", err)
 			}
@@ -677,10 +684,10 @@ func run(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(cmd.OutOrStdout(), "%24s: %s\n", titleCaser.String(k), info[k])
 	}
 
-	// Attempt unsealing in a background goroutine. This is needed for when a
-	// OpenBao cluster with multiple servers is configured with auto-unseal but is
-	// uninitialized. Once one server initializes the storage backend, this
-	// goroutine will pick up the unseal keys and unseal this instance.
+	// Attempt unsealing in a background goroutine. This is needed for a
+	// cluster of several servers with auto-unseal that is not initialized yet:
+	// once one server initializes the storage backend, this goroutine picks up
+	// the unseal keys and unseals this instance.
 	// Dev mode initializes and unseals in order instead, once its listener
 	// serves (devStart).
 	if !flagDev {
@@ -732,14 +739,20 @@ func run(cmd *cobra.Command, args []string) error {
 	// Dev mode starts in order, then opens the API and prints its banner,
 	// before the log gate opens. A failed start stops the listeners, then the
 	// core, before the deferred cleanup removes the playground's audit
-	// directory, so the audit device closes its file first.
+	// directory, so the audit device closes its file first. A listener that
+	// fails to serve stops the start; a signal ends it with no error.
 	if flagDev {
-		if err := devStart(ctx, newCore, pg); err != nil {
+		err := runDevStart(ctx, errChan, func(ctx context.Context) error { return devStart(ctx, newCore, pg) })
+		if err != nil {
 			cancel()
 			cleanupGuard.Do(listenerCloseFunc)
 			wg.Wait()
 			_ = newCore.Shutdown()
 			logger.OpenGate()
+			if errors.Is(err, errDevInterrupted) {
+				fmt.Fprintf(cmd.OutOrStdout(), "Warden shutdown triggered\n")
+				return nil
+			}
 			return err
 		}
 		devHandler.ready.Store(true)

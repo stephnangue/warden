@@ -179,8 +179,10 @@ type bootstrapTerm struct {
 	// kick asks the worker for a run now, everything tried again.
 	kick chan struct{}
 
-	// ran is closed once the term's first run has ended.
-	ran chan struct{}
+	// ran is closed once the term's first run has ended; first is that run's
+	// report, written before ran closes, nil if the run stopped on a panic.
+	ran   chan struct{}
+	first *bootstrapReport
 
 	// running is set while a run is going, or about to: a start while it is
 	// set starts nothing.
@@ -260,8 +262,11 @@ func (c *Core) startBootstrap(activeCtx context.Context) {
 }
 
 // WaitBootstrap waits for the first bootstrap run of the node's active term
-// to end, and fails naming every object it didn't apply: dev mode serves
-// nothing before its block is applied. Without a block it returns at once.
+// to end, and fails naming every object it didn't apply or remove: dev mode
+// serves nothing before its block is applied. It reads that run's own
+// report, never a later one's, nor an earlier worker's, which a worker
+// started again after a panic would find. Without a block it returns at
+// once.
 func (c *Core) WaitBootstrap(ctx context.Context) error {
 	b := c.bootstrap
 	if b == nil || b.block == nil {
@@ -279,13 +284,20 @@ func (c *Core) WaitBootstrap(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	report := b.last.Load()
+	// The worker writes first before it closes ran, and never after; one that
+	// stopped before its first run ended leaves ran open.
+	var report *bootstrapReport
+	select {
+	case <-t.ran:
+		report = t.first
+	default:
+	}
 	if report == nil {
 		return errors.New("the bootstrap run stopped before it ended")
 	}
 	var failed []string
 	for _, o := range report.Objects {
-		if o.Status == bootstrapApplied {
+		if o.Status == bootstrapApplied || o.Status == bootstrapRemoved {
 			continue
 		}
 		line := o.Kind + " " + o.Name + ": " + o.Status
@@ -397,6 +409,7 @@ func (b *bootstrapper) work(t *bootstrapTerm) {
 		report, retry := b.runOnce(ctx, prev)
 		t.running.Store(false)
 		if first {
+			t.first = report
 			close(t.ran)
 		}
 		if ctx.Err() != nil {

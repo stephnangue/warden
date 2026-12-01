@@ -211,6 +211,12 @@ func (l *ApiListener) Start(ctx context.Context) error {
 		return l.Stop()
 	case err := <-errChan:
 		l.logger.Error("HTTP Server error", logger.Err(err))
+		// A socket Bind bound is closed: ServeTLS returns before serving it
+		// when the certificate won't load, and a client would wait in its
+		// backlog rather than be refused.
+		if l.ln != nil {
+			_ = l.ln.Close()
+		}
 		return err
 	}
 }

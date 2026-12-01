@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -89,6 +91,8 @@ func TestPrintDevBanner_ListenAddr(t *testing.T) {
 	assert.Contains(t, out, "Anyone who can reach it can sign in as warden-admin, with no\nsecret.")
 	assert.Contains(t, out, "-p 127.0.0.1:9400:9400")
 	assert.Contains(t, out, "  $ export WARDEN_CACERT=/certs/cert.pem\n  $ export WARDEN_ADDR=https://127.0.0.1:9400\n  $ warden login\n")
+	assert.Contains(t, out, `$ curl --cacert "$WARDEN_CACERT" -H "X-Warden-Token: $TOKEN"`, "curl trusts the generated certificate")
+	assert.Contains(t, loopback.String(), `$ curl -H "X-Warden-Token: $TOKEN"`)
 }
 
 func TestCheckDevFlags(t *testing.T) {
@@ -110,7 +114,7 @@ func TestCheckDevFlags(t *testing.T) {
 			"-dev-tls-require-client-cert: dev mode's sign-in reaches the dev listener with no client certificate"},
 		{"another host over http", devFlags{dev: true, listenAddr: "10.0.0.5:8400"},
 			"-dev-listen-address 10.0.0.5:8400: dev mode's sign-in reaches its identity provider there over plain http"},
-		{"a host name over http", devFlags{dev: true, listenAddr: "warden:8400"}, "-dev-tls -dev-tls-san=warden"},
+		{"a host name over http", devFlags{dev: true, listenAddr: "warden:8400"}, "serve TLS with -dev-tls, whose certificate names the listen host"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			err := checkDevFlags(tt.flags)
@@ -226,6 +230,34 @@ func TestDevStart(t *testing.T) {
 	assert.Contains(t, err.Error(), "dev mode: the bootstrap block was not applied:\nauth oidc: failed")
 }
 
+// runDevStart returns the start's outcome; a listener's error, once one
+// fails, with the start stopped; and errDevInterrupted for a start a signal
+// stopped.
+func TestRunDevStart(t *testing.T) {
+	ctx := context.Background()
+	assert.NoError(t, runDevStart(ctx, nil, func(context.Context) error { return nil }))
+	assert.EqualError(t, runDevStart(ctx, nil, func(context.Context) error { return errors.New("block") }), "block")
+
+	errs := make(chan error, 1)
+	errs <- errors.New("tls: failed to find any PEM data in certificate input")
+	stopped := false
+	err := runDevStart(ctx, errs, func(ctx context.Context) error {
+		<-ctx.Done()
+		stopped = true
+		return ctx.Err()
+	})
+	assert.EqualError(t, err, "dev listener failed to serve: tls: failed to find any PEM data in certificate input")
+	assert.True(t, stopped, "the start was stopped and waited for")
+
+	sig, cancel := context.WithCancel(ctx)
+	cancel()
+	err = runDevStart(sig, make(chan error), func(ctx context.Context) error {
+		<-ctx.Done()
+		return fmt.Errorf("dev mode: %w", ctx.Err())
+	})
+	assert.ErrorIs(t, err, errDevInterrupted)
+}
+
 func TestDevIdPIssuer(t *testing.T) {
 	for _, tt := range []struct {
 		ln   config.ListenerBlock
@@ -281,6 +313,15 @@ func TestDevHandler(t *testing.T) {
 	var claims map[string]any
 	require.NoError(t, tk.IDToken().Claims(&claims))
 	assert.Equal(t, devPerson, claims["sub"], "served before the API opens")
+
+	// A path under the identity provider that isn't clean is not found: the
+	// provider's redirect to the cleaned path would drop /dev/idp.
+	for _, path := range []string{"/dev/idp//jwks", "/dev/idp/./jwks", "/dev/idp/x/../jwks"} {
+		resp, err := noRedirect.Get(srv.URL + path)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode, path)
+	}
 
 	mux.ready.Store(true)
 	for _, path := range []string{"/v1/sys/health", "/dev/idp", "/dev/idpx/jwks", "/"} {

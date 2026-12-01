@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -63,7 +66,17 @@ func newDevMux(api http.Handler, ln config.ListenerBlock) (*devMux, error) {
 }
 
 func (m *devMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, devIdPPath+"/") {
+	if p := r.URL.Path; strings.HasPrefix(p, devIdPPath+"/") {
+		// The provider's mux would redirect a path that isn't clean to the
+		// cleaned one with /dev/idp stripped: such a path is not found.
+		clean := path.Clean(p)
+		if strings.HasSuffix(p, "/") && clean != "/" {
+			clean += "/"
+		}
+		if clean != p {
+			http.NotFound(w, r)
+			return
+		}
 		m.idp.ServeHTTP(w, r)
 		return
 	}
@@ -106,6 +119,33 @@ func devStart(ctx context.Context, c *core.Core, pg *playground.Playground) erro
 		return bootstrapPlayground(ctx, c, pg)
 	}
 	return nil
+}
+
+// errDevInterrupted is a dev start a signal stopped: the server shuts down
+// with no error.
+var errDevInterrupted = errors.New("dev mode was stopped while it started")
+
+// runDevStart runs start, and stops it at the first error from a listener,
+// which it returns: the first bootstrap run reaches the identity provider
+// on the dev listener, so a listener that failed to serve would otherwise
+// show only as that run failing, once its request timed out. A start that
+// ctx's cancellation, a signal, stopped returns errDevInterrupted.
+func runDevStart(ctx context.Context, listenerErrs <-chan error, start func(context.Context) error) error {
+	startCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- start(startCtx) }()
+	select {
+	case err := <-done:
+		if err != nil && ctx.Err() != nil {
+			return errDevInterrupted
+		}
+		return err
+	case err := <-listenerErrs:
+		cancel()
+		<-done
+		return fmt.Errorf("dev listener failed to serve: %w", err)
+	}
 }
 
 // devBootstrapBlock is dev mode's bootstrap block, built in code: two oidc
@@ -173,10 +213,9 @@ func checkDevFlags(f devFlags) error {
 	case f.requireClientCert && f.clientCAFile != "":
 		return fmt.Errorf("-dev-tls-require-client-cert: dev mode's sign-in reaches the dev listener with no client certificate" + wayOut)
 	case !f.tls && !isLoopbackListenAddr(strings.TrimPrefix(devClientAddr("http", f.listenAddr), "http://")):
-		host, _, _ := net.SplitHostPort(f.listenAddr)
 		return fmt.Errorf("-dev-listen-address %s: dev mode's sign-in reaches its identity provider there over plain http, "+
 			"which an oidc mount takes on loopback only: listen on loopback or on every interface, or serve TLS with "+
-			"-dev-tls -dev-tls-san=%s", f.listenAddr, host)
+			"-dev-tls, whose certificate names the listen host", f.listenAddr)
 	}
 	return nil
 }
@@ -193,9 +232,23 @@ func devListenerCA(ln config.ListenerBlock) (string, error) {
 		return "", fmt.Errorf("read the dev TLS certificate: %w", err)
 	}
 	if err := checkDevTrust(string(pem), devClientAddr("https", ln.Address)); err != nil {
-		return "", err
+		host, _, _ := net.SplitHostPort(strings.TrimPrefix(devClientAddr("https", ln.Address), "https://"))
+		return "", fmt.Errorf("%w: give -dev-tls-cert-file a certificate that names %s, its CA in the same file, "+
+			"or drop it and let -dev-tls generate one", err, host)
 	}
 	return string(pem), nil
+}
+
+// devListenSANs returns sans with the host dev mode's sign-in dials on the
+// dev listener at listenAddr, so a generated certificate verifies it: on
+// -dev-listen-address 10.0.0.5:8400, 10.0.0.5. Loopback, which it dials for
+// a listener on every interface, is in every generated certificate.
+func devListenSANs(listenAddr string, sans []string) []string {
+	host, _, err := net.SplitHostPort(strings.TrimPrefix(devClientAddr("https", listenAddr), "https://"))
+	if err != nil || host == "" {
+		return sans
+	}
+	return append(slices.Clone(sans), host)
 }
 
 // printDevBanner prints the dev mode startup banner: how to sign in, and no
@@ -240,7 +293,11 @@ func printDevBanner(w io.Writer, listenAddr, scheme, devTLSCertDir string) {
 	fmt.Fprintf(w, "token granted %s only:\n", devViewerRole)
 	fmt.Fprintf(w, "\n")
 	fmt.Fprintf(w, "  $ TOKEN=$(warden login -path=oidc-bearer -no-store)\n")
-	fmt.Fprintf(w, "  $ curl -H \"X-Warden-Token: $TOKEN\" -H \"X-Warden-Role: %s\" \\\n", devViewerRole)
+	cacert := ""
+	if devTLSCertDir != "" {
+		cacert = "--cacert \"$WARDEN_CACERT\" "
+	}
+	fmt.Fprintf(w, "  $ curl %s-H \"X-Warden-Token: $TOKEN\" -H \"X-Warden-Role: %s\" \\\n", cacert, devViewerRole)
 	fmt.Fprintf(w, "      \"$WARDEN_ADDR/v1/sys/bootstrap\"\n")
 	fmt.Fprintf(w, "\n")
 

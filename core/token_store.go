@@ -534,25 +534,10 @@ func (s *TokenStore) ResolveToken(ctx context.Context, tokenValue string) (strin
 
 	// Detect token type
 	tokenType, err := s.registry.DetectType(tokenValue)
-	var tokenID string
 	if err != nil {
-		// Fallback for dev-mode custom tokens without standard prefix.
-		// Compute what the ID would be if this were a service token.
-		wt := &ServiceTokenType{}
-		candidateID := wt.ComputeID(tokenValue)
-		if _, found := s.byID.Get(candidateID); found {
-			tokenType = wt
-			tokenID = candidateID
-		} else if loaded, loadErr := s.loadToken(candidateID); loadErr == nil && loaded != nil {
-			tokenType = wt
-			tokenID = candidateID
-			_ = s.restoreTokenToCache(ctx, loaded, "ResolveToken-devFallback")
-		} else {
-			return "", fmt.Errorf("failed to detect token type: %w", err)
-		}
-	} else {
-		tokenID = tokenType.ComputeID(tokenValue)
+		return "", fmt.Errorf("failed to detect token type: %w", err)
 	}
+	tokenID := tokenType.ComputeID(tokenValue)
 
 	// Lookup token in cache
 	entry, found := s.byID.Get(tokenID)
@@ -973,81 +958,6 @@ func (s *TokenStore) RevokeRootToken() error {
 	return nil
 }
 
-// ReplaceRootTokenValue replaces the current root token value with a custom one.
-// This is used in dev mode to support --dev-root-token with arbitrary strings.
-func (s *TokenStore) ReplaceRootTokenValue(customToken string) error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrStoreClosed
-	}
-	s.mu.Unlock()
-
-	if !s.rootTokenManager.HasRootToken() {
-		return errors.New("no root token exists to replace")
-	}
-
-	// Get the old root token entry
-	oldTokenID := s.rootTokenManager.GetCurrentRootTokenID()
-	oldEntry, found := s.byID.Get(oldTokenID)
-	if !found {
-		var err error
-		oldEntry, err = s.loadToken(oldTokenID)
-		if err != nil {
-			return fmt.Errorf("root token entry not found: %w", err)
-		}
-	}
-
-	// Create new entry with custom token value (copy all fields from old entry)
-	newEntry := &TokenEntry{
-		Type:          oldEntry.Type,
-		NamespaceID:   oldEntry.NamespaceID,
-		NamespacePath: oldEntry.NamespacePath,
-		CreatedAt:     oldEntry.CreatedAt,
-		PrincipalID:   oldEntry.PrincipalID,
-		MountAccessor: oldEntry.MountAccessor,
-		ExpireAt:      oldEntry.ExpireAt,
-		Accessor:      oldEntry.Accessor,
-		Policies:      oldEntry.Policies,
-		CreatedByIP:   oldEntry.CreatedByIP,
-		Data:          map[string]string{"token": customToken},
-		Actors:        oldEntry.Actors,
-		Metadata:      oldEntry.Metadata,
-		Admission:     oldEntry.Admission,
-	}
-
-	// Compute new ID from custom token value
-	serviceType := &ServiceTokenType{}
-	newEntry.ID = serviceType.ComputeID(customToken)
-
-	// Remove old entry from cache
-	s.byID.Del(oldTokenID)
-
-	// Store new entry in cache (no TTL for root token)
-	s.byID.SetWithTTL(newEntry.ID, newEntry, entryCost(newEntry), 0)
-	s.byAccessor.SetWithTTL(newEntry.Accessor, newEntry.ID, 1, 0)
-	s.byID.Wait()
-	s.byAccessor.Wait()
-
-	// Persist new entry and delete old one from storage
-	if err := s.persistToken(newEntry); err != nil {
-		s.logger.Error("failed to persist custom root token",
-			logger.String("error", err.Error()))
-	}
-	if err := s.deleteToken(oldEntry); err != nil {
-		s.logger.Error("failed to delete old root token from storage",
-			logger.String("error", err.Error()))
-	}
-
-	// Update root token manager
-	s.rootTokenManager.SetRootToken(customToken, newEntry.ID)
-
-	s.logger.Info("root token replaced with custom value",
-		logger.String("new_token_id", newEntry.ID))
-
-	return nil
-}
-
 // persistToken writes a token to persistent storage using two-tier indexing
 // Uses a transaction to ensure atomicity: both token and accessor are stored together
 // or neither is stored if any operation fails
@@ -1436,25 +1346,10 @@ func (c *Core) LookupToken(ctx context.Context, tokenValue string) (*TokenEntry,
 
 	// Detect token type
 	tokenType, err := s.registry.DetectType(tokenValue)
-	var tokenID string
 	if err != nil {
-		// Fallback for dev-mode custom tokens without standard prefix.
-		// Compute what the ID would be if this were a service token.
-		wt := &ServiceTokenType{}
-		candidateID := wt.ComputeID(tokenValue)
-		if _, found := s.byID.Get(candidateID); found {
-			tokenType = wt
-			tokenID = candidateID
-		} else if loaded, loadErr := s.loadToken(candidateID); loadErr == nil && loaded != nil {
-			tokenType = wt
-			tokenID = candidateID
-			_ = s.restoreTokenToCache(ctx, loaded, "LookupToken-devFallback")
-		} else {
-			return nil, fmt.Errorf("failed to detect token type: %w", err)
-		}
-	} else {
-		tokenID = tokenType.ComputeID(tokenValue)
+		return nil, fmt.Errorf("failed to detect token type: %w", err)
 	}
+	tokenID := tokenType.ComputeID(tokenValue)
 
 	// Lookup token in cache
 	entry, found := s.byID.Get(tokenID)
