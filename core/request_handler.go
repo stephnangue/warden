@@ -1093,7 +1093,7 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 			if surface != nil {
 				return providerTicketSurface(req, surface, noRoleSelectedAccess)()
 			}
-			return operationsTicketSurface(req)()
+			return c.operationsTicketSurface(ctx, req)()
 		}); refusal != nil {
 			return refusal, nil, nil
 		}
@@ -1132,7 +1132,7 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 					logical.HeaderWardenAuthNamespace, req.HTTPRequest.Header.Get(logical.HeaderWardenAuthNamespace))), nil, nil
 			}
 			if named != "" {
-				authRole := operationsRole(req)
+				authRole := c.operationsRole(ctx, req)
 				var err error
 				if mount == nil {
 					err = autoAuthUnresolvable(req, authRole)
@@ -2856,14 +2856,37 @@ func providerRole(req *logical.Request, backend logical.Backend) string {
 // surface asks for: the role query parameter, else X-Warden-Role. An empty
 // ?role= selects nothing, so it leaves the header in force. There is no
 // provider here, so no default_role.
-func operationsRole(req *logical.Request) string {
-	if role, _ := req.Data["role"].(string); role != "" {
+//
+// A path whose handler declares a role field of its own keeps it, as
+// sys/identity/group's filter: there role= is the handler's parameter, and
+// only X-Warden-Role selects. Without that, filtering a list assumed the
+// filtered role. The handler is looked up only when role= is set.
+func (c *Core) operationsRole(ctx context.Context, req *logical.Request) string {
+	if role, _ := req.Data["role"].(string); role != "" && !c.pathDeclaresField(ctx, req.Path, "role") {
 		return role
 	}
 	if req.HTTPRequest != nil {
 		return req.HTTPRequest.Header.Get("X-Warden-Role")
 	}
 	return ""
+}
+
+// fieldDeclarer is a backend that can say whether the path serving a request
+// declares a field (framework.Backend.PathDeclaresField).
+type fieldDeclarer interface {
+	PathDeclaresField(path, name string) bool
+}
+
+// pathDeclaresField reports whether the handler of the namespace-relative
+// path declares the field name. A backend that can't say is taken as one
+// that doesn't.
+func (c *Core) pathDeclaresField(ctx context.Context, path, name string) bool {
+	if c.router == nil {
+		return false
+	}
+	backend, sub := c.router.matchingBackendSubpath(ctx, path)
+	fd, ok := backend.(fieldDeclarer)
+	return ok && fd.PathDeclaresField(sub, name)
 }
 
 // handleTransparentAuth performs implicit authentication for gateway and access requests.

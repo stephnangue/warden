@@ -504,6 +504,28 @@ func (r *Router) MatchingMountEntryAndBackend(ctx context.Context, path string) 
 	return re.mountEntry, re.backend
 }
 
+// matchingBackendSubpath returns the backend serving path and path relative
+// to its mount, from one lookup; nil when no mount matches.
+func (r *Router) matchingBackendSubpath(ctx context.Context, path string) (logical.Backend, string) {
+	ns, err := namespace.FromContext(ctx)
+	if err != nil {
+		return nil, ""
+	}
+	full := ns.Path + path
+
+	r.mu.RLock()
+	mount, raw, ok := r.root.LongestPrefix(full)
+	r.mu.RUnlock()
+	if !ok {
+		return nil, ""
+	}
+
+	re := raw.(*routeEntry)
+	re.l.RLock()
+	defer re.l.RUnlock()
+	return re.backend, strings.TrimPrefix(full, mount)
+}
+
 // MatchingBackend returns the backend used for a path
 func (r *Router) MatchingBackend(ctx context.Context, path string) logical.Backend {
 	ns, err := namespace.FromContext(ctx)
