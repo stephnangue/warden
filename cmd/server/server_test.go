@@ -728,6 +728,28 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	out.Reset()
 	require.Error(t, validateConfig(conf, &out))
 	assert.Contains(t, out.String(), "error: storage.connection_url: env PF_BLANK: empty")
+
+	// A seal's and the signer's references, as the storage's; one that names
+	// a reference of the seal library's own is an error too.
+	conf.Storage = nil
+	conf.Seals = []config.KMS{{Type: "transit", Token: "env://PF_SEAL_NOT_IN_CI"}}
+	out.Reset()
+	require.NoError(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), `warning: seal "transit": token: env PF_SEAL_NOT_IN_CI: not set; it is resolved at start`)
+	conf.Seals[0].Token = "env://PF_BLANK"
+	out.Reset()
+	require.Error(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), `error: seal "transit": token: env PF_BLANK: empty`)
+	t.Setenv("PF_SEAL_REF", "env:OTHER")
+	conf.Seals[0].Token = "env://PF_SEAL_REF"
+	out.Reset()
+	require.Error(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), "itself a reference")
+	conf.Seals[0].Token = "s.literal"
+	conf.Signer = &config.SignerBlock{Type: "transit", Token: "env://PF_SIGNER_NOT_IN_CI"}
+	out.Reset()
+	require.NoError(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), `warning: signer "transit": token: env PF_SIGNER_NOT_IN_CI: not set; it is resolved at start`)
 }
 
 // The seal -validate-config reads is the one setSeal would build: Shamir

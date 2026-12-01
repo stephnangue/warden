@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -753,4 +754,67 @@ func TestStorageBlock_ResolvedConfig(t *testing.T) {
 	_, err = s.ResolvedConfig()
 	require.Error(t, err)
 	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
+}
+
+// A seal's single-line credentials are resolved and trimmed, as every other
+// reference Warden reads; the seal's library would keep a token file's
+// trailing newline. A static key, a TLS key and a literal reach the seal as
+// written. An error names the seal and the field, never the value.
+func TestKMS_ResolvedConfig(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("s.from-file\n"), 0o600))
+	conf, err := (&KMS{Type: "transit", Token: "file://" + tokenFile, Address: "https://kms.example.com",
+		TlsClientKey: "file:///etc/warden/client.key"}).ResolvedConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "s.from-file", conf["token"])
+	assert.Equal(t, "https://kms.example.com", conf["address"])
+	assert.Equal(t, "file:///etc/warden/client.key", conf["tls_client_key"], "a path, left to the library")
+
+	t.Setenv("WARDEN_TEST_SEAL_SECRET", " secret-from-env \n")
+	ref := "env://WARDEN_TEST_SEAL_SECRET"
+	for _, k := range []*KMS{
+		{Type: "awskms", AccessKey: ref, SecretKey: ref, SessionToken: ref},
+		{Type: "azurekeyvault", TenantID: ref, ClientID: ref, ClientSecret: ref},
+		{Type: "alicloudkms", AccessKey: ref, SecretKey: ref},
+	} {
+		conf, err := k.ResolvedConfig()
+		require.NoError(t, err, k.Type)
+		for _, field := range kmsCredentialFields[k.Type] {
+			assert.Equal(t, "secret-from-env", conf[field], "%s %s", k.Type, field)
+		}
+	}
+
+	// A raw static key may end in any byte, whitespace included: its
+	// reference is the library's, which reads the file byte for byte.
+	keyFile := filepath.Join(dir, "key")
+	require.NoError(t, os.WriteFile(keyFile, append(bytes.Repeat([]byte{'k'}, 31), '\n'), 0o600))
+	conf, err = (&KMS{Type: "static", CurrentKey: "file://" + keyFile}).ResolvedConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "file://"+keyFile, conf["current_key"])
+
+	conf, err = (&KMS{Type: "transit", Token: "s.literal "}).ResolvedConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "s.literal ", conf["token"], "a literal, byte for byte")
+
+	_, err = (&KMS{Type: "transit", Token: "env://WARDEN_TEST_SEAL_UNSET"}).ResolvedConfig()
+	require.Error(t, err)
+	assert.Equal(t, `seal "transit": token: env WARDEN_TEST_SEAL_UNSET: not set`, err.Error())
+
+	_, err = (&KMS{Type: "transit", Token: "file://" + filepath.Join(dir, "missing")}).ResolvedConfig()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no such file")
+
+	t.Setenv("WARDEN_TEST_SEAL_BLANK", " \n")
+	_, err = (&KMS{Type: "transit", Token: "env://WARDEN_TEST_SEAL_BLANK"}).ResolvedConfig()
+	assert.ErrorIs(t, err, ErrReferenceEmpty)
+
+	// A value the seal's library would read as a reference of its own: its
+	// scheme in any case, with or without "//", or its literal escape.
+	for _, v := range []string{"env:abc", "ENV://FOO", "File:///etc/x", "string://x"} {
+		t.Setenv("WARDEN_TEST_SEAL_REF", v)
+		_, err := (&KMS{Type: "transit", Token: "env://WARDEN_TEST_SEAL_REF"}).ResolvedConfig()
+		require.ErrorIs(t, err, ErrReferenceToReference, v)
+		assert.NotContains(t, err.Error(), v, "the value never appears")
+	}
 }

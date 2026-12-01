@@ -1050,9 +1050,13 @@ func (c *Core) ensureOIDCSignBackend() (remotesign.Backend, time.Duration, error
 	if prefix == "" {
 		prefix = defaultOIDCKeyNamePrefix
 	}
+	token, err := s.ResolvedToken()
+	if err != nil {
+		return nil, 0, err
+	}
 	backend, err := remotesign.NewTransitBackend(remotesign.TransitConfig{
 		Address:        s.Address,
-		Token:          s.Token,
+		Token:          token,
 		MountPath:      s.MountPath,
 		KeyNamePrefix:  prefix,
 		Namespace:      s.Namespace,

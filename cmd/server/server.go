@@ -874,21 +874,41 @@ func effectiveSealType(seals []config.KMS, s config.KMS) string {
 	return s.Type
 }
 
-// validateConfig is -validate-config: it checks conf, its storage reference
-// and its bootstrap block, prints every finding once, and fails on an error.
+// validateConfig is -validate-config: it checks conf, the references of its
+// storage, seals and signer, and its bootstrap block, prints every finding
+// once, and fails on an error.
 // It builds nothing: no storage, no seal, no listener. A reference that
 // doesn't resolve here is a warning, as in the block: CI holds no secret.
 func validateConfig(conf *config.Config, out io.Writer) error {
 	errs := 0
-	if conf.Storage != nil {
-		if _, err := conf.Storage.ResolvedConfig(); err != nil {
-			if errors.Is(err, config.ErrReferenceEmpty) {
-				errs++
-				fmt.Fprintf(out, "error: %v\n", err)
-			} else {
-				fmt.Fprintf(out, "warning: %v; it is resolved at start\n", err)
-			}
+	// A reference that resolves to nothing, or to another reference, is wrong
+	// wherever it is checked; one that doesn't resolve here may resolve where
+	// the server runs.
+	checkReference := func(err error) {
+		switch {
+		case err == nil:
+		case errors.Is(err, config.ErrReferenceEmpty), errors.Is(err, config.ErrReferenceToReference):
+			errs++
+			fmt.Fprintf(out, "error: %v\n", err)
+		default:
+			fmt.Fprintf(out, "warning: %v; it is resolved at start\n", err)
 		}
+	}
+	if conf.Storage != nil {
+		_, err := conf.Storage.ResolvedConfig()
+		checkReference(err)
+	}
+	// Each seal as a start builds it: its effective type picks the fields
+	// resolved.
+	seals := withDefaultSeal(slices.Clone(conf.Seals))
+	for _, s := range seals {
+		s.Type = effectiveSealType(seals, s)
+		_, err := s.ResolvedConfig()
+		checkReference(err)
+	}
+	if conf.Signer != nil {
+		_, err := conf.Signer.ResolvedToken()
+		checkReference(err)
 	}
 	if conf.Bootstrap != nil {
 		pf := preflightBootstrap(conf, configSealShamir(conf), true)

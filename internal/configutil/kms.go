@@ -98,9 +98,24 @@ func configureWrapper(configKMS *config.KMS, infoKeys *[]string, info *map[strin
 	return wrapper, nil
 }
 
+// resolvedConfigMap is the seal block's config for its wrapper, with the
+// single-line credentials Warden resolves itself (config.KMS.ResolvedConfig)
+// resolved and trimmed. Its error names the field, never the value.
+func resolvedConfigMap(kms *config.KMS) (wrapping.Option, error) {
+	conf, err := kms.ResolvedConfig()
+	if err != nil {
+		return nil, err
+	}
+	return wrapping.WithConfigMap(conf), nil
+}
+
 func GetAliCloudKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := alicloudkms.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		// If the error is any other than logical.KeyNotFoundError, return the error
 		if !errwrap.ContainsType(err, new(logical.KeyNotFoundError)) {
@@ -120,7 +135,11 @@ func GetAliCloudKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrap
 
 var GetAWSKMSFunc = func(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := awskms.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		// If the error is any other than logical.KeyNotFoundError, return the error
 		if !errwrap.ContainsType(err, new(logical.KeyNotFoundError)) {
@@ -140,7 +159,11 @@ var GetAWSKMSFunc = func(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wra
 
 func GetAzureKeyVaultKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := azurekeyvault.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		// If the error is any other than logical.KeyNotFoundError, return the error
 		if !errwrap.ContainsType(err, new(logical.KeyNotFoundError)) {
@@ -158,7 +181,11 @@ func GetAzureKeyVaultKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping
 
 func GetGCPCKMSKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := gcpckms.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		// If the error is any other than logical.KeyNotFoundError, return the error
 		if !errwrap.ContainsType(err, new(logical.KeyNotFoundError)) {
@@ -177,7 +204,11 @@ func GetGCPCKMSKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapp
 
 func GetOCIKMSKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := ocikms.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -193,7 +224,11 @@ func GetOCIKMSKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrappe
 
 var GetTransitKMSFunc = func(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := transit.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		// If the error is any other than logical.KeyNotFoundError, return the error
 		if !errwrap.ContainsType(err, new(logical.KeyNotFoundError)) {
@@ -214,7 +249,11 @@ var GetTransitKMSFunc = func(kms *config.KMS, opts ...wrapping.Option) (wrapping
 
 func GetKmipKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := kmip.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -242,7 +281,11 @@ func GetKmipKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper,
 
 func GetStaticKMSFunc(kms *config.KMS, opts ...wrapping.Option) (wrapping.Wrapper, map[string]string, error) {
 	wrapper := statickms.NewWrapper()
-	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, wrapping.WithConfigMap(kms.Config()))...)
+	cm, err := resolvedConfigMap(kms)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapperInfo, err := wrapper.SetConfig(context.Background(), append(opts, cm)...)
 	if err != nil {
 		// If the error is any other than logical.KeyNotFoundError, return the error
 		if !errwrap.ContainsType(err, new(logical.KeyNotFoundError)) {
