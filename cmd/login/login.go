@@ -45,6 +45,11 @@ Usage: warden login [options]
   ~/.warden/sessions, one per Warden address and namespace, and used by the
   warden commands that follow.
 
+  WARDEN_SESSION_DIR, an absolute path, keeps sessions in that directory
+  instead, and reads them only there: export it in a shell to give that shell,
+  and what it starts, sessions of its own. Their keys are kept in the session
+  files, never in the OS keystore.
+
   Then warden login lists the roles your groups grant you and lets you choose
   the one commands run under (arrows to move, type to filter, Enter to
   select). With one role it is chosen for you; with -role (or WARDEN_ROLE) it

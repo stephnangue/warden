@@ -49,6 +49,13 @@ func (s *Session) Expired(now time.Time) bool {
 // session.
 var ErrSessionExpired = errors.New("session expired; run warden login")
 
+// EnvSessionDir names the directory sessions are kept and read in, in place
+// of ~/.warden/sessions, and the only one: a session per shell rather than
+// per user, so a command run from another shell, an agent's, doesn't use this
+// one's session. Proof keys are then kept in the session files: the OS
+// keystore, whose items are the user's, is never read, written or cleared.
+const EnvSessionDir = "WARDEN_SESSION_DIR"
+
 // sessionDirOverride replaces the session directory; tests set it.
 var sessionDirOverride string
 
@@ -56,10 +63,19 @@ var sessionDirOverride string
 // Intended for tests.
 func SetSessionDir(dir string) { sessionDirOverride = dir }
 
-// SessionDir returns the directory sessions are kept in: ~/.warden/sessions.
+// SessionDir returns the directory sessions are kept in: WARDEN_SESSION_DIR,
+// which must be an absolute path, else ~/.warden/sessions.
 func SessionDir() (string, error) {
 	if sessionDirOverride != "" {
 		return sessionDirOverride, nil
+	}
+	if dir := os.Getenv(EnvSessionDir); dir != "" {
+		// A relative one would follow the working directory: a cd would
+		// change the session.
+		if !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("%s must be an absolute path, not %q", EnvSessionDir, dir)
+		}
+		return filepath.Clean(dir), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

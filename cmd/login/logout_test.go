@@ -22,6 +22,7 @@ func setSessionEnv(t *testing.T, ns string) {
 	t.Setenv(api.EnvWardenToken, "")
 	t.Setenv(api.EnvWardenRole, "")
 	t.Setenv(api.EnvWardenNamespace, ns)
+	t.Setenv(helpers.EnvSessionDir, "")
 }
 
 func saveSession(t *testing.T, ns string, ttl time.Duration) {

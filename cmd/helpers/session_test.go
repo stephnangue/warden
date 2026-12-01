@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +9,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zalando/go-keyring"
+
+	"github.com/stephnangue/warden/helper/dpop"
 )
 
 func useSessionDir(t *testing.T) string {
@@ -185,4 +189,66 @@ func TestSession_TightensExistingDir(t *testing.T) {
 	fi, err := os.Stat(dir)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o700), fi.Mode().Perm())
+}
+
+// WARDEN_SESSION_DIR gives a shell sessions of its own: two directories hold
+// two sessions for one address, and neither is the user's. Unset, sessions
+// are the user's, in ~/.warden/sessions. A relative path is refused.
+func TestSessionDir_PerShell(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(EnvSessionDir, "")
+	dir, err := SessionDir()
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, ".warden", "sessions"), dir)
+
+	addr := "https://a.example:443"
+	shells := []string{filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")}
+	for _, d := range shells {
+		t.Setenv(EnvSessionDir, d)
+		s := testSession(addr, "")
+		s.Token = "wdt.token-" + filepath.Base(d)
+		require.NoError(t, SaveSession(s))
+	}
+	for _, d := range shells {
+		t.Setenv(EnvSessionDir, d)
+		s, err := FindSession(addr, "team-a")
+		require.NoError(t, err)
+		require.NotNil(t, s)
+		assert.Equal(t, "wdt.token-"+filepath.Base(d), s.Token)
+	}
+	t.Setenv(EnvSessionDir, "")
+	s, err := FindSession(addr, "")
+	require.NoError(t, err)
+	assert.Nil(t, s, "the user's directory holds neither")
+
+	t.Setenv(EnvSessionDir, "sessions")
+	_, err = SessionDir()
+	assert.ErrorContains(t, err, `WARDEN_SESSION_DIR must be an absolute path, not "sessions"`)
+}
+
+// With WARDEN_SESSION_DIR set the OS keystore, whose items are the user's, is
+// left alone: a key is kept in the session file, no item is removed, and a
+// session naming the keystore is refused rather than read with the user's key.
+func TestSessionDir_PerShellLeavesTheKeystore(t *testing.T) {
+	keyring.MockInit()
+	addr := "https://a.example:443"
+	require.NoError(t, keyring.Set(keyringService, sessionKeyItem(addr, ""), "the user's key"))
+	t.Setenv(EnvSessionKeystore, "")
+	t.Setenv(EnvSessionDir, t.TempDir())
+
+	key, err := dpop.GenerateKey()
+	require.NoError(t, err)
+	s := testSession(addr, "")
+	require.NoError(t, StoreSessionKey(s, key, io.Discard))
+	assert.Equal(t, KeyStoreFile, s.KeyStore)
+	assert.NotEmpty(t, s.Key)
+
+	require.NoError(t, DeleteSessionKey(&Session{Addr: addr, KeyStore: KeyStoreOS}))
+	v, err := keyring.Get(keyringService, sessionKeyItem(addr, ""))
+	require.NoError(t, err)
+	assert.Equal(t, "the user's key", v)
+
+	err = (&Session{Addr: addr, KeyStore: KeyStoreOS}).loadKey()
+	assert.ErrorContains(t, err, "a session directory of WARDEN_SESSION_DIR never reads")
 }
