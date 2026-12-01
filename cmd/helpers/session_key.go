@@ -14,7 +14,7 @@ import (
 	"github.com/zalando/go-keyring"
 
 	"github.com/stephnangue/warden/api"
-	"github.com/stephnangue/warden/helper/dpop"
+	"github.com/stephnangue/warden/api/dpop"
 )
 
 // Where the proof key of a session bound to a key is kept (Session.KeyStore).
@@ -183,7 +183,7 @@ func ProofSigner(addr string, k *dpop.Key, ticket string) api.RequestSigner {
 				Role:        h.Get(api.RoleHeaderName),
 				Namespace:   h.Get(api.NamespaceHeaderName),
 				Provider:    h.Get(api.ProviderHeaderName),
-				Request:     h.Get("X-Warden-Request"),
+				Request:     h.Get(api.RequestHeaderName),
 				ContentType: h.Get("Content-Type"),
 				Query:       dpop.Hash([]byte(req.URL.RawQuery)),
 				Body:        dpop.Hash(body),
@@ -222,10 +222,6 @@ func ProofRefusal(err error) string {
 	return ""
 }
 
-// ticketRefusedMessage is the one message the server refuses a session's ticket
-// with, whatever check it failed.
-const ticketRefusedMessage = "the presented ticket is not valid here"
-
 // SessionRefusal returns a recovery hint for err when the server refused the
 // session a request presented, or "". The server does not say why: the
 // session's sign-in no longer meets what its mount requires (mfa_options were
@@ -237,7 +233,7 @@ func SessionRefusal(err error) string {
 		return ""
 	}
 	for _, e := range re.Errors {
-		if strings.Contains(e, ticketRefusedMessage) {
+		if strings.Contains(e, api.TicketRefusedMessage) {
 			return "the server no longer accepts this session (its mount's requirements changed, or the mount is gone): " +
 				"sign in again with warden login"
 		}

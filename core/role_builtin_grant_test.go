@@ -10,7 +10,7 @@ import (
 
 	"github.com/hashicorp/go-uuid"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
-	"github.com/stephnangue/warden/helper/dpop"
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"

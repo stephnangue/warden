@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/stephnangue/warden/helper/dpop"
+	"github.com/stephnangue/warden/api/dpop"
 )
 
 // Session is what warden login keeps between commands: one Warden address and

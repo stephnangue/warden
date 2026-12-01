@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/credential"
-	"github.com/stephnangue/warden/helper/dpop"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 )
@@ -740,4 +740,11 @@ func TestTicketRequest_MCPListRoles(t *testing.T) {
 		})
 	}
 	assert.Zero(t, e.issuer.requests.Load())
+}
+
+// TestTicketRefused_WordingIsFixed pins the refusal's text. Clients recognise
+// a refused session by it (api.TicketRefusedMessage), including clients built
+// against older versions, so changing the wording breaks them silently.
+func TestTicketRefused_WordingIsFixed(t *testing.T) {
+	assert.Equal(t, "the presented ticket is not valid here", errTicketRefused.Error())
 }

@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/stephnangue/warden/helper/dpop"
+	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -70,10 +71,10 @@ func (c *Core) checkTicketProof(b *logical.KeyBinding, proof *ticketProof) error
 		Now:    req.ReceivedAt,
 		ATH:    b.ATH,
 		Context: &dpop.Context{
-			Role:        r.Header.Get("X-Warden-Role"),
-			Namespace:   r.Header.Get("X-Warden-Namespace"),
-			Provider:    r.Header.Get("X-Warden-Provider"),
-			Request:     r.Header.Get("X-Warden-Request"),
+			Role:        r.Header.Get(api.RoleHeaderName),
+			Namespace:   r.Header.Get(api.NamespaceHeaderName),
+			Provider:    r.Header.Get(api.ProviderHeaderName),
+			Request:     r.Header.Get(api.RequestHeaderName),
 			ContentType: r.Header.Get("Content-Type"),
 			Query:       dpop.Hash([]byte(r.URL.RawQuery)),
 		},
