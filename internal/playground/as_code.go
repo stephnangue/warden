@@ -16,8 +16,9 @@ import (
 // The authorization code flow (OpenID Connect Core §3.1) that people sign in
 // to Warden with: the oidc auth method sends their browser here, and the
 // server signs them in without asking anything. The person is the one the
-// request's login_hint names, or DefaultPerson. It is for a playground and
-// for end-to-end tests: anyone who can reach it is whoever they name.
+// request's login_hint names, or DefaultPerson (a login server's one person).
+// It is for a playground, dev mode and end-to-end tests: anyone who can reach
+// it is whoever they name.
 //
 // A person's first sign-in starts a session, which later ones reuse (single
 // sign-on): their ID tokens carry the session's auth_time, until a login asks
@@ -203,7 +204,7 @@ func (a *AuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	subject := q.Get("login_hint")
 	if subject == "" {
-		subject = DefaultPerson
+		subject = a.defaultPerson
 	}
 	if _, ok := a.people[subject]; !ok {
 		refuse("access_denied", "no such person: "+subject)

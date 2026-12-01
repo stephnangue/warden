@@ -88,13 +88,15 @@ type AuthServer struct {
 	audiences    []string
 	ttl          time.Duration
 
-	// The authorization code flow (as_code.go).
-	people       map[string]map[string]any
-	acrs         map[string][]string
-	ignoreReauth bool
-	silent       bool
-	codes        *codeStore
-	sessions     *sessionStore
+	// The authorization code flow (as_code.go). defaultPerson signs in when a
+	// request names nobody.
+	people        map[string]map[string]any
+	defaultPerson string
+	acrs          map[string][]string
+	ignoreReauth  bool
+	silent        bool
+	codes         *codeStore
+	sessions      *sessionStore
 }
 
 // NewAuthServer builds the authorization server. Warden's keys are fetched lazily,
@@ -128,19 +130,58 @@ func NewAuthServer(cfg AuthServerConfig) (*AuthServer, error) {
 		people = DefaultPeople()
 	}
 	return &AuthServer{
-		idp:          cfg.IdP,
-		wardenIssuer: strings.TrimRight(cfg.WardenIssuer, "/"),
-		wardenKeys:   validator,
-		audiences:    slices.Clone(cfg.Audiences),
-		ttl:          ttl,
-		people:       people,
-		acrs:         maps.Clone(cfg.ACRs),
-		ignoreReauth: cfg.IgnoreReauthentication,
-		silent:       cfg.Silent,
-		codes:        newCodeStore(),
-		sessions:     &sessionStore{started: map[string]time.Time{}},
+		idp:           cfg.IdP,
+		wardenIssuer:  strings.TrimRight(cfg.WardenIssuer, "/"),
+		wardenKeys:    validator,
+		audiences:     slices.Clone(cfg.Audiences),
+		ttl:           ttl,
+		people:        people,
+		defaultPerson: DefaultPerson,
+		acrs:          maps.Clone(cfg.ACRs),
+		ignoreReauth:  cfg.IgnoreReauthentication,
+		silent:        cfg.Silent,
+		codes:         newCodeStore(),
+		sessions:      &sessionStore{started: map[string]time.Time{}},
 	}, nil
 }
+
+// LoginServerConfig configures an authorization server that signs people in
+// to Warden and does nothing else, such as dev mode's identity provider.
+type LoginServerConfig struct {
+	// IdP signs the ID tokens; its issuer is the server's.
+	IdP *IdP
+	// Person is the one person the server signs in, by subject, and Claims
+	// the extra claims of their ID token.
+	Person string
+	Claims map[string]any
+	// Silent is AuthServerConfig's.
+	Silent bool
+}
+
+// NewLoginServer builds an authorization server for the authorization code
+// flow only: discovery, keys, the authorization endpoint and the code grant.
+// It takes no token exchange, so it needs no Warden issuer and fetches
+// nothing.
+func NewLoginServer(cfg LoginServerConfig) (*AuthServer, error) {
+	if cfg.IdP == nil {
+		return nil, fmt.Errorf("an IdP is required")
+	}
+	if cfg.Person == "" {
+		return nil, fmt.Errorf("a person is required")
+	}
+	return &AuthServer{
+		idp:           cfg.IdP,
+		people:        map[string]map[string]any{cfg.Person: maps.Clone(cfg.Claims)},
+		defaultPerson: cfg.Person,
+		silent:        cfg.Silent,
+		codes:         newCodeStore(),
+		sessions:      &sessionStore{started: map[string]time.Time{}},
+	}, nil
+}
+
+// exchanges reports whether the server takes the token exchange grant: every
+// server but a login server.
+func (a *AuthServer) exchanges() bool { return a.wardenKeys != nil }
 
 // Handler serves the IdP's discovery documents and keys, the authorization
 // endpoint (people signing in, for the oidc auth method) and the token
@@ -148,12 +189,16 @@ func NewAuthServer(cfg AuthServerConfig) (*AuthServer, error) {
 func (a *AuthServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	issuer := a.idp.Issuer()
+	grants := []string{grantTypeAuthorizationCode}
+	if a.exchanges() {
+		grants = []string{grantTypeTokenExchange, grantTypeAuthorizationCode}
+	}
 	metadata := map[string]any{
 		"issuer":                                issuer,
 		"jwks_uri":                              issuer + "/jwks",
 		"authorization_endpoint":                issuer + "/authorize",
 		"token_endpoint":                        issuer + "/token",
-		"grant_types_supported":                 []string{grantTypeTokenExchange, grantTypeAuthorizationCode},
+		"grant_types_supported":                 grants,
 		"token_endpoint_auth_methods_supported": []string{"none"},
 		"id_token_signing_alg_values_supported": []string{"ES256"},
 		"subject_types_supported":               []string{"public"},
@@ -195,8 +240,12 @@ func (a *AuthServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, oauthError{"invalid_request", "the token request body is not form-encoded"})
 		return
 	}
-	if r.PostForm.Get("grant_type") == grantTypeAuthorizationCode {
+	if grant := r.PostForm.Get("grant_type"); grant == grantTypeAuthorizationCode {
 		a.handleCodeGrant(w, r)
+		return
+	} else if !a.exchanges() {
+		writeJSON(w, http.StatusBadRequest, oauthError{"unsupported_grant_type",
+			fmt.Sprintf("only %s is supported, got %q", grantTypeAuthorizationCode, grant)})
 		return
 	}
 	resp, oerr := a.exchange(r.Context(), r.PostForm)
