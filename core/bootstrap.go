@@ -198,20 +198,30 @@ func (c *Core) BootstrapConfigured() bool {
 	return c.bootstrap != nil && c.bootstrap.block != nil
 }
 
-// bootstrapPrincipal is the authority the bootstrap block is applied with.
-// It is built for one request and never stored, cached or returned: no token
-// value exists for it, so nothing outside the process can present it. Its
-// root policy is the root CBP: what bounds the run is the four path shapes it
-// builds, not a policy, since the run must get past a deny written into a
-// built-in policy to serve as the break-glass.
-func bootstrapPrincipal() *logical.TokenEntry {
+// internalPrincipal is an in-process caller with the root policy, for setup
+// the server makes itself. It is built for one request and never stored,
+// cached or returned: no token value exists for it, so nothing outside the
+// process can present it. principalID and tokenType name its writes in the
+// audit; no token type registers tokenType, so no caller can produce it. It
+// is not the root token, which is recognized by its principal
+// (TokenStore.isRootTokenEntry).
+func internalPrincipal(principalID, tokenType string) *logical.TokenEntry {
 	return &logical.TokenEntry{
-		PrincipalID:   bootstrapPrincipalID,
+		PrincipalID:   principalID,
 		NamespaceID:   namespace.RootNamespaceID,
 		NamespacePath: namespace.RootNamespace.Path,
 		Policies:      []string{"root"},
-		Type:          bootstrapTokenType,
+		Type:          tokenType,
 	}
+}
+
+// bootstrapPrincipal is the authority the bootstrap block is applied with.
+// Its root policy is the root CBP: what bounds the run is the four path shapes
+// it builds, not a policy, since the run must get past a deny written into a
+// built-in policy to serve as the break-glass. What marks its writes as the
+// block's is the bootstrap marker on their context, not the principal.
+func bootstrapPrincipal() *logical.TokenEntry {
+	return internalPrincipal(bootstrapPrincipalID, bootstrapTokenType)
 }
 
 // startBootstrap starts the bootstrap worker of the term activeCtx belongs to,

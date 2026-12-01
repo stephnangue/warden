@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -266,10 +265,13 @@ func TestDevHandlers_RefuseSubNamespaces(t *testing.T) {
 
 // The bootstrap goes through HandleRequest as the root token, with a JSON body,
 // and stops at the first failing step, naming it.
+// The playground's setup writes as an in-process caller with the root policy
+// and no token value, named in the audit, and needs no root token. The first
+// failure stops it and names the step.
 func TestRunDevBootstrap(t *testing.T) {
 	c := createTestCore(t)
-	rootToken, err := c.tokenStore.GenerateRootToken()
-	require.NoError(t, err)
+	rec := &accessAuditRecorder{}
+	c.auditManager = rec
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 
 	policy := func(name string) playground.Step {
@@ -279,25 +281,26 @@ func TestRunDevBootstrap(t *testing.T) {
 		}
 	}
 	exists := func(name string) bool {
-		httpReq := httptest.NewRequest(http.MethodGet, "/v1/sys/policies/cbp/"+name, nil)
-		httpReq.Header.Set("X-Warden-Token", rootToken)
-		resp, err := c.HandleRequest(ctx, &logical.Request{Path: "sys/policies/cbp/" + name, Operation: logical.ReadOperation, HTTPRequest: httpReq})
-		return err == nil && resp != nil && !resp.IsError() && resp.Data["policy"] != nil
+		p, err := c.policyStore.GetPolicy(ctx, name, PolicyTypeCBP)
+		return err == nil && p != nil
 	}
 
-	require.NoError(t, c.RunDevBootstrap(ctx, rootToken, []playground.Step{policy("pg-one"), policy("pg-two")}))
+	require.NoError(t, c.RunDevBootstrap(ctx, []playground.Step{policy("pg-one"), policy("pg-two")}))
 	assert.True(t, exists("pg-one"))
 	assert.True(t, exists("pg-two"))
+	assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "no root token was needed")
+
+	entry := rec.requestFor(t, "sys/policies/cbp/pg-one")
+	require.NotNil(t, entry.Auth)
+	assert.Equal(t, devPlaygroundPrincipalID, entry.Auth.PrincipalID)
+	assert.Equal(t, devTokenType, entry.Auth.TokenType)
+	assert.Equal(t, "playground-bootstrap-01", entry.Request.ID)
 
 	bad := playground.Step{Path: "sys/policies/cbp/pg-bad", Operation: "create", Data: map[string]any{"policy": "not hcl {"}}
-	err = c.RunDevBootstrap(ctx, rootToken, []playground.Step{bad, policy("pg-after")})
+	err := c.RunDevBootstrap(ctx, []playground.Step{bad, policy("pg-after")})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sys/policies/cbp/pg-bad", "the failing step is named")
 	assert.False(t, exists("pg-after"), "the first failure stops the bootstrap")
-
-	err = c.RunDevBootstrap(ctx, "not-the-root-token", []playground.Step{policy("pg-unauth")})
-	require.Error(t, err)
-	assert.False(t, exists("pg-unauth"))
 }
 
 func TestCheckDevPlaygroundDiscovery_OnlyOnAPlayground(t *testing.T) {
