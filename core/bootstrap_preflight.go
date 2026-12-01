@@ -270,7 +270,7 @@ func (p *preflight) value(rng hcl.Range, field, value string, sensitive bool) (r
 	if err == nil {
 		return resolved, true
 	}
-	if p.in.ValidateOnly && !errors.Is(err, config.ErrReferenceEmpty) {
+	if p.in.ValidateOnly && !config.ReferenceWrongEverywhere(err) {
 		p.warnf(rng, "%s; the checks that need it are skipped", err)
 	} else {
 		p.errorf(rng, "%s", err)

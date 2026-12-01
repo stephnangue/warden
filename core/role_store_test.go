@@ -857,8 +857,9 @@ func presentCredential(req *logical.Request, hr *http.Request, token string) {
 }
 
 // roleHTTP sends one request through the core request path, as the HTTP layer
-// does: query parameters and the JSON body are parsed by core, and the token is
-// checked (presentCredential).
+// does: query parameters and the JSON body are parsed by core, and the caller
+// is authorized as presentCredential sets it up (as root with no token, or by
+// the token it presents).
 func roleHTTP(t *testing.T, c *Core, token, method, target string, body map[string]any) *logical.Response {
 	t.Helper()
 	var rd io.Reader
