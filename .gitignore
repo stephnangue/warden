@@ -87,6 +87,9 @@ e2e/.certs/
 e2e/.logs/
 e2e/.pids/
 e2e/.configs/
+# The root token an older setup.sh wrote, which a checkout that ran one may
+# still hold; teardown.sh and reset.sh remove it.
+e2e/.root_token
 # Local working files: agent configuration, scratch analyses, and a throwaway
 # compose stack. They live in the repo root for convenience but belong to one
 # machine, not to the project.
@@ -94,6 +97,9 @@ e2e/.configs/
 dirk-*.md
 eu-ai-act-analysis.md
 per-user-oauth-cert-dex/
+# The dev chart's client certificate and key, which values-dev.yaml has
+# deploy/helm/dev-certs.sh write here, run from the repo root.
+/dev-certs/
 
 # The e2e findings log. It records production gaps the e2e suites surface, and
 # is kept alongside the run rather than committed: entries are resolved by

@@ -77,7 +77,7 @@ data:
     }
   {{- end }}
 
-  {{- with trim .Values.bootstrap.hcl }}
+  {{- with include "warden.bootstrapHCL" . }}
   # The bootstrap.hcl value, byte for byte: indented by exactly the block
   # scalar's indent, which YAML strips, so a heredoc's content is unchanged.
   # An empty value renders no file (no block: the server changes nothing a

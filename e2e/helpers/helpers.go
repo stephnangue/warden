@@ -6,6 +6,7 @@ package helpers
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,8 +49,8 @@ func E2EDir() string {
 // (setup.sh) and mints no root token: its operator is a client certificate,
 // CN e2e-operator, issued by the e2e client CA, which the block's cert mount
 // auth/e2e-operator/ trusts and its group e2e-operator grants warden-root
-// until a date six days after setup (warden-root's cap is seven). A run of
-// setup.sh renews it.
+// until a date six days after setup (warden-root's cap is seven).
+// teardown.sh, then setup.sh, renews it.
 const (
 	// OperatorRole is the role the operator acts under.
 	OperatorRole = "warden-root"
@@ -81,7 +82,7 @@ func operatorValidUntilFile() string {
 
 // errOperatorExpired names the cause of the 403 every operator request gets
 // once the group's date has passed.
-var errOperatorExpired = fmt.Errorf("the e2e operator's group has expired; run setup.sh again")
+var errOperatorExpired = fmt.Errorf("the e2e operator's group has expired; run teardown.sh, then setup.sh")
 
 // operatorExpired reports whether the operator group's date has passed.
 func operatorExpired() bool {
@@ -175,11 +176,15 @@ func DirectPort(port int) int { return port + 3 }
 // reintroduced by adding another one.
 func applyHeaders(req *http.Request, headers map[string]string) {
 	for k, v := range headers {
-		if http.CanonicalHeaderKey(k) == "Host" {
+		switch http.CanonicalHeaderKey(k) {
+		case "Host":
 			req.Host = v
-			continue
+		case operatorHeader:
+			// The operator marker only tells doHTTP how to send; it never
+			// goes out, whichever helper builds the request.
+		default:
+			req.Header.Set(k, v)
 		}
-		req.Header.Set(k, v)
 	}
 }
 
@@ -187,21 +192,35 @@ func applyHeaders(req *http.Request, headers map[string]string) {
 // Fatals on connection errors — use TryRequest when the node may be down.
 func DoRequest(t *testing.T, method, rawURL string, headers map[string]string, body string) (int, []byte) {
 	t.Helper()
-	status, respBody, err := doHTTP(method, rawURL, headers, body)
+	status, respBody, err := doHTTP(method, rawURL, headers, body, requestTimeout)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	return status, respBody
 }
 
+// requestTimeout bounds a request the helpers send.
+const requestTimeout = 30 * time.Second
+
 // TryRequest makes an HTTP request, returning (0, nil) on connection errors
 // instead of fataling. Use this when probing nodes that may be down.
 func TryRequest(method, rawURL string, headers map[string]string, body string) (int, []byte) {
-	status, respBody, _ := doHTTP(method, rawURL, headers, body)
+	return TryRequestWithin(requestTimeout, method, rawURL, headers, body)
+}
+
+// TryRequestWithin is TryRequest with the request bounded by timeout, which
+// counts as a connection error. An expired operator is no connection error:
+// every operator request would fail, so it panics, naming the cause, rather
+// than pass for a node that is down.
+func TryRequestWithin(timeout time.Duration, method, rawURL string, headers map[string]string, body string) (int, []byte) {
+	status, respBody, err := doHTTP(method, rawURL, headers, body, timeout)
+	if errors.Is(err, errOperatorExpired) {
+		panic(err)
+	}
 	return status, respBody
 }
 
-func doHTTP(method, rawURL string, headers map[string]string, body string) (int, []byte, error) {
+func doHTTP(method, rawURL string, headers map[string]string, body string, timeout time.Duration) (int, []byte, error) {
 	var bodyReader io.Reader
 	if body != "" {
 		bodyReader = strings.NewReader(body)
@@ -219,7 +238,6 @@ func doHTTP(method, rawURL string, headers map[string]string, body string) (int,
 		return 0, nil, err
 	}
 	applyHeaders(req, headers)
-	req.Header.Del(operatorHeader)
 	if body != "" && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -234,7 +252,7 @@ func doHTTP(method, rawURL string, headers map[string]string, body string) (int,
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 	client := &http.Client{
-		Timeout:   30 * time.Second,
+		Timeout:   timeout,
 		Transport: &http.Transport{TLSClientConfig: tlsConfig},
 	}
 	resp, err := client.Do(req)

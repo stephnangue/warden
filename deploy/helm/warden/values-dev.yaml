@@ -58,6 +58,11 @@ topologySpreadConstraints: []
 # the mount, so the certificate needs no login. A certificate pinned to its
 # CN holds warden-admin with no key proof; over a port-forward the handshake
 # proves the key anyway.
+#
+# WARNING: the mount trusts every certificate that CA signs, so any one with
+# CN dev-admin holds warden-admin. dev-certs.sh discards the CA's key once it
+# has issued its certificates; a CA that keeps issuing, cert-manager's
+# issuer for one, hands warden-admin to whoever can get it to sign that CN.
 bootstrap:
   hcl: |
     auto_auth_path = "auth/dev/"

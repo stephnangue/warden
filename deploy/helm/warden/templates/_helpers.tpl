@@ -77,6 +77,13 @@ existingSecret reference.
 {{- end -}}
 
 {{/*
+warden.bootstrapHCL is the bootstrap.hcl value, trimmed; null is empty.
+*/}}
+{{- define "warden.bootstrapHCL" -}}
+{{- .Values.bootstrap.hcl | default "" | trim -}}
+{{- end -}}
+
+{{/*
 warden.preflight enforces fail-fast on values that cannot be deferred
 to runtime — calling this from statefulset.yaml (always rendered) makes
 helm install / helm template fail with an actionable message instead of
@@ -121,7 +128,7 @@ The bootstrap block is the server's to check: its preflight runs when a pod
 starts, and a refused block keeps that pod from turning Ready, which stops a
 rollout there. The chart refuses only what it renders wrong.
 */ -}}
-{{- if hasPrefix "bootstrap" (trim .Values.bootstrap.hcl) -}}
+{{- if regexMatch "(?m)^\\s*bootstrap\\s*\\{" (include "warden.bootstrapHCL" .) -}}
 {{- fail "bootstrap.hcl is the body of the bootstrap block: write what goes between \"bootstrap {\" and \"}\"; the chart writes the block around it" -}}
 {{- end -}}
 {{- $seen := dict -}}
