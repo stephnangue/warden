@@ -29,8 +29,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/dpop"
 	clihelpers "github.com/stephnangue/warden/cmd/helpers"
-	"github.com/stephnangue/warden/helper/dpop"
 	"github.com/stephnangue/warden/internal/playground"
 )
 
@@ -344,10 +345,10 @@ func SignedTicketHeaders(t *testing.T, ticket, method, rawURL string, headers ma
 		IssuedAt: iat,
 		ATH:      dpop.Hash([]byte(ticket)),
 		Context: &dpop.Context{
-			Role:        get("X-Warden-Role"),
-			Namespace:   get("X-Warden-Namespace"),
-			Provider:    get("X-Warden-Provider"),
-			Request:     get("X-Warden-Request"),
+			Role:        get(api.RoleHeaderName),
+			Namespace:   get(api.NamespaceHeaderName),
+			Provider:    get(api.ProviderHeaderName),
+			Request:     get(api.RequestHeaderName),
 			ContentType: get("Content-Type"),
 			Query:       dpop.Hash([]byte(u.RawQuery)),
 			Body:        dpop.Hash([]byte(body)),

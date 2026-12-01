@@ -9,12 +9,18 @@
 // context (Context) is what makes "the same request" more than a method and a
 // path.
 //
-// It departs from RFC 9449 where only the warden CLI signs, so nothing is
-// gained by interoperating:
+// It departs from RFC 9449 where only Warden's own clients sign, so nothing
+// is gained by interoperating:
 //
 //   - htu is compared by path, exactly, never by host;
 //   - a request proof must carry the warden_ctx claim (Context);
 //   - no nonce is ever issued.
+//
+// Both halves live here, in the client module, so client and server share one
+// copy of the wire format: Key, GenerateKey, ParseKey, Claims and Sign are the
+// client half; Want, Proof, Verify, RequestPath and ValidThumbprint are the
+// half the Warden server runs. Context, Hash, HeaderName, Alg and Window are
+// the wire contract both use.
 //
 // Verify keeps no state, and a Key is safe for concurrent use.
 package dpop

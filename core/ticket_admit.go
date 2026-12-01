@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -13,7 +14,8 @@ import (
 
 // errTicketRefused is the one reason a presented ticket is refused, whatever
 // check failed: the server log names the check, the caller learns nothing more.
-var errTicketRefused = errors.New("the presented ticket is not valid here")
+// Clients recognise it by its text (api.TicketRefusedMessage).
+var errTicketRefused = errors.New(api.TicketRefusedMessage)
 
 // errTicketInUserSlot refuses a ticket presented as the user of a protected
 // resource: a ticket admits the operator, never a user on whose behalf a call

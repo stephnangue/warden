@@ -35,8 +35,8 @@ import (
 	"github.com/zalando/go-keyring"
 
 	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/cmd/helpers"
-	"github.com/stephnangue/warden/helper/dpop"
 )
 
 // fakeWarden answers the requests warden login makes: auth_url and callback

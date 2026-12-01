@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/middleware"
+	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/core"
 	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logger"
@@ -124,7 +125,7 @@ func operationFromHTTPMethod(r *http.Request) logical.Operation {
 			return logical.HelpOperation
 		}
 		// Check for LIST operation via query parameter or header.
-		if r.URL.Query().Get("warden-list") == "true" || r.Header.Get("X-Warden-Request") == "LIST" {
+		if r.URL.Query().Get("warden-list") == "true" || r.Header.Get(api.RequestHeaderName) == "LIST" {
 			return logical.ListOperation
 		}
 		return logical.ReadOperation
