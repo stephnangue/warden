@@ -15,7 +15,8 @@ stringData:
   POSTGRES_USER: warden
   POSTGRES_PASSWORD: smoke-password
   POSTGRES_DB: warden
-  # Connection URL consumed by warden via WARDEN_POSTGRES_URL.
+  # Connection URL warden reads from /secrets/postgres/connection_url, the
+  # one key of this Secret the chart mounts.
   connection_url: postgres://warden:smoke-password@warden-postgres:5432/warden?sslmode=disable
 ---
 apiVersion: v1

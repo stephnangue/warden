@@ -116,6 +116,28 @@ producing manifests that crash-loop at pod startup.
 {{- else -}}
 {{- fail (printf "seal.type must be 'transit' or 'static', got %q" .Values.seal.type) -}}
 {{- end -}}
+{{- /*
+The bootstrap block is the server's to check: its preflight runs when a pod
+starts, and a refused block keeps that pod from turning Ready, which stops a
+rollout there. The chart refuses only what it renders wrong.
+*/ -}}
+{{- if hasPrefix "bootstrap" (trim .Values.bootstrap.hcl) -}}
+{{- fail "bootstrap.hcl is the body of the bootstrap block: write what goes between \"bootstrap {\" and \"}\"; the chart writes the block around it" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range .Values.bootstrap.files -}}
+{{- $name := .name | default "" -}}
+{{- if not (and (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name) (le (len $name) 50)) -}}
+{{- fail (printf "bootstrap.files: name %q must be a DNS label of at most 50 characters: lowercase letters, digits and '-'" $name) -}}
+{{- end -}}
+{{- if hasKey $seen $name -}}
+{{- fail (printf "bootstrap.files: name %q is given twice" $name) -}}
+{{- end -}}
+{{- $_ := set $seen $name true -}}
+{{- if eq (not .secret) (not .configMap) -}}
+{{- fail (printf "bootstrap.files: entry %q sets both or neither of secret and configMap; set exactly one" $name) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*

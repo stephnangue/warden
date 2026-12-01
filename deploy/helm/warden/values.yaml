@@ -115,7 +115,9 @@ storage:
   haTable: warden_ha_locks
 
   # Recommended: reference an existing Secret containing the full
-  # postgres:// connection URL.
+  # postgres:// connection URL. The chart mounts only that key, read-only,
+  # at /secrets/postgres/<connectionUrlKey>; the server trims surrounding
+  # whitespace, a trailing newline included.
   existingSecret: ""
   connectionUrlKey: connection_url
 
@@ -137,7 +139,10 @@ seal:
     namespace: ""
 
     # Vault token. Reference an existing Secret (recommended) or pass
-    # a literal token (chart creates a Secret).
+    # a literal token (chart creates a Secret). The chart mounts only that
+    # key, read-only, at /secrets/seal/<tokenKey>. The seal reads it byte
+    # for byte: write it without a trailing newline (--from-literal, or a
+    # file made with printf), or the server refuses to start.
     existingSecret: ""
     tokenKey: token
     token: ""
@@ -168,6 +173,28 @@ audit:
   # mounts an emptyDir at /var/log/warden — swap for a PVC if you need
   # audit logs to survive pod restarts.
   filePath: /var/log/warden/audit.log
+
+# Bootstrap. Declares who may operate Warden in the server config, so the
+# cluster initializes itself on first boot and no root token is ever minted.
+# Without it, the cluster waits for a manual `sys/init`, which is deprecated.
+bootstrap:
+  # The body of the server's bootstrap block, in HCL: what goes between
+  # "bootstrap {" and "}". The chart writes it to 30-bootstrap.hcl byte for
+  # byte. Changing it rolls the pods; the last pod to become active applies it.
+  #
+  # Empty (or only whitespace): no block, and the server changes nothing a
+  # block owns. A body holding only a comment is an empty block, which takes
+  # back everything a block owns. Write that on purpose.
+  hcl: ""
+  # Secrets and ConfigMaps the block reads through file:// references. Each
+  # is mounted read-only at /bootstrap/<name>/, so its key <key> is
+  # file:///bootstrap/<name>/<key>. Set exactly one of secret and configMap.
+  # env:// references use extraEnv instead.
+  files: []
+  #  - name: oidc
+  #    secret: warden-oidc
+  #  - name: terraform-ca
+  #    configMap: terraform-ca
 
 # Logging
 logLevel: info

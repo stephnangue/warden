@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Helm chart smoke test. Boots a real warden against a real kind
-# cluster, runs `operator init`, asserts the chart-provisioned audit
-# device registered. Same script the CI helm-smoke job runs.
+# Helm chart smoke test. Boots a real three-pod warden against a real
+# kind cluster with a bootstrap block, and no root token at any point:
+# the pods start together and one initializes; sys/init is refused; a
+# client certificate the block trusts reads the block's status and the
+# chart-provisioned audit device; a helm upgrade adding a group applies
+# it. Same script the CI helm-smoke job runs.
 #
 # Prerequisites on the host:
 #   - docker (with buildx), kind, kubectl, helm, openssl, curl, jq
@@ -37,12 +40,20 @@ CHART_DIR="$REPO_ROOT/deploy/helm/warden"
 SMOKE_DOCKERFILE="$REPO_ROOT/deploy/Dockerfile.smoke"
 
 PF_PID=""
+# The smoke client certificate and the responses checked below.
+WORK="$(mktemp -d)"
 
-cleanup() {
+stop_port_forward() {
   if [ -n "$PF_PID" ] && kill -0 "$PF_PID" 2>/dev/null; then
     kill "$PF_PID" 2>/dev/null || true
     wait "$PF_PID" 2>/dev/null || true
   fi
+  PF_PID=""
+}
+
+cleanup() {
+  stop_port_forward
+  rm -rf "$WORK"
 }
 trap cleanup EXIT
 
@@ -54,10 +65,12 @@ dump_state() {
   kubectl -n "$NS" get all 2>&1 || true
   echo "---- events ----" >&2
   kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>&1 || true
-  echo "---- pod describe (warden-0) ----" >&2
-  kubectl -n "$NS" describe pod "${RELEASE}-0" 2>&1 || true
-  echo "---- pod logs (warden-0, tail=200) ----" >&2
-  kubectl -n "$NS" logs "${RELEASE}-0" --tail=200 2>&1 || true
+  for i in 0 1 2; do
+    echo "---- pod describe (${RELEASE}-$i) ----" >&2
+    kubectl -n "$NS" describe pod "${RELEASE}-$i" 2>&1 || true
+    echo "---- pod logs (${RELEASE}-$i, tail=200) ----" >&2
+    kubectl -n "$NS" logs "${RELEASE}-$i" --tail=200 2>&1 || true
+  done
 }
 
 # --- 1. Build the smoke image (multi-stage, via buildx). ----------
@@ -78,8 +91,8 @@ kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 log "creating seal-key secret"
 bash "$CI_DIR/seal-key.sh" "$NS"
 
-log "creating TLS secret"
-bash "$CI_DIR/tls-cert.sh" "$NS" "$RELEASE"
+log "creating TLS secret, the smoke client certificate and its CA secret"
+bash "$CI_DIR/tls-cert.sh" "$NS" "$RELEASE" "$WORK"
 
 # --- 4. Postgres. --------------------------------------------------
 log "applying postgres manifest"
@@ -91,94 +104,97 @@ kubectl -n "$NS" wait --for=condition=Available deployment/warden-postgres --tim
 log "helm install $RELEASE"
 helm upgrade --install "$RELEASE" "$CHART_DIR" \
   -n "$NS" \
-  -f "$CI_DIR/smoke-values.yaml"
+  -f "$CI_DIR/smoke-values.yaml" \
+  --set-file bootstrap.hcl="$CI_DIR/smoke-bootstrap.hcl"
 
-# --- 6. Wait for the warden pod to be Running. ---------------------
-# Readiness probe needs init+unseal so we can't wait for Ready here.
-# PodScheduled + phase=Running is enough to port-forward into.
-#
-# helm returns once the StatefulSet exists, which can be before its
-# controller creates the pod — and `kubectl wait` fails at once on a pod
-# that does not exist yet. Wait for it to appear first.
-log "waiting for ${RELEASE}-0 to be created"
-for i in $(seq 1 60); do
-  if kubectl -n "$NS" get pod "${RELEASE}-0" >/dev/null 2>&1; then
-    break
+# --- 6. Wait for every pod to be Ready, with no sys/init. ----------
+# Readiness needs an unsealed node. With a bootstrap block nobody runs
+# sys/init: the pods, started together, initialize the storage once and
+# the others unseal from it.
+log "waiting for the three pods to be Ready, with no sys/init"
+kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=300s \
+  || fail "the pods did not all turn Ready within 300s"
+
+# Output is written to a file before grep reads it: under pipefail,
+# `kubectl ... | grep -q` fails when grep finds a match, since grep exits
+# at once and kubectl dies writing to the closed pipe.
+pod_logs() {
+  kubectl -n "$NS" logs "${RELEASE}-$1" > "$WORK/logs-$1" 2>/dev/null || true
+}
+
+log "asserting exactly one pod initialized the storage"
+inits=0
+for i in 0 1 2; do
+  pod_logs "$i"
+  if grep -q 'initialized with no root token' "$WORK/logs-$i"; then
+    inits=$((inits + 1))
   fi
-  if [ "$i" -eq 60 ]; then
-    fail "${RELEASE}-0 was not created within 120s"
-  fi
-  sleep 2
 done
+[ "$inits" -eq 1 ] \
+  || fail "expected exactly one pod to log 'initialized with no root token'; got $inits"
 
-log "waiting for ${RELEASE}-0 to be schedulable"
-kubectl -n "$NS" wait --for=condition=PodScheduled "pod/${RELEASE}-0" --timeout=120s
+# --- 7. Port-forward to the Service. -------------------------------
+# A port-forward is a TCP tunnel: the client certificate's handshake
+# reaches the pod itself, with no proxy in between.
+start_port_forward() {
+  stop_port_forward
+  kubectl -n "$NS" port-forward "svc/${RELEASE}" 8400:8400 >"$WORK/pf.log" 2>&1 &
+  PF_PID=$!
+  local code="000"
+  for i in $(seq 1 30); do
+    code=$(curl -sk -o /dev/null -w '%{http_code}' \
+      "https://127.0.0.1:8400/v1/sys/health?standbyok=true" 2>/dev/null || echo "000")
+    if [ "$code" = "200" ]; then
+      return 0
+    fi
+    sleep 2
+  done
+  fail "the port-forward to svc/${RELEASE} did not answer within 60s (last code: ${code})"
+}
+log "starting kubectl port-forward 8400 -> svc/${RELEASE}:8400"
+start_port_forward
 
-log "waiting for ${RELEASE}-0 container to be Running"
-for i in $(seq 1 60); do
-  phase=$(kubectl -n "$NS" get pod "${RELEASE}-0" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-  if [ "$phase" = "Running" ]; then
-    break
-  fi
-  if [ "$i" -eq 60 ]; then
-    fail "${RELEASE}-0 did not reach Running within 120s (last phase: ${phase:-unknown})"
-  fi
-  sleep 2
-done
-
-# --- 7. Port-forward + wait for the listener to accept. ------------
-log "starting kubectl port-forward 8400 -> ${RELEASE}-0:8400"
-kubectl -n "$NS" port-forward "pod/${RELEASE}-0" 8400:8400 >/tmp/warden-smoke-pf.log 2>&1 &
-PF_PID=$!
-
-# Wait for the port-forward to be ready (sys/health is unauthenticated
-# and returns 501 pre-init, which is enough to confirm the listener is up).
-log "waiting for the listener to accept connections"
-for i in $(seq 1 30); do
-  code=$(curl -sk -o /dev/null -w '%{http_code}' \
-    "https://127.0.0.1:8400/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200" \
-    2>/dev/null || echo "000")
-  if [ "$code" = "200" ]; then
-    break
-  fi
-  if [ "$i" -eq 30 ]; then
-    fail "listener did not accept connections within 60s (last code: ${code})"
-  fi
-  sleep 2
-done
-
-# --- 8. Operator init via API. -------------------------------------
-log "running sys/init"
-INIT_RESP=$(curl -sk -X POST \
+# --- 8. sys/init is refused. ---------------------------------------
+log "asserting sys/init is refused"
+code=$(curl -sk -o "$WORK/init.json" -w '%{http_code}' -X PUT \
   -H "Content-Type: application/json" \
   -d '{"secret_shares":1,"secret_threshold":1}' \
-  "https://127.0.0.1:8400/v1/sys/init") \
-  || fail "POST /v1/sys/init failed"
+  "https://127.0.0.1:8400/v1/sys/init" 2>/dev/null || echo "000")
+if [ "$code" != "400" ] || ! grep -q 'initializes itself from its bootstrap block' "$WORK/init.json"; then
+  fail "sys/init: expected 400 'initializes itself from its bootstrap block'; got ${code}: $(cat "$WORK/init.json")"
+fi
 
-ROOT_TOKEN=$(printf '%s' "$INIT_RESP" | jq -r '.root_token // empty')
-[ -n "$ROOT_TOKEN" ] || fail "could not extract root_token from init response: $INIT_RESP"
+# --- 9. The block applied, read with the client certificate. ------
+# The block's group grants warden-viewer to the certificate (CN=smoke),
+# through the cert mount root's auto_auth_path names: no login.
+wcurl() {
+  curl -sSk --cert "$WORK/smoke.crt" --key "$WORK/smoke.key" \
+    -H "X-Warden-Role: warden-viewer" "https://127.0.0.1:8400/v1/$1"
+}
 
-# --- 9. Wait for cluster to reach active. --------------------------
-# Static seal auto-unseals after init. Poll sys/health until the
-# unauthenticated 200 fires (active leader).
-log "waiting for cluster to reach active"
-for i in $(seq 1 30); do
-  code=$(curl -sk -o /dev/null -w '%{http_code}' \
-    "https://127.0.0.1:8400/v1/sys/health" \
-    2>/dev/null || echo "000")
-  if [ "$code" = "200" ]; then
-    break
-  fi
-  if [ "$i" -eq 30 ]; then
-    fail "cluster did not reach active within 60s (last sys/health: ${code})"
-  fi
-  sleep 2
-done
+# wait_applied waits until sys/bootstrap shows want objects applied under
+# a hash other than not_hash, and prints that hash. Until the block's run
+# has written the mount and the group, the certificate is refused.
+wait_applied() {
+  local want="$1" not_hash="${2:-}" body="" applied hash
+  for i in $(seq 1 60); do
+    body=$(wcurl sys/bootstrap 2>"$WORK/curl.err" || true)
+    applied=$(printf '%s' "$body" | jq '[.data.objects[]? | select(.status == "applied")] | length' 2>/dev/null || echo 0)
+    hash=$(printf '%s' "$body" | jq -r '.data.applied_hash // empty' 2>/dev/null || true)
+    if [ "${applied:-0}" -eq "$want" ] && [ -n "$hash" ] && [ "$hash" != "$not_hash" ]; then
+      printf '%s' "$hash"
+      return 0
+    fi
+    sleep 2
+  done
+  fail "sys/bootstrap did not show ${want} objects applied within 120s; last response: ${body} $(cat "$WORK/curl.err" 2>/dev/null)"
+}
 
-# --- 10. Assertions. -----------------------------------------------
-log "asserting declarative audit device is registered"
-AUDIT_JSON=$(curl -sk -H "X-Warden-Token: $ROOT_TOKEN" \
-  "https://127.0.0.1:8400/v1/sys/audit?warden-list=true") \
+log "asserting the block applied: the cert mount, auto_auth_path and the group"
+HASH=$(wait_applied 3)
+
+log "asserting the declarative audit device is registered"
+AUDIT_JSON=$(wcurl "sys/audit?warden-list=true") \
   || fail "GET /v1/sys/audit failed"
 
 # The list endpoint returns a map keyed by audit path; each value has
@@ -188,4 +204,41 @@ DECLARATIVE_COUNT=$(printf '%s' "$AUDIT_JSON" | jq '[..|.declarative? // empty |
 [ "${DECLARATIVE_COUNT:-0}" -ge 1 ] \
   || fail "expected >=1 declarative audit device; got ${DECLARATIVE_COUNT:-0}. Full response: $AUDIT_JSON"
 
-log "smoke test PASSED — $DECLARATIVE_COUNT declarative audit device(s), cluster active"
+# --- 10. No root token anywhere. -----------------------------------
+log "asserting no Secret and no pod log holds a root token"
+kubectl -n "$NS" get secrets -o json > "$WORK/secrets.json" \
+  || fail "could not list the namespace's Secrets"
+if grep -q root_token "$WORK/secrets.json"; then
+  fail "a Secret holds root_token"
+fi
+for i in 0 1 2; do
+  pod_logs "$i"
+  if grep -q root_token "$WORK/logs-$i"; then
+    fail "${RELEASE}-$i logged root_token"
+  fi
+done
+
+# --- 11. A helm upgrade applies a changed block. -------------------
+log "rolling out the block with a second group"
+cp "$CI_DIR/smoke-bootstrap.hcl" "$WORK/rollout.hcl"
+cat >> "$WORK/rollout.hcl" <<'EOF'
+
+group "smoke-viewers-2" {
+  roles = ["warden-viewer"]
+  rules = [{ mount = ["auth/smoke/"], cn = ["smoke-2"] }]
+}
+EOF
+# The pods restart one at a time, so the tunnel to one of them would drop.
+stop_port_forward
+helm upgrade "$RELEASE" "$CHART_DIR" \
+  -n "$NS" \
+  -f "$CI_DIR/smoke-values.yaml" \
+  --set-file bootstrap.hcl="$WORK/rollout.hcl"
+kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=300s \
+  || fail "the rollout did not finish within 300s"
+start_port_forward
+
+log "asserting the new block applied: four objects, under a new hash"
+NEW_HASH=$(wait_applied 4 "$HASH")
+
+log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s)"
