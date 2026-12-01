@@ -40,7 +40,7 @@ func runUse(cmd *cobra.Command, args []string) error {
 	if api.ReadWardenVariable(api.EnvWardenToken) != "" {
 		return fmt.Errorf("warden role use sets the role of a warden login session; with WARDEN_TOKEN set, use -role or WARDEN_ROLE: %w", helpers.ErrUsage)
 	}
-	c, s, err := helpers.RequireSession()
+	c, st, s, err := helpers.RequireSession()
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func runUse(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	s.Role = role
-	if err := helpers.SaveSession(s); err != nil {
+	if err := st.Save(s); err != nil {
 		return err
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "Using role %q for warden commands (namespace %s).\n", role, helpers.DisplayNamespace(s.Namespace))

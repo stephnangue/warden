@@ -6,9 +6,42 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/session"
 )
+
+// ProofRefusal says why the server refused err's proof of a session's key, and
+// what to do, when it did; "" for any other error. A refused proof is never a
+// reason to sign in again by itself: a clock off the server's would refuse the
+// next session's proofs alike.
+func ProofRefusal(err error) string {
+	code := session.ProofChallenge(err)
+	if code != "" && api.ReadWardenVariable(api.EnvWardenToken) != "" {
+		return "a session token bound to a key works only with the key warden login keeps with it: unset WARDEN_TOKEN to use the saved session"
+	}
+	switch code {
+	case "invalid_token":
+		return "a session token bound to a key is refused as a bearer token: only warden commands, which prove its key, can present it"
+	case "invalid_dpop_proof":
+		if skew, ok := session.ProofClockSkew(err); ok {
+			return fmt.Sprintf("this machine's clock is %s off the server's; correct it", skew.Round(time.Second))
+		}
+		return "the session's key was not accepted; sign in again with warden login -force"
+	}
+	return ""
+}
+
+// SessionRefusal returns a recovery hint for err when the server refused the
+// session a request presented (session.TicketRefused), or "".
+func SessionRefusal(err error) string {
+	if !session.TicketRefused(err) {
+		return ""
+	}
+	return "the server no longer accepts this session (its mount's requirements changed, or the mount is gone): " +
+		"sign in again with warden login"
+}
 
 // ExitCode is the typed enum of exit codes warden emits.
 type ExitCode int
@@ -117,7 +150,7 @@ func classify(err error) (ErrorCode, ExitCode) {
 	switch {
 	case errors.Is(err, ErrUsage):
 		return CodeUsage, ExitUsage
-	case errors.Is(err, ErrInvalidInput):
+	case errors.Is(err, ErrInvalidInput), errors.Is(err, session.ErrInvalid):
 		return CodeInvalidInput, ExitInvalidInput
 	case errors.Is(err, ErrAuth):
 		return CodeAuth, ExitAuth

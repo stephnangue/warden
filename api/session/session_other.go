@@ -1,6 +1,6 @@
 //go:build !unix
 
-package helpers
+package session
 
 import (
 	"errors"

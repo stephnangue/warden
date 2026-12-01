@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/session"
 )
 
 func TestClassifyHTTPStatus(t *testing.T) {
@@ -69,6 +70,7 @@ func TestClassify_Sentinels(t *testing.T) {
 		{"conflict", ErrConflict, CodeConflict, ExitConflict},
 		{"sealed", ErrSealed, CodeSealed, ExitSealed},
 		{"gone", ErrGone, CodeGone, ExitGone},
+		{"session_invalid", session.ErrInvalid, CodeInvalidInput, ExitInvalidInput},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

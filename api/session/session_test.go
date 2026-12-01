@@ -1,8 +1,7 @@
-package helpers
+package session
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,17 +9,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zalando/go-keyring"
 
 	"github.com/stephnangue/warden/api/dpop"
 )
 
-func useSessionDir(t *testing.T) string {
+// newStore returns a store in a directory of its own, as under a user's home:
+// not a shell's, and with no keystore.
+func newStore(t *testing.T) *Store {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "sessions")
-	SetSessionDir(dir)
-	t.Cleanup(func() { SetSessionDir("") })
-	return dir
+	return &Store{Dir: filepath.Join(t.TempDir(), "sessions")}
 }
 
 func testSession(addr, ns string) *Session {
@@ -52,16 +49,17 @@ func TestNormalizeNamespace(t *testing.T) {
 }
 
 func TestSession_SaveLoad(t *testing.T) {
-	dir := useSessionDir(t)
+	st := newStore(t)
+	dir := st.Dir
 	a := testSession("https://a.example:443", "")
 	b := testSession("https://b.example:443", "")
 	child := testSession("https://a.example:443", "team-a")
 	for _, s := range []*Session{a, b, child} {
-		require.NoError(t, SaveSession(s))
+		require.NoError(t, st.Save(s))
 	}
 
 	for _, s := range []*Session{a, b, child} {
-		got, err := LoadSession(s.Addr, s.Namespace)
+		got, err := st.Load(s.Addr, s.Namespace)
 		require.NoError(t, err)
 		require.NotNil(t, got)
 		assert.Equal(t, s.Token, got.Token, "two clusters and namespaces side by side")
@@ -83,62 +81,60 @@ func TestSession_SaveLoad(t *testing.T) {
 
 	// Replacing a session rewrites its one file.
 	a.Role = "auditor"
-	require.NoError(t, SaveSession(a))
-	got, err := LoadSession(a.Addr, "")
+	require.NoError(t, st.Save(a))
+	got, err := st.Load(a.Addr, "")
 	require.NoError(t, err)
 	assert.Equal(t, "auditor", got.Role)
 	entries, _ = os.ReadDir(dir)
 	assert.Len(t, entries, 3)
 
-	none, err := LoadSession("https://c.example:443", "")
+	none, err := st.Load("https://c.example:443", "")
 	require.NoError(t, err)
 	assert.Nil(t, none)
 
-	require.NoError(t, DeleteSession(a.Addr, ""))
-	got, err = LoadSession(a.Addr, "")
+	require.NoError(t, st.Delete(a.Addr, ""))
+	got, err = st.Load(a.Addr, "")
 	require.NoError(t, err)
 	assert.Nil(t, got)
-	assert.NoError(t, DeleteSession(a.Addr, ""), "deleting a missing session is not an error")
+	assert.NoError(t, st.Delete(a.Addr, ""), "deleting a missing session is not an error")
 }
 
 func TestSession_NoSessionDir(t *testing.T) {
-	useSessionDir(t)
-	s, err := FindSession("https://a.example:443", "team-a")
+	s, err := newStore(t).Find("https://a.example:443", "team-a")
 	require.NoError(t, err)
 	assert.Nil(t, s)
 }
 
 func TestSession_RefusesSymlinks(t *testing.T) {
-	dir := useSessionDir(t)
+	st := newStore(t)
 	s := testSession("https://a.example:443", "")
-	require.NoError(t, SaveSession(s))
-	path := sessionPath(dir, s.Addr, s.Namespace)
+	require.NoError(t, st.Save(s))
+	path := st.path(s.Addr, s.Namespace)
 
 	// A symlinked file.
 	target := filepath.Join(t.TempDir(), "elsewhere.json")
 	require.NoError(t, os.Rename(path, target))
 	require.NoError(t, os.Symlink(target, path))
-	_, err := LoadSession(s.Addr, "")
+	_, err := st.Load(s.Addr, "")
 	assert.ErrorContains(t, err, "symbolic link")
 
 	// A symlinked directory.
 	real := t.TempDir()
-	linked := filepath.Join(t.TempDir(), "sessions")
-	require.NoError(t, os.Symlink(real, linked))
-	SetSessionDir(linked)
-	assert.ErrorContains(t, SaveSession(s), "symbolic link")
-	_, err = LoadSession(s.Addr, "")
+	linked := &Store{Dir: filepath.Join(t.TempDir(), "sessions")}
+	require.NoError(t, os.Symlink(real, linked.Dir))
+	assert.ErrorContains(t, linked.Save(s), "symbolic link")
+	_, err = linked.Load(s.Addr, "")
 	assert.ErrorContains(t, err, "symbolic link")
 }
 
 // A file whose address is not the one it is filed under (hand-edited, or a
 // collision) is refused, so a ticket is never sent to another server.
 func TestSession_AddrMismatchRefused(t *testing.T) {
-	dir := useSessionDir(t)
+	st := newStore(t)
 	s := testSession("https://evil.example:443", "")
-	require.NoError(t, SaveSession(s))
-	require.NoError(t, os.Rename(sessionPath(dir, s.Addr, ""), sessionPath(dir, "https://a.example:443", "")))
-	_, err := LoadSession("https://a.example:443", "")
+	require.NoError(t, st.Save(s))
+	require.NoError(t, os.Rename(st.path(s.Addr, ""), st.path("https://a.example:443", "")))
+	_, err := st.Load("https://a.example:443", "")
 	assert.ErrorContains(t, err, "is for https://evil.example:443")
 }
 
@@ -146,10 +142,10 @@ func TestSession_AddrMismatchRefused(t *testing.T) {
 // reads as format 1; one in a newer format is refused, naming an upgrade, since
 // its fields may mean what this version doesn't know.
 func TestSession_FormatVersion(t *testing.T) {
-	dir := useSessionDir(t)
+	st := newStore(t)
 	s := testSession("https://a.example:443", "")
-	require.NoError(t, SaveSession(s))
-	path := sessionPath(dir, s.Addr, "")
+	require.NoError(t, st.Save(s))
+	path := st.path(s.Addr, "")
 
 	rewrite := func(version any) {
 		t.Helper()
@@ -172,28 +168,29 @@ func TestSession_FormatVersion(t *testing.T) {
 	assert.Contains(t, string(data), `"version": 1`, "a saved session names its format")
 
 	rewrite(nil)
-	got, err := LoadSession(s.Addr, "")
+	got, err := st.Load(s.Addr, "")
 	require.NoError(t, err)
 	assert.Equal(t, 1, got.Version, "a file without a version is format 1")
 	assert.Equal(t, s.Token, got.Token)
 
-	rewrite(SessionVersion + 1)
-	_, err = LoadSession(s.Addr, "")
-	assert.ErrorIs(t, err, ErrSessionNewer)
+	rewrite(Version + 1)
+	_, err = st.Load(s.Addr, "")
+	assert.ErrorIs(t, err, ErrNewer)
 	assert.ErrorContains(t, err, "upgrade")
 
 	rewrite(-1)
-	_, err = LoadSession(s.Addr, "")
+	_, err = st.Load(s.Addr, "")
 	assert.ErrorContains(t, err, "run warden login")
 }
 
 // The nearest ancestor's session serves a namespace without one; never a
-// sibling's nor a descendant's, and an exact session wins.
+// sibling's nor a descendant's, and an exact session wins. Find normalizes the
+// address and namespace it is given.
 func TestFindSession_Ancestors(t *testing.T) {
-	useSessionDir(t)
+	st := newStore(t)
 	addr := "https://a.example:443"
 	for _, ns := range []string{"", "team-a", "team-b", "team-a/dev/x"} {
-		require.NoError(t, SaveSession(testSession(addr, ns)))
+		require.NoError(t, st.Save(testSession(addr, ns)))
 	}
 	for ns, want := range map[string]string{
 		"team-a/dev":   "team-a",
@@ -203,18 +200,30 @@ func TestFindSession_Ancestors(t *testing.T) {
 		"team-c":       "",
 		"":             "",
 	} {
-		s, err := FindSession(addr, ns)
+		s, err := st.Find(addr, ns)
 		require.NoError(t, err, ns)
 		require.NotNil(t, s, ns)
 		assert.Equal(t, want, s.Namespace, ns)
 	}
 
-	useSessionDir(t)
-	require.NoError(t, SaveSession(testSession(addr, "team-a/dev")))
-	s, err := FindSession(addr, "team-a")
+	s, err := st.Find("HTTPS://A.example/", "/team-a/dev/")
+	require.NoError(t, err)
+	require.NotNil(t, s, "an address and namespace written another way")
+	assert.Equal(t, "team-a", s.Namespace)
+	s, err = st.Load("HTTPS://A.example/", "/team-a/")
+	require.NoError(t, err)
+	require.NotNil(t, s, "Load normalizes too")
+	require.NoError(t, st.Delete("HTTPS://A.example/", "/team-a/"), "and Delete")
+	s, err = st.Load(addr, "team-a")
+	require.NoError(t, err)
+	assert.Nil(t, s)
+
+	st = newStore(t)
+	require.NoError(t, st.Save(testSession(addr, "team-a/dev")))
+	s, err = st.Find(addr, "team-a")
 	require.NoError(t, err)
 	assert.Nil(t, s, "a child's session never serves its parent")
-	s, err = FindSession(addr, "team-b/dev")
+	s, err = st.Find(addr, "team-b/dev")
 	require.NoError(t, err)
 	assert.Nil(t, s, "nor a sibling")
 }
@@ -228,10 +237,11 @@ func TestSession_Expired(t *testing.T) {
 // A session directory that already exists with a looser mode is restricted
 // to its owner.
 func TestSession_TightensExistingDir(t *testing.T) {
-	dir := useSessionDir(t)
+	st := newStore(t)
+	dir := st.Dir
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	require.NoError(t, os.Chmod(dir, 0o755))
-	require.NoError(t, SaveSession(testSession("https://a.example:443", "")))
+	require.NoError(t, st.Save(testSession("https://a.example:443", "")))
 	fi, err := os.Stat(dir)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o700), fi.Mode().Perm())
@@ -243,35 +253,45 @@ func TestSession_TightensExistingDir(t *testing.T) {
 func TestSessionDir_PerShell(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv(EnvSessionDir, "")
-	dir, err := SessionDir()
-	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(home, ".warden", "sessions"), dir)
+	t.Setenv(EnvDir, "")
+	user := defaultStore(t)
+	assert.Equal(t, filepath.Join(home, ".warden", "sessions"), user.Dir)
+	assert.False(t, user.PerShell)
+	assert.Equal(t, OSKeystore{}, user.Keystore)
 
 	addr := "https://a.example:443"
 	shells := []string{filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")}
 	for _, d := range shells {
-		t.Setenv(EnvSessionDir, d)
+		t.Setenv(EnvDir, d)
+		st := defaultStore(t)
+		assert.True(t, st.PerShell)
+		assert.Nil(t, st.Keystore, "a shell's store leaves the OS keystore alone")
 		s := testSession(addr, "")
 		s.Token = "wdt.token-" + filepath.Base(d)
-		require.NoError(t, SaveSession(s))
+		require.NoError(t, st.Save(s))
 	}
 	for _, d := range shells {
-		t.Setenv(EnvSessionDir, d)
-		s, err := FindSession(addr, "team-a")
+		t.Setenv(EnvDir, d)
+		s, err := defaultStore(t).Find(addr, "team-a")
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		assert.Equal(t, "wdt.token-"+filepath.Base(d), s.Token)
 	}
-	t.Setenv(EnvSessionDir, "")
-	s, err := FindSession(addr, "")
+	s, err := user.Find(addr, "")
 	require.NoError(t, err)
 	assert.Nil(t, s, "the user's directory holds neither")
 
-	t.Setenv(EnvSessionDir, "sessions")
-	_, err = SessionDir()
+	t.Setenv(EnvDir, "sessions")
+	_, err = DefaultStore()
 	assert.ErrorContains(t, err, `WARDEN_SESSION_DIR must be an absolute path, not "sessions"`)
-	assert.ErrorContains(t, CheckSessionDir(), "must be an absolute path")
+}
+
+// defaultStore returns DefaultStore for the environment the test set.
+func defaultStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := DefaultStore()
+	require.NoError(t, err)
+	return st
 }
 
 // A directory WARDEN_SESSION_DIR names must be the user's alone: one open to
@@ -280,54 +300,50 @@ func TestSessionDir_PerShell(t *testing.T) {
 // doesn't exist yet is made 0700.
 func TestSessionDir_PerShellIsPrivate(t *testing.T) {
 	addr := "https://a.example:443"
-	fresh := filepath.Join(t.TempDir(), "fresh")
-	t.Setenv(EnvSessionDir, fresh)
-	require.NoError(t, CheckSessionDir(), "not made yet")
-	require.NoError(t, SaveSession(testSession(addr, "")))
-	fi, err := os.Stat(fresh)
+	fresh := &Store{Dir: filepath.Join(t.TempDir(), "fresh"), PerShell: true}
+	require.NoError(t, fresh.CheckDir(), "not made yet")
+	require.NoError(t, fresh.Save(testSession(addr, "")))
+	fi, err := os.Stat(fresh.Dir)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o700), fi.Mode().Perm())
 
-	shared := t.TempDir()
-	require.NoError(t, os.Chmod(shared, 0o755))
-	t.Setenv(EnvSessionDir, shared)
-	assert.ErrorContains(t, CheckSessionDir(), "not yours alone")
-	assert.ErrorContains(t, SaveSession(testSession(addr, "")), "not yours alone")
-	_, err = LoadSession(addr, "")
+	shared := &Store{Dir: t.TempDir(), PerShell: true}
+	require.NoError(t, os.Chmod(shared.Dir, 0o755))
+	assert.ErrorContains(t, shared.CheckDir(), "not yours alone")
+	assert.ErrorContains(t, shared.Save(testSession(addr, "")), "not yours alone")
+	_, err = shared.Load(addr, "")
 	assert.ErrorContains(t, err, "not yours alone")
-	fi, err = os.Stat(shared)
+	fi, err = os.Stat(shared.Dir)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm(), "left as it was")
 
-	t.Setenv(EnvSessionDir, fresh)
-	path := sessionPath(fresh, addr, "")
-	require.NoError(t, os.Chmod(path, 0o666))
-	_, err = LoadSession(addr, "")
+	require.NoError(t, os.Chmod(fresh.path(addr, ""), 0o666))
+	_, err = fresh.Load(addr, "")
 	assert.ErrorContains(t, err, "writable by others")
 }
 
-// With WARDEN_SESSION_DIR set the OS keystore, whose items are the user's, is
-// left alone: a key is kept in the session file, no item is removed, and a
-// session naming the keystore is refused rather than read with the user's key.
+// A shell's store leaves the OS keystore, whose items are the user's, alone:
+// a key is kept in the session file, no item is removed, and a session naming
+// the keystore is refused rather than read with the user's key.
 func TestSessionDir_PerShellLeavesTheKeystore(t *testing.T) {
-	keyring.MockInit()
 	addr := "https://a.example:443"
-	require.NoError(t, keyring.Set(keyringService, sessionKeyItem(addr, ""), "the user's key"))
-	t.Setenv(EnvSessionKeystore, "")
-	t.Setenv(EnvSessionDir, t.TempDir())
+	t.Setenv(EnvKeystore, "")
+	t.Setenv(EnvDir, t.TempDir())
+	st := defaultStore(t)
+	require.Nil(t, st.Keystore)
 
 	key, err := dpop.GenerateKey()
 	require.NoError(t, err)
 	s := testSession(addr, "")
-	require.NoError(t, StoreSessionKey(s, key, io.Discard))
+	kerr, err := st.StoreKey(s, key)
+	require.NoError(t, err)
+	require.NoError(t, kerr)
 	assert.Equal(t, KeyStoreFile, s.KeyStore)
 	assert.NotEmpty(t, s.Key)
 
-	require.NoError(t, DeleteSessionKey(&Session{Addr: addr, KeyStore: KeyStoreOS}))
-	v, err := keyring.Get(keyringService, sessionKeyItem(addr, ""))
-	require.NoError(t, err)
-	assert.Equal(t, "the user's key", v)
+	require.NoError(t, st.DeleteKey(&Session{Addr: addr, KeyStore: KeyStoreOS}))
 
-	err = (&Session{Addr: addr, KeyStore: KeyStoreOS}).loadKey()
+	err = st.loadKey(&Session{Addr: addr, KeyStore: KeyStoreOS})
+	assert.ErrorIs(t, err, ErrKeyUnavailable)
 	assert.ErrorContains(t, err, "a session directory of WARDEN_SESSION_DIR never reads")
 }
