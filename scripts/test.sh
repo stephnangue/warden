@@ -1,7 +1,9 @@
 
-# test operations with root token
+# Test operations against a dev server (./warden server -dev), as its
+# warden-admin: dev mode signs you in at once, with no browser.
 
-export WARDEN_TOKEN=xxx
+export WARDEN_ADDR=http://127.0.0.1:8400
+./warden login
 
 # test namespace management 
 
