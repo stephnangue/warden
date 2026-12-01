@@ -142,10 +142,13 @@ func (e *sponsorsEnv) mustAs(person string, args ...string) (sponsorEntity, stri
 	return out, stderr
 }
 
-// root runs a warden command in the child namespace with the root token.
+// root runs a warden command in the child namespace as the e2e operator, who
+// authenticates in the root namespace.
 func (e *sponsorsEnv) root(args ...string) (stdout, stderr string, err error) {
 	e.t.Helper()
-	return h.WardenCLISplitWithPort(e.t, e.port, map[string]string{"WARDEN_TOKEN": h.RootToken(e.t), "WARDEN_NAMESPACE": e.ns}, args...)
+	env := h.OperatorCLIEnv()
+	env["WARDEN_NAMESPACE"] = e.ns
+	return h.WardenCLISplitWithPort(e.t, e.port, env, args...)
 }
 
 // refused fails the test unless err is a sponsor path's one refusal.
@@ -251,7 +254,8 @@ func TestSponsors_EndToEnd(t *testing.T) {
 	for what, headers := range map[string]map[string]string{
 		"the agent's JWT":  {"Authorization": "Bearer " + h.GetDefaultJWT(t)},
 		"a garbage bearer": {"Authorization": "Bearer not-a-token"},
-		"the root token":   {"X-Warden-Token": h.RootToken(t)},
+		// warden-root through a certificate, with no ticket.
+		"the e2e operator": h.OperatorHeaders(nil),
 		"nothing":          {},
 	} {
 		for k, v := range nsHeader {
@@ -293,7 +297,7 @@ func TestSponsors_EndToEnd(t *testing.T) {
 	// 8. Deleting finance on-call is refused while it sponsors the agent;
 	// forced, it leaves the agent ungoverned, and Bob no longer reaches it.
 	rootCLI := func(args ...string) (string, string, error) {
-		return h.WardenCLISplitWithPort(t, e.port, map[string]string{"WARDEN_TOKEN": h.RootToken(t)}, args...)
+		return h.WardenCLISplitWithPort(t, e.port, h.OperatorCLIEnv(), args...)
 	}
 	_, stderr, err = rootCLI("identity", "group", "delete", e.oncall, "-type", "virtual", "-force")
 	assert(err != nil && strings.Contains(stderr, "sponsors 1 entities"), "delete without -sponsored: err %v, stderr %q", err, stderr)

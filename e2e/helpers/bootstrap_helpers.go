@@ -24,7 +24,7 @@ import (
 // The bootstrap cluster is a fresh 3-node cluster whose config holds a
 // bootstrap block: it initializes itself, with no root token, and applies the
 // block. It has its own Postgres database, ports and seal key, so the cluster
-// setup.sh starts, and the root token its suites use, are never touched. The
+// setup.sh starts, and the operator its suites use, are never touched. The
 // test renders each node's config, so a block can name an IdP the test
 // started, and a node's file can differ from the others'.
 //

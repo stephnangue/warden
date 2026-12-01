@@ -125,7 +125,7 @@ func RevokeRoleBestEffort(port int, mount, role string) {
 
 // RevokeRoleInNSBestEffort is RevokeRoleBestEffort in namespace.
 func RevokeRoleInNSBestEffort(port int, namespace, mount, role string) {
-	headers := map[string]string{"X-Warden-Token": rootTokenBestEffort()}
+	headers := OperatorHeaders(nil)
 	if namespace != "" {
 		headers["X-Warden-Namespace"] = namespace
 	}
@@ -199,8 +199,8 @@ func WriteGroupInNS(t *testing.T, port int, namespace, name string, g Group) []s
 	return append(out.Warnings, out.Data.Warnings...)
 }
 
-// MustNS issues a request in namespace (the root namespace when empty) with
-// the root token and fails the test unless it succeeded.
+// MustNS issues a request in namespace (the root namespace when empty) as the
+// e2e operator and fails the test unless it succeeded.
 func MustNS(t *testing.T, port int, namespace, method, path, body string) []byte {
 	t.Helper()
 	status, resp := nsRequest(t, port, namespace, method, path, body)
@@ -213,10 +213,10 @@ func MustNS(t *testing.T, port int, namespace, method, path, body string) []byte
 }
 
 // NSRequestBestEffort issues a request in namespace (the root namespace when
-// empty) with the root token and ignores the outcome, for cleanups that must
+// empty) as the e2e operator and ignores the outcome, for cleanups that must
 // not fail a run.
 func NSRequestBestEffort(port int, namespace, method, path string) {
-	headers := map[string]string{"X-Warden-Token": rootTokenBestEffort()}
+	headers := OperatorHeaders(nil)
 	if namespace != "" {
 		headers["X-Warden-Namespace"] = namespace
 	}

@@ -21,9 +21,7 @@ import (
 func TestJSON_AuditEnableDryRun(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "audit", "enable", "file",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "audit", "enable", "file",
 		"-path", "e2e-json-audit",
 		"--json", `{"type":"file","description":"e2e --json audit","config":{"file_path":"/tmp/e2e-json-audit.log","format":"json"}}`,
 		"--dry-run",

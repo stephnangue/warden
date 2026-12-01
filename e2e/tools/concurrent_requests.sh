@@ -10,17 +10,17 @@ METHOD="${2:?Usage: concurrent_requests.sh <count> <method> <path> [port]}"
 PATH_="${3:?Usage: concurrent_requests.sh <count> <method> <path> [port]}"
 PORT="${4:-8500}"
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-TOKEN=$(cat "$SCRIPT_DIR/.root_token" 2>/dev/null || echo "")
+CERTS="$SCRIPT_DIR/.certs"
 
 TMPDIR=$(mktemp -d)
 echo "Firing $COUNT concurrent $METHOD requests to /v1/$PATH_ on port $PORT..."
 
+# As the e2e operator: its certificate on the node's direct listener
+# (port + 3), under warden-root.
 for i in $(seq 1 "$COUNT"); do
   (
-    ARGS=(-sk -X "$METHOD" "https://127.0.0.1:${PORT}/v1/${PATH_}" -w "%{http_code}" -o "$TMPDIR/body_${i}.json")
-    if [ -n "$TOKEN" ]; then
-      ARGS+=(-H "X-Warden-Token: $TOKEN")
-    fi
+    ARGS=(-sk -X "$METHOD" "https://127.0.0.1:$((PORT + 3))/v1/${PATH_}" -w "%{http_code}" -o "$TMPDIR/body_${i}.json"
+      --cert "$CERTS/operator.crt" --key "$CERTS/operator.key" -H "X-Warden-Role: warden-root")
     HTTP_CODE=$(curl "${ARGS[@]}" 2>/dev/null)
     echo "$HTTP_CODE" > "$TMPDIR/status_${i}"
   ) &

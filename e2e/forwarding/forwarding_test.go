@@ -3,10 +3,7 @@
 package forwarding
 
 import (
-	"crypto/tls"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"syscall"
 	"testing"
@@ -138,33 +135,9 @@ func TestStandbyForwardTimeoutHandling(t *testing.T) {
 
 	h.SignalNode(t, leaderNode, syscall.SIGSTOP)
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
-	token := h.RootToken(t)
-	reqURL := fmt.Sprintf("%s/v1/sys/namespaces?warden-list=true", h.NodeURL(standby))
-
-	req, err := http.NewRequest("GET", reqURL, nil)
-	if err != nil {
-		h.SignalNode(t, leaderNode, syscall.SIGCONT)
-		time.Sleep(3 * time.Second)
-		h.WaitForCluster(t, 15, 2*time.Second)
-		t.Fatalf("failed to create request: %v", err)
-	}
-	req.Header.Set("X-Warden-Token", token)
-
-	var status int
-	resp, err := client.Do(req)
-	if err != nil {
-		status = 0
-	} else {
-		status = resp.StatusCode
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}
+	// A connection error, the client's timeout included, is status 0.
+	status, _ := h.TryRequest("GET", fmt.Sprintf("%s/v1/sys/namespaces?warden-list=true", h.NodeURL(standby)),
+		h.OperatorHeaders(nil), "")
 
 	h.SignalNode(t, leaderNode, syscall.SIGCONT)
 	time.Sleep(3 * time.Second)

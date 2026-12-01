@@ -235,16 +235,20 @@ func TestBuiltinRoles_EndToEnd(t *testing.T) {
 
 // TestBuiltinRoles_MachineOperatorInRoot drives a machine operator of the
 // root namespace: a client certificate from the TLS handshake, admitted
-// through root's auto_auth_path, whose native identity an entity claims that
-// Ada's team sponsors, listed by a static group granting
-// warden-provider-admin.
+// through root's auto_auth_path (the bootstrap block's cert mount, which
+// trusts the client CA), whose native identity an entity claims that Ada's
+// team sponsors, listed by a static group granting warden-provider-admin.
 //
 // It operates root within that role. In a child that names no
 // auto_auth_path it is refused, until the request names root in
-// X-Warden-Auth-Namespace. Once the mount is disabled and enabled again, the
-// new mount is not adopted: the operator is refused until auto_auth_path is
-// set again, and holds its role again once its native identity is claimed on
-// the new mount.
+// X-Warden-Auth-Namespace.
+//
+// The block owns root's auto_auth_path and its mount, so the rest runs in a
+// second child, with an auto_auth_path of its own and the same operator,
+// claimed and listed there: once that mount is disabled and enabled again,
+// the new mount is not adopted: the operator is refused until auto_auth_path
+// is set again, and holds its role again once its native identity is claimed
+// on the new mount.
 func TestBuiltinRoles_MachineOperatorInRoot(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	var (
@@ -277,12 +281,8 @@ func TestBuiltinRoles_MachineOperatorInRoot(t *testing.T) {
 		}
 	}
 
-	// Root's auto_auth_path: a cert mount trusting the client CA every node's
-	// listener verifies the handshake against.
-	certConfig := h.CertMountConfig([]string{caPEM}, nil)
-	h.EnableAuth(t, port, "", certMount, "cert", certConfig)
-	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/identity/config") })
-	h.SetAutoAuthPath(t, port, "", certMount)
+	// Root's auto_auth_path is the block's operator mount, which trusts the
+	// client CA every node's listener verifies the handshake against.
 
 	// Ada leads the team that sponsors the operator, and administers root's
 	// entities.
@@ -308,7 +308,7 @@ func TestBuiltinRoles_MachineOperatorInRoot(t *testing.T) {
 
 	// The operator: claimed, governed, and listed by a static group.
 	cli(t, port, "identity", "entity", "create", agent,
-		"-description", "Platform pipeline that manages providers", "-alias", h.AuthMountPath(certMount)+"="+agent)
+		"-description", "Platform pipeline that manages providers", "-alias", h.OperatorMount+"="+agent)
 	if stdout, stderr, err := h.SessionCLI(t, port, adaHome, nil,
 		"identity", "entity", "sponsor", "propose", agent, "-group", leads, "-group-namespace", "/"); err != nil {
 		t.Fatalf("Ada proposes %s: %v\nstdout: %s\nstderr: %s", leads, err, stdout, stderr)
@@ -336,20 +336,57 @@ func TestBuiltinRoles_MachineOperatorInRoot(t *testing.T) {
 	status, body = operate("GET", child+"/sys/providers/"+provider, "", map[string]string{"X-Warden-Auth-Namespace": child})
 	expect("naming the child, which names no auto_auth_path", status, body, http.StatusBadRequest, "which sets no auto_auth_path")
 
+	// A second child, with built-in roles on, its auto_auth_path a cert mount
+	// of its own trusting the same CA, and the same operator claimed,
+	// sponsored and listed there.
+	own := h.UniqueMount("e2e-machine-child")
+	h.MustNS(t, port, "", "POST", "sys/namespaces/"+own, `{"enable_builtin_roles": true}`)
+	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/namespaces/"+own) })
+	certConfig := h.CertMountConfig([]string{caPEM}, nil)
+	h.EnableAuth(t, port, own, certMount, "cert", certConfig)
+	h.SetAutoAuthPath(t, port, own, certMount)
+	inOwn := func(args ...string) {
+		t.Helper()
+		env := h.OperatorCLIEnv()
+		env["WARDEN_NAMESPACE"] = own
+		if stdout, stderr, err := h.WardenCLISplitWithPort(t, port, env, args...); err != nil {
+			t.Fatalf("warden %s in %s: %v\nstdout: %s\nstderr: %s", strings.Join(args, " "), own, err, stdout, stderr)
+		}
+	}
+	// The entity goes before the namespace and the group sponsoring it.
+	t.Cleanup(func() { h.NSRequestBestEffort(port, own, "DELETE", "sys/identity/entity/"+agent+"?force=true") })
+	inOwn("identity", "entity", "create", agent,
+		"-description", "Platform pipeline that manages providers", "-alias", h.AuthMountPath(certMount)+"="+agent)
+	// Ada's role administers root's entities only: the e2e operator proposes
+	// her team, and she accepts as its member.
+	inOwn("identity", "entity", "sponsor", "propose", agent, "-group", leads, "-group-namespace", "/")
+	if stdout, stderr, err := h.SessionCLI(t, port, adaHome, map[string]string{"WARDEN_NAMESPACE": own},
+		"identity", "sponsor", "accept", agent); err != nil {
+		t.Fatalf("Ada accepts for %s in %s: %v\nstdout: %s\nstderr: %s", leads, own, err, stdout, stderr)
+	}
+	inOwn("identity", "group", "create", operators, "-json", h.JSON(t, map[string]any{
+		"type": "static", "description": "Pipelines that manage providers",
+		"members": []string{agent}, "roles": []string{"warden-provider-admin"},
+	}))
+	providers := own + "/sys/providers?warden-list=true"
+	status, body = operate("GET", providers, "", nil)
+	expect("the operator in its own child", status, body, http.StatusOK, "")
+
 	// Disabled (force: its native identity is claimed) and enabled again at
-	// the same path: a new mount, which root's auto_auth_path does not name.
-	status, body = h.APIRequest(t, "DELETE", "sys/auth/"+certMount+"?force=true", port, "")
+	// the same path: a new mount, which the child's auto_auth_path does not
+	// name.
+	status, body = h.NSAPIRequest(t, "DELETE", "sys/auth/"+certMount+"?force=true", own, port, "")
 	expect("disable the mount", status, body, http.StatusOK, "is the namespace's auto_auth_path")
-	h.EnableAuth(t, port, "", certMount, "cert", certConfig)
-	status, body = operate("GET", "sys/providers?warden-list=true", "", nil)
+	h.EnableAuth(t, port, own, certMount, "cert", certConfig)
+	status, body = operate("GET", providers, "", nil)
 	expect("the operator once the mount is enabled again", status, body, http.StatusUnauthorized, "names no auth mount now")
 
 	// Named again: admitted, but its claim was on the mount disabled, so it
 	// holds no role until it is claimed on the new one.
-	h.SetAutoAuthPath(t, port, "", certMount)
-	status, body = operate("GET", "sys/providers?warden-list=true", "", nil)
+	h.SetAutoAuthPath(t, port, own, certMount)
+	status, body = operate("GET", providers, "", nil)
 	expect("the operator, unclaimed on the new mount", status, body, http.StatusForbidden, "")
-	cli(t, port, "identity", "alias", "add", "-mount="+h.AuthMountPath(certMount), "-name="+agent, "-to="+agent)
-	status, body = operate("GET", "sys/providers?warden-list=true", "", nil)
+	inOwn("identity", "alias", "add", "-mount="+h.AuthMountPath(certMount), "-name="+agent, "-to="+agent)
+	status, body = operate("GET", providers, "", nil)
 	expect("the operator, claimed again", status, body, http.StatusOK, "")
 }

@@ -42,16 +42,22 @@ The cluster has a **Vault provider** mounted at `vault/` with both modes configu
 
 ## Authentication
 
-- **Warden root token**: read from `e2e/.root_token` (NEVER hardcode it)
-- API requests use header: `-H "X-Warden-Token: $(cat e2e/.root_token)"`
+- **The cluster has no root token.** It initializes from a bootstrap block, and
+  its operator is a client certificate, CN `e2e-operator`, at
+  `e2e/.certs/operator.crt` and `e2e/.certs/operator.key`, granted `warden-root`
+  for six days after setup (run setup.sh again to renew it).
+- Operator requests present that certificate on the node's **direct listener**,
+  the API port + 3 (8503, 8513, 8523), where the handshake proves the key, and
+  name the role: `curl -sk --cert e2e/.certs/operator.crt --key e2e/.certs/operator.key -H "X-Warden-Role: warden-root" https://127.0.0.1:8503/v1/...`.
+  `api_request.sh` does this for you.
 - **JWT tokens**: fetched from Hydra via `bash e2e/tools/get_jwt.sh`
 - All curl commands use `-s` (silent mode)
 
-### Token Types and Correct Usage
+### Credentials and Correct Usage
 
-| Token | When to use | Header |
+| Credential | When to use | How |
 |-------|-------------|--------|
-| Root token (`e2e/.root_token`) | System/admin API calls (`/v1/sys/...`) | `X-Warden-Token` |
+| Operator certificate (`e2e/.certs/operator.crt`) | System/admin API calls (`/v1/sys/...`) | TLS client certificate on port + 3, `X-Warden-Role: warden-root` |
 | JWT (`eyJ...` from Hydra) | Transparent gateway requests | `Authorization: Bearer` |
 
 The `vault_gateway_request.sh` tool handles this automatically.
@@ -85,7 +91,7 @@ You can also use raw `curl` commands for more control.
 |--------|------|----------------|
 | GET | `/v1/sys/health` | 200=active, 429=standby, 503=sealed, 501=uninitialized |
 | GET | `/v1/sys/leader` | `{ha_enabled, is_leader, leader_address, active_time}` |
-| PUT | `/v1/sys/step-down` | Forces leadership step-down (root token or a sudo grant) |
+| PUT | `/v1/sys/step-down` | Forces leadership step-down (a sudo grant: the operator's `warden-root`) |
 | GET | `/v1/sys/seal-status` | Seal status |
 
 ### Forwarded Endpoints (standby proxies these to active via mTLS)
@@ -298,9 +304,10 @@ After EVERY chaos scenario:
 1. **NEVER modify source code** — you are testing, not fixing
 2. **ALWAYS verify cluster health** before starting a new scenario
 3. **ALWAYS clean up** after scenarios (restart killed nodes)
-4. **ALWAYS read the root token** from `e2e/.root_token` (never hardcode)
+4. **ALWAYS act as the operator through its certificate** (`e2e/.certs/operator.crt`,
+   `api_request.sh`); there is no root token
 5. **Log findings** to `e2e/findings/findings.jsonl` as you discover them
 6. **Use `sleep`** between actions to let the system settle (2-5 seconds)
 7. Each hypothesis must be **falsifiable** — state what you expect AND what would indicate a bug
-8. **The root token is only for system/admin API calls** (`/v1/sys/...`). For gateway
-   requests, use transparent mode with a JWT in the `Authorization: Bearer` header.
+8. **The operator certificate is only for system/admin API calls** (`/v1/sys/...`). For
+   gateway requests, use transparent mode with a JWT in the `Authorization: Bearer` header.

@@ -74,8 +74,9 @@ temp/
 e2e/loadbalancer/certs/
 
 # E2E cluster runtime state. All of it is produced by e2e/setup.sh and is local
-# to one machine: a built binary, the cluster's root token, node PIDs, and the
-# API listener's TLS material.
+# to one machine: a built binary, node PIDs, the API listener's and the
+# operator's TLS material, and the nodes' configs rendered with the bootstrap
+# block (an absolute CA path and a date).
 #
 # The certs matter beyond tidiness. *.key is ignored above but *.crt was not, so
 # committing this directory publishes a certificate without its key — and
@@ -85,7 +86,7 @@ e2e/.bin/
 e2e/.certs/
 e2e/.logs/
 e2e/.pids/
-e2e/.root_token
+e2e/.configs/
 # Local working files: agent configuration, scratch analyses, and a throwaway
 # compose stack. They live in the repo root for convenience but belong to one
 # machine, not to the project.

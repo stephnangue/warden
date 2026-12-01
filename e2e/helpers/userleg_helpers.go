@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -184,13 +182,11 @@ func TeardownUserLegEnv(t *testing.T, port int) {
 // calls runtime.Goexit and deadlocks the process outside a test goroutine.
 // Every call is best-effort: cleanup must not fail a run that already passed.
 func TeardownUserLegEnvBestEffort(port int) {
-	token := rootTokenBestEffort()
 	del := func(path string) {
-		TryRequest("DELETE", fmt.Sprintf("%s/v1/%s", NodeURL(port), path),
-			map[string]string{"X-Warden-Token": token}, "")
+		TryRequest("DELETE", fmt.Sprintf("%s/v1/%s", NodeURL(port), path), OperatorHeaders(nil), "")
 	}
 	TryRequest("POST", fmt.Sprintf("%s/v1/sys/protected-resource/config", NodeURL(port)),
-		map[string]string{"X-Warden-Token": token}, `{"resource_url":""}`)
+		OperatorHeaders(nil), `{"resource_url":""}`)
 	RevokeRoleBestEffort(port, "auth/cert/", UserLegAgentRole)
 	RevokeRoleBestEffort(port, "auth/jwt/", UserLegJWTRole)
 	del("sys/policies/cbp/" + UserLegMount + "-access")
@@ -198,15 +194,6 @@ func TeardownUserLegEnvBestEffort(port int) {
 	del("sys/auth/user-jwt")
 	del("sys/auth/cert")
 	time.Sleep(time.Second)
-}
-
-// rootTokenBestEffort reads the root token without a *testing.T.
-func rootTokenBestEffort() string {
-	b, err := os.ReadFile(filepath.Join(E2EDir(), ".root_token"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
 }
 
 // EnableProtectedResourceMetadata turns on RFC 9728 metadata publication.

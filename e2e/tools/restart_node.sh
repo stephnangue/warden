@@ -22,8 +22,10 @@ if [ -f "$PID_FILE" ]; then
 fi
 
 echo "Restarting node $NODE..."
+# From the config setup.sh rendered with the bootstrap block; relative paths
+# in it are relative to configs/.
 cd "$SCRIPT_DIR/configs"
-"$BIN_DIR/warden" server --config="$SCRIPT_DIR/configs/node${NODE}.hcl" \
+"$BIN_DIR/warden" server --config="$SCRIPT_DIR/.configs/node${NODE}.hcl" \
   >> "$LOGS_DIR/node${NODE}.log" 2>&1 &
 echo $! > "$PIDS_DIR/node${NODE}.pid"
 echo "Node $NODE restarted (PID: $(cat "$PIDS_DIR/node${NODE}.pid"))"

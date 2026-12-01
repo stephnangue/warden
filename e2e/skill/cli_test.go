@@ -12,13 +12,11 @@ import (
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
 
-// wardenCLI is a small wrapper that auto-supplies WARDEN_TOKEN so each
-// test reads like a single CLI invocation.
+// wardenCLI is a small wrapper that acts as the e2e operator so each test
+// reads like a single CLI invocation.
 func wardenCLI(t *testing.T, port int, args ...string) (string, error) {
 	t.Helper()
-	return h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, args...)
+	return h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), args...)
 }
 
 func TestCLI_SkillList_TableAndJSON(t *testing.T) {

@@ -17,9 +17,7 @@ import (
 func TestJSON_ProviderEnableDryRun(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "provider", "enable", "vault",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "provider", "enable", "vault",
 		"-path", "e2e-json-provider",
 		"--json", `{"type":"vault","description":"e2e --json provider"}`,
 		"--dry-run",
@@ -43,9 +41,7 @@ func TestJSON_ProviderEnableDryRun(t *testing.T) {
 func TestJSON_ProviderEnableRejectsDescriptionWithJSON(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "provider", "enable", "vault",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "provider", "enable", "vault",
 		"-description", "should-not-be-allowed",
 		"--json", `{"type":"vault"}`,
 		"-o", "json")
@@ -60,9 +56,7 @@ func TestJSON_ProviderEnableRejectsDescriptionWithJSON(t *testing.T) {
 func TestJSON_ProviderEnableWithPathFlagDryRun(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "provider", "enable",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "provider", "enable",
 		"-path", "e2e-pathflag-provider",
 		"-dry-run",
 		"-o", "json",
@@ -86,9 +80,7 @@ func TestJSON_ProviderEnableWithPathFlagDryRun(t *testing.T) {
 func TestJSON_ProviderEnableRejectsPayloadTypeMismatch(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
-	out, err := h.WardenCLIWithPort(t, port, map[string]string{
-		"WARDEN_TOKEN": h.RootToken(t),
-	}, "provider", "enable", "vault",
+	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "provider", "enable", "vault",
 		"--json", `{"type":"aws"}`,
 		"-o", "json")
 	if err == nil {

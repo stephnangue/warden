@@ -90,6 +90,17 @@ func WardenCLI(t *testing.T, env map[string]string, args ...string) (string, err
 	return string(out), err
 }
 
+// cliAddr is the address the CLI reaches the node at port on: its direct
+// listener when env presents a client certificate (OperatorCLIEnv), where the
+// handshake proves its key; else its API listener, which a session saved by
+// warden login is keyed by.
+func cliAddr(port int, env map[string]string) string {
+	if env["WARDEN_CLIENT_CERT"] != "" {
+		return NodeURL(DirectPort(port))
+	}
+	return NodeURL(port)
+}
+
 // WardenCLISplitWithPort runs the warden CLI against a node and returns stdout
 // and stderr separately. Use it where stdout is parsed: the CLI writes warnings
 // to stderr so `-o json` output stays machine-readable, and combined output
@@ -97,7 +108,7 @@ func WardenCLI(t *testing.T, env map[string]string, args ...string) (string, err
 func WardenCLISplitWithPort(t *testing.T, port int, env map[string]string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	cmd := exec.Command(WardenBin(), args...)
-	cmd.Env = append(cmd.Environ(), "WARDEN_SKIP_VERIFY=true", "WARDEN_ADDR="+NodeURL(port))
+	cmd.Env = append(cmd.Environ(), "WARDEN_SKIP_VERIFY=true", "WARDEN_ADDR="+cliAddr(port, env))
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
@@ -108,13 +119,13 @@ func WardenCLISplitWithPort(t *testing.T, port int, env map[string]string, args 
 	return outBuf.String(), errBuf.String(), err
 }
 
-// WardenCLIWithPort runs the warden CLI binary pointing at a specific node.
-// Sets WARDEN_ADDR automatically and merges additional env vars.
+// WardenCLIWithPort runs the warden CLI binary pointing at a specific node
+// (cliAddr). Sets WARDEN_ADDR automatically and merges additional env vars.
 func WardenCLIWithPort(t *testing.T, port int, env map[string]string, args ...string) (string, error) {
 	t.Helper()
 	if env == nil {
 		env = make(map[string]string)
 	}
-	env["WARDEN_ADDR"] = NodeURL(port)
+	env["WARDEN_ADDR"] = cliAddr(port, env)
 	return WardenCLI(t, env, args...)
 }
