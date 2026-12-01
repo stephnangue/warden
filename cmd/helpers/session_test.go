@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -139,6 +140,51 @@ func TestSession_AddrMismatchRefused(t *testing.T) {
 	require.NoError(t, os.Rename(sessionPath(dir, s.Addr, ""), sessionPath(dir, "https://a.example:443", "")))
 	_, err := LoadSession("https://a.example:443", "")
 	assert.ErrorContains(t, err, "is for https://evil.example:443")
+}
+
+// A session file names its format. One written before files carried a format
+// reads as format 1; one in a newer format is refused, naming an upgrade, since
+// its fields may mean what this version doesn't know.
+func TestSession_FormatVersion(t *testing.T) {
+	dir := useSessionDir(t)
+	s := testSession("https://a.example:443", "")
+	require.NoError(t, SaveSession(s))
+	path := sessionPath(dir, s.Addr, "")
+
+	rewrite := func(version any) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(data, &raw))
+		if version == nil {
+			delete(raw, "version")
+		} else {
+			raw["version"] = version
+		}
+		data, err = json.Marshal(raw)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+	}
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"version": 1`, "a saved session names its format")
+
+	rewrite(nil)
+	got, err := LoadSession(s.Addr, "")
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.Version, "a file without a version is format 1")
+	assert.Equal(t, s.Token, got.Token)
+
+	rewrite(SessionVersion + 1)
+	_, err = LoadSession(s.Addr, "")
+	assert.ErrorIs(t, err, ErrSessionNewer)
+	assert.ErrorContains(t, err, "upgrade")
+
+	rewrite(-1)
+	_, err = LoadSession(s.Addr, "")
+	assert.ErrorContains(t, err, "run warden login")
 }
 
 // The nearest ancestor's session serves a namespace without one; never a
