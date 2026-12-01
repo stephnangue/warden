@@ -50,6 +50,12 @@ signs:
       - "--yes"
     output: true
 
+# api/vX.Y.Z tags version the api module, not a release. release.yml pins the
+# current tag; this keeps them out of the previous-tag lookup too.
+git:
+  ignore_tags:
+    - "api/*"
+
 changelog:
   sort: asc
   filters:

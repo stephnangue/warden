@@ -264,3 +264,30 @@ jobs:
           subject-name: ghcr.io/stephnangue/charts/warden
           subject-digest: ${{ steps.chart.outputs.digest }}
           push-to-registry: true
+
+  # Tags the api module at the release's commit, api/<tag>: the version Go
+  # resolves for github.com/stephnangue/warden/api@<tag>. It runs once the
+  # release is published. A re-run finds the tag it made and leaves it; a tag
+  # pointing anywhere else fails the job, since the Go proxy keeps the first.
+  api-tag:
+    runs-on: ubuntu-latest
+    needs: [release]
+    permissions:
+      contents: write       # create the api/ tag
+    steps:
+      - name: Tag the api module
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: api/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          existing=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha 2>/dev/null || true)
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::${TAG} already points at ${existing}, not ${GITHUB_SHA}"
+              exit 1
+            fi
+            echo "${TAG} already points at ${GITHUB_SHA}"
+            exit 0
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}"

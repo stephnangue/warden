@@ -58,7 +58,13 @@ make brd-fast
 make test-unit
 ```
 
-Coverage output is generated in `coverage.out`.
+Coverage output is generated in `coverage.out`, and the api module's in
+`coverage-api.out`.
+
+`api/` is a Go module of its own (`github.com/stephnangue/warden/api`), which
+the server uses through a `replace` directive. A `./...` pattern run from the
+repository root stops at it, so `make test-unit` tests it separately; to run its
+tests by hand, `cd api && go test ./...`.
 
 ### End-to-End Tests
 
@@ -174,6 +180,7 @@ warden audit    enable -file-path=/var/log/audit.log file
 
 - Use Go standard formatting: `go fmt ./...`
 - Run `go vet ./...` to catch common issues
+- Run both again inside `api/`, a module of its own that `./...` skips
 
 ### Testing Conventions
 

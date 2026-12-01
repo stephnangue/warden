@@ -3,9 +3,11 @@
 
 version: 2
 updates:
-  # Go modules
+  # Go modules: the server, and the api client module it replaces locally
   - package-ecosystem: "gomod"
-    directory: "/"
+    directories:
+      - "/"
+      - "/api"
     schedule:
       interval: "weekly"
       day: "monday"

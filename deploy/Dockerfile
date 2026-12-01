@@ -6,8 +6,10 @@ RUN apk add --no-cache git gcc musl-dev
 
 WORKDIR /app
 
-# Copy go.mod and go.sum first for better layer caching
+# Copy go.mod and go.sum first for better layer caching. The api module is
+# replaced by its directory, so its go.mod must be there before the download.
 COPY go.mod go.sum ./
+COPY api/go.mod api/go.sum ./api/
 
 
 # Download dependencies with cache mounts - this layer is cached until go.mod/go.sum changes
