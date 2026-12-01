@@ -4,6 +4,7 @@ package namespace
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -282,16 +283,14 @@ func TestNamespaceRestrictedAPIs(t *testing.T) {
 
 	h.APIRequest(t, "POST", "sys/namespaces/e2e-ci-restrict", port, "")
 
-	// sys/seal should be restricted
-	sealStatus, _ := h.NSAPIRequest(t, "GET", "sys/seal", "e2e-ci-restrict", port, "")
-	if sealStatus != 400 {
-		t.Fatalf("sys/seal: expected 400, got %d", sealStatus)
-	}
-
-	// sys/key-status should be restricted
-	keyStatus, _ := h.NSAPIRequest(t, "GET", "sys/key-status", "e2e-ci-restrict", port, "")
-	if keyStatus != 400 {
-		t.Fatalf("sys/key-status: expected 400, got %d", keyStatus)
+	// The restricted APIs are refused before any credential is read, so the
+	// requests carry none.
+	inNamespace := map[string]string{"X-Warden-Namespace": "e2e-ci-restrict"}
+	for _, path := range []string{"sys/seal", "sys/key-status"} {
+		status, body := h.DoRequest(t, "GET", fmt.Sprintf("%s/v1/%s", h.NodeURL(port), path), inNamespace, "")
+		if status != 400 {
+			t.Fatalf("%s: expected 400, got %d: %s", path, status, body)
+		}
 	}
 
 	// sys/namespaces should NOT be restricted

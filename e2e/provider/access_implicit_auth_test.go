@@ -191,8 +191,12 @@ func TestAccessBackend_ImplicitAuth(t *testing.T) {
 	})
 
 	t.Run("an explicit X-Warden-Token still works", func(t *testing.T) {
-		status, body := accessRequest(t, leader, "",
-			map[string]string{"X-Warden-Token": h.RootToken(t)})
+		// An operator's ticket, its person granted the role: the backend mints
+		// the grant's spec for it as it does for the JWT.
+		status, body := accessRequest(t, leader, "", map[string]string{
+			"X-Warden-Token": h.BearerTicket(t, leader, accessRole),
+			"X-Warden-Role":  accessRole,
+		})
 		if status != 200 {
 			t.Fatalf("expected 200, got %d: %s", status, body)
 		}

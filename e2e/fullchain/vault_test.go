@@ -293,21 +293,22 @@ func TestVault_NativeChannelCarriesAgent(t *testing.T) {
 	h.AssertAuditUser(t, leaderPort, probe, h.FullChainUserSubject)
 }
 
-// TestVault_OperatorTokenOutranksNativeChannel is the vault copy of the
-// anthropic row: X-Warden-Token is consulted first, X-Vault-Token second, so a
-// request carrying both resolves the operator token into the agent slot.
+// TestVault_TicketOutranksNativeChannel is the vault copy of the anthropic
+// row: an operator's ticket on X-Warden-Token is the caller, whatever a JWT
+// in X-Vault-Token says. Core admits a ticket before the provider's extractor
+// runs, so the extractor's own order (TestExtractTokens) never sees it.
 //
 // Neither credential can produce a successful request, which is why the failure
-// shape is the observable. The operator token resolves and dies at the mint for
-// want of a bound spec — a 400. Had the JWT won the slot instead, it would have
-// resolved to the mount's own role and the request would have succeeded.
-func TestVault_OperatorTokenOutranksNativeChannel(t *testing.T) {
+// shape is the observable. The role has no credential spec and only the ticket
+// is granted it, so the ticket dies at the mint — a 400. Had the JWT won
+// instead, it would have been refused the role — a 403.
+func TestVault_TicketOutranksNativeChannel(t *testing.T) {
 	ensureEnv(t)
 	useJWTAgentLeg(t, vaultEnv)
 
 	status, body, _ := h.ChainRequest(t, leaderPort, vaultEnv, h.ChainOpts{
-		WardenToken: h.RootToken(t),
-		Role:        vaultEnv.JWTAgentRole(),
+		WardenToken: h.OperatorTicket(t, leaderPort, vaultEnv),
+		Role:        vaultEnv.TicketRole(),
 		Headers:     map[string]string{"X-Vault-Token": h.GetDefaultJWT(t)},
 	})
 

@@ -159,11 +159,11 @@ func TestUserLeg_OperatorTokenPlusUserIsRejected(t *testing.T) {
 	ensureEnv(t)
 	port := leaderPort
 
-	rootToken := h.RootToken(t)
+	// The gate looks at which headers are present, before any is resolved.
 	status, body := h.DoRequest(t, "GET",
 		h.NodeURL(port)+"/v1/"+h.UserLegMount+"/gateway/v1/secret/data/e2e/app-config",
 		map[string]string{
-			"X-Warden-Token": rootToken,
+			"X-Warden-Token": h.UnresolvedWardenToken,
 			"Authorization":  "Bearer " + h.UserJWT(t),
 		}, "")
 
@@ -194,13 +194,13 @@ func TestUserLeg_NonOptedInMountUnchanged(t *testing.T) {
 	}
 
 	// And the ambiguity rejection must NOT fire here. Asserted on the message
-	// rather than the status: this mount can 400 for unrelated reasons (a root
-	// token carries no credential spec), and a bare status check would pass or
+	// rather than the status: this mount refuses the token for unrelated
+	// reasons (it resolves to nothing), and a bare status check would pass or
 	// fail for the wrong reason.
 	_, body = h.DoRequest(t, "GET",
 		h.NodeURL(port)+"/v1/vault/gateway/v1/secret/data/e2e/app-config",
 		map[string]string{
-			"X-Warden-Token": h.RootToken(t),
+			"X-Warden-Token": h.UnresolvedWardenToken,
 			"Authorization":  "Bearer " + h.GetDefaultJWT(t),
 		}, "")
 	if strings.Contains(string(body), "cannot be combined with an Authorization credential") {

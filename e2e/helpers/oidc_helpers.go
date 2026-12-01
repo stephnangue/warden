@@ -115,6 +115,36 @@ func OIDCMountConfig(idp *HumanIdP, extra map[string]any) map[string]any {
 	return cfg
 }
 
+// UnresolvedWardenToken is an X-Warden-Token that resolves to nothing: for the
+// tests of a gate that looks at which headers are present before any of them
+// is resolved.
+const UnresolvedWardenToken = "wdt.e2e-resolves-to-nothing"
+
+// BearerTicket signs DefaultPerson in, with warden login -no-store, at a new
+// oidc mount whose tickets are bearer (DPoP off), so a plain X-Warden-Token
+// header carries one with no proof, and grants that person, through the
+// mount, each of roles, which must exist. It is the operator credential of a
+// test that needs one which resolves and isn't the root token: it holds the
+// roles granted here and no other. The mount and its groups go when the test
+// ends.
+func BearerTicket(t *testing.T, port int, roles ...string) string {
+	t.Helper()
+	idp := StartHumanIdP(t, nil)
+	mount := UniqueMount("e2e-ticket")
+	EnableAuth(t, port, "", mount, "oidc", OIDCMountConfig(idp, map[string]any{"dpop_enabled": false}))
+	for _, role := range roles {
+		GrantInNS(t, port, "", mount, role, Rule{"sub": {playground.DefaultPerson}})
+		t.Cleanup(func() {
+			NSRequestBestEffort(port, "", "DELETE", "sys/identity/group/"+GrantGroup(mount, role)+"?type=virtual")
+		})
+	}
+	run := OIDCLogin(t, port, t.TempDir(), playground.DefaultPerson, nil, nil, "-path="+mount, "-no-store")
+	require.NoError(t, run.Err, run.Stderr)
+	ticket := strings.TrimSpace(run.Stdout)
+	require.NotEmpty(t, ticket, run.Stderr)
+	return ticket
+}
+
 // UniqueMount returns a mount path no earlier run left behind.
 func UniqueMount(prefix string) string {
 	b := make([]byte, 4)
