@@ -2,16 +2,11 @@ package helpers
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,15 +16,28 @@ import (
 
 	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/api/dpop"
+	"github.com/stephnangue/warden/api/session"
 )
 
 const clientTestAddr = "https://warden.example:8400"
+
+// useHome gives the test a home directory of its own, so the store warden
+// keeps sessions in, ~/.warden/sessions, is the test's, and returns it.
+func useHome(t *testing.T) *session.Store {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(session.EnvDir, "")
+	t.Setenv(session.EnvKeystore, "")
+	st, err := session.DefaultStore()
+	require.NoError(t, err)
+	return st
+}
 
 // newSessionClient builds Client() afresh under env, with sessions in a
 // temporary directory, and returns it and what it wrote on stderr.
 func newSessionClient(t *testing.T, env map[string]string) (*api.Client, string) {
 	t.Helper()
-	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, EnvSessionKeystore, EnvSessionDir} {
+	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, session.EnvKeystore, session.EnvDir} {
 		t.Setenv(k, "")
 	}
 	t.Setenv(api.EnvWardenAddress, clientTestAddr)
@@ -48,18 +56,22 @@ func newSessionClient(t *testing.T, env map[string]string) (*api.Client, string)
 	return client, stderr.String()
 }
 
-func saveTestSession(t *testing.T, ns, role string, ttl time.Duration) *Session {
+// saveTestSession saves a session for clientTestAddr in the store of the
+// test's home (useHome).
+func saveTestSession(t *testing.T, ns, role string, ttl time.Duration) *session.Session {
 	t.Helper()
-	addr, err := NormalizeAddr(clientTestAddr)
+	addr, err := session.NormalizeAddr(clientTestAddr)
 	require.NoError(t, err)
-	s := &Session{Addr: addr, Namespace: ns, Mount: "auth/oidc/", Token: "wdt.session-" + ns, Role: role,
+	s := &session.Session{Addr: addr, Namespace: ns, Mount: "auth/oidc/", Token: "wdt.session-" + ns, Role: role,
 		ExpiresAt: time.Now().Add(ttl)}
-	require.NoError(t, SaveSession(s))
+	st, err := session.DefaultStore()
+	require.NoError(t, err)
+	require.NoError(t, st.Save(s))
 	return s
 }
 
 func TestClient_SessionPrecedence(t *testing.T) {
-	useSessionDir(t)
+	useHome(t)
 	saveTestSession(t, "", "operator", time.Hour)
 
 	t.Run("the session's ticket and role", func(t *testing.T) {
@@ -91,7 +103,7 @@ func TestClient_SessionPrecedence(t *testing.T) {
 }
 
 func TestClient_ExpiredSessionNotSent(t *testing.T) {
-	useSessionDir(t)
+	useHome(t)
 	saveTestSession(t, "", "operator", -time.Minute)
 	client, stderr := newSessionClient(t, nil)
 	assert.Empty(t, client.Token())
@@ -101,7 +113,7 @@ func TestClient_ExpiredSessionNotSent(t *testing.T) {
 }
 
 func TestClient_ParentSessionFallback(t *testing.T) {
-	useSessionDir(t)
+	useHome(t)
 	saveTestSession(t, "team-a", "operator", time.Hour)
 
 	client, stderr := newSessionClient(t, map[string]string{api.EnvWardenNamespace: "team-a/dev"})
@@ -122,7 +134,6 @@ func TestClient_ParentSessionFallback(t *testing.T) {
 // with a warning when there is something to warn about.
 func TestClient_BrokenSessionStore(t *testing.T) {
 	t.Run("no home directory", func(t *testing.T) {
-		SetSessionDir("")
 		t.Setenv("HOME", "")
 		client, stderr := newSessionClient(t, nil)
 		assert.Empty(t, client.Token())
@@ -130,37 +141,36 @@ func TestClient_BrokenSessionStore(t *testing.T) {
 	})
 
 	t.Run("a relative session directory", func(t *testing.T) {
-		SetSessionDir("")
-		client, stderr := newSessionClient(t, map[string]string{EnvSessionDir: "sessions"})
+		client, stderr := newSessionClient(t, map[string]string{session.EnvDir: "sessions"})
 		assert.Empty(t, client.Token())
 		assert.Contains(t, stderr, `session not used: WARDEN_SESSION_DIR must be an absolute path, not "sessions"`)
 	})
 
 	t.Run("a corrupt ancestor session", func(t *testing.T) {
-		dir := useSessionDir(t)
-		addr, err := NormalizeAddr(clientTestAddr)
+		st := useHome(t)
+		saveTestSession(t, "", "operator", time.Hour)
+		files, err := filepath.Glob(filepath.Join(st.Dir, "*.json"))
 		require.NoError(t, err)
-		require.NoError(t, os.MkdirAll(dir, 0o700))
-		require.NoError(t, os.WriteFile(sessionPath(dir, addr, ""), []byte("{not json"), 0o600))
+		require.Len(t, files, 1)
+		require.NoError(t, os.WriteFile(files[0], []byte("{not json"), 0o600))
 		client, stderr := newSessionClient(t, map[string]string{api.EnvWardenNamespace: "team-a/dev"})
 		assert.Empty(t, client.Token())
 		assert.Contains(t, stderr, "session not used")
 	})
 
 	t.Run("a symlinked session directory", func(t *testing.T) {
-		linked := filepath.Join(t.TempDir(), "sessions")
-		require.NoError(t, os.Symlink(t.TempDir(), linked))
-		SetSessionDir(linked)
-		t.Cleanup(func() { SetSessionDir("") })
+		home := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(home, ".warden"), 0o700))
+		require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(home, ".warden", "sessions")))
+		t.Setenv("HOME", home)
 		client, stderr := newSessionClient(t, nil)
 		assert.Empty(t, client.Token())
 		assert.Contains(t, stderr, "symbolic link")
 	})
 
 	t.Run("a session that cannot be sent as a header", func(t *testing.T) {
-		useSessionDir(t)
-		s := saveTestSession(t, "", "oper\nator", time.Hour)
-		require.NoError(t, SaveSession(s))
+		useHome(t)
+		saveTestSession(t, "", "oper\nator", time.Hour)
 		client, stderr := newSessionClient(t, nil)
 		assert.Empty(t, client.Token())
 		assert.Contains(t, stderr, "control character")
@@ -170,7 +180,7 @@ func TestClient_BrokenSessionStore(t *testing.T) {
 // A configured client certificate is an explicit credential: the session is
 // not added beside it.
 func TestClient_ClientCertBeatsSession(t *testing.T) {
-	useSessionDir(t)
+	useHome(t)
 	saveTestSession(t, "", "operator", time.Hour)
 	client := mustBareClient(t)
 	t.Setenv(api.EnvWardenToken, "")
@@ -191,190 +201,42 @@ func mustBareClient(t *testing.T) *api.Client {
 	cfg.Address = clientTestAddr
 	c, err := api.NewClient(cfg)
 	require.NoError(t, err)
-	session = nil
-	t.Cleanup(func() { session = nil })
+	attached = nil
+	t.Cleanup(func() { attached = nil })
 	return c
 }
 
 func TestRequireSession(t *testing.T) {
-	useSessionDir(t)
+	useHome(t)
 	_, _ = newSessionClient(t, map[string]string{api.EnvWardenNamespace: "team-a/dev"})
-	_, _, err := RequireSession()
-	assert.ErrorIs(t, err, ErrNoSession)
+	_, _, _, err := RequireSession()
+	assert.ErrorIs(t, err, session.ErrNoSession)
 
 	saveTestSession(t, "team-a", "operator", time.Hour)
 	stderr := &bytes.Buffer{}
 	SetErrorWriter(stderr)
-	c, s, err := RequireSession()
+	c, st, s, err := RequireSession()
 	require.NoError(t, err)
+	require.NotNil(t, st)
 	assert.Equal(t, "team-a", s.Namespace)
 	assert.Equal(t, "wdt.session-team-a", c.Token())
 	assert.Empty(t, c.Headers().Get(api.RoleHeaderName), "no role is sent")
 	assert.Contains(t, stderr.String(), "using session from namespace team-a")
 
 	saveTestSession(t, "team-a/dev", "operator", -time.Minute)
-	_, _, err = RequireSession()
-	assert.ErrorIs(t, err, ErrSessionExpired)
-}
-
-// The signer proves the key over each attempt as it is sent: its method, its
-// path relative to the address's own (as the server behind a prefix-stripping
-// load balancer sees it), the ticket, the selectors, the query and the body;
-// a retry is signed afresh. A request carrying another credential is not
-// signed.
-func TestProofSigner_SignsEachAttemptAsSent(t *testing.T) {
-	key, err := dpop.GenerateKey()
-	require.NoError(t, err)
-	const ticket = "wdt.bound"
-	var (
-		mu     sync.Mutex
-		proofs []string
-		errs   []error
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		defer mu.Unlock()
-		values := r.Header.Values(dpop.HeaderName)
-		if r.Header.Get(api.TokenHeaderName) != ticket {
-			errs = append(errs, nil)
-			assert.Empty(t, values, "a request without the ticket carries no proof")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		_, err := dpop.Verify(values, &dpop.Want{
-			JKT: key.Thumbprint(), Method: r.Method, Now: time.Now(), Body: true,
-			Path: strings.TrimPrefix(r.URL.EscapedPath(), "/warden"),
-			ATH:  dpop.Hash([]byte(ticket)),
-			Context: &dpop.Context{
-				Role:      r.Header.Get(api.RoleHeaderName),
-				Namespace: r.Header.Get(api.NamespaceHeaderName),
-				Query:     dpop.Hash([]byte(r.URL.RawQuery)),
-				Body:      dpop.Hash(body),
-			},
-		})
-		proofs, errs = append(proofs, values...), append(errs, err)
-		if len(proofs) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(srv.Close)
-
-	cfg := api.DefaultConfig()
-	cfg.Address = srv.URL + "/warden"
-	cfg.MaxRetries = 1
-	cfg.MinRetryWait, cfg.MaxRetryWait = time.Millisecond, time.Millisecond
-	client, err := api.NewClient(cfg)
-	require.NoError(t, err)
-	client.SetToken(ticket)
-	client.SetRole("operator")
-	client.SetNamespace("team-a")
-	client.SetRequestSigner(ProofSigner(cfg.Address, key, ticket))
-
-	req := client.NewRequest(http.MethodPut, "/v1/sys/policies/acl/team-read")
-	req.Params.Set("cas", "1")
-	require.NoError(t, req.SetJSONBody(map[string]any{"policy": `path "x" {}`}))
-	_, err = client.RawRequestWithContext(context.Background(), req)
-	require.NoError(t, err)
-
-	mu.Lock()
-	require.Len(t, proofs, 2, "the first attempt and its retry")
-	assert.NoError(t, errs[0])
-	assert.NoError(t, errs[1])
-	assert.NotEqual(t, proofs[0], proofs[1], "the retry is signed afresh")
-	mu.Unlock()
-
-	client.SetToken("wdt.another")
-	_, err = client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/sys/mounts"))
-	require.NoError(t, err)
-}
-
-// A seekable body reaches the server whole on every attempt, and each proof
-// covers it: the signer reads it before the attempt's rewind, not after, which
-// would leave the attempt an empty body.
-func TestProofSigner_SeekableBodySentWhole(t *testing.T) {
-	key, err := dpop.GenerateKey()
-	require.NoError(t, err)
-	const ticket = "wdt.bound"
-	const payload = `{"policy":"path \"x\" {}"}`
-	var (
-		mu     sync.Mutex
-		bodies []string
-		errs   []error
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		_, err := dpop.Verify(r.Header.Values(dpop.HeaderName), &dpop.Want{
-			JKT: key.Thumbprint(), Method: r.Method, Now: time.Now(), Body: true,
-			Path: r.URL.EscapedPath(),
-			ATH:  dpop.Hash([]byte(ticket)),
-			Context: &dpop.Context{
-				Role:        r.Header.Get(api.RoleHeaderName),
-				Namespace:   r.Header.Get(api.NamespaceHeaderName),
-				ContentType: r.Header.Get("Content-Type"),
-				Query:       dpop.Hash([]byte(r.URL.RawQuery)),
-				Body:        dpop.Hash(body),
-			},
-		})
-		mu.Lock()
-		defer mu.Unlock()
-		bodies, errs = append(bodies, string(body)), append(errs, err)
-		if len(bodies) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(srv.Close)
-
-	cfg := api.DefaultConfig()
-	cfg.Address = srv.URL
-	cfg.MaxRetries = 1
-	cfg.MinRetryWait, cfg.MaxRetryWait = time.Millisecond, time.Millisecond
-	client, err := api.NewClient(cfg)
-	require.NoError(t, err)
-	client.SetSession(ticket, ProofSigner(cfg.Address, key, ticket))
-
-	req := client.NewRequest(http.MethodPut, "/v1/sys/policies/cbp/team-read")
-	req.Body = strings.NewReader(payload)
-	_, err = client.RawRequestWithContext(context.Background(), req)
-	require.NoError(t, err)
-
-	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, bodies, 2, "the first attempt and its retry")
-	for i := range bodies {
-		assert.Equal(t, payload, bodies[i], "attempt %d carries the whole body", i+1)
-		assert.NoError(t, errs[i], "attempt %d's proof covers its body", i+1)
-	}
-}
-
-// A body the signer can't read is an error, so the client sends nothing,
-// rather than a request with no proof.
-func TestProofSigner_UnreadableBodyIsAnError(t *testing.T) {
-	key, err := dpop.GenerateKey()
-	require.NoError(t, err)
-	const ticket = "wdt.bound"
-	req, err := http.NewRequest(http.MethodPut, clientTestAddr+"/v1/sys/policies/cbp/p", io.NopCloser(strings.NewReader("x")))
-	require.NoError(t, err)
-	req.GetBody = nil
-	req.Header.Set(api.TokenHeaderName, ticket)
-
-	require.Error(t, ProofSigner(clientTestAddr, key, ticket)(req))
-	assert.Empty(t, req.Header.Values(dpop.HeaderName))
+	_, _, _, err = RequireSession()
+	assert.ErrorIs(t, err, session.ErrExpired)
 }
 
 // A session whose key cannot be loaded fails the command, naming why, rather
 // than send a ticket that is refused without its key.
 func TestClient_UnreadableSessionKeyFails(t *testing.T) {
 	keyring.MockInit()
-	useSessionDir(t)
+	st := useHome(t)
 	s := saveTestSession(t, "", "operator", time.Hour)
-	s.KeyStore = KeyStoreOS
-	require.NoError(t, SaveSession(s))
-	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, EnvSessionKeystore, EnvSessionDir} {
+	s.KeyStore = session.KeyStoreOS
+	require.NoError(t, st.Save(s))
+	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, session.EnvKeystore, session.EnvDir} {
 		t.Setenv(k, "")
 	}
 	t.Setenv(api.EnvWardenAddress, clientTestAddr)
@@ -383,13 +245,15 @@ func TestClient_UnreadableSessionKeyFails(t *testing.T) {
 
 	_, err := Client()
 	assert.ErrorContains(t, err, "could not be read from the OS keystore")
-	_, _, err = RequireSession()
+	_, _, _, err = RequireSession()
 	assert.ErrorContains(t, err, "could not be read from the OS keystore")
 
 	key, err := dpop.GenerateKey()
 	require.NoError(t, err)
-	require.NoError(t, StoreSessionKey(s, key, io.Discard))
-	require.Equal(t, KeyStoreOS, s.KeyStore)
+	kerr, err := st.StoreKey(s, key)
+	require.NoError(t, err)
+	require.NoError(t, kerr)
+	require.Equal(t, session.KeyStoreOS, s.KeyStore)
 	client, err := Client()
 	require.NoError(t, err, "with the key in the keystore, the session is used")
 	assert.Equal(t, s.Token, client.Token())
@@ -413,7 +277,7 @@ func TestProofRefusal(t *testing.T) {
 	assert.Empty(t, ProofRefusal(refusal(`Bearer error="invalid_token"`, "")))
 	assert.Empty(t, ProofRefusal(errors.New("other")))
 
-	_, skewed := ProofClockSkew(refusal(`DPoP error="invalid_dpop_proof"`, now.Add(10*time.Second).Format(http.TimeFormat)))
+	_, skewed := session.ProofClockSkew(refusal(`DPoP error="invalid_dpop_proof"`, now.Add(10*time.Second).Format(http.TimeFormat)))
 	assert.False(t, skewed, "within the window")
 
 	// A bound ticket in WARDEN_TOKEN rides X-Warden-Token with no proof.

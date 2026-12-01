@@ -32,7 +32,7 @@ var printTokenCmd = &cobra.Command{
 	Short:         "Print the session token of the current Warden address and namespace",
 	Args:          cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
-		_, s, err := helpers.RequireSession()
+		_, _, s, err := helpers.RequireSession()
 		if err != nil {
 			return err
 		}

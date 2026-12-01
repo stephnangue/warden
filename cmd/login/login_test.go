@@ -36,6 +36,7 @@ import (
 
 	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/api/dpop"
+	"github.com/stephnangue/warden/api/session"
 	"github.com/stephnangue/warden/cmd/helpers"
 )
 
@@ -67,6 +68,8 @@ type fakeWarden struct {
 	jkt    string
 	proofs int
 	skew   time.Duration
+	// ttl is how long the session callback issues lasts; zero is an hour.
+	ttl time.Duration
 
 	// onRoles runs on every sys/introspect/roles, as the role picker lists
 	// the roles.
@@ -231,9 +234,13 @@ func (f *fakeWarden) serve(w http.ResponseWriter, r *http.Request) {
 			reply(http.StatusBadRequest, map[string]any{"errors": []string{"login refused"}})
 			return
 		}
+		ttl := f.ttl
+		if ttl == 0 {
+			ttl = time.Hour
+		}
 		data := map[string]any{
 			"token_type": "ticket_token",
-			"expire_at":  time.Now().Add(time.Hour).Format(time.RFC3339Nano),
+			"expire_at":  time.Now().Add(ttl).Format(time.RFC3339Nano),
 			"data":       map[string]any{"token": fakeTicket},
 		}
 		if f.bind && f.jkt != "" {
@@ -289,7 +296,7 @@ type loginRun struct {
 // directory unless dir is given.
 func login(t *testing.T, f *fakeWarden, env map[string]string, set func()) loginRun {
 	t.Helper()
-	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, helpers.EnvSessionKeystore, helpers.EnvSessionDir} {
+	for _, k := range []string{api.EnvWardenToken, api.EnvWardenRole, api.EnvWardenNamespace, session.EnvKeystore, session.EnvDir} {
 		t.Setenv(k, "")
 	}
 	t.Setenv(api.EnvWardenAddress, f.srv.URL)
@@ -315,17 +322,27 @@ func login(t *testing.T, f *fakeWarden, env map[string]string, set func()) login
 	return loginRun{stdout: stdout.String(), stderr: stderr.String(), err: err}
 }
 
+// useSessions gives the test a home directory of its own, so the sessions
+// warden login keeps, in ~/.warden/sessions, are the test's.
 func useSessions(t *testing.T) {
 	t.Helper()
-	helpers.SetSessionDir(filepath.Join(t.TempDir(), "sessions"))
-	t.Cleanup(func() { helpers.SetSessionDir("") })
+	t.Setenv("HOME", t.TempDir())
 }
 
-func savedSession(t *testing.T, f *fakeWarden, ns string) *helpers.Session {
+// sessionStore is the store warden login keeps sessions in, for the test's
+// environment.
+func sessionStore(t *testing.T) *session.Store {
 	t.Helper()
-	addr, err := helpers.NormalizeAddr(f.srv.URL)
+	st, err := session.DefaultStore()
 	require.NoError(t, err)
-	s, err := helpers.LoadSession(addr, ns)
+	return st
+}
+
+func savedSession(t *testing.T, f *fakeWarden, ns string) *session.Session {
+	t.Helper()
+	addr, err := session.NormalizeAddr(f.srv.URL)
+	require.NoError(t, err)
+	s, err := sessionStore(t).Load(addr, ns)
 	require.NoError(t, err)
 	return s
 }
@@ -783,9 +800,9 @@ const existingTicket = "wdt.existing-ticket"
 // preSave saves a session for f's address, as an earlier warden login did.
 func preSave(t *testing.T, f *fakeWarden, ns, mount, role string, ttl time.Duration) {
 	t.Helper()
-	addr, err := helpers.NormalizeAddr(f.srv.URL)
+	addr, err := session.NormalizeAddr(f.srv.URL)
 	require.NoError(t, err)
-	require.NoError(t, helpers.SaveSession(&helpers.Session{Addr: addr, Namespace: ns, Mount: mount,
+	require.NoError(t, sessionStore(t).Save(&session.Session{Addr: addr, Namespace: ns, Mount: mount,
 		Token: existingTicket, Role: role, ExpiresAt: time.Now().Add(ttl)}))
 }
 
@@ -902,7 +919,7 @@ func TestLogin_SessionCheckFails(t *testing.T) {
 // sessionKeyItem is the keystore item of the session for f's address.
 func sessionKeyItem(t *testing.T, f *fakeWarden) string {
 	t.Helper()
-	addr, err := helpers.NormalizeAddr(f.srv.URL)
+	addr, err := session.NormalizeAddr(f.srv.URL)
 	require.NoError(t, err)
 	sum := sha256.Sum256([]byte(addr + "|"))
 	return "session-" + fmt.Sprintf("%x", sum)[:16]
@@ -920,7 +937,7 @@ func TestLogin_BindsKey(t *testing.T) {
 	require.NoError(t, run.err, run.stderr)
 
 	s := savedSession(t, f, "")
-	assert.Equal(t, helpers.KeyStoreOS, s.KeyStore)
+	assert.Equal(t, session.KeyStoreOS, s.KeyStore)
 	assert.Empty(t, s.Key, "the key is not in the file")
 	enc, err := keyring.Get("warden", sessionKeyItem(t, f))
 	require.NoError(t, err)
@@ -955,7 +972,7 @@ func TestLogin_KeyInSessionFile(t *testing.T) {
 		warnings bool
 	}{
 		"keystore unavailable": {nil, func() { keyring.MockInitWithError(fmt.Errorf("no secret service")) }, true},
-		"chosen":               {map[string]string{helpers.EnvSessionKeystore: "file"}, keyring.MockInit, false},
+		"chosen":               {map[string]string{session.EnvKeystore: "file"}, keyring.MockInit, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tc.mock()
@@ -966,7 +983,7 @@ func TestLogin_KeyInSessionFile(t *testing.T) {
 			require.NoError(t, run.err, run.stderr)
 
 			s := savedSession(t, f, "")
-			assert.Equal(t, helpers.KeyStoreFile, s.KeyStore)
+			assert.Equal(t, session.KeyStoreFile, s.KeyStore)
 			assert.NotEmpty(t, s.Key)
 			assert.Equal(t, tc.warnings, strings.Contains(run.stderr, "kept in the session file"), run.stderr)
 			assert.Equal(t, 2, f.proofs)
@@ -1017,9 +1034,9 @@ func TestLogin_KeystoreChangesWithTheFile(t *testing.T) {
 	assert.NotEqual(t, first, second, "then the new key replaces it")
 
 	f.onRoles = nil
-	run = login(t, f, map[string]string{helpers.EnvSessionKeystore: "file"}, func() { flagForce = true })
+	run = login(t, f, map[string]string{session.EnvKeystore: "file"}, func() { flagForce = true })
 	require.NoError(t, run.err, run.stderr)
-	assert.Equal(t, helpers.KeyStoreFile, savedSession(t, f, "").KeyStore)
+	assert.Equal(t, session.KeyStoreFile, savedSession(t, f, "").KeyStore)
 	_, err = keyring.Get("warden", sessionKeyItem(t, f))
 	assert.ErrorIs(t, err, keyring.ErrNotFound, "the previous session's item is removed")
 }
@@ -1039,24 +1056,24 @@ func TestLogin_SessionDirOfTheShell(t *testing.T) {
 	require.NoError(t, err)
 
 	shell := filepath.Join(t.TempDir(), "shell")
-	run := login(t, f, map[string]string{helpers.EnvSessionDir: shell}, nil)
+	run := login(t, f, map[string]string{session.EnvDir: shell}, nil)
 	require.NoError(t, run.err, run.stderr)
 	assert.NotContains(t, run.stderr, "Already signed in", "the user's session isn't the shell's")
 	s := savedSession(t, f, "")
 	require.NotNil(t, s)
-	assert.Equal(t, helpers.KeyStoreFile, s.KeyStore)
+	assert.Equal(t, session.KeyStoreFile, s.KeyStore)
 	entries, err := os.ReadDir(shell)
 	require.NoError(t, err)
 	assert.Len(t, entries, 1)
 
 	setSessionEnv(t, "")
 	t.Setenv(api.EnvWardenAddress, f.srv.URL)
-	t.Setenv(helpers.EnvSessionDir, shell)
+	t.Setenv(session.EnvDir, shell)
 	LogoutCmd.SetErr(io.Discard)
 	require.NoError(t, LogoutCmd.RunE(LogoutCmd, nil))
 	assert.Nil(t, savedSession(t, f, ""), "the shell's session is gone")
 
-	t.Setenv(helpers.EnvSessionDir, "")
+	t.Setenv(session.EnvDir, "")
 	assert.Equal(t, user, savedSession(t, f, ""), "the user's is as it was")
 	key, err := keyring.Get("warden", sessionKeyItem(t, f))
 	require.NoError(t, err)
@@ -1068,12 +1085,43 @@ func TestLogin_SessionDirOfTheShell(t *testing.T) {
 func TestLogin_BadSessionDirFailsFirst(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	f := newFakeWarden(t, "operator")
-	run := login(t, f, map[string]string{helpers.EnvSessionDir: "sessions"}, nil)
+	run := login(t, f, map[string]string{session.EnvDir: "sessions"}, nil)
 	require.Error(t, run.err)
 	assert.Contains(t, run.err.Error(), "must be an absolute path")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	assert.Empty(t, f.redirectURI, "auth_url was never called")
+}
+
+// A session the server just issued that this machine's clock already holds
+// expired is a clock to correct, not a reason to sign in again.
+func TestLogin_FreshSessionExpiredByTheClock(t *testing.T) {
+	useSessions(t)
+	f := newFakeWarden(t, "operator")
+	f.ttl = -time.Minute
+	run := login(t, f, nil, nil)
+	require.Error(t, run.err)
+	assert.Contains(t, run.err.Error(), "correct the clock")
+	assert.NotContains(t, run.err.Error(), "run warden login")
+	assert.Nil(t, savedSession(t, f, ""), "nothing is kept")
+}
+
+// A session file of a newer format is named before the login replaces it.
+func TestLogin_ReplacesNewerFormatSession(t *testing.T) {
+	useSessions(t)
+	f := newFakeWarden(t, "operator")
+	preSave(t, f, "", "auth/oidc/", "operator", time.Hour)
+	files, err := filepath.Glob(filepath.Join(sessionStore(t).Dir, "*.json"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	data, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(files[0], bytes.Replace(data, []byte(`"version": 1`), []byte(`"version": 99`), 1), 0o600))
+
+	run := login(t, f, nil, nil)
+	require.NoError(t, run.err, run.stderr)
+	assert.Contains(t, run.stderr, "written by a newer warden")
+	assert.Equal(t, session.Version, savedSession(t, f, "").Version)
 }
 
 // Logout removes the session file even when the keystore cannot be reached,
@@ -1132,7 +1180,7 @@ func TestLogin_ClockSkew(t *testing.T) {
 	assert.Equal(t, helpers.ExitAuth, helpers.RenderError(run.err))
 	assert.Contains(t, helpers.ProofRefusal(run.err), "off the server's")
 	// The server's Date has whole seconds.
-	skew, skewed := helpers.ProofClockSkew(run.err)
+	skew, skewed := session.ProofClockSkew(run.err)
 	assert.True(t, skewed)
 	assert.InDelta(t, (-2 * time.Minute).Seconds(), skew.Seconds(), 1.5)
 }

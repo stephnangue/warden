@@ -2,7 +2,6 @@ package login
 
 import (
 	"bytes"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/api/dpop"
-	"github.com/stephnangue/warden/cmd/helpers"
+	"github.com/stephnangue/warden/api/session"
 )
 
 func TestPrintToken(t *testing.T) {
@@ -30,7 +29,7 @@ func TestPrintToken(t *testing.T) {
 
 	saveSession(t, "team-a/dev", -time.Minute)
 	err = printTokenCmd.RunE(printTokenCmd, nil)
-	assert.ErrorIs(t, err, helpers.ErrSessionExpired)
+	assert.ErrorIs(t, err, session.ErrExpired)
 }
 
 // A bound session's token still prints, with a note on stderr that it is
@@ -40,10 +39,12 @@ func TestPrintToken_BoundSession(t *testing.T) {
 	setSessionEnv(t, "")
 	key, err := dpop.GenerateKey()
 	require.NoError(t, err)
-	s := &helpers.Session{Addr: sessionAddr, Mount: "auth/oidc/", Token: "wdt.bound", ExpiresAt: time.Now().Add(time.Hour)}
-	t.Setenv(helpers.EnvSessionKeystore, "file")
-	require.NoError(t, helpers.StoreSessionKey(s, key, io.Discard))
-	require.NoError(t, helpers.SaveSession(s))
+	s := &session.Session{Addr: sessionAddr, Mount: "auth/oidc/", Token: "wdt.bound", ExpiresAt: time.Now().Add(time.Hour)}
+	t.Setenv(session.EnvKeystore, "file")
+	st := sessionStore(t)
+	_, err = st.StoreKey(s, key)
+	require.NoError(t, err)
+	require.NoError(t, st.Save(s))
 
 	out, errOut := &bytes.Buffer{}, &bytes.Buffer{}
 	printTokenCmd.SetOut(out)
@@ -62,7 +63,7 @@ func TestPrintToken_CorruptFile(t *testing.T) {
 	useSessions(t)
 	setSessionEnv(t, "")
 	saveSession(t, "", time.Hour)
-	dir, _ := helpers.SessionDir()
+	dir := sessionStore(t).Dir
 	entries, _ := os.ReadDir(dir)
 	require.Len(t, entries, 1)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, entries[0].Name()), []byte("{not json"), 0o600))
