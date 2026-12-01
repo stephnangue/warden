@@ -26,14 +26,26 @@ func (r *Response) DecodeJSON(out interface{}) error {
 // this will fully consume the response body, but will not close it. The
 // body must still be closed manually.
 func (r *Response) Error() error {
-	// 200 to 399 are okay status codes. 429/501/503 are legitimate operational
+	// 200 to 299 are okay status codes. 429/501/503 are legitimate operational
 	// states for /v1/sys/health (standby / uninitialized / sealed) and carry
 	// a JSON body the caller wants to decode — treat them as non-errors so the
 	// Health() method can return a populated *HealthResponse.
-	if (r.StatusCode >= 200 && r.StatusCode < 400) ||
+	if (r.StatusCode >= 200 && r.StatusCode < 300) ||
 		(r.Request.URL.Path == "/v1/sys/health" &&
 			(r.StatusCode == 429 || r.StatusCode == 501 || r.StatusCode == 503)) {
 		return nil
+	}
+
+	// The client never follows a redirect, so one that comes back is a
+	// request that was not served: a standby that can't forward it names the
+	// active node instead. Its body is left unread.
+	if r.StatusCode >= 300 && r.StatusCode < 400 {
+		return &RedirectError{
+			HTTPMethod: r.Request.Method,
+			URL:        r.Request.URL.String(),
+			StatusCode: r.StatusCode,
+			Location:   r.Header.Get("Location"),
+		}
 	}
 
 	// We have an error. Let's copy the body into our own buffer first,
@@ -144,3 +156,46 @@ func (r *ResponseError) Error() string {
 
 	return errBody.String()
 }
+
+// RedirectError is returned when Warden answers a request with a redirect.
+// The client never follows one, since it would carry the request's
+// credentials to the address it names; a standby that can't forward a
+// request answers so, naming the active node.
+type RedirectError struct {
+	// HTTPMethod is the HTTP method for the request (PUT, GET, etc).
+	HTTPMethod string
+
+	// URL is the URL of the request.
+	URL string
+
+	// StatusCode is the HTTP status code, 3xx.
+	StatusCode int
+
+	// Location is the address the response points to, "" when it names none.
+	Location string
+}
+
+// Error returns a human-readable error string for the redirect.
+func (r *RedirectError) Error() string {
+	if r.Location == "" {
+		return fmt.Sprintf("%s %s: the server answered %d, a redirect this client does not follow",
+			r.HTTPMethod, r.URL, r.StatusCode)
+	}
+	return fmt.Sprintf("%s %s: the server answered %d, redirecting to %s, which this client does not follow; "+
+		"send the request there", r.HTTPMethod, r.URL, r.StatusCode, r.Location)
+}
+
+// ProofError is returned when the client's RequestSigner could not sign an
+// attempt of a request. That attempt is not sent; an earlier attempt, before
+// a retry, may have been.
+type ProofError struct {
+	Err error
+}
+
+// Error returns a human-readable error string for the signing failure.
+func (e *ProofError) Error() string {
+	return "an attempt of the request could not be signed, and was not sent: " + e.Err.Error()
+}
+
+// Unwrap returns the signer's error.
+func (e *ProofError) Unwrap() error { return e.Err }

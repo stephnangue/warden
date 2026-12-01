@@ -134,11 +134,11 @@ func UseSession(client *api.Client, s *Session) error {
 	if err := s.loadKey(); err != nil {
 		return err
 	}
-	client.SetToken(s.Token)
-	client.SetRequestSigner(nil)
+	var signer api.RequestSigner
 	if s.key != nil {
-		client.SetRequestSigner(ProofSigner(client.Address(), s.key, s.Token))
+		signer = ProofSigner(client.Address(), s.key, s.Token)
 	}
+	client.SetSession(s.Token, signer)
 	return nil
 }
 
@@ -148,7 +148,9 @@ func UseSession(client *api.Client, s *Session) error {
 // content type, query and body. The path is signed relative to addr's own, as
 // the server sees it behind a load balancer that strips that prefix. With no
 // ticket it signs the login proof of every request carrying none: method and
-// path only, as the login's callback takes it.
+// path only, as the login's callback takes it. A request carrying another
+// token is left unsigned; one whose body can't be read, or that can't be
+// signed, is an error, and the client doesn't send it.
 func ProofSigner(addr string, k *dpop.Key, ticket string) api.RequestSigner {
 	base := ""
 	if u, err := url.Parse(addr); err == nil {
@@ -158,10 +160,10 @@ func ProofSigner(addr string, k *dpop.Key, ticket string) api.RequestSigner {
 	if ticket != "" {
 		ath = dpop.Hash([]byte(ticket))
 	}
-	return func(req *http.Request) {
+	return func(req *http.Request) error {
 		req.Header.Del(dpop.HeaderName)
 		if req.Header.Get(api.TokenHeaderName) != ticket {
-			return
+			return nil
 		}
 		path := req.URL.EscapedPath()
 		if base != "" && (path == base || strings.HasPrefix(path, base+"/")) {
@@ -176,7 +178,7 @@ func ProofSigner(addr string, k *dpop.Key, ticket string) api.RequestSigner {
 		if ticket != "" {
 			body, err := requestBody(req)
 			if err != nil {
-				return
+				return err
 			}
 			h := req.Header
 			c.Context = &dpop.Context{
@@ -191,9 +193,10 @@ func ProofSigner(addr string, k *dpop.Key, ticket string) api.RequestSigner {
 		}
 		proof, err := k.Sign(c)
 		if err != nil {
-			return
+			return err
 		}
 		req.Header.Set(dpop.HeaderName, proof)
+		return nil
 	}
 }
 

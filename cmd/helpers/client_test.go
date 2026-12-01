@@ -291,6 +291,81 @@ func TestProofSigner_SignsEachAttemptAsSent(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// A seekable body reaches the server whole on every attempt, and each proof
+// covers it: the signer reads it before the attempt's rewind, not after, which
+// would leave the attempt an empty body.
+func TestProofSigner_SeekableBodySentWhole(t *testing.T) {
+	key, err := dpop.GenerateKey()
+	require.NoError(t, err)
+	const ticket = "wdt.bound"
+	const payload = `{"policy":"path \"x\" {}"}`
+	var (
+		mu     sync.Mutex
+		bodies []string
+		errs   []error
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, err := dpop.Verify(r.Header.Values(dpop.HeaderName), &dpop.Want{
+			JKT: key.Thumbprint(), Method: r.Method, Now: time.Now(), Body: true,
+			Path: r.URL.EscapedPath(),
+			ATH:  dpop.Hash([]byte(ticket)),
+			Context: &dpop.Context{
+				Role:        r.Header.Get(api.RoleHeaderName),
+				Namespace:   r.Header.Get(api.NamespaceHeaderName),
+				ContentType: r.Header.Get("Content-Type"),
+				Query:       dpop.Hash([]byte(r.URL.RawQuery)),
+				Body:        dpop.Hash(body),
+			},
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		bodies, errs = append(bodies, string(body)), append(errs, err)
+		if len(bodies) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	cfg.MaxRetries = 1
+	cfg.MinRetryWait, cfg.MaxRetryWait = time.Millisecond, time.Millisecond
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	client.SetSession(ticket, ProofSigner(cfg.Address, key, ticket))
+
+	req := client.NewRequest(http.MethodPut, "/v1/sys/policies/cbp/team-read")
+	req.Body = strings.NewReader(payload)
+	_, err = client.RawRequestWithContext(context.Background(), req)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bodies, 2, "the first attempt and its retry")
+	for i := range bodies {
+		assert.Equal(t, payload, bodies[i], "attempt %d carries the whole body", i+1)
+		assert.NoError(t, errs[i], "attempt %d's proof covers its body", i+1)
+	}
+}
+
+// A body the signer can't read is an error, so the client sends nothing,
+// rather than a request with no proof.
+func TestProofSigner_UnreadableBodyIsAnError(t *testing.T) {
+	key, err := dpop.GenerateKey()
+	require.NoError(t, err)
+	const ticket = "wdt.bound"
+	req, err := http.NewRequest(http.MethodPut, clientTestAddr+"/v1/sys/policies/cbp/p", io.NopCloser(strings.NewReader("x")))
+	require.NoError(t, err)
+	req.GetBody = nil
+	req.Header.Set(api.TokenHeaderName, ticket)
+
+	require.Error(t, ProofSigner(clientTestAddr, key, ticket)(req))
+	assert.Empty(t, req.Header.Values(dpop.HeaderName))
+}
+
 // A session whose key cannot be loaded fails the command, naming why, rather
 // than send a ticket that is refused without its key.
 func TestClient_UnreadableSessionKeyFails(t *testing.T) {

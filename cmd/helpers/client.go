@@ -180,8 +180,7 @@ var ErrNoSession = errors.New("no session for this Warden address and namespace;
 // token, its proof signer, and the Authorization header a JWT in WARDEN_TOKEN
 // is moved to.
 func ClearCredentials(client *api.Client) {
-	client.ClearToken()
-	client.SetRequestSigner(nil)
+	client.SetSession("", nil)
 	client.ClearRole()
 	h := client.Headers()
 	h.Del("Authorization")

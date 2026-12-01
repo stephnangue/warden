@@ -232,19 +232,20 @@ func DefaultConfig() *Config {
 		return config
 	}
 
-	// Ensure redirects are not automatically followed
-	// Note that this is sane for the API client as it has its own
-	// redirect handling logic (and thus also for command/meta),
-	// but in e.g. http_test actual redirect handling is necessary
-	config.HttpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		// Returning this value causes the Go net library to not close the
-		// response body and to nil out the error. Otherwise retry clients may
-		// try three times on every redirect because it sees an error from this
-		// function (to prevent redirects) passing through to it.
-		return http.ErrUseLastResponse
-	}
+	config.HttpClient.CheckRedirect = noFollowRedirects
 
 	return config
+}
+
+// noFollowRedirects is the client's redirect policy: never follow. A followed
+// redirect would carry the request's token and proof to the address it names,
+// another host included, since Go strips only its own credential headers. The
+// redirect comes back as a *RedirectError instead.
+//
+// Returning ErrUseLastResponse keeps the response with its body open and no
+// error, so the retry client doesn't retry the redirect as a failure.
+func noFollowRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // configureTLS is a lock free version of ConfigureTLS that can be used in
@@ -521,16 +522,30 @@ type Client struct {
 	signer     RequestSigner
 }
 
-// RequestSigner signs one attempt of a request, just before it is sent: every
-// attempt afresh, retries included. It may set headers on req and must not
-// consume its body, which it reads through req.GetBody.
-type RequestSigner func(req *http.Request)
+// RequestSigner signs one attempt of a request before it is sent: every attempt
+// afresh, retries included. It may set headers on req and reads its body
+// through req.GetBody. An error stops the request, which is never sent
+// unsigned: the client returns a *ProofError.
+type RequestSigner func(req *http.Request) error
 
 // SetRequestSigner makes s sign every request the client sends; nil stops
 // signing. Like the token, it is not copied by Clone.
 func (c *Client) SetRequestSigner(s RequestSigner) {
 	c.modifyLock.Lock()
 	defer c.modifyLock.Unlock()
+	c.signer = s
+}
+
+// SetSession sets the token and the signer that proves it in one step, so no
+// client state ever holds one without the other. A request already built
+// keeps the token it was built with, and the signer signs only a request
+// carrying its own ticket: one caught between the two is sent unsigned and
+// refused, never signed for another ticket. A nil signer presents the token
+// alone.
+func (c *Client) SetSession(token string, s RequestSigner) {
+	c.modifyLock.Lock()
+	defer c.modifyLock.Unlock()
+	c.token = token
 	c.signer = s
 }
 
@@ -568,6 +583,14 @@ func NewClient(c *Config) (*Client, error) {
 
 	if c.HttpClient == nil {
 		c.HttpClient = def.HttpClient
+	}
+	if c.HttpClient.CheckRedirect == nil {
+		// A client of the caller's own with no redirect policy would follow
+		// redirects. It gets the default's, on a copy, so the caller's client
+		// is left as it was; a policy the caller set is kept.
+		hc := *c.HttpClient
+		hc.CheckRedirect = noFollowRedirects
+		c.HttpClient = &hc
 	}
 	if c.HttpClient.Transport == nil {
 		c.HttpClient.Transport = def.HttpClient.Transport
@@ -1009,19 +1032,33 @@ func (c *Client) Namespace() string {
 	return c.headers.Get(NamespaceHeaderName)
 }
 
+// shallowCopy returns a copy of c for the With methods, read under c's lock so
+// it can run beside requests and setters. The copy shares c's address,
+// configuration, token and signer, and has its own headers. A field added to
+// Client is copied here too.
+func (c *Client) shallowCopy() *Client {
+	c.modifyLock.RLock()
+	defer c.modifyLock.RUnlock()
+	return &Client{
+		addr:    c.addr,
+		config:  c.config,
+		token:   c.token,
+		headers: c.headers.Clone(),
+		signer:  c.signer,
+	}
+}
+
 // WithNamespace makes a shallow copy of Client, modifies it to use
 // the given namespace, and returns it. Passing an empty string will
 // temporarily unset the namespace.
 func (c *Client) WithNamespace(namespace string) *Client {
-	c2 := *c
-	c2.modifyLock = sync.RWMutex{}
-	c2.headers = c.Headers()
+	c2 := c.shallowCopy()
 	if namespace == "" {
 		c2.ClearNamespace()
 	} else {
 		c2.SetNamespace(namespace)
 	}
-	return &c2
+	return c2
 }
 
 // SetRole sets the role supplied either via the environment variable
@@ -1107,15 +1144,13 @@ func (c *Client) AuthNamespace() string {
 // the given role, and returns it. Passing an empty string will
 // temporarily unset the role.
 func (c *Client) WithRole(role string) *Client {
-	c2 := *c
-	c2.modifyLock = sync.RWMutex{}
-	c2.headers = c.Headers()
+	c2 := c.shallowCopy()
 	if role == "" {
 		c2.ClearRole()
 	} else {
 		c2.SetRole(role)
 	}
-	return &c2
+	return c2
 }
 
 // SetProvider sets the provider mount on the client headers. Subsequent
@@ -1161,15 +1196,13 @@ func (c *Client) Provider() string {
 // the given provider, and returns it. Passing an empty string will
 // temporarily unset the provider.
 func (c *Client) WithProvider(provider string) *Client {
-	c2 := *c
-	c2.modifyLock = sync.RWMutex{}
-	c2.headers = c.Headers()
+	c2 := c.shallowCopy()
 	if provider == "" {
 		c2.ClearProvider()
 	} else {
 		c2.SetProvider(provider)
 	}
-	return &c2
+	return c2
 }
 
 // SetBackoff sets the backoff function to be used for future requests.
@@ -1194,10 +1227,12 @@ func (c *Client) SetLogger(logger retryablehttp.LeveledLogger) {
 // NewRequest creates a new raw request object to query the Vault server
 // configured for this client.
 func (c *Client) NewRequest(method, requestPath string) *Request {
+	// The headers are copied under the lock: a setter on this client writes
+	// the map in place.
 	c.modifyLock.RLock()
 	addr := c.addr
 	token := c.token
-	headers := c.headers
+	headers := c.headers.Clone()
 	c.modifyLock.RUnlock()
 
 	host := addr.Host
@@ -1224,10 +1259,7 @@ func (c *Client) NewRequest(method, requestPath string) *Request {
 		Params:      make(map[string][]string),
 	}
 
-	// Copy client headers to the request
-	if headers != nil {
-		req.Headers = headers.Clone()
-	}
+	req.Headers = headers
 
 	return req
 }
@@ -1312,9 +1344,21 @@ func (c *Client) rawRequestWithContext(ctx context.Context, r *Request) (*Respon
 		ErrorHandler: retryablehttp.PassthroughErrorHandler,
 	}
 	if signer != nil {
-		// The hook runs before every attempt, once the body is rewound, on
-		// the very request sent.
-		client.RequestLogHook = func(_ retryablehttp.Logger, req *http.Request, _ int) { signer(req) }
+		// Each attempt is signed before its body is rewound. The signer reads
+		// the body through GetBody, which for a seekable body is the reader the
+		// attempt sends; the rewind that follows puts it back at its start. The
+		// first attempt is signed here; a retry in PrepareRetry, on the copy of
+		// the request retryablehttp makes, whose headers the copy still shares.
+		if err := signer(req.Request); err != nil {
+			return nil, &ProofError{Err: err}
+		}
+		client.PrepareRetry = func(r *http.Request) error {
+			r.Header = r.Header.Clone()
+			if err := signer(r); err != nil {
+				return &ProofError{Err: err}
+			}
+			return nil
+		}
 	}
 
 	var result *Response
