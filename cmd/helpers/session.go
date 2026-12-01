@@ -18,11 +18,26 @@ import (
 	"github.com/stephnangue/warden/api/dpop"
 )
 
+// SessionVersion is the format of the session files this warden writes, and
+// the newest it reads. The format covers the file and the OS keystore item a
+// session's key is kept in (service "warden", item "session-<id>"). A field
+// added to Session doesn't change it, since an older reader ignores the field;
+// a change an older reader would misread does. A file without a version is
+// format 1, written before files carried one.
+const SessionVersion = 1
+
+// ErrSessionNewer refuses a session file in a format newer than this warden
+// reads: another, newer warden wrote it.
+var ErrSessionNewer = errors.New("the session was written by a newer warden; upgrade this one")
+
 // Session is what warden login keeps between commands: one Warden address and
 // namespace's session ticket, the auth mount that issued it, and the role
 // commands run under. One file per address and namespace, so several clusters
 // and namespaces coexist.
 type Session struct {
+	// Version is the file's format (SessionVersion); SaveSession sets it.
+	Version int `json:"version"`
+
 	Addr      string    `json:"addr"`
 	Namespace string    `json:"namespace"`
 	Mount     string    `json:"mount"`
@@ -213,6 +228,7 @@ func SaveSession(s *Session) error {
 			return fmt.Errorf("restricting the session directory to its owner: %w", err)
 		}
 	}
+	s.Version = SessionVersion
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -295,6 +311,17 @@ func LoadSession(addr, ns string) (*Session, error) {
 	var s Session
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, fmt.Errorf("reading the session %s: %w", path, err)
+	}
+	// The format is checked first: a newer one may give the other fields
+	// another meaning.
+	switch {
+	case s.Version == 0:
+		s.Version = 1
+	case s.Version < 0:
+		return nil, fmt.Errorf("reading the session %s: format %d is none warden writes; run warden login", path, s.Version)
+	case s.Version > SessionVersion:
+		return nil, fmt.Errorf("%w: %s is format %d, and this warden reads up to format %d",
+			ErrSessionNewer, path, s.Version, SessionVersion)
 	}
 	if s.Addr != addr || s.Namespace != ns {
 		return nil, fmt.Errorf("the session file %s is for %s (namespace %q), not %s (namespace %q); remove it",
