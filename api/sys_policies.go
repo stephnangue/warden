@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,6 +19,37 @@ const (
 type PolicyOutput struct {
 	Name   string `json:"name"`
 	Policy string `json:"policy"`
+	// DataVersion is raised by every write to the policy. A check-and-set write
+	// sends it as PolicyInput.CAS to replace exactly this version.
+	DataVersion int `json:"data_version"`
+	// CASRequired is set when every write to the policy must carry a matching
+	// CAS.
+	CASRequired bool `json:"cas_required"`
+}
+
+// PolicyInput is a policy write.
+type PolicyInput struct {
+	// Policy is the policy document, in HCL or JSON.
+	Policy string
+	// CAS, when set, makes the write check-and-set: -1 writes only a policy
+	// that doesn't exist yet, and any other value only over the policy whose
+	// DataVersion it is (0 also matches a policy that doesn't exist). Nil
+	// writes whatever is there, which a policy with CASRequired refuses.
+	CAS *int
+	// CASRequired makes every later write to the policy carry a matching CAS.
+	// The write that sets it needs a CAS too. It is taken from each write,
+	// not kept: a write that leaves it false lifts the requirement, and needs
+	// a matching CAS to do so.
+	CASRequired bool
+}
+
+// PolicyWriteOutput is the outcome of a policy write.
+type PolicyWriteOutput struct {
+	Name    string `json:"name"`
+	Message string `json:"message"`
+	// Warnings are non-fatal notices about the write, such as a parameter the
+	// server ignored. Nil when there are none.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // PutPolicy creates or updates a capability-based policy
@@ -37,26 +69,64 @@ func (c *Sys) PutPolicyOfType(policyType, name, policy string) error {
 
 // PutPolicyOfTypeWithContext creates or updates a policy of the given type with context
 func (c *Sys) PutPolicyOfTypeWithContext(ctx context.Context, policyType, name, policy string) error {
+	_, err := c.WritePolicy(ctx, policyType, name, &PolicyInput{Policy: policy})
+	return err
+}
+
+// WritePolicy creates or updates a policy of the given type, check-and-set
+// when input.CAS is set, and returns the server's answer with its warnings.
+//
+// The client retries a write that fails with a 5xx (Config.MaxRetries). A
+// check-and-set write whose first attempt was applied, its answer lost, fails
+// its check on the retry: after such a failure, read the policy back and
+// compare its DataVersion before writing again.
+func (c *Sys) WritePolicy(ctx context.Context, policyType, name string, input *PolicyInput) (*PolicyWriteOutput, error) {
+	if input == nil {
+		return nil, errors.New("input cannot be nil")
+	}
+
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
 	r := c.c.NewRequest(http.MethodPost, fmt.Sprintf("/v1/sys/policies/%s/%s", policyType, name))
 
-	input := map[string]interface{}{
-		"policy": policy,
+	body := map[string]any{
+		"policy": input.Policy,
+	}
+	if input.CAS != nil {
+		body["cas"] = *input.CAS
+	}
+	if input.CASRequired {
+		body["cas_required"] = true
 	}
 
-	if err := r.SetJSONBody(input); err != nil {
-		return err
+	if err := r.SetJSONBody(body); err != nil {
+		return nil, err
 	}
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
-	if err != nil {
-		return err
+	if resp != nil {
+		defer resp.Body.Close()
 	}
-	defer resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
 
-	return nil
+	output := &PolicyWriteOutput{}
+	resource, perr := ParseResource(resp.Body)
+	if perr != nil || resource == nil {
+		// The policy is written; a body that does not parse only loses its
+		// details.
+		return output, nil
+	}
+	if n, ok := resource.Data["name"].(string); ok {
+		output.Name = n
+	}
+	if msg, ok := resource.Data["message"].(string); ok {
+		output.Message = msg
+	}
+	output.Warnings = resource.Warnings
+	return output, nil
 }
 
 // GetPolicy retrieves a capability-based policy
@@ -101,6 +171,14 @@ func (c *Sys) GetPolicyOfTypeWithContext(ctx context.Context, policyType, name s
 	}
 	if policy, ok := resource.Data["policy"].(string); ok {
 		output.Policy = policy
+	}
+	if v, ok := resource.Data["data_version"].(json.Number); ok {
+		if n, err := v.Int64(); err == nil {
+			output.DataVersion = int(n)
+		}
+	}
+	if v, ok := resource.Data["cas_required"].(bool); ok {
+		output.CASRequired = v
 	}
 
 	return output, nil
