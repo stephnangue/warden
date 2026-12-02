@@ -62,9 +62,11 @@ func runRead(cmd *cobra.Command, args []string) error {
 	}
 
 	data := map[string]any{
-		"name":   name,
-		"type":   pType,
-		"policy": policy.Policy,
+		"name":         name,
+		"type":         pType,
+		"policy":       policy.Policy,
+		"data_version": policy.DataVersion,
+		"cas_required": policy.CASRequired,
 	}
 
 	return helpers.RenderMap(data, func() {
