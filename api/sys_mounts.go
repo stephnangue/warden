@@ -96,6 +96,14 @@ func (c *Sys) TuneMount(path string, config map[string]any) error {
 }
 
 func (c *Sys) TuneMountWithContext(ctx context.Context, path string, config map[string]any) error {
+	_, err := c.TuneMountWithWarnings(ctx, path, config)
+	return err
+}
+
+// TuneMountWithWarnings is TuneMountWithContext that also returns the
+// server's non-fatal warnings (nil when there are none), such as a parameter
+// it ignored.
+func (c *Sys) TuneMountWithWarnings(ctx context.Context, path string, config map[string]any) ([]string, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
@@ -106,25 +114,39 @@ func (c *Sys) TuneMountWithContext(ctx context.Context, path string, config map[
 
 	// Tunable fields (currently just "description") are sent at the top level.
 	if err := r.SetJSONBody(config); err != nil {
-		return err
+		return nil, err
 	}
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if resp != nil {
 		defer resp.Body.Close()
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+
+	resource, perr := ParseResource(resp.Body)
+	if perr != nil || resource == nil {
+		// The mount is tuned; a body that does not parse only loses warnings.
+		return nil, nil
+	}
+	return resource.Warnings, nil
 }
 
 func (c *Sys) MountConfig(path string) (map[string]any, error) {
 	return c.MountConfigWithContext(context.Background(), path)
 }
 
+// MountConfigWithContext returns what the server says of the provider mounted
+// at path: its type, description, accessor and the config it was created with,
+// sensitive fields masked. The tune path takes writes only; this reads the
+// mount itself.
 func (c *Sys) MountConfigWithContext(ctx context.Context, path string) (map[string]any, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
-	r := c.c.NewRequest(http.MethodGet, fmt.Sprintf("/v1/sys/providers/%s/tune", path))
+	path = strings.TrimSuffix(path, "/")
+	r := c.c.NewRequest(http.MethodGet, fmt.Sprintf("/v1/sys/providers/%s", path))
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if err != nil {

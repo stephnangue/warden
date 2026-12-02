@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -614,6 +615,64 @@ func TestSys_DisableAuthWithWarnings(t *testing.T) {
 		warnings, err := client.Sys().DisableAuthWithWarnings(context.Background(), "jwt")
 		if err != nil || warnings != nil {
 			t.Fatalf("got (%q, %v), want (nil, nil)", warnings, err)
+		}
+	})
+}
+
+func TestSys_TuneAuth(t *testing.T) {
+	t.Run("posts the description and returns the server's warnings", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/sys/auth/oidc/tune" {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["description"] != "Operators" {
+				t.Errorf("body = %v (%v), want the description", body, err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":{"path":"oidc/","description":"Operators"},"warnings":["Endpoint ignored these unrecognized parameters: [type]"]}`))
+		}))
+		defer server.Close()
+
+		config := DefaultConfig()
+		config.Address = server.URL
+		client, err := NewClient(config)
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		// A normalized mount path puts no double slash before /tune.
+		warnings, err := client.Sys().TuneAuthWithWarnings(context.Background(), "oidc/",
+			map[string]any{"description": "Operators", "type": "oidc"})
+		if err != nil {
+			t.Fatalf("TuneAuthWithWarnings failed: %v", err)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "[type]") {
+			t.Fatalf("warnings = %q, want the ignored parameter", warnings)
+		}
+		if err := client.Sys().TuneAuth("oidc", map[string]any{"description": "Operators"}); err != nil {
+			t.Fatalf("TuneAuth failed: %v", err)
+		}
+	})
+
+	t.Run("returns the server's refusal", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"errors":["auth method mount not found"]}`))
+		}))
+		defer server.Close()
+
+		config := DefaultConfig()
+		config.Address = server.URL
+		config.MaxRetries = 0
+		client, err := NewClient(config)
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		err = client.Sys().TuneAuth("missing", map[string]any{"description": "x"})
+		if err == nil || !strings.Contains(err.Error(), "auth method mount not found") {
+			t.Fatalf("err = %v, want the refusal", err)
 		}
 	})
 }

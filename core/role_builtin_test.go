@@ -87,6 +87,7 @@ var builtinRoleCases = []builtinCase{
 	{"sys/auth", logical.ReadOperation, "system", false, false, roles("warden-admin", "warden-security-admin", "warden-viewer")},
 	{"sys/auth/jwt", logical.ReadOperation, "system", false, true, roles("warden-admin", "warden-security-admin", "warden-viewer")},
 	{"sys/auth/jwt", logical.UpdateOperation, "system", false, true, roles("warden-admin", "warden-security-admin")},
+	{"sys/auth/jwt/tune", logical.CreateOperation, "system", false, true, roles("warden-admin", "warden-security-admin")},
 	{"auth/jwt/config", logical.ReadOperation, "auth", false, false, roles("warden-admin", "warden-security-admin")},
 	{"auth/jwt/config", logical.UpdateOperation, "auth", false, false, roles("warden-admin", "warden-security-admin")},
 	{"sys/audit", logical.ReadOperation, "system", false, false, roles("warden-admin", "warden-security-admin", "warden-viewer")},

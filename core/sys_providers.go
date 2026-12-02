@@ -257,16 +257,19 @@ func (b *SystemBackend) handleProviderTune(ctx context.Context, req *logical.Req
 		return logical.ErrorResponse(logical.ErrNotFound("mount not found")), nil
 	}
 
-	// Only touch the description when the caller actually sent the field.
-	if v, ok := d.GetOk("description"); ok {
+	// Only touch the description when the caller actually sent the field, and
+	// it differs: a tune that changes nothing writes nothing.
+	if v, ok := d.GetOk("description"); ok && v.(string) != entry.Description {
+		// The router holds a pointer to this same entry, so the in-memory
+		// change is already live; persisted so it survives a restart or
+		// failover, and undone if it can't be, so memory and storage agree.
+		previous := entry.Description
 		entry.Description = v.(string)
-	}
-
-	// The router holds a pointer to this same entry, so the in-memory change
-	// is already live; persist it so it survives a restart or failover.
-	if err := b.core.persistMounts(ctx, nil, b.core.mounts, entry.UUID); err != nil {
-		b.logger.Error("failed to persist tuned mount", logger.Err(err))
-		return logical.ErrorResponse(logical.ErrInternal("failed to persist mount")), nil
+		if err := b.core.persistMounts(ctx, nil, b.core.mounts, entry.UUID); err != nil {
+			entry.Description = previous
+			b.logger.Error("failed to persist tuned mount", logger.Err(err))
+			return logical.ErrorResponse(logical.ErrInternal("failed to persist mount")), nil
+		}
 	}
 
 	return b.respondSuccess(map[string]any{
