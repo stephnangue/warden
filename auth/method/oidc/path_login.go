@@ -14,9 +14,9 @@ import (
 	"github.com/hashicorp/cap/oidc/clientassertion"
 	"golang.org/x/oauth2"
 
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/framework"
-	"github.com/stephnangue/warden/helper/dpop"
 	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"

@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/cmd/helpers"
-	"github.com/stephnangue/warden/helper/dpop"
 )
 
 func TestPrintToken(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zalando/go-keyring"
 
-	"github.com/stephnangue/warden/helper/dpop"
+	"github.com/stephnangue/warden/api/dpop"
 )
 
 func useSessionDir(t *testing.T) string {

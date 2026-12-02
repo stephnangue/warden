@@ -64,6 +64,15 @@ const (
 	// shape before mount lookup.
 	ProviderHeaderName = "X-Warden-Provider"
 
+	// RequestHeaderName is the header that names the operation of a request
+	// whose method cannot, "LIST" on a GET. A ticket's proof signs it.
+	RequestHeaderName = "X-Warden-Request"
+
+	// TicketRefusedMessage is the one message the server refuses a presented
+	// ticket with, whatever check failed. Clients recognise a refused session
+	// by it, across versions, so its wording never changes.
+	TicketRefusedMessage = "the presented ticket is not valid here"
+
 	TLSErrorString = "This error usually means that the server is running with TLS disabled\n" +
 		"but the client is configured to use TLS. Please either enable TLS\n" +
 		"on the server or run the client with -address set to an address\n" +

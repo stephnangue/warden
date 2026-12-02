@@ -17,9 +17,9 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/cmd/helpers"
 	"github.com/stephnangue/warden/cmd/roles"
-	"github.com/stephnangue/warden/helper/dpop"
 )
 
 var (

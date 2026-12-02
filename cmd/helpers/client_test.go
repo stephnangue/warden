@@ -20,7 +20,7 @@ import (
 	"github.com/zalando/go-keyring"
 
 	"github.com/stephnangue/warden/api"
-	"github.com/stephnangue/warden/helper/dpop"
+	"github.com/stephnangue/warden/api/dpop"
 )
 
 const clientTestAddr = "https://warden.example:8400"
