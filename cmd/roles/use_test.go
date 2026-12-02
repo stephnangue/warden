@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,8 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/api"
+	"github.com/stephnangue/warden/api/session"
 	"github.com/stephnangue/warden/cmd/helpers"
 )
+
+// loadSession reads the root namespace's session saved for addr.
+func loadSession(addr string) (*session.Session, error) {
+	st, err := session.DefaultStore()
+	if err != nil {
+		return nil, err
+	}
+	return st.Load(addr, "")
+}
 
 // useEnv is a fake Warden granting roles to the session ticket, and a session
 // for it in namespace ns.
@@ -45,16 +54,18 @@ func useEnvAnswering(t *testing.T, ns string, ttl time.Duration, status int, rol
 	}))
 	t.Cleanup(srv.Close)
 
-	helpers.SetSessionDir(filepath.Join(t.TempDir(), "sessions"))
-	t.Cleanup(func() { helpers.SetSessionDir("") })
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(session.EnvDir, "")
 	t.Setenv(api.EnvWardenAddress, srv.URL)
 	t.Setenv(api.EnvWardenToken, "")
 	t.Setenv(api.EnvWardenRole, "")
 	t.Setenv(api.EnvWardenNamespace, ns)
-	addr, err := helpers.NormalizeAddr(srv.URL)
+	addr, err := session.NormalizeAddr(srv.URL)
 	require.NoError(t, err)
 	if ttl != 0 {
-		require.NoError(t, helpers.SaveSession(&helpers.Session{Addr: addr, Namespace: "", Mount: "auth/oidc/",
+		st, err := session.DefaultStore()
+		require.NoError(t, err)
+		require.NoError(t, st.Save(&session.Session{Addr: addr, Namespace: "", Mount: "auth/oidc/",
 			Token: "wdt.session", Role: "operator", ExpiresAt: time.Now().Add(ttl)}))
 	}
 	helpers.SetTestClient(nil)
@@ -87,13 +98,13 @@ func TestRoleUse_WithName(t *testing.T) {
 	assert.Equal(t, "wdt.session", seen.Get("X-Warden-Token"))
 	assert.Empty(t, seen.Get(api.RoleHeaderName), "discovery is asked with no role")
 
-	s, err := helpers.LoadSession(addr, "")
+	s, err := loadSession(addr)
 	require.NoError(t, err)
 	assert.Equal(t, "auditor", s.Role, "no new login: the session is updated")
 
 	_, err = runUseCmd(t, "admin")
 	assert.ErrorContains(t, err, `role "admin" is not one you can assume here`)
-	s, _ = helpers.LoadSession(addr, "")
+	s, _ = loadSession(addr)
 	assert.Equal(t, "auditor", s.Role, "unchanged")
 }
 
@@ -101,7 +112,7 @@ func TestRoleUse_NoName(t *testing.T) {
 	addr, _ := useEnv(t, "", time.Hour, "operator")
 	_, err := runUseCmd(t)
 	require.NoError(t, err)
-	s, _ := helpers.LoadSession(addr, "")
+	s, _ := loadSession(addr)
 	assert.Equal(t, "operator", s.Role, "one role is chosen without asking")
 
 	useEnv(t, "", time.Hour, "operator", "auditor")
@@ -120,20 +131,20 @@ func TestRoleUse_KeepsARoleItCannotCheck(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, `could not check role "warden-root"`)
 	assert.Contains(t, out, `Using role "warden-root"`)
-	s, err := helpers.LoadSession(addr, "")
+	s, err := loadSession(addr)
 	require.NoError(t, err)
 	assert.Equal(t, "warden-root", s.Role)
 
 	addr, _ = useEnvAnswering(t, "", time.Hour, http.StatusForbidden)
 	_, err = runUseCmd(t)
 	assert.ErrorContains(t, err, "failed to list the roles you can assume", "no role asked for")
-	s, _ = helpers.LoadSession(addr, "")
+	s, _ = loadSession(addr)
 	assert.Equal(t, "operator", s.Role, "unchanged")
 
 	addr, _ = useEnvAnswering(t, "", time.Hour, http.StatusInternalServerError)
 	_, err = runUseCmd(t, "warden-root")
 	assert.ErrorContains(t, err, "failed to list the roles you can assume", "only a 403 keeps the role")
-	s, _ = helpers.LoadSession(addr, "")
+	s, _ = loadSession(addr)
 	assert.Equal(t, "operator", s.Role, "unchanged")
 
 	useEnv(t, "", time.Hour, "operator")
@@ -148,7 +159,7 @@ func TestRoleUse_NoSession(t *testing.T) {
 
 	useEnv(t, "", -time.Minute, "operator")
 	_, err = runUseCmd(t, "operator")
-	assert.ErrorIs(t, err, helpers.ErrSessionExpired)
+	assert.ErrorIs(t, err, session.ErrExpired)
 
 	useEnv(t, "", time.Hour, "operator")
 	t.Setenv(api.EnvWardenToken, "wds.root")

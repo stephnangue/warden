@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/api/dpop"
+	"github.com/stephnangue/warden/api/session"
 	"github.com/stephnangue/warden/cmd/helpers"
 	"github.com/stephnangue/warden/cmd/roles"
 )
@@ -126,17 +127,21 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	// (-role, WARDEN_ROLE) is the one to choose afterwards.
 	requested := api.ReadWardenVariable(api.EnvWardenRole)
 	helpers.ClearCredentials(client)
-	addr, err := helpers.NormalizeAddr(client.Address())
+	addr, err := session.NormalizeAddr(client.Address())
 	if err != nil {
 		return err
 	}
-	ns := helpers.NormalizeNamespace(client.Namespace())
+	ns := session.NormalizeNamespace(client.Namespace())
 
 	// A session that couldn't be saved fails the login before it starts, not
 	// once the identity provider has signed the person in and a ticket is
-	// issued.
+	// issued. -no-store keeps nothing, so it needs no store.
+	st := &session.Store{}
 	if !flagNoStore {
-		if err := helpers.CheckSessionDir(); err != nil {
+		if st, err = session.DefaultStore(); err != nil {
+			return err
+		}
+		if err := st.CheckDir(); err != nil {
 			return err
 		}
 	}
@@ -147,9 +152,12 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	// namespace's mount was asked for), nor does -no-store, which is for a
 	// fresh token.
 	if !flagForce && !flagNoStore {
-		if cur, err := helpers.LoadSession(addr, ns); err == nil && cur != nil &&
-			cur.Mount == "auth/"+mount+"/" && time.Until(cur.ExpiresAt) > reuseMargin {
-			if err := helpers.UseSession(client, cur); err != nil {
+		cur, err := st.Load(addr, ns)
+		if errors.Is(err, session.ErrNewer) {
+			fmt.Fprintf(stderr, "Warning: %v; signing in replaces it with a session this warden reads.\n", err)
+		}
+		if err == nil && cur != nil && cur.Mount == "auth/"+mount+"/" && time.Until(cur.ExpiresAt) > reuseMargin {
+			if err := st.Attach(client, cur); err != nil {
 				fmt.Fprintf(stderr, "The saved session cannot be used (%v); signing in again.\n", err)
 			} else {
 				accepted, err := sessionAccepted(client)
@@ -157,7 +165,7 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 					return err
 				}
 				if accepted {
-					return keepSession(cmd, client, cur, requested)
+					return keepSession(cmd, client, st, cur, requested)
 				}
 				fmt.Fprintln(stderr, "The saved session is no longer accepted; signing in again.")
 			}
@@ -174,7 +182,13 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 		s.SetKey(key)
 	}
 
-	if err := helpers.UseSession(client, s); err != nil {
+	// A session the server just issued is expired only on a clock that is
+	// wrong: say so, not "run warden login".
+	if s.Expired(time.Now()) {
+		return fmt.Errorf("the server issued a session that expires at %s, which this machine's clock has already passed: correct the clock",
+			s.ExpiresAt.Format(time.RFC3339))
+	}
+	if err := st.Attach(client, s); err != nil {
 		return err
 	}
 	role, roleErr := roles.ChooseRole(client, requested)
@@ -182,7 +196,7 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 
 	if flagNoStore {
 		fmt.Fprintln(cmd.OutOrStdout(), s.Token)
-	} else if err := keepNewSession(s, key, stderr); err != nil {
+	} else if err := keepNewSession(st, s, key, stderr); err != nil {
 		return err
 	}
 	fmt.Fprintf(stderr, "Signed in to namespace %s; session valid until %s (%s).\n",
@@ -199,20 +213,24 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 // from following; it is removed again if the file cannot be written. A session
 // that keeps no key in the keystore removes the item a previous session left
 // there.
-func keepNewSession(s *helpers.Session, key *dpop.Key, stderr io.Writer) error {
+func keepNewSession(st *session.Store, s *session.Session, key *dpop.Key, stderr io.Writer) error {
 	if key != nil {
-		if err := helpers.StoreSessionKey(s, key, stderr); err != nil {
+		kerr, err := st.StoreKey(s, key)
+		if err != nil {
 			return err
 		}
+		if kerr != nil {
+			fmt.Fprintf(stderr, "Warning: the OS keystore could not be written (%v); the session's key is kept in the session file instead.\n", kerr)
+		}
 	}
-	if err := helpers.SaveSession(s); err != nil {
-		if derr := helpers.DeleteSessionKey(s); derr != nil {
+	if err := st.Save(s); err != nil {
+		if derr := st.DeleteKey(s); derr != nil {
 			return fmt.Errorf("%w (and %v)", err, derr)
 		}
 		return err
 	}
-	if s.KeyStore != helpers.KeyStoreOS {
-		_ = helpers.DeleteSessionKey(&helpers.Session{Addr: s.Addr, Namespace: s.Namespace, KeyStore: helpers.KeyStoreOS})
+	if s.KeyStore != session.KeyStoreOS {
+		_ = st.DeleteKey(&session.Session{Addr: s.Addr, Namespace: s.Namespace, KeyStore: session.KeyStoreOS})
 	}
 	return nil
 }
@@ -229,7 +247,7 @@ func sessionAccepted(client *api.Client) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	if _, skewed := helpers.ProofClockSkew(err); skewed {
+	if _, skewed := session.ProofClockSkew(err); skewed {
 		return false, helpers.WithHint(fmt.Errorf("checking the saved session: %w", err), helpers.ProofRefusal(err))
 	}
 	var re *api.ResponseError
@@ -242,7 +260,7 @@ func sessionAccepted(client *api.Client) (bool, error) {
 // keepSession answers warden login when s is still valid: it says so, and
 // applies the role requested (-role, WARDEN_ROLE), checked against the roles
 // the session can assume, as warden role use <name> would.
-func keepSession(cmd *cobra.Command, client *api.Client, s *helpers.Session, requested string) error {
+func keepSession(cmd *cobra.Command, client *api.Client, st *session.Store, s *session.Session, requested string) error {
 	stderr := cmd.ErrOrStderr()
 	fmt.Fprintf(stderr, "Already signed in to namespace %s through %s; session valid until %s.\n",
 		helpers.DisplayNamespace(s.Namespace), s.Mount, s.ExpiresAt.Local().Format("15:04"))
@@ -255,7 +273,7 @@ func keepSession(cmd *cobra.Command, client *api.Client, s *helpers.Session, req
 		return err
 	}
 	s.Role = role
-	if err := helpers.SaveSession(s); err != nil {
+	if err := st.Save(s); err != nil {
 		return err
 	}
 	fmt.Fprintf(stderr, "Using role %q for warden commands.\n", role)
@@ -271,7 +289,7 @@ func keepSession(cmd *cobra.Command, client *api.Client, s *helpers.Session, req
 // token to hand to another tool, which could not use a bound one, and proves
 // it at callback. A server that binds tickets says so (dpop_bound); one that
 // does not ignores the offer, and the key is dropped.
-func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Writer) (*helpers.Session, *dpop.Key, error) {
+func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Writer) (*session.Session, *dpop.Key, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -354,7 +372,7 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 		data["error"], data["error_description"] = r.Error, r.ErrorDescription
 	}
 	if key != nil {
-		client.SetRequestSigner(helpers.ProofSigner(client.Address(), key, ""))
+		client.SetRequestSigner(session.ProofSigner(client.Address(), key, ""))
 	}
 	res, err = client.Operator().Write(base+"callback", data)
 	client.SetRequestSigner(nil)
@@ -385,7 +403,7 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	if silent {
 		fmt.Fprintf(stderr, "Signed in through %s with no browser: the identity provider needed no page.\n", base)
 	}
-	return &helpers.Session{Mount: base, Token: token, ExpiresAt: exp}, key, nil
+	return &session.Session{Mount: base, Token: token, ExpiresAt: exp}, key, nil
 }
 
 // newBinding draws the login's secret and returns its binding (base64url of

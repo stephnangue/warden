@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/api"
-	"github.com/stephnangue/warden/cmd/helpers"
+	"github.com/stephnangue/warden/api/session"
 )
 
 // silentTimeout bounds the silent sign-in: an identity provider that signs a
@@ -126,8 +126,8 @@ func sameOrigin(u *url.URL, addr string) bool {
 	if err != nil {
 		return false
 	}
-	x, errX := helpers.NormalizeAddr(u.Scheme + "://" + u.Host)
-	y, errY := helpers.NormalizeAddr(a.Scheme + "://" + a.Host)
+	x, errX := session.NormalizeAddr(u.Scheme + "://" + u.Host)
+	y, errY := session.NormalizeAddr(a.Scheme + "://" + a.Host)
 	return errX == nil && errY == nil && x == y
 }
 

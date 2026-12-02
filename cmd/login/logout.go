@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+	"github.com/stephnangue/warden/api/session"
 	"github.com/stephnangue/warden/cmd/helpers"
 )
 
@@ -33,18 +34,22 @@ Usage: warden logout
 		if err != nil {
 			return err
 		}
-		addr, err := helpers.NormalizeAddr(client.Address())
+		addr, err := session.NormalizeAddr(client.Address())
 		if err != nil {
 			return err
 		}
-		ns := helpers.NormalizeNamespace(client.Namespace())
+		ns := session.NormalizeNamespace(client.Namespace())
+		st, err := session.DefaultStore()
+		if err != nil {
+			return err
+		}
 		stderr := cmd.ErrOrStderr()
-		s, err := helpers.FindSession(addr, ns)
+		s, err := st.Find(addr, ns)
 		if err != nil {
 			// A file that cannot be read is still removed, with any key the
 			// keystore holds for it: logout is how they are cleared.
-			_ = helpers.DeleteSessionKey(&helpers.Session{Addr: addr, Namespace: ns, KeyStore: helpers.KeyStoreOS})
-			if derr := helpers.DeleteSession(addr, ns); derr != nil {
+			_ = st.DeleteKey(&session.Session{Addr: addr, Namespace: ns, KeyStore: session.KeyStoreOS})
+			if derr := st.Delete(addr, ns); derr != nil {
 				return fmt.Errorf("%w (and removing it failed: %v)", err, derr)
 			}
 			fmt.Fprintf(stderr, "Removed the session of namespace %s, which could not be read: %v\n", helpers.DisplayNamespace(ns), err)
@@ -56,10 +61,10 @@ Usage: warden logout
 		}
 		// The file goes whatever becomes of the key: it holds the ticket, and a
 		// key left behind is useless without it.
-		if err := helpers.DeleteSession(s.Addr, s.Namespace); err != nil {
+		if err := st.Delete(s.Addr, s.Namespace); err != nil {
 			return err
 		}
-		if err := helpers.DeleteSessionKey(s); err != nil {
+		if err := st.DeleteKey(s); err != nil {
 			fmt.Fprintf(stderr, "Warning: %v\n", err)
 		}
 		fmt.Fprintf(stderr, "Signed out of %s (namespace %s). The session token stays valid until %s.\n",

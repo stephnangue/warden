@@ -31,7 +31,7 @@ import (
 
 	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/api/dpop"
-	clihelpers "github.com/stephnangue/warden/cmd/helpers"
+	"github.com/stephnangue/warden/api/session"
 	"github.com/stephnangue/warden/internal/playground"
 )
 
@@ -183,7 +183,7 @@ func OIDCLogin(t *testing.T, port int, home, person string, env map[string]strin
 	// The session's key is kept in its file, never in the keychain of
 	// whoever runs the suite, and SessionTicket reads it from there.
 	cmd.Env = append(cmd.Environ(), "WARDEN_SKIP_VERIFY=true", "WARDEN_ADDR="+NodeURL(port), "HOME="+home,
-		"WARDEN_TOKEN=", "WARDEN_ROLE=", "WARDEN_NAMESPACE=", clihelpers.EnvSessionKeystore+"="+clihelpers.KeyStoreFile)
+		"WARDEN_TOKEN=", "WARDEN_ROLE=", "WARDEN_NAMESPACE=", session.EnvKeystore+"="+session.KeyStoreFile)
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
@@ -272,7 +272,7 @@ func SessionTicket(t *testing.T, home string) string {
 	require.True(t, strings.HasPrefix(s.Token, "wdt."), "a ticket")
 	switch s.KeyStore {
 	case "":
-	case clihelpers.KeyStoreFile:
+	case session.KeyStoreFile:
 		raw, err := base64.RawURLEncoding.DecodeString(s.Key)
 		require.NoError(t, err)
 		k, err := dpop.ParseKey(raw)
@@ -315,7 +315,7 @@ func signBoundTicket(r *http.Request) {
 		return
 	}
 	if k, ok := boundKeys.Load(ticket); ok {
-		clihelpers.ProofSigner(r.URL.Scheme+"://"+r.URL.Host, k.(*dpop.Key), ticket)(r)
+		_ = session.ProofSigner(r.URL.Scheme+"://"+r.URL.Host, k.(*dpop.Key), ticket)(r)
 	}
 }
 

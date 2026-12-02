@@ -1,6 +1,6 @@
 //go:build unix
 
-package helpers
+package session
 
 import (
 	"errors"
@@ -10,8 +10,8 @@ import (
 	"syscall"
 )
 
-// privateToUser reports whether fi belongs to the user running the CLI and is
-// closed to everyone else: a directory to all access, a file to writes.
+// privateToUser reports whether fi belongs to the user running this process and
+// is closed to everyone else: a directory to all access, a file to writes.
 func privateToUser(fi fs.FileInfo, dir bool) bool {
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
 		return false
