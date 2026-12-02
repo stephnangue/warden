@@ -5,6 +5,7 @@ package auth
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -113,6 +114,16 @@ func TestOIDCLogin_EndToEnd(t *testing.T) {
 	// was signed in at (sessions are kept per Warden address)...
 	_, stderr, err := h.SessionCLI(t, e.port, home, nil, "list", "sys/providers")
 	require.NoError(t, err, stderr)
+	// warden whoami says who the session is: a human's ticket, bound to the
+	// session's key, granted the role it signed in with.
+	out, stderr, err := h.SessionCLI(t, e.port, home, nil, "whoami", "-o", "json")
+	require.NoError(t, err, stderr)
+	var self map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &self), out)
+	assert.Equal(t, "ticket", self["credential"])
+	assert.Equal(t, "human", self["kind"])
+	assert.Equal(t, true, self["key_bound"])
+	assert.Equal(t, map[string]any{"name": e.role, "granted": true}, self["role"])
 	// ...and its ticket is accepted through each standby, which forwards it.
 	for _, port := range []int{8500, 8510, 8520} {
 		status, body := h.TicketRequest(t, "GET", "sys/providers?warden-list=true", port, ticket, asRole(e.role))

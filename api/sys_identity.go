@@ -1116,3 +1116,68 @@ func (c *Sys) LookupAliasWithContext(ctx context.Context, ref AliasRef) (*AliasL
 	}
 	return &l, nil
 }
+
+// Self is who the presented credential is, as sys/introspect/self answers. It
+// names no group, fact or auth mount.
+type Self struct {
+	// Credential is "ticket", "jwt" or "certificate".
+	Credential string `json:"credential"`
+	// Namespace is the namespace the credential belongs to: where its roles
+	// are granted, whichever namespace the request named. It is written as
+	// Warden writes namespace paths, "team-a/", and "" for the root;
+	// session.NormalizeNamespace gives the form a session file keeps.
+	Namespace string `json:"namespace"`
+	// Principal is the principal a login with the credential is issued for.
+	Principal string `json:"principal"`
+	// NativeIdentity is the native identity an entity claims; empty when the
+	// auth mount names no alias source.
+	NativeIdentity string `json:"native_identity,omitempty"`
+	// Kind is "human" or "agent".
+	Kind string `json:"kind"`
+	// Entity is the entity that claims the native identity, nil when none does.
+	Entity *SelfEntity `json:"entity"`
+	// Role answers for the role the client names (X-Warden-Role), nil when it
+	// names none.
+	Role *SelfRole `json:"role,omitempty"`
+	// ExpiresAt is a ticket's expiry; zero for any other credential.
+	ExpiresAt time.Time `json:"expires_at"`
+	// KeyBound is whether a ticket is bound to a key, so every request
+	// presenting it must prove that key.
+	KeyBound bool `json:"key_bound"`
+}
+
+// SelfEntity is the entity that claims a credential's native identity.
+type SelfEntity struct {
+	Name     string `json:"name"`
+	ID       string `json:"id"`
+	State    string `json:"state"`
+	Governed bool   `json:"governed"`
+}
+
+// SelfRole says whether the credential is granted a role.
+type SelfRole struct {
+	Name    string `json:"name"`
+	Granted bool   `json:"granted"`
+	// Undecided is set when the role is not granted while an auth mount
+	// could not decide on the credential: that mount may grant it.
+	Undecided bool `json:"undecided,omitempty"`
+}
+
+// IntrospectSelf asks who the client's credential is. With a role set on the
+// client (SetRole, WithRole), Self.Role says whether it is granted.
+func (c *Sys) IntrospectSelf() (*Self, error) {
+	return c.IntrospectSelfWithContext(context.Background())
+}
+
+// IntrospectSelfWithContext asks who the client's credential is, with context.
+func (c *Sys) IntrospectSelfWithContext(ctx context.Context) (*Self, error) {
+	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
+	defer cancelFunc()
+
+	r := c.c.NewRequest(http.MethodGet, "/v1/sys/introspect/self")
+	var s Self
+	if err := c.dataRequest(ctx, r, &s, "self"); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
