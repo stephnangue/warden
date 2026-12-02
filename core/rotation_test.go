@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -587,6 +588,13 @@ func createTestRotationManager(t *testing.T, driver *mockRotatableDriver) (*Rota
 // returns the core, so a test can reach the config store directly.
 func createTestRotationManagerWithFactory(t *testing.T, factory *mockDriverFactory) (*RotationManager, context.Context, *Core, func()) {
 	t.Helper()
+	return createTestRotationManagerLogging(t, factory, nil)
+}
+
+// createTestRotationManagerLogging is createTestRotationManagerWithFactory whose
+// rotation manager, when logs is set, writes its warnings and errors to it.
+func createTestRotationManagerLogging(t *testing.T, factory *mockDriverFactory, logs io.Writer) (*RotationManager, context.Context, *Core, func()) {
+	t.Helper()
 
 	core := createTestCore(t)
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
@@ -614,7 +622,12 @@ func createTestRotationManagerWithFactory(t *testing.T, factory *mockDriverFacto
 
 	// Create rotation manager with storage
 	storage := NewBarrierView(core.barrier, rotationStoragePath)
-	rm := NewRotationManager(core, log.WithSubsystem("rotation"), storage)
+	rmLog := log.WithSubsystem("rotation")
+	if logs != nil {
+		rmLog, _ = logger.NewGatedLogger(&logger.Config{Level: logger.WarnLevel, Outputs: []io.Writer{logs}},
+			logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	}
+	rm := NewRotationManager(core, rmLog, storage)
 	rm.backoffScale = 0.001                 // Scale down backoffs for fast tests (10s -> 10ms)
 	rm.tickInterval = 50 * time.Millisecond // Fast ticks for tests
 	rm.Start()
@@ -687,6 +700,21 @@ func waitForRotation(t *testing.T, rm *RotationManager, timeout time.Duration) {
 	case <-time.After(timeout):
 		t.Fatal("timed out waiting for rotation completion")
 	}
+}
+
+// Once register stores an entry, the first job writes its schedule under the
+// entry's lock, so register's log must not read it off the entry. Under -race,
+// this test's warn-level logger is what exposes such a read: at trace level,
+// as the other tests log, writing the debug line takes a lock that orders it
+// before the job's write.
+func TestRotation_RegisterDoesNotRaceFirstJob(t *testing.T) {
+	driver := &mockRotatableDriver{supportsRotation: true}
+	rm, ctx, _, cleanup := createTestRotationManagerLogging(t, &mockDriverFactory{driver: driver}, io.Discard)
+	defer cleanup()
+
+	require.NoError(t, rm.RegisterSource(ctx, "test-source", "mock", 50*time.Millisecond))
+	waitForRotation(t, rm, 5*time.Second)
+	assert.Equal(t, 1, driver.GetPrepareCount())
 }
 
 func TestRotation_FastPath(t *testing.T) {
