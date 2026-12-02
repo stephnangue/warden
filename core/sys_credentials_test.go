@@ -261,6 +261,70 @@ func TestSystemBackend_HandleCredentialSourceUpdate(t *testing.T) {
 	assert.Contains(t, resp.Data["message"], "Successfully updated")
 }
 
+// An update naming another type is refused, not ignored: the source would
+// otherwise keep its type while the write reported success. The same type, as
+// a read gives it, is accepted.
+func TestSystemBackend_HandleCredentialSourceUpdate_TypeCantChange(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+	schema := backend.pathCredentials()[0].Fields
+	createRaw := map[string]interface{}{
+		"name":   "test-source",
+		"type":   "local",
+		"config": map[string]interface{}{"key": "value1"},
+	}
+	_, err := backend.handleCredentialSourceCreate(ctx,
+		createTestRequest(logical.CreateOperation, "cred/sources/test-source", createRaw),
+		createFieldData(schema, createRaw))
+	require.NoError(t, err)
+
+	update := func(raw map[string]interface{}) *logical.Response {
+		t.Helper()
+		resp, err := backend.handleCredentialSourceUpdate(ctx,
+			createTestRequest(logical.UpdateOperation, "cred/sources/test-source", raw),
+			createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		return resp
+	}
+
+	resp := update(map[string]interface{}{
+		"name":   "test-source",
+		"type":   "aws",
+		"config": map[string]interface{}{"key": "value2"},
+	})
+	require.NotNil(t, resp.Err, "a type change must be refused")
+	assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+	assert.Contains(t, resp.Err.Error(), "type can't change")
+	assert.Contains(t, resp.Err.Error(), `"local"`)
+
+	// Nothing of the refused write was stored.
+	source, err := backend.core.credConfigStore.GetSource(ctx, "test-source")
+	require.NoError(t, err)
+	assert.Equal(t, "local", source.Type)
+	assert.Equal(t, "value1", source.Config.Get("key"))
+
+	resp = update(map[string]interface{}{
+		"name":   "test-source",
+		"type":   "local",
+		"config": map[string]interface{}{"key": "value2"},
+	})
+	require.Nil(t, resp.Err, "the same type must be accepted")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// An empty type is no type, as if left out.
+	resp = update(map[string]interface{}{"name": "test-source", "type": ""})
+	require.Nil(t, resp.Err, "an empty type must be accepted")
+
+	// A missing source is not found before its type is compared.
+	missing := map[string]interface{}{"name": "no-such-source", "type": "aws"}
+	resp, err = backend.handleCredentialSourceUpdate(ctx,
+		createTestRequest(logical.UpdateOperation, "cred/sources/no-such-source", missing),
+		createFieldData(schema, missing))
+	require.NoError(t, err)
+	require.NotNil(t, resp.Err)
+	assert.Equal(t, http.StatusNotFound, logical.GetErrorCode(resp.Err))
+}
+
 // A config-only update must not disturb the rotation period — that is what lets an
 // ordinary edit leave rotation alone — but a caller that names it must be able to
 // change it, including to zero. Without the second half, a rotating source can
@@ -690,6 +754,70 @@ func TestSystemBackend_HandleCredentialSpecUpdate(t *testing.T) {
 	assert.Contains(t, resp.Data["message"], "Successfully updated")
 }
 
+// An update naming another type or source is refused, not ignored: the spec
+// would otherwise keep both while the write reported success. The same values,
+// as a read gives them, are accepted.
+func TestSystemBackend_HandleCredentialSpecUpdate_TypeAndSourceCantChange(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+	createHVaultSource(t, backend, ctx, "test-source")
+	createHVaultSource(t, backend, ctx, "other-source")
+
+	specSchema := backend.pathCredentials()[2].Fields
+	specRaw := map[string]interface{}{
+		"name":   "test-spec",
+		"type":   "vault_token",
+		"source": "test-source",
+		"config": map[string]interface{}{
+			"mint_method": "vault_token",
+			"token_role":  "test-role",
+		},
+	}
+	_, err := backend.handleCredentialSpecCreate(ctx,
+		createTestRequest(logical.CreateOperation, "cred/specs/test-spec", specRaw),
+		createFieldData(specSchema, specRaw))
+	require.NoError(t, err)
+
+	update := func(raw map[string]interface{}) *logical.Response {
+		t.Helper()
+		resp, err := backend.handleCredentialSpecUpdate(ctx,
+			createTestRequest(logical.UpdateOperation, "cred/specs/test-spec", raw),
+			createFieldData(specSchema, raw))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		return resp
+	}
+
+	for _, tc := range []struct{ field, value, want string }{
+		{"type", "aws_access_keys", `type can't change: credential spec "test-spec" is of type "vault_token"`},
+		{"source", "other-source", `source can't change: credential spec "test-spec" uses source "test-source"`},
+	} {
+		resp := update(map[string]interface{}{
+			"name":    "test-spec",
+			tc.field:  tc.value,
+			"max_ttl": 172800,
+		})
+		require.NotNil(t, resp.Err, "a %s change must be refused", tc.field)
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+		assert.Contains(t, resp.Err.Error(), tc.want)
+	}
+
+	// Nothing of the refused writes was stored.
+	spec, err := backend.core.credConfigStore.GetSpec(ctx, "test-spec")
+	require.NoError(t, err)
+	assert.Equal(t, "vault_token", spec.Type)
+	assert.Equal(t, "test-source", spec.Source)
+	assert.NotEqual(t, 172800*time.Second, spec.MaxTTL)
+
+	resp := update(map[string]interface{}{
+		"name":    "test-spec",
+		"type":    "vault_token",
+		"source":  "test-source",
+		"max_ttl": 172800,
+	})
+	require.Nil(t, resp.Err, "the same type and source must be accepted")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
 // TestSystemBackend_HandleCredentialSpecUpdate_MaskedValueIsNotPersisted pins the
 // read-edit-resend flow. Reads mask sensitive config, so a caller who reads a spec,
 // changes one field and sends the whole map back is holding the mask sentinel for
@@ -754,6 +882,33 @@ func TestSystemBackend_HandleCredentialSpecUpdate_MaskedValueIsNotPersisted(t *t
 	require.NoError(t, err)
 	assert.Equal(t, "sk-real-secret", stored.Config.Get("api_key"), "resending the mask destroyed the stored secret")
 	assert.Equal(t, "org-2", stored.Config.Get("organization_id"))
+
+	// A mask with nothing stored behind it stands for nothing: an update
+	// refuses it for an unset key, and a create, which has nothing stored, for
+	// any. Stored, it would become the secret.
+	refused := func(resp *logical.Response, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		require.NotNil(t, resp.Err)
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+		assert.Contains(t, resp.Err.Error(), "none is stored behind it")
+	}
+	unbacked := map[string]interface{}{"name": "masked-spec", "config": map[string]interface{}{"other_secret": maskValue}}
+	refused(backend.handleCredentialSpecUpdate(ctx,
+		createTestRequest(logical.UpdateOperation, "cred/specs/masked-spec", unbacked),
+		createFieldData(specSchema, unbacked)))
+
+	recreated := map[string]interface{}{"name": "copy", "type": "api_key", "source": "apikey-src", "config": resend}
+	refused(backend.handleCredentialSpecCreate(ctx,
+		createTestRequest(logical.CreateOperation, "cred/specs/copy", recreated),
+		createFieldData(specSchema, recreated)))
+	_, err = backend.core.credConfigStore.GetSpec(ctx, "copy")
+	assert.ErrorIs(t, err, ErrSpecNotFound, "nothing was created")
+
+	source := map[string]interface{}{"name": "copy-src", "type": "apikey", "config": map[string]interface{}{"api_key": maskValue}}
+	refused(backend.handleCredentialSourceCreate(ctx,
+		createTestRequest(logical.CreateOperation, "cred/sources/copy-src", source),
+		createFieldData(sourceSchema, source)))
 }
 
 // An aws_access_keys spec on a local source holds the IAM user's secret key

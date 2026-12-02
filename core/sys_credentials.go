@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/stephnangue/warden/credential"
@@ -29,7 +31,7 @@ func (b *SystemBackend) pathCredentials() []*framework.Path {
 				},
 				"type": {
 					Type:        framework.TypeString,
-					Description: "The credential source type",
+					Description: "The credential source type. Set at creation: an update may repeat it, and one that changes it is refused.",
 					Required:    true,
 				},
 				"config": {
@@ -86,11 +88,11 @@ func (b *SystemBackend) pathCredentials() []*framework.Path {
 				},
 				"type": {
 					Type:        framework.TypeString,
-					Description: "The credential type (optional — inferred from source type and config when omitted)",
+					Description: "The credential type (optional — inferred from source type and config when omitted). Set at creation: an update may repeat it, and one that changes it is refused.",
 				},
 				"source": {
 					Type:        framework.TypeString,
-					Description: "The name of the credential source to use",
+					Description: "The name of the credential source to use. Set at creation: an update may repeat it, and one that changes it is refused.",
 					Required:    true,
 				},
 				"config": {
@@ -228,6 +230,26 @@ func convertToStringMap(m map[string]any) map[string]string {
 // maskValue is the default mask used for sensitive fields
 const maskValue = "***********"
 
+// refuseUnbackedMask refuses a write whose config sends the read mask for a key
+// with no value stored behind it. The mask is read output sent back: where a
+// secret is stored the write keeps it, but with none there is nothing to keep,
+// and storing the mask would make it the secret. A create has nothing stored,
+// so stored is the zero Config there.
+func refuseUnbackedMask(incoming map[string]string, stored credential.Config) error {
+	var keys []string
+	for k, v := range incoming {
+		if v == maskValue && stored.Get(k) == "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	return logical.ErrBadRequestf("config %s: %q is what a read shows in place of a secret, and none is stored behind it; send the value itself",
+		strings.Join(keys, ", "), maskValue)
+}
+
 // maskSourceConfig masks sensitive config fields based on the driver factory
 func (b *SystemBackend) maskSourceConfig(sourceType string, config map[string]string) map[string]string {
 	if config == nil {
@@ -344,11 +366,16 @@ func (b *SystemBackend) handleCredentialSourceCreate(ctx context.Context, req *l
 	configAny, _ := d.Get("config").(map[string]any)
 	rotationPeriodSec, _ := d.Get("rotation_period").(int)
 
+	config := convertToStringMap(configAny)
+	if err := refuseUnbackedMask(config, credential.Config{}); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+
 	// Create credential source
 	source := &credential.CredSource{
 		Name:           name,
 		Type:           sourceType,
-		Config:         credential.NewConfig(convertToStringMap(configAny)),
+		Config:         credential.NewConfig(config),
 		RotationPeriod: time.Duration(rotationPeriodSec) * time.Second,
 	}
 
@@ -457,6 +484,17 @@ func (b *SystemBackend) handleCredentialSourceUpdate(ctx context.Context, req *l
 		return logical.ErrorResponse(err), nil
 	}
 
+	// A source's type is set when it is created. A write naming another is
+	// refused rather than ignored, so it can't look as if it had changed it;
+	// one naming the same type, as a read gives it, changes nothing.
+	if t, ok := d.GetOk("type"); ok {
+		if t := t.(string); t != "" && t != existingSource.Type {
+			return logical.ErrorResponse(logical.ErrBadRequestf(
+				"type can't change: credential source %q is of type %q; create a new source for another type",
+				name, existingSource.Type)), nil
+		}
+	}
+
 	// Create a new source with merged config (don't modify the cached object)
 	mergedConfig := make(map[string]string, existingSource.Config.Len())
 	for k, v := range existingSource.Config.All() {
@@ -468,6 +506,9 @@ func (b *SystemBackend) handleCredentialSourceUpdate(ctx context.Context, req *l
 	// stored secret with the literal mask would break every mint from this source.
 	if configAny != nil {
 		newConfig := convertToStringMap(configAny)
+		if err := refuseUnbackedMask(newConfig, existingSource.Config); err != nil {
+			return logical.ErrorResponse(err), nil
+		}
 		for key, value := range newConfig {
 			if value == maskValue {
 				continue
@@ -639,6 +680,9 @@ func (b *SystemBackend) handleCredentialSpecCreate(ctx context.Context, req *log
 	rotationPeriod, _ := d.Get("rotation_period").(int)
 
 	specConfig := convertToStringMap(configAny)
+	if err := refuseUnbackedMask(specConfig, credential.Config{}); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 
 	// Infer credential type from source if not provided
 	if specType == "" {
@@ -804,6 +848,24 @@ func (b *SystemBackend) handleCredentialSpecUpdate(ctx context.Context, req *log
 		return logical.ErrorResponse(err), nil
 	}
 
+	// A spec's type and source are set when it is created. A write naming
+	// others is refused rather than ignored, so it can't look as if it had
+	// changed them; one naming the same, as a read gives them, changes nothing.
+	if t, ok := d.GetOk("type"); ok {
+		if t := t.(string); t != "" && t != spec.Type {
+			return logical.ErrorResponse(logical.ErrBadRequestf(
+				"type can't change: credential spec %q is of type %q; create a new spec for another type",
+				name, spec.Type)), nil
+		}
+	}
+	if s, ok := d.GetOk("source"); ok {
+		if s := s.(string); s != "" && s != spec.Source {
+			return logical.ErrorResponse(logical.ErrBadRequestf(
+				"source can't change: credential spec %q uses source %q; create a new spec for another source",
+				name, spec.Source)), nil
+		}
+	}
+
 	// Create a new spec with merged config (don't modify the cached object)
 	mergedConfig := make(map[string]string, spec.Config.Len())
 	for k, v := range spec.Config.All() {
@@ -821,6 +883,9 @@ func (b *SystemBackend) handleCredentialSpecUpdate(ctx context.Context, req *log
 		// Refuse operator-set values for keys the server seals, before merging —
 		// afterwards the caller's input and the stored value are indistinguishable.
 		if err := b.checkSystemManagedSpecConfig(spec.Type, newConfig, spec.Config.Map()); err != nil {
+			return logical.ErrorResponse(err), nil
+		}
+		if err := refuseUnbackedMask(newConfig, spec.Config); err != nil {
 			return logical.ErrorResponse(err), nil
 		}
 		for k, v := range newConfig {

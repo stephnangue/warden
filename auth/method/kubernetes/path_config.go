@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -103,7 +104,7 @@ func configFields() map[string]*framework.FieldSchema {
 	return fields
 }
 
-const configHelp = `Configures the connection to the kube-apiserver used for TokenReview calls, plus optional issuer pinning. The token_reviewer_jwt is masked on read.
+const configHelp = `Configures the connection to the kube-apiserver used for TokenReview calls, plus optional issuer pinning. The token_reviewer_jwt is masked on read; a write that sends the mask back keeps the stored token.
 
 'entity_kind' (agent or human, default agent) names what the mount admits.
 'facts' maps TokenReview fields to the fact names the mount publishes beyond its
@@ -179,6 +180,10 @@ func (b *kubernetesAuthBackend) handleConfigWrite(ctx context.Context, req *logi
 	// A replace write starts from an empty config, so a field it leaves out
 	// takes its default, as on a fresh mount.
 	b.configMu.RLock()
+	var storedReviewer string
+	if b.config != nil {
+		storedReviewer = b.config.TokenReviewerJWT
+	}
 	if b.config != nil && !req.Replace {
 		// Stored facts that do not compile would fail a write that leaves
 		// them in place, whatever else it changes; say how to replace them.
@@ -210,6 +215,20 @@ func (b *kubernetesAuthBackend) handleConfigWrite(ctx context.Context, req *logi
 		if val, ok := d.GetOk(key); ok {
 			conf[key] = val
 		}
+	}
+	// The mask a read returns stands for the stored token: a config read and
+	// written back keeps the token rather than storing the mask as it. With no
+	// token stored it stands for nothing, and is refused rather than read as
+	// "no token", which would switch the mount to self-review unasked.
+	if conf["token_reviewer_jwt"] == maskedSecret {
+		if storedReviewer == "" {
+			return &logical.Response{
+				StatusCode: http.StatusBadRequest,
+				Err: fmt.Errorf("token_reviewer_jwt: %q is what a read shows in place of the token, and none is stored; "+
+					"send the token itself, or an empty value for self-review", maskedSecret),
+			}, nil
+		}
+		conf["token_reviewer_jwt"] = storedReviewer
 	}
 
 	// A facts write replaces the whole mapping; every name must be a string.

@@ -189,6 +189,35 @@ func TestRotationRace_EditWhileStagedSurvivesActivation(t *testing.T) {
 	assert.NotEqual(t, staged, h.storedConfig(t).Get("secret_id"), "the discarded credential must never be activated")
 }
 
+// A refused update changes nothing, a staged rotation included: the refusals
+// come before the edit discards the staged credential, so the rotation still
+// activates it.
+func TestRotationRace_RefusedUpdateLeavesStagedRotation(t *testing.T) {
+	d := &raceDriver{activateAfter: time.Hour}
+	h := newRaceHarness(t, d)
+	defer h.cleanup()
+
+	require.NoError(t, h.rm.RegisterSource(h.ctx, "test-source", "mock", 50*time.Millisecond))
+	waitFor(t, "a staged rotation", func() bool { return h.entry(t).GetState() == StateStaged })
+	staged := h.entry(t).GetNewConfig()["secret_id"]
+
+	for _, raw := range []map[string]any{
+		{"name": "test-source", "type": "aws"},
+		{"name": "test-source", "config": map[string]any{"unset_secret": maskValue}},
+	} {
+		resp, err := h.core.systemBackend.handleCredentialSourceUpdate(h.ctx,
+			createTestRequest(logical.UpdateOperation, "cred/sources/test-source", raw),
+			createFieldData(h.core.systemBackend.pathCredentials()[0].Fields, raw))
+		require.NoError(t, err)
+		require.NotNil(t, resp.Err, "%v must be refused", raw)
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+	}
+
+	assert.False(t, d.discarded(staged), "a refused update must not discard the staged credential")
+	assert.Equal(t, StateStaged, h.entry(t).GetState())
+	assert.Equal(t, staged, h.entry(t).GetNewConfig()["secret_id"])
+}
+
 // An operator update arriving while an activation is in flight waits for it,
 // then applies on top of the rotated config instead of overwriting it with a
 // stale read — which used to leave the source pointing at a deleted key.
