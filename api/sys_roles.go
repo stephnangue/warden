@@ -124,7 +124,7 @@ func (c *Sys) roleRequest(ctx context.Context, r *Request) (*Role, error) {
 	if resource == nil || resource.Data == nil {
 		return nil, errors.New("data from server response is empty")
 	}
-	return decodeRole(resource.Data)
+	return decodeRole(resource.dataWithWarnings())
 }
 
 // CreateRole creates the role name in the client's namespace.
@@ -198,18 +198,11 @@ func (c *Sys) DeleteRoleWithContext(ctx context.Context, name, expectedHash stri
 	defer resp.Body.Close()
 
 	resource, err := ParseResource(resp.Body)
-	if err != nil || resource == nil || resource.Data == nil {
+	if err != nil || resource == nil {
 		// The role is deleted; a body that does not parse only loses warnings.
 		return nil, nil
 	}
-	raw, _ := resource.Data["warnings"].([]any)
-	warnings := make([]string, 0, len(raw))
-	for _, w := range raw {
-		if s, ok := w.(string); ok && s != "" {
-			warnings = append(warnings, s)
-		}
-	}
-	return warnings, nil
+	return resource.Warnings, nil
 }
 
 // ListRoles lists the roles of the client's namespace, sorted by name. A

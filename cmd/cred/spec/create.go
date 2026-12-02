@@ -103,7 +103,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 			"name":    name,
 			"created": true,
 		})
-		helpers.PrintWarnings(helpers.WarningsFromData(resData))
+		helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 		return helpers.RenderMap(data, func() {
 			fmt.Printf("Success! Created credential spec: %s\n", name)
 		})

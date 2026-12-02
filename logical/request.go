@@ -312,6 +312,25 @@ type UserPrincipal struct {
 	RawToken string
 }
 
+// IsControlParameter reports whether the request parameter name is one Warden
+// read itself, before the endpoint saw the request: warden-list and
+// warden-help, which turn a GET into a list or a help request, and a role=
+// that core took as the role of a ticket or transparent request. An endpoint
+// that doesn't declare it hasn't ignored it. A role= core didn't take is the
+// endpoint's to ignore, and to report: on a path that declares roles, it is a
+// misspelling. The parameter stays in the request's data, where policy
+// conditions and the audit read it.
+func (r *Request) IsControlParameter(name string) bool {
+	switch name {
+	case "warden-list", "warden-help":
+		return true
+	case "role":
+		role, _ := r.Data["role"].(string)
+		return (r.TicketAdmitted || r.Transparent) && role != "" && role == r.RequestedRole
+	}
+	return false
+}
+
 // BodyMediaType returns the media type of a Content-Type value: lowercased, with
 // its parameters dropped, and "" for an absent header. Media types are
 // case-insensitive (RFC 9110 §8.3.1). It is the media type mime.ParseMediaType

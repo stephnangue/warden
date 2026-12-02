@@ -237,6 +237,65 @@ func TestBackend_HandleRequest(t *testing.T) {
 		require.True(t, len(resp.Warnings) > 0)
 		assert.Contains(t, resp.Warnings[0], "unknown_field")
 	})
+
+	// A handler that answers nothing still reports what the request sent in
+	// vain, in a response made for it; with nothing to report it still
+	// answers nothing.
+	t.Run("a handler that answers nothing", func(t *testing.T) {
+		nb := &Backend{Paths: []*Path{{
+			Pattern: "items/" + GenericNameRegex("name"),
+			Fields:  map[string]*FieldSchema{"name": {Type: TypeString}},
+			Operations: map[logical.Operation]OperationHandler{
+				logical.DeleteOperation: &PathOperation{
+					Callback: func(context.Context, *logical.Request, *FieldData) (*logical.Response, error) { return nil, nil },
+				},
+			},
+		}}}
+		del := func(data map[string]any) *logical.Response {
+			resp, err := nb.HandleRequest(context.Background(), &logical.Request{
+				Operation: logical.DeleteOperation, Path: "items/a", Data: data,
+			})
+			require.NoError(t, err)
+			return resp
+		}
+
+		resp := del(map[string]any{"zeta": 1, "alpha": 2, "name": "b"})
+		require.NotNil(t, resp)
+		assert.Nil(t, resp.Data)
+		assert.Equal(t, []string{
+			"Endpoint ignored these unrecognized parameters: [alpha zeta]",
+			"Endpoint replaced the value of these parameters with the values captured from the endpoint's path: [name]",
+		}, resp.Warnings)
+
+		assert.Nil(t, del(nil))
+
+		// The parameters Warden reads itself, a list or help switch, are not
+		// the endpoint's to ignore; a body that repeats the path's value
+		// replaces nothing.
+		assert.Nil(t, del(map[string]any{"warden-list": "true", "warden-help": "1", "name": "a"}))
+
+		// A role= is Warden's only when core took it as the request's role.
+		// Anywhere else the endpoint ignored it: a token request's role=,
+		// say, meant for a path that declares roles.
+		resp = del(map[string]any{"role": "ops"})
+		require.NotNil(t, resp)
+		assert.Equal(t, []string{"Endpoint ignored these unrecognized parameters: [role]"}, resp.Warnings)
+		for _, req := range []*logical.Request{
+			{TicketAdmitted: true, RequestedRole: "ops"},
+			{Transparent: true, RequestedRole: "ops"},
+		} {
+			req.Operation, req.Path, req.Data = logical.DeleteOperation, "items/a", map[string]any{"role": "ops"}
+			resp, err := nb.HandleRequest(context.Background(), req)
+			require.NoError(t, err)
+			assert.Nil(t, resp, "core took role= as the request's role")
+		}
+		ticket := &logical.Request{TicketAdmitted: true, RequestedRole: "deploy",
+			Operation: logical.DeleteOperation, Path: "items/a", Data: map[string]any{"role": "ops"}}
+		resp, err := nb.HandleRequest(context.Background(), ticket)
+		require.NoError(t, err)
+		require.NotNil(t, resp, "the request's role came from elsewhere: role= was not taken")
+		assert.Equal(t, []string{"Endpoint ignored these unrecognized parameters: [role]"}, resp.Warnings)
+	})
 }
 
 func TestBackend_HandleExistenceCheck(t *testing.T) {

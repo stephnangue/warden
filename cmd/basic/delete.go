@@ -101,8 +101,17 @@ func runDelete(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to delete %s: %w", path, err)
 	}
 
+	// A response's warnings, a parameter the endpoint ignored among them, go to
+	// stderr, and an answer of warnings alone keeps them in its structured output.
+	warnings := helpers.ResponseWarnings(resource)
+	helpers.PrintWarnings(warnings)
+
 	if resource == nil || resource.Data == nil {
-		return helpers.RenderMap(map[string]any{"path": path, "deleted": true}, func() {
+		data := map[string]any{"path": path, "deleted": true}
+		if len(warnings) > 0 {
+			data["warnings"] = warnings
+		}
+		return helpers.RenderMap(data, func() {
 			fmt.Printf("Successfully deleted: %s\n", path)
 		})
 	}

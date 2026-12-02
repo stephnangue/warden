@@ -73,24 +73,39 @@ func runRead(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to read from %s: %w", path, err)
 	}
 
+	// A response's warnings (a configuration read that names a removed
+	// setting, an auth path naming a mount of the wrong kind, a parameter the
+	// endpoint ignored) go to stderr. The data's stay in the structured
+	// output; the table leaves them out, having shown them already.
+	helpers.PrintWarnings(helpers.ResponseWarnings(resource))
+
 	if resource == nil || resource.Data == nil {
 		fmt.Fprintf(os.Stderr, "No data found at path: %s\n", path)
 		return nil
 	}
 
-	// A response's warnings (a configuration read that names a removed
-	// setting, an auth path naming a mount of the wrong kind) go to stderr.
-	// They stay in the structured output; the table leaves them out, having
-	// shown them already.
-	warnings := helpers.WarningsFromData(resource.Data)
-	helpers.PrintWarnings(warnings)
-
 	return helpers.RenderMap(resource.Data, func() {
 		table := resource.Data
-		if len(warnings) > 0 {
+		if isStringList(table["warnings"]) {
 			table = maps.Clone(resource.Data)
 			delete(table, "warnings")
 		}
 		helpers.PrintMapAsTable(table)
 	})
+}
+
+// isStringList reports whether v is a list of strings: data's warnings, which
+// were printed on stderr already. Any other value named warnings is the
+// data's own, as a secret's field can be.
+func isStringList(v any) bool {
+	items, ok := v.([]any)
+	if !ok || len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if _, ok := item.(string); !ok {
+			return false
+		}
+	}
+	return true
 }

@@ -315,7 +315,7 @@ func renderGroupWrite(resource *api.Resource, name, marker string) error {
 		"name": name,
 		marker: true,
 	})
-	helpers.PrintWarnings(helpers.WarningsFromData(resData))
+	helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 	return helpers.RenderMap(out, func() {
 		printGroupTable(out)
 	})

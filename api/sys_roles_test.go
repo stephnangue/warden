@@ -201,6 +201,40 @@ func TestSys_DeleteRole_WarningsNameGroups(t *testing.T) {
 	assert.Equal(t, []string{`groups still list "deploy": ci (they grant nothing until the role is re-created)`}, warnings)
 }
 
+// A delete that answers warnings alone, with no data, still returns them.
+func TestSys_DeleteRole_WarningsWithoutData(t *testing.T) {
+	client, _ := newRoleServer(t, http.StatusOK, `{"warnings":["Endpoint ignored these unrecognized parameters: [force]"]}`)
+
+	warnings, err := client.Sys().DeleteRole("deploy", "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Endpoint ignored these unrecognized parameters: [force]"}, warnings)
+}
+
+// A typed write output carries the response's own warnings beside its data's,
+// each once: a parameter the endpoint ignored is reported, not lost.
+func TestSys_TypedWritesCarryResponseWarnings(t *testing.T) {
+	const body = `{"data":{"name":"x","warnings":["in data"]},` +
+		`"warnings":["in data","Endpoint ignored these unrecognized parameters: [max_age]"]}`
+	want := []string{"in data", "Endpoint ignored these unrecognized parameters: [max_age]"}
+	client, _ := newRoleServer(t, http.StatusOK, body)
+
+	role, err := client.Sys().UpdateRole("x", &RoleInput{})
+	require.NoError(t, err)
+	assert.Equal(t, want, role.Warnings, "role")
+
+	group, err := client.Sys().UpdateGroup("x", &GroupInput{})
+	require.NoError(t, err)
+	assert.Equal(t, want, group.Warnings, "group")
+
+	entity, err := client.Sys().UpdateEntity("x", &EntityInput{})
+	require.NoError(t, err)
+	assert.Equal(t, want, entity.Warnings, "entity")
+
+	cfg, err := client.Sys().WriteIdentityConfig(&IdentityConfigInput{})
+	require.NoError(t, err)
+	assert.Equal(t, want, cfg.Warnings, "identity config")
+}
+
 func TestSys_ListRoles(t *testing.T) {
 	client, rec := newRoleServer(t, http.StatusOK, `{"data":{
 		"keys":["deploy","read-secrets"],

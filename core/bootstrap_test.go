@@ -917,6 +917,19 @@ func TestBootstrap_DenyWarning(t *testing.T) {
 	assert.NotContains(t, objects[objKey("group", "deployers")].Warnings, want)
 }
 
+// A key of a declaration that the endpoint ignores, a misspelling, is named
+// on the object's status.
+func TestBootstrap_IgnoredKeyWarns(t *testing.T) {
+	e := newBootstrapEnv(t)
+	a := e.jwtAuth("ci")
+	a.Config["bound_audience"] = "warden"
+	e.declare(&config.BootstrapBlock{Auths: []*config.BootstrapAuth{a}})
+
+	objects, _ := e.apply()
+	require.Contains(t, objects, objKey("auth", "ci"))
+	assert.Contains(t, objects[objKey("auth", "ci")].Warnings, "Endpoint ignored these unrecognized parameters: [bound_audience]")
+}
+
 // withBootstrapBlock configures a core built by createHACoreWith to apply
 // block, with the real jwt method.
 func withBootstrapBlock(block *config.BootstrapBlock) func(*CoreConfig) {

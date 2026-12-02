@@ -67,6 +67,7 @@ func runList(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to list from %s: %w", path, err)
 	}
+	helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 
 	if resource == nil || resource.Data == nil {
 		fmt.Fprintf(os.Stderr, "No data found at path: %s\n", path)
