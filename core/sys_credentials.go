@@ -427,12 +427,13 @@ func (b *SystemBackend) handleCredentialSourceRead(ctx context.Context, req *log
 	// Mask sensitive config fields
 	maskedConfig := b.maskSourceConfig(source.Type, source.Config.Map())
 
-	data := withStoredSecrets(map[string]any{
+	rotationManaged, _ := b.core.rotationManagedFields(source.Type)
+	data := withRotationManaged(withStoredSecrets(map[string]any{
 		"name":            source.Name,
 		"type":            source.Type,
 		"config":          maskedConfig,
 		"rotation_period": int64(source.RotationPeriod.Seconds()),
-	}, b.core.sourceStoredSecrets(source.Type, source.Config))
+	}, b.core.sourceStoredSecrets(source.Type, source.Config)), source.Config, rotationManaged)
 
 	// A source that authenticates with a certificate shows when it expires and the
 	// thumbprints it is registered under, so it can be rolled over in time and
@@ -652,14 +653,21 @@ func (b *SystemBackend) handleCredentialSourceList(ctx context.Context, req *log
 
 	// Convert to output format with masked sensitive fields
 	sourceInfos := make([]map[string]any, 0, len(sources))
+	// Sources of one type share its driver's list: looked up once.
+	rotationManaged := make(map[string][]string)
 	for _, source := range sources {
 		maskedConfig := b.maskSourceConfig(source.Type, source.Config.Map())
-		sourceInfos = append(sourceInfos, withStoredSecrets(map[string]any{
+		managed, ok := rotationManaged[source.Type]
+		if !ok {
+			managed, _ = b.core.rotationManagedFields(source.Type)
+			rotationManaged[source.Type] = managed
+		}
+		sourceInfos = append(sourceInfos, withRotationManaged(withStoredSecrets(map[string]any{
 			"name":            source.Name,
 			"type":            source.Type,
 			"config":          maskedConfig,
 			"rotation_period": int64(source.RotationPeriod.Seconds()),
-		}, b.core.sourceStoredSecrets(source.Type, source.Config)))
+		}, b.core.sourceStoredSecrets(source.Type, source.Config)), source.Config, managed))
 	}
 
 	return b.respondSuccess(map[string]any{
@@ -809,10 +817,15 @@ func (b *SystemBackend) handleCredentialSpecRead(ctx context.Context, req *logic
 		return logical.ErrorResponse(err), nil
 	}
 
+	rotationManaged, err := b.core.specRotationManagedFields(ctx, spec.Source)
+	if err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+
 	// Mask sensitive config fields
 	maskedConfig := b.maskSpecConfig(spec.Type, spec.Config.Map())
 
-	return b.respondSuccess(withStoredSecrets(map[string]any{
+	return b.respondSuccess(withRotationManaged(withStoredSecrets(map[string]any{
 		"name":            spec.Name,
 		"type":            spec.Type,
 		"source":          spec.Source,
@@ -821,7 +834,7 @@ func (b *SystemBackend) handleCredentialSpecRead(ctx context.Context, req *logic
 		"max_ttl":         int64(spec.MaxTTL.Seconds()),
 		"rotation_period": int64(spec.RotationPeriod.Seconds()),
 		"connected":       b.specIsConnected(spec),
-	}, b.core.specStoredSecrets(spec.Type, spec.Config))), nil
+	}, b.core.specStoredSecrets(spec.Type, spec.Config)), spec.Config, rotationManaged)), nil
 }
 
 // handleCredentialSpecUpdate handles PUT /sys/cred/specs/{name}
@@ -1258,9 +1271,18 @@ func (b *SystemBackend) handleCredentialSpecList(ctx context.Context, req *logic
 
 	// Convert to output format with masked sensitive fields
 	specInfos := make([]map[string]any, 0, len(specs))
+	// Specs drawing on one source share its driver's list: looked up once.
+	rotationManaged := make(map[string][]string)
 	for _, spec := range specs {
 		maskedConfig := b.maskSpecConfig(spec.Type, spec.Config.Map())
-		specInfos = append(specInfos, withStoredSecrets(map[string]any{
+		managed, ok := rotationManaged[spec.Source]
+		if !ok {
+			if managed, err = b.core.specRotationManagedFields(ctx, spec.Source); err != nil {
+				return logical.ErrorResponse(err), nil
+			}
+			rotationManaged[spec.Source] = managed
+		}
+		specInfos = append(specInfos, withRotationManaged(withStoredSecrets(map[string]any{
 			"name":            spec.Name,
 			"type":            spec.Type,
 			"source":          spec.Source,
@@ -1268,7 +1290,7 @@ func (b *SystemBackend) handleCredentialSpecList(ctx context.Context, req *logic
 			"min_ttl":         int64(spec.MinTTL.Seconds()),
 			"max_ttl":         int64(spec.MaxTTL.Seconds()),
 			"rotation_period": int64(spec.RotationPeriod.Seconds()),
-		}, b.core.specStoredSecrets(spec.Type, spec.Config)))
+		}, b.core.specStoredSecrets(spec.Type, spec.Config)), spec.Config, managed))
 	}
 
 	return b.respondSuccess(map[string]any{

@@ -36,6 +36,7 @@ const maxTokenLifetime = 365 * 24 * time.Hour
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*GitLabDriver)(nil)
 var _ credential.Rotatable = (*GitLabDriver)(nil)
+var _ credential.RotationManagedConfig = (*GitLabDriverFactory)(nil)
 var _ credential.ChainedSecretMinter = (*GitLabDriver)(nil)
 
 // GitLabDriver mints credentials from GitLab (project and group access tokens).
@@ -214,6 +215,12 @@ func (f *GitLabDriverFactory) ValidateConfig(config credential.Config) error {
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *GitLabDriverFactory) SensitiveConfigFields() []string {
 	return []string{"personal_access_token", "application_secret", "ca_data"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites: the personal
+// access token (auth_method=pat) or the application secret (oauth2).
+func (f *GitLabDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"personal_access_token", "application_secret"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

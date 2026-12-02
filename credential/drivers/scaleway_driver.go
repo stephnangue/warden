@@ -48,6 +48,7 @@ const defaultScalewayStaticChainTTL = 30 * time.Minute
 var _ credential.SourceDriver = (*ScalewayDriver)(nil)
 var _ credential.SpecVerifier = (*ScalewayDriver)(nil)
 var _ credential.Rotatable = (*ScalewayDriver)(nil)
+var _ credential.RotationManagedConfig = (*ScalewayDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*ScalewayDriver)(nil)
 var _ credential.ChainedSecretMinter = (*ScalewayDriver)(nil)
 
@@ -178,6 +179,12 @@ func validateChainedConfig(config credential.Config) error {
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *ScalewayDriverFactory) SensitiveConfigFields() []string {
 	return []string{"management_secret_key", "ca_data"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites: the new
+// management key pair.
+func (f *ScalewayDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"management_access_key", "management_secret_key"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

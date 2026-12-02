@@ -181,3 +181,97 @@ func TestStoredSecrets_LegacyEnvTokenSource(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "https://vault.example.com", stored.Config.Get("vault_address"), "the refused edit changed nothing")
 }
+
+// rotationManagedFactory declares the source and spec keys its rotation rewrites.
+type rotationManagedFactory struct {
+	testDriverFactory
+	source, spec []string
+}
+
+func (f *rotationManagedFactory) RotationManagedFields() (source, spec []string) {
+	return f.source, f.spec
+}
+
+// Reads and lists name the declared keys an entry holds, so a client knows which
+// values rotation replaces; a key the entry doesn't hold isn't named, and an
+// entry whose driver declares none carries no rotation_managed at all.
+func TestRotationManaged_ReadAndList(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	require.NoError(t, core.credentialDriverRegistry.RegisterFactory(&rotationManagedFactory{
+		testDriverFactory: testDriverFactory{driverType: "rotating_test"},
+		source:            []string{"key_id", "secret", "unheld"},
+		spec:              []string{"client_secret", "secret_id"},
+	}))
+
+	// A real driver, through the handler.
+	createSourceForTest(t, backend, ctx, keyedHvaultSource("keyed"))
+	assert.Equal(t, []string{"secret_id"}, readSourceForTest(t, backend, ctx, "keyed")["rotation_managed"])
+
+	ns, err := namespace.FromContext(ctx)
+	require.NoError(t, err)
+	require.NoError(t, core.credConfigStore.persistSource(ns.UUID, &credential.CredSource{
+		Name:   "rotating",
+		Type:   "rotating_test",
+		Config: credential.NewConfig(map[string]string{"key_id": "a", "secret": "b", "region": "eu"}),
+	}))
+	require.NoError(t, core.credConfigStore.persistSpec(ns.UUID, &credential.CredSpec{
+		Name:   "rotating-spec",
+		Type:   "test_cred_type",
+		Source: "rotating",
+		Config: credential.NewConfig(map[string]string{"client_secret": "s", "scope": "x"}),
+	}))
+	require.NoError(t, core.credConfigStore.persistSpec(ns.UUID, &credential.CredSpec{
+		Name:   "local-spec",
+		Type:   "test_cred_type",
+		Source: "local",
+		Config: credential.NewConfig(map[string]string{"client_secret": "s"}),
+	}))
+
+	assert.Equal(t, []string{"key_id", "secret"}, readSourceForTest(t, backend, ctx, "rotating")["rotation_managed"])
+	assert.NotContains(t, readSourceForTest(t, backend, ctx, "local"), "rotation_managed")
+	// A spec's list comes from its source's driver.
+	assert.Equal(t, []string{"client_secret"}, readSpecForTest(t, backend, ctx, "rotating-spec")["rotation_managed"])
+	assert.NotContains(t, readSpecForTest(t, backend, ctx, "local-spec"), "rotation_managed")
+
+	sources, err := backend.handleCredentialSourceList(ctx,
+		createTestRequest(logical.ListOperation, "cred/sources", nil), nil)
+	require.NoError(t, err)
+	byName := map[string]map[string]any{}
+	for _, item := range sources.Data["sources"].([]map[string]any) {
+		byName[item["name"].(string)] = item
+	}
+	assert.Equal(t, []string{"secret_id"}, byName["keyed"]["rotation_managed"])
+	assert.Equal(t, []string{"key_id", "secret"}, byName["rotating"]["rotation_managed"])
+	assert.NotContains(t, byName["local"], "rotation_managed")
+
+	specs, err := backend.handleCredentialSpecList(ctx,
+		createTestRequest(logical.ListOperation, "cred/specs", nil), nil)
+	require.NoError(t, err)
+	byName = map[string]map[string]any{}
+	for _, item := range specs.Data["specs"].([]map[string]any) {
+		byName[item["name"].(string)] = item
+	}
+	assert.Equal(t, []string{"client_secret"}, byName["rotating-spec"]["rotation_managed"])
+	assert.NotContains(t, byName["local-spec"], "rotation_managed")
+}
+
+// A spec whose source no longer exists has no driver to rotate it, and reads
+// with no rotation_managed. A source that can't be read for another reason is
+// an error: left out, the list would pass the rotation's values off as the
+// operator's.
+func TestRotationManaged_SpecSourceUnreadable(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	ns, err := namespace.FromContext(ctx)
+	require.NoError(t, err)
+	require.NoError(t, core.credConfigStore.persistSpec(ns.UUID, &credential.CredSpec{
+		Name:   "orphan-spec",
+		Type:   "test_cred_type",
+		Source: "gone",
+		Config: credential.NewConfig(map[string]string{"client_secret": "s"}),
+	}))
+	assert.NotContains(t, readSpecForTest(t, backend, ctx, "orphan-spec"), "rotation_managed")
+
+	managed, err := core.specRotationManagedFields(context.Background(), "gone")
+	assert.Error(t, err, "no namespace to read the source in")
+	assert.Nil(t, managed)
+}

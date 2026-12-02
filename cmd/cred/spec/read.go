@@ -47,6 +47,9 @@ func runRead(cmd *cobra.Command, args []string) error {
 	if len(sp.StoredSecrets) > 0 {
 		data["stored_secrets"] = sp.StoredSecrets
 	}
+	if len(sp.RotationManaged) > 0 {
+		data["rotation_managed"] = sp.RotationManaged
+	}
 	if len(sp.Config) > 0 {
 		cfg := make(map[string]any, len(sp.Config))
 		for k, v := range sp.Config {
@@ -71,6 +74,9 @@ func runRead(cmd *cobra.Command, args []string) error {
 		}
 		if len(sp.StoredSecrets) > 0 {
 			rows = append(rows, []any{"Stored Secrets", strings.Join(sp.StoredSecrets, ", ")})
+		}
+		if len(sp.RotationManaged) > 0 {
+			rows = append(rows, []any{"Rotation Managed", strings.Join(sp.RotationManaged, ", ")})
 		}
 		if len(sp.Config) > 0 {
 			rows = append(rows, []any{"Config", ""})

@@ -645,8 +645,10 @@ func TestScalewayDriver_PrepareRotation(t *testing.T) {
 	require.NoError(t, err)
 
 	scwDriver := driver.(*ScalewayDriver)
+	before := scwDriver.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := scwDriver.PrepareRotation(context.Background())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, f, false, before, newConfig)
 
 	// Verify new config
 	assert.Equal(t, "new-mgmt-secret", newConfig["management_secret_key"])

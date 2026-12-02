@@ -55,6 +55,7 @@ const defaultIBMAccessKeysChainTTL = 30 * time.Minute
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*IBMDriver)(nil)
 var _ credential.Rotatable = (*IBMDriver)(nil)
+var _ credential.RotationManagedConfig = (*IBMDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*IBMDriver)(nil)
 var _ credential.SpecVerifier = (*IBMDriver)(nil)
 var _ credential.ChainedSecretMinter = (*IBMDriver)(nil)
@@ -201,6 +202,12 @@ func (f *IBMDriverFactory) ValidateConfig(config credential.Config) error {
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *IBMDriverFactory) SensitiveConfigFields() []string {
 	return []string{"api_key", "ca_data"}
+}
+
+// RotationManagedFields names the key PrepareRotation rewrites: the new API
+// key.
+func (f *IBMDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"api_key"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

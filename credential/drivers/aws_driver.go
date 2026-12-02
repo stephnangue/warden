@@ -35,6 +35,7 @@ const DefaultAWSActivationDelay = 5 * time.Minute
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*AWSDriver)(nil)
 var _ credential.Rotatable = (*AWSDriver)(nil)
+var _ credential.RotationManagedConfig = (*AWSDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*AWSDriver)(nil)
 var _ credential.ExchangeMinter = (*AWSDriver)(nil)
 
@@ -269,6 +270,12 @@ func (f *AWSDriverFactory) ValidateRotationConfig(config credential.Config) erro
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *AWSDriverFactory) SensitiveConfigFields() []string {
 	return []string{"secret_access_key", "ca_data"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites: the new
+// access key pair.
+func (f *AWSDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"access_key_id", "secret_access_key"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

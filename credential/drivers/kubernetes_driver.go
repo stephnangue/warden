@@ -47,6 +47,7 @@ const k8sMinTokenLifetime = 10 * time.Minute
 var _ credential.SourceDriver = (*KubernetesDriver)(nil)
 var _ credential.SpecVerifier = (*KubernetesDriver)(nil)
 var _ credential.Rotatable = (*KubernetesDriver)(nil)
+var _ credential.RotationManagedConfig = (*KubernetesDriverFactory)(nil)
 var _ credential.ExchangeMinter = (*KubernetesDriver)(nil)
 
 // KubernetesDriver mints ServiceAccount tokens via the Kubernetes TokenRequest API.
@@ -189,6 +190,12 @@ func (f *KubernetesDriverFactory) ValidateConfig(config credential.Config) error
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *KubernetesDriverFactory) SensitiveConfigFields() []string {
 	return []string{"token", "ca_data"}
+}
+
+// RotationManagedFields names the key PrepareRotation rewrites: the new
+// service account token.
+func (f *KubernetesDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"token"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

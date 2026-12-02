@@ -2042,8 +2042,10 @@ func TestAWSDriver_PrepareRotation_ReclaimsInactiveOrphan(t *testing.T) {
 
 	awsDrv := rotationDriver(t, stsSrv.srv.URL, iamSrv.URL, "AKIAOLDEXAMPLEKEY000")
 
+	before := awsDrv.credSource.Config
 	newConfig, cleanupConfig, _, err := awsDrv.PrepareRotation(context.TODO())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &AWSDriverFactory{}, false, before, newConfig)
 	assert.Equal(t, "AKIAMINTEDEXAMPLE000", newConfig["access_key_id"])
 	assert.Equal(t, "AKIAOLDEXAMPLEKEY000", cleanupConfig["access_key_id"])
 

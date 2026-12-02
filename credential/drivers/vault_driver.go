@@ -35,6 +35,7 @@ const (
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*VaultDriver)(nil)
 var _ credential.Rotatable = (*VaultDriver)(nil)
+var _ credential.RotationManagedConfig = (*VaultDriverFactory)(nil)
 var _ credential.ExchangeMinter = (*VaultDriver)(nil)
 
 // VaultDriver fetches credentials from HashiCorp Vault
@@ -329,6 +330,12 @@ func validateVaultAddress(addr string) error {
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *VaultDriverFactory) SensitiveConfigFields() []string {
 	return []string{"token", "secret_id", "secret_id_accessor"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites: the new
+// AppRole secret id and its accessor.
+func (f *VaultDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"secret_id", "secret_id_accessor"}, nil
 }
 
 // StoredSecrets reports the secrets this source holds. secret_id_accessor is

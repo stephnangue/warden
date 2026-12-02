@@ -506,8 +506,10 @@ func TestGCPDriver_PrepareRotation(t *testing.T) {
 		srv.newKeyJSON = newTestGCPSAKeyWithID(t, srv.URL+"/token", newEmail, "new-key-id")
 
 		d := newStaticGCPDriver(t, srv.URL, oldKey)
+		before := d.credSource.Config
 		newConfig, cleanupConfig, _, err := d.PrepareRotation(context.TODO())
 		require.NoError(t, err)
+		assertRotationRewritesOnlyDeclared(t, &GCPDriverFactory{}, false, before, newConfig)
 
 		assert.Equal(t, srv.newKeyJSON, newConfig["service_account_key"])
 		assert.Equal(t, "old-key-id", cleanupConfig["old_key_id"])
