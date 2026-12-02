@@ -139,6 +139,7 @@ func TestIdentityPaths_Declaration(t *testing.T) {
 	c := createTestCore(t)
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 	assert.True(t, c.router.IdentityPath(ctx, "sys/introspect/roles"))
+	assert.True(t, c.router.IdentityPath(ctx, "sys/introspect/self"))
 	assert.False(t, c.router.IdentityPath(ctx, "sys/introspect"))
 	assert.False(t, c.router.IdentityPath(ctx, "sys/roles"))
 

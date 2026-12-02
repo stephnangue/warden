@@ -156,7 +156,8 @@ func lookupEntry(exact map[string]*CBPPermissions, prefix *radix.Tree, wild map[
 }
 
 // store indexes e under pc's key in the capability index, allocating the
-// index on first use. hint sizes the exact-path map: the compile's stanzas.
+// index on first use. hint sizes the exact-path map: the compile's exact
+// stanzas, since prefix and segment wildcard ones are indexed elsewhere.
 func (a *CBP) store(pc *PathRules, e *CBPPermissions, hint int) {
 	switch {
 	case pc.HasSegmentWildcards:
@@ -273,6 +274,10 @@ func NewCBP(ctx context.Context, policies []*Policy) (*CBP, error) {
 	// request the token makes.
 	grantingPolicyCount := 0
 	stanzas, plainDenies, conditionalDenies, mcpDenies := 0, 0, 0, 0
+	// exactStanzas sizes the exact-path index alone: a prefix or segment
+	// wildcard stanza is indexed elsewhere, and counting it would push the map
+	// past its small size for nothing.
+	exactStanzas := 0
 	for _, policy := range policies {
 		if policy == nil {
 			continue
@@ -288,6 +293,9 @@ func NewCBP(ctx context.Context, policies []*Policy) (*CBP, error) {
 			switch {
 			case pc.Permissions.CapabilitiesBitmap&DenyCapabilityInt == 0:
 				stanzas++
+				if !pc.IsPrefix && !pc.HasSegmentWildcards {
+					exactStanzas++
+				}
 			case pc.Permissions.Condition == nil:
 				plainDenies++
 			default:
@@ -367,7 +375,7 @@ func NewCBP(ctx context.Context, policies []*Policy) (*CBP, error) {
 				if pc.Permissions.Condition == nil {
 					e.unconditionalCaps = pc.Permissions.CapabilitiesBitmap
 				}
-				a.store(pc, e, stanzas)
+				a.store(pc, e, exactStanzas)
 				continue
 			}
 

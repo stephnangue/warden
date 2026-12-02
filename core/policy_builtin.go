@@ -45,6 +45,10 @@ path "sys/mcp" {
 path "sys/introspect/roles" {
   capabilities = ["read"]
 }
+
+path "sys/introspect/self" {
+  capabilities = ["read"]
+}
 `
 
 // builtinMCPBody is the tool contract of Warden's own discovery server.
@@ -116,7 +120,7 @@ var builtinPolicies = []builtinPolicy{
 }
 
 // builtinDiscoveryPaths are the paths the built-ins are meant to govern.
-var builtinDiscoveryPaths = []string{"sys/mcp", "sys/introspect/roles"}
+var builtinDiscoveryPaths = []string{"sys/mcp", "sys/introspect/roles", "sys/introspect/self"}
 
 // builtinSponsorPaths are the shapes of the sponsor paths the built-ins
 // govern: an entity name, then at most a verb. They are the only stanzas
