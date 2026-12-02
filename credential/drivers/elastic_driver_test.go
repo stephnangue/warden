@@ -641,8 +641,10 @@ func TestElasticDriver_PrepareRotation(t *testing.T) {
 
 	d := newTestElasticDriver(t, srv.URL)
 
+	before := d.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := d.PrepareRotation(context.TODO())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &ElasticDriverFactory{}, false, before, newConfig)
 
 	// New config should contain updated api_key and api_key_id
 	assert.NotEmpty(t, newConfig["api_key"])

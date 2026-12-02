@@ -42,6 +42,9 @@ func runList(cmd *cobra.Command, args []string) error {
 		if len(s.StoredSecrets) > 0 {
 			item["stored_secrets"] = s.StoredSecrets
 		}
+		if len(s.RotationManaged) > 0 {
+			item["rotation_managed"] = s.RotationManaged
+		}
 		items = append(items, item)
 	}
 

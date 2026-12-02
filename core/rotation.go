@@ -900,6 +900,7 @@ func (m *RotationManager) prepareSource(entry *RotationEntry) (staged *stagedRot
 	if err != nil {
 		return nil, fmt.Errorf("prepare rotation failed for source %s: %w", entry.SourceName, err)
 	}
+	m.logUndeclaredRotationKeys("source", entry.SourceName, source.Type, source.Config, newConfig)
 
 	// Fast path: immediate activation
 	if delay == 0 {
@@ -931,6 +932,28 @@ func (m *RotationManager) prepareSource(entry *RotationEntry) (staged *stagedRot
 		PreparedAt:      time.Now(),
 		BaseConfigHash:  baseHash,
 	}, nil
+}
+
+// logUndeclaredRotationKeys logs the keys of a source's config (kind "source")
+// or a spec's ("spec") that a rotation set, rewrote or removed although the
+// driver of sourceType doesn't declare them rotation managed. The rotation goes
+// on: its new credential already exists upstream, and refusing to store it
+// would lose it. But reads don't list those keys as rotation_managed, so a
+// client that keeps this config declared elsewhere will send the old values,
+// already revoked, back.
+func (m *RotationManager) logUndeclaredRotationKeys(kind, name, sourceType string, before credential.Config, after map[string]string) {
+	source, spec := m.core.rotationManagedFields(sourceType)
+	declared := source
+	if kind == "spec" {
+		declared = spec
+	}
+	if keys := undeclaredRotationKeys(before, after, declared); len(keys) > 0 {
+		m.log.Warn("a rotation changed config keys its driver does not declare rotation managed: "+
+			"reads don't list them, so a client that declares this config will send their old values back",
+			logger.String(kind, name),
+			logger.String("source_type", sourceType),
+			logger.String("keys", strings.Join(keys, ", ")))
+	}
 }
 
 // sourceWithConfig and specWithConfig return a copy carrying the rotated config,
@@ -1148,6 +1171,7 @@ func (m *RotationManager) prepareSpec(entry *RotationEntry) (staged *stagedRotat
 	if err != nil {
 		return nil, fmt.Errorf("prepare spec rotation failed for spec %s: %w", entry.SpecName, err)
 	}
+	m.logUndeclaredRotationKeys("spec", entry.SpecName, driver.Type(), spec.Config, newConfig)
 
 	// Fast path
 	if delay == 0 {

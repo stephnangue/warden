@@ -228,6 +228,7 @@ func (d *AzureDriver) doAzureRequest(ctx context.Context, apiReq azureAPIRequest
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*AzureDriver)(nil)
 var _ credential.Rotatable = (*AzureDriver)(nil)
+var _ credential.RotationManagedConfig = (*AzureDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*AzureDriver)(nil)
 var _ credential.StagedSpecRotationDiscarder = (*AzureDriver)(nil)
 var _ credential.SpecRotatable = (*AzureDriver)(nil)
@@ -621,6 +622,13 @@ func (f *AzureDriverFactory) SensitiveConfigFields() []string {
 	// certificate is public, and left readable so its thumbprint can be compared with
 	// the one registered on the app.
 	return []string{"client_secret", "private_key", "ca_data"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites in a source's
+// config, and PrepareSpecRotation in a spec's: the new client secret and its
+// id. A certificate is never rotated.
+func (f *AzureDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"client_secret", "secret_id"}, []string{"client_secret", "secret_id"}
 }
 
 // StoredSecrets reports the secret config keys this source holds.

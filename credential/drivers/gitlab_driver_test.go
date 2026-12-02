@@ -585,8 +585,10 @@ func TestGitLabDriver_PrepareRotation_PAT_FastPath(t *testing.T) {
 		httpClient: server.Client(),
 	}
 
+	before := driver.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := driver.PrepareRotation(context.Background())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &GitLabDriverFactory{}, false, before, newConfig)
 
 	// GitLab rotate is atomic — must use fast path (no activation delay)
 	assert.Equal(t, time.Duration(0), activateAfter, "GitLab PAT rotation must use activateAfter=0 (fast path)")
@@ -635,8 +637,10 @@ func TestGitLabDriver_PrepareRotation_OAuth2_FastPath(t *testing.T) {
 	// driver builds it.
 	driver.tokenCache.Set(oauth2CacheKey("app-123", "old-secret"), "cached-bearer-token", time.Now().Add(1*time.Hour))
 
+	before := driver.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := driver.PrepareRotation(context.Background())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &GitLabDriverFactory{}, false, before, newConfig)
 
 	// GitLab renew-secret is atomic — must use fast path (no activation delay)
 	assert.Equal(t, time.Duration(0), activateAfter, "GitLab OAuth2 rotation must use activateAfter=0 (fast path)")

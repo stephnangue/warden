@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -555,6 +556,13 @@ type mockDriverFactory struct {
 	// rejectConfigKey makes ValidateConfig fail for any config carrying this key,
 	// which is how a test forces the persist stage of a rotation to fail.
 	rejectConfigKey string
+
+	// sourceManaged and specManaged are what RotationManagedFields declares.
+	sourceManaged, specManaged []string
+}
+
+func (f *mockDriverFactory) RotationManagedFields() (source, spec []string) {
+	return f.sourceManaged, f.specManaged
 }
 
 func (f *mockDriverFactory) Type() string { return "mock" }
@@ -739,6 +747,63 @@ func TestRotation_FastPath(t *testing.T) {
 	require.NotNil(t, entry)
 	assert.Equal(t, StateIdle, entry.GetState())
 	assert.Empty(t, entry.GetLastError())
+}
+
+// A rotation that changes a key its driver doesn't declare rotation managed is
+// stored all the same, its new credential already existing upstream, and the
+// key is named in a warning. The declared keys it rewrote are not.
+func TestRotation_UndeclaredKeysAreStoredAndLogged(t *testing.T) {
+	driver := &mockRotatableDriver{supportsRotation: true, preparedConfig: map[string]string{
+		"key": "value", "secret_id": "new-secret-id", "region": "rotated-region"}}
+	logs := &lockedBuffer{}
+	rm, ctx, core, cleanup := createTestRotationManagerLogging(t,
+		&mockDriverFactory{driver: driver, sourceManaged: []string{"secret_id", "secret_id_accessor"}}, logs)
+	defer cleanup()
+
+	require.NoError(t, rm.RegisterSource(ctx, "test-source", "mock", 50*time.Millisecond))
+	waitForRotation(t, rm, 5*time.Second)
+
+	stored, err := core.credConfigStore.GetSource(ctx, "test-source")
+	require.NoError(t, err)
+	assert.Equal(t, "rotated-region", stored.Config.Get("region"), "stored all the same")
+	assert.Equal(t, "new-secret-id", stored.Config.Get("secret_id"))
+	assert.Contains(t, logs.String(), "does not declare rotation managed")
+	assert.Contains(t, logs.String(), "region")
+	assert.NotContains(t, logs.String(), "secret_id", "a declared key is not named")
+}
+
+// A spec's rotation is judged against the list its source's driver declares
+// for specs, a source's against the one for sources: with lists that differ,
+// each names the other's key.
+func TestRotation_UndeclaredKeysByKind(t *testing.T) {
+	logs := &lockedBuffer{}
+	rm, _, _, cleanup := createTestRotationManagerLogging(t,
+		&mockDriverFactory{driver: &mockRotatableDriver{}, sourceManaged: []string{"secret_id"}, specManaged: []string{"client_secret"}}, logs)
+	defer cleanup()
+
+	before := credential.NewConfig(map[string]string{"secret_id": "old", "client_secret": "old"})
+	after := map[string]string{"secret_id": "new", "client_secret": "new"}
+
+	rm.logUndeclaredRotationKeys("spec", "test-spec", "mock", before, after)
+	rm.logUndeclaredRotationKeys("source", "test-source", "mock", before, after)
+
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Len(t, lines, 2, logs.String())
+	assert.Contains(t, lines[0], "test-spec")
+	assert.Contains(t, lines[0], "secret_id", "the spec list doesn't declare secret_id")
+	assert.NotContains(t, lines[0], "client_secret")
+	assert.Contains(t, lines[1], "test-source")
+	assert.Contains(t, lines[1], "client_secret", "the source list doesn't declare client_secret")
+	assert.NotContains(t, lines[1], "secret_id")
+}
+
+// undeclaredRotationKeys names, sorted, each key set, rewritten or removed that
+// the list doesn't declare; an unchanged key is never named.
+func TestUndeclaredRotationKeys(t *testing.T) {
+	before := credential.NewConfig(map[string]string{"kept": "a", "declared": "old", "rewritten": "old", "removed": "x"})
+	after := map[string]string{"kept": "a", "declared": "new", "rewritten": "new", "added": "y"}
+	assert.Equal(t, []string{"added", "removed", "rewritten"}, undeclaredRotationKeys(before, after, []string{"declared"}))
+	assert.Nil(t, undeclaredRotationKeys(before, before.Map(), nil), "nothing changed")
 }
 
 func TestRotation_SlowPath(t *testing.T) {

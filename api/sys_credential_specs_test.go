@@ -69,7 +69,7 @@ func TestSys_CreateCredentialSpec_NilInput(t *testing.T) {
 func TestSys_GetCredentialSpec(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data":{"name":"my-spec","type":"kv","source":"my-src","config":{"key":"val"},"min_ttl":60,"max_ttl":120,"rotation_period":300}}`))
+		w.Write([]byte(`{"data":{"name":"my-spec","type":"kv","source":"my-src","config":{"key":"val"},"min_ttl":60,"max_ttl":120,"rotation_period":300,"rotation_managed":["client_secret"]}}`))
 	}))
 	defer server.Close()
 
@@ -93,6 +93,9 @@ func TestSys_GetCredentialSpec(t *testing.T) {
 	if out.RotationPeriod != 5*time.Minute {
 		t.Errorf("expected 5m, got %v", out.RotationPeriod)
 	}
+	if len(out.RotationManaged) != 1 || out.RotationManaged[0] != "client_secret" {
+		t.Errorf("unexpected rotation_managed: %v", out.RotationManaged)
+	}
 }
 
 func TestSys_ListCredentialSpecs(t *testing.T) {
@@ -101,7 +104,7 @@ func TestSys_ListCredentialSpecs(t *testing.T) {
 			t.Error("expected warden-list=true")
 		}
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data":{"specs":[{"name":"s1","type":"kv","source":"src1","min_ttl":60,"max_ttl":120},{"name":"s2","type":"db","source":"src2","config":{"db":"pg"},"min_ttl":30,"max_ttl":60,"rotation_period":600}]}}`))
+		w.Write([]byte(`{"data":{"specs":[{"name":"s1","type":"kv","source":"src1","min_ttl":60,"max_ttl":120},{"name":"s2","type":"db","source":"src2","config":{"db":"pg"},"min_ttl":30,"max_ttl":60,"rotation_period":600,"rotation_managed":["client_secret"]}]}}`))
 	}))
 	defer server.Close()
 
@@ -124,6 +127,12 @@ func TestSys_ListCredentialSpecs(t *testing.T) {
 	}
 	if specs[1].RotationPeriod != 10*time.Minute {
 		t.Errorf("expected 10m, got %v", specs[1].RotationPeriod)
+	}
+	if specs[0].RotationManaged != nil {
+		t.Errorf("expected no rotation_managed, got %v", specs[0].RotationManaged)
+	}
+	if len(specs[1].RotationManaged) != 1 || specs[1].RotationManaged[0] != "client_secret" {
+		t.Errorf("unexpected rotation_managed: %v", specs[1].RotationManaged)
 	}
 }
 

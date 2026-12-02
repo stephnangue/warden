@@ -340,3 +340,35 @@ func TestAwaitCallback_StateCheckPrecedesIssuerCheck(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "state parameter mismatch")
 }
+
+// warden cred spec list -o json carries rotation_managed for a spec that has
+// it, and leaves it out for one that hasn't.
+func TestRunList_JSONCarriesRotationManaged(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"specs":[` +
+			`{"name":"plain","type":"kv","source":"local","min_ttl":60,"max_ttl":120},` +
+			`{"name":"rotated","type":"azure_token","source":"azure","min_ttl":60,"max_ttl":120,"rotation_managed":["client_secret"]}]}}`))
+	}))
+	cfg := api.DefaultConfig()
+	cfg.Address = server.URL
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	helpers.SetTestClient(client)
+	stdout := &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	helpers.SetOutputFormat("json")
+	t.Cleanup(func() {
+		server.Close()
+		helpers.SetTestClient(nil)
+		helpers.SetOutputFormat("")
+		helpers.ResetWriters()
+	})
+
+	require.NoError(t, runList(ListCmd, nil))
+	var items []map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &items), stdout.String())
+	require.Len(t, items, 2)
+	assert.NotContains(t, items[0], "rotation_managed")
+	assert.Equal(t, []any{"client_secret"}, items[1]["rotation_managed"])
+}

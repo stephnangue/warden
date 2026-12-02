@@ -519,8 +519,10 @@ func TestIBMDriver_PrepareRotation(t *testing.T) {
 	d := newTestIBMDriver(t, srv.URL)
 	d.credSource.Config = d.credSource.Config.With("account_id", "acc-123456")
 
+	before := d.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := d.PrepareRotation(context.TODO())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &IBMDriverFactory{}, false, before, newConfig)
 
 	assert.Equal(t, "new-rotated-api-key", newConfig["api_key"])
 	assert.Equal(t, "ApiKey-12345", cleanupConfig["api_key_id"])

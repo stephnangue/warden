@@ -34,6 +34,7 @@ const elasticSweepPageSize = 100
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*ElasticDriver)(nil)
 var _ credential.Rotatable = (*ElasticDriver)(nil)
+var _ credential.RotationManagedConfig = (*ElasticDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*ElasticDriver)(nil)
 var _ credential.SpecVerifier = (*ElasticDriver)(nil)
 var _ credential.ChainedSecretMinter = (*ElasticDriver)(nil)
@@ -203,6 +204,12 @@ func validateElasticChainedConfig(config credential.Config) error {
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *ElasticDriverFactory) SensitiveConfigFields() []string {
 	return []string{"api_key", "ca_data"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites: the new API
+// key and its id.
+func (f *ElasticDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"api_key", "api_key_id"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

@@ -1271,8 +1271,10 @@ func TestAlicloudDriver_Rotation_HappyPath(t *testing.T) {
 	drv := d.(*AlicloudDriver)
 
 	// Prepare: creates a new key, returns newConfig + cleanupConfig
+	before := drv.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := drv.PrepareRotation(context.Background())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, f, false, before, newConfig)
 	assert.Equal(t, DefaultAlicloudActivationDelay, activateAfter)
 	assert.Equal(t, "LTAI-rotated-1", newConfig["access_key_id"])
 	assert.Equal(t, "secret-LTAI-rotated-1", newConfig["access_key_secret"])

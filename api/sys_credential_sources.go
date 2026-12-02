@@ -52,6 +52,10 @@ type CredentialSourceInfo struct {
 	// StoredSecrets names the long-lived secrets the source holds; nil when it
 	// is keyless.
 	StoredSecrets []string `json:"stored_secrets,omitempty"`
+	// RotationManaged names the config keys the source's rotation rewrites,
+	// of those its config holds: from the first rotation on, their values are
+	// the rotation's, not the ones written. Nil when there are none.
+	RotationManaged []string `json:"rotation_managed,omitempty"`
 }
 
 // UpdateCredentialSourceInput represents the input for updating a credential source
@@ -169,6 +173,7 @@ func (c *Sys) GetCredentialSourceWithContext(ctx context.Context, name string) (
 		source.LastRotation = lr
 	}
 	source.StoredSecrets = parseStringList(resource.Data["stored_secrets"])
+	source.RotationManaged = parseStringList(resource.Data["rotation_managed"])
 
 	return source, nil
 }
@@ -227,6 +232,7 @@ func (c *Sys) ListCredentialSourcesWithContext(ctx context.Context) ([]*Credenti
 			source.RotationPeriod = parseDurationFromSeconds(rp)
 		}
 		source.StoredSecrets = parseStringList(sourceMap["stored_secrets"])
+		source.RotationManaged = parseStringList(sourceMap["rotation_managed"])
 
 		sources = append(sources, source)
 	}
