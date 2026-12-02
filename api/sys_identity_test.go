@@ -479,3 +479,29 @@ func TestSys_LookupAlias_NotClaimed(t *testing.T) {
 	require.ErrorAs(t, err, &respErr)
 	assert.Equal(t, http.StatusNotFound, respErr.StatusCode)
 }
+
+func TestSys_IntrospectSelf(t *testing.T) {
+	client, rec := newRoleServer(t, http.StatusOK, `{"data":{
+		"credential":"ticket","namespace":"","principal":"ada@example.com","kind":"human","entity":null,
+		"role":{"name":"warden-admin","granted":true},"expires_at":"2026-12-02T18:00:00Z","key_bound":true
+	}}`)
+	s, err := client.Sys().IntrospectSelf()
+	require.NoError(t, err)
+	assert.Equal(t, http.MethodGet, rec.method)
+	assert.Equal(t, "/v1/sys/introspect/self", rec.path)
+	assert.Equal(t, &Self{
+		Credential: "ticket", Principal: "ada@example.com", Kind: "human",
+		Role:      &SelfRole{Name: "warden-admin", Granted: true},
+		ExpiresAt: time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC), KeyBound: true,
+	}, s)
+
+	client, _ = newRoleServer(t, http.StatusOK, `{"data":{
+		"credential":"jwt","namespace":"team-a/","principal":"agent-1","native_identity":"agent-1","kind":"agent",
+		"entity":{"name":"deployer","id":"6f1c","state":"active","governed":true}
+	}}`)
+	s, err = client.Sys().IntrospectSelf()
+	require.NoError(t, err)
+	assert.Equal(t, &SelfEntity{Name: "deployer", ID: "6f1c", State: "active", Governed: true}, s.Entity)
+	assert.Nil(t, s.Role)
+	assert.True(t, s.ExpiresAt.IsZero(), "a ticket's alone")
+}

@@ -168,9 +168,11 @@ func (c *Core) admitTicketRoleless(ctx context.Context, req *logical.Request, te
 	if err != nil || ns == nil {
 		return logical.ErrorResponse(logical.ErrInternal("namespace missing"))
 	}
-	// The sponsor handlers read the ticket's membership, never a role's
-	// provider, so there is nothing to resolve for them.
-	d, err := c.discoveryFromTicket(ctx, te, time.Now(), !isSponsorPath(req.Path), req.ProofOfPossession)
+	// Only discovery renders the roles' providers: the sponsor handlers read
+	// the ticket's membership and sys/introspect/self its admission, so there
+	// is nothing to resolve for them.
+	withProviders := !isSponsorPath(req.Path) && req.Path != "sys/"+introspectSelfPath
+	d, err := c.discoveryFromTicket(ctx, te, time.Now(), withProviders, req.ProofOfPossession)
 	if err != nil {
 		c.logger.Error("ticket discovery failed", logger.Err(err), logger.String("path", req.Path))
 		return logical.ErrorResponse(logical.ErrInternal("discovery failed"))

@@ -77,6 +77,7 @@ func init() {
 	wardenCmd.AddCommand(login.LoginCmd)
 	wardenCmd.AddCommand(login.LogoutCmd)
 	wardenCmd.AddCommand(login.PrintCmd)
+	wardenCmd.AddCommand(login.WhoamiCmd)
 	wardenCmd.AddCommand(operator.OperatorCmd)
 	wardenCmd.AddCommand(providers.ProvidersCmd)
 	wardenCmd.AddCommand(auth.AuthCmd)

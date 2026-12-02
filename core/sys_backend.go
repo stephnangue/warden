@@ -66,6 +66,7 @@ func NewSystemBackend(core *Core, log *logger.GatedLogger) *SystemBackend {
 			// under the built-in policies (logical.Paths.Identity).
 			Identity: []string{
 				"introspect/roles",
+				introspectSelfPath,
 				"mcp",
 				// The sponsor surface: tickets only (isSponsorPath), outside
 				// identity/entity/, whose paths are root paths.
@@ -115,6 +116,7 @@ func (b *SystemBackend) paths() []*framework.Path {
 
 	// Role discovery from admissions and groups
 	paths = append(paths, b.pathIntrospectRoles()...)
+	paths = append(paths, b.pathIntrospectSelf()...)
 
 	// The MCP discovery server
 	paths = append(paths, b.pathMCP()...)
