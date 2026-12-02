@@ -488,7 +488,7 @@ func TestProviderCreate_RefusesUserAuthRole(t *testing.T) {
 func TestAuthCreate_RefusesRemovedConfigKeys(t *testing.T) {
 	backend, ctx, c := setupTestSystemBackend(t)
 	c.authMethods["mock"] = MockProviderFactory
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	raw := map[string]any{
 		"path": "jwt", "type": "mock",
 		"config": map[string]any{"default_role": "reader", "groups_claim": "groups"},
@@ -576,7 +576,7 @@ func TestAuthRoleLeftovers(t *testing.T) {
 		"auth/jwt-old/: 2 auth roles are no longer used; recreate them as roles and groups (see upgrade notes)",
 	}, resp.Data["warnings"])
 
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	read := func(path string) *logical.Response {
 		raw := map[string]any{"path": path}
 		resp, err := backend.handleAuthRead(ctx, createTestRequest(logical.ReadOperation, "auth/"+path, raw), createFieldData(schema, raw))
@@ -602,7 +602,7 @@ func TestAuthRoleLeftovers(t *testing.T) {
 func TestAuthDelete_WarnsAboutListingGroups(t *testing.T) {
 	backend, ctx, c := setupTestSystemBackend(t)
 	c.authMethods["mock"] = MockProviderFactory
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	enable := func(path string) {
 		raw := map[string]any{"path": path, "type": "mock"}
 		resp, err := backend.handleAuthCreate(ctx, createTestRequest(logical.CreateOperation, "auth/"+path, raw), createFieldData(schema, raw))

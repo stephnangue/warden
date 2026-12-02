@@ -37,6 +37,20 @@ func refuseMaskedMountConfig(config map[string]any) error {
 		strings.Join(keys, ", "), maskMountConfigValue)
 }
 
+// refuseTuneSegmentAuthPath refuses a new auth mount at a path of two or more
+// segments whose last is "tune": sys/auth/<p>/tune tunes the mount at <p>/,
+// so the new mount's own sys/auth path would reach the tune. A mount enabled
+// there before the tune route existed is still read and disabled at it.
+func refuseTuneSegmentAuthPath(path string) error {
+	trimmed := strings.TrimSuffix(path, "/")
+	base, ok := strings.CutSuffix(trimmed, "/tune")
+	if !ok {
+		return nil
+	}
+	return logical.ErrBadRequestf("an auth method can't be enabled at %s/: its last segment is \"tune\", and sys/auth/%s tunes the mount at %s/",
+		trimmed, trimmed, base)
+}
+
 // maskMountConfig masks sensitive fields in mount configuration based on the backend's
 // SensitiveFieldsProvider implementation
 func (b *SystemBackend) maskMountConfig(ctx context.Context, entry *MountEntry, config map[string]any) map[string]any {
@@ -78,35 +92,87 @@ func (b *SystemBackend) maskMountConfig(ctx context.Context, entry *MountEntry, 
 
 // pathAuth returns the paths for auth method operations
 func (b *SystemBackend) pathAuth() []*framework.Path {
+	mountFields := map[string]*framework.FieldSchema{
+		"path": {
+			Type:        framework.TypeString,
+			Description: "The path to mount the auth method",
+			Required:    true,
+		},
+		"type": {
+			Type:        framework.TypeString,
+			Description: "Auth method type (e.g., jwt, oidc)",
+			Required:    true,
+		},
+		"description": {
+			Type:        framework.TypeString,
+			Description: "Human-readable description",
+		},
+		"config": {
+			Type:        framework.TypeMap,
+			Description: "Auth method-specific configuration",
+		},
+		"force": {
+			Type: framework.TypeBool,
+			Description: "On disable (DELETE sys/auth/<path>?force=true): disable even while native " +
+				"identities are claimed on the mount; their claims are left on a mount that no longer " +
+				"exists, listed by LIST sys/identity/entity?orphaned=true",
+		},
+	}
+
+	// onTuneSegmentMount serves a read or a disable of an auth mount whose own
+	// path ends in a "tune" segment ("x/tune/"), which the tune route below
+	// shadows: it hands the request to the mount's own handler, at that path.
+	onTuneSegmentMount := func(handler framework.OperationFunc) framework.OperationFunc {
+		return func(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+			raw := make(map[string]any, len(d.Raw)+1)
+			maps.Copy(raw, d.Raw)
+			raw["path"] = d.Get("path").(string) + "/tune"
+			return handler(ctx, req, &framework.FieldData{Raw: raw, Schema: mountFields})
+		}
+	}
+
 	return []*framework.Path{
 		{
-			Pattern: "auth/" + framework.MatchAllRegex("path"),
+			// Registered before the generic "auth/{path}" path below: routing
+			// is first-match in slice order and both patterns match
+			// "auth/<path>/tune". A write here tunes the mount at <path>/. A
+			// read or a disable here is of the mount at <path>/tune/, if one
+			// was enabled before this route existed. No new mount can be
+			// enabled at such a path (refuseTuneSegmentAuthPath).
+			Pattern: "auth/" + framework.MatchAllRegex("path") + "/tune",
 			Fields: map[string]*framework.FieldSchema{
 				"path": {
 					Type:        framework.TypeString,
-					Description: "The path to mount the auth method",
-					Required:    true,
-				},
-				"type": {
-					Type:        framework.TypeString,
-					Description: "Auth method type (e.g., jwt, oidc)",
+					Description: "The path of the auth method to tune",
 					Required:    true,
 				},
 				"description": {
 					Type:        framework.TypeString,
 					Description: "Human-readable description",
 				},
-				"config": {
-					Type:        framework.TypeMap,
-					Description: "Auth method-specific configuration",
+				"force": mountFields["force"],
+			},
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.CreateOperation: &framework.PathOperation{
+					Callback: b.handleAuthTune,
+					Summary:  "Tune an auth method mount's description",
 				},
-				"force": {
-					Type: framework.TypeBool,
-					Description: "On disable (DELETE sys/auth/<path>?force=true): disable even while native " +
-						"identities are claimed on the mount; their claims are left on a mount that no longer " +
-						"exists, listed by LIST sys/identity/entity?orphaned=true",
+				logical.ReadOperation: &framework.PathOperation{
+					Callback: onTuneSegmentMount(b.handleAuthRead),
+					Summary:  "Get the auth method mounted at <path>/tune/",
+				},
+				logical.DeleteOperation: &framework.PathOperation{
+					Callback: onTuneSegmentMount(b.handleAuthDelete),
+					Summary:  "Disable the auth method mounted at <path>/tune/",
 				},
 			},
+			HelpSynopsis: "Tune an auth method mount",
+			HelpDescription: "Update the description of an existing auth method mount. The mount keeps its " +
+				"accessor, and with it the native identities claimed on it and the settings that name it.",
+		},
+		{
+			Pattern: "auth/" + framework.MatchAllRegex("path"),
+			Fields:  mountFields,
 			Operations: map[logical.Operation]framework.OperationHandler{
 				logical.CreateOperation: &framework.PathOperation{
 					Callback: b.handleAuthCreate,
@@ -149,6 +215,9 @@ func (b *SystemBackend) handleAuthCreate(ctx context.Context, req *logical.Reque
 	// Validate mount path (same validation as providers)
 	if err := ValidateMountPath(path); err != nil {
 		return logical.ErrorResponse(logical.ErrBadRequest(err.Error())), nil
+	}
+	if err := refuseTuneSegmentAuthPath(path); err != nil {
+		return logical.ErrorResponse(err), nil
 	}
 	// Configuration keys of the role era load ignored (with a warning) from
 	// an existing mount, but a new mount is refused them.
@@ -195,6 +264,9 @@ func (b *SystemBackend) handleAuthRead(ctx context.Context, req *logical.Request
 
 	b.core.authLock.RLock()
 	defer b.core.authLock.RUnlock()
+	if b.core.auth == nil {
+		return authTableUnloaded(), nil
+	}
 
 	// Normalize path
 	if !strings.HasSuffix(path, "/") {
@@ -236,6 +308,107 @@ func (b *SystemBackend) handleAuthRead(ctx context.Context, req *logical.Request
 		appendWarnings(data, authRoleLeftoverWarning(entry.Path, n))
 	}
 	return b.respondSuccess(data), nil
+}
+
+// handleAuthTune handles POST /sys/auth/{path}/tune. It updates the
+// description of an existing auth mount in place, so the mount keeps its
+// accessor: enabling it again would make a new mount, and leave behind the
+// native identities claimed on this one and the identity settings that name
+// it by accessor. The body is a partial update: an omitted description
+// leaves it as it is, an empty one clears it.
+func (b *SystemBackend) handleAuthTune(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	path := d.Get("path").(string)
+	// type is the enable's field, not the tune's: a write carrying it means
+	// to enable a mount at <path>/tune/, which the enable refuses too.
+	if _, ok := d.Raw["type"]; ok {
+		return logical.ErrorResponse(refuseTuneSegmentAuthPath(path + "/tune")), nil
+	}
+	if !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	description, set := d.GetOk("description")
+
+	b.core.authLock.RLock()
+	if b.core.auth == nil {
+		b.core.authLock.RUnlock()
+		return authTableUnloaded(), nil
+	}
+	entry, err := b.core.auth.findByPath(ctx, path)
+	var current string
+	if entry != nil {
+		current = entry.Description
+	}
+	b.core.authLock.RUnlock()
+	if err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+	if entry == nil || entry.Class != mountClassAuth {
+		return logical.ErrorResponse(logical.ErrNotFound("auth method mount not found")), nil
+	}
+
+	// A tune that changes nothing writes nothing. In particular it leaves a
+	// released mount's bootstrap mark, which a write to the mount drops for
+	// good. A mount the block owns refuses it all the same, so the caller
+	// learns who owns it.
+	if !set || description.(string) == current {
+		if err := refuseOwnedAuthMount(ctx, entry); err != nil {
+			return logical.ErrorResponse(err), nil
+		}
+		return b.respondSuccess(map[string]any{
+			"path":        entry.Path,
+			"description": current,
+			"message":     fmt.Sprintf("Successfully tuned %s", entry.Path),
+		}), nil
+	}
+
+	// The request handler decided this write on the sys mount; on the auth
+	// mount it is decided here, as a write to the mount's own paths is:
+	// refused while the bootstrap block owns it, and a released mount's mark
+	// dropped. That takes the auth table's lock, so it runs before this
+	// handler takes it.
+	if err := b.core.authMountWrite(ctx, entry, logical.UpdateOperation); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+
+	b.core.authLock.Lock()
+	defer b.core.authLock.Unlock()
+
+	// The mount may have been disabled, or taken back by the block, since,
+	// or the table unloaded by a step-down.
+	if b.core.auth == nil {
+		return authTableUnloaded(), nil
+	}
+	if !slices.Contains(b.core.auth.Entries, entry) {
+		return logical.ErrorResponse(logical.ErrNotFound("auth method mount not found")), nil
+	}
+	if err := refuseOwnedAuthMount(ctx, entry); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+
+	if description.(string) != entry.Description {
+		// Readers of the description hold the auth table's lock, which this
+		// write holds exclusively; the router's pointer to the entry sees the
+		// change at once. Persisted so it survives a restart or failover.
+		previous := entry.Description
+		entry.Description = description.(string)
+		if err := b.core.persistAuth(ctx, nil, b.core.auth, entry.UUID); err != nil {
+			entry.Description = previous
+			b.logger.Error("failed to persist tuned auth mount", logger.String("path", entry.Path), logger.Err(err))
+			return logical.ErrorResponse(logical.ErrInternal("failed to update the auth table")), nil
+		}
+	}
+
+	return b.respondSuccess(map[string]any{
+		"path":        entry.Path,
+		"description": entry.Description,
+		"message":     fmt.Sprintf("Successfully tuned %s", entry.Path),
+	}), nil
+}
+
+// authTableUnloaded answers a request that reaches the auth table while it is
+// unloaded, between a step-down or a seal and the next unseal.
+func authTableUnloaded() *logical.Response {
+	return logical.ErrorResponse(logical.ErrServiceUnavailable("the auth table is not loaded: this node is sealed or stepping down"))
 }
 
 // handleAuthDelete handles DELETE /sys/auth/{path}
@@ -331,6 +504,9 @@ func mountDisableGroupsWarning(path string, n int) string {
 func (b *SystemBackend) handleAuthList(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	b.core.authLock.RLock()
 	defer b.core.authLock.RUnlock()
+	if b.core.auth == nil {
+		return authTableUnloaded(), nil
+	}
 
 	// c.auth is class-pure (only auth-class entries), so the namespace-only
 	// accessor is sufficient — no class filter needed.

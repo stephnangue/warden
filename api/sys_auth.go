@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-viper/mapstructure/v2"
 )
@@ -126,6 +127,47 @@ func (c *Sys) DisableAuthWithOptions(ctx context.Context, path string, opts *Dis
 	resource, perr := ParseResource(resp.Body)
 	if perr != nil || resource == nil {
 		// The mount is disabled; a body that does not parse only loses warnings.
+		return nil, nil
+	}
+	return resource.Warnings, nil
+}
+
+func (c *Sys) TuneAuth(path string, config map[string]any) error {
+	return c.TuneAuthWithContext(context.Background(), path, config)
+}
+
+func (c *Sys) TuneAuthWithContext(ctx context.Context, path string, config map[string]any) error {
+	_, err := c.TuneAuthWithWarnings(ctx, path, config)
+	return err
+}
+
+// TuneAuthWithWarnings updates the auth method mounted at path in place, so
+// it keeps its accessor; "description" is the field the server takes, and one
+// left out of config is left as it is. It returns the server's non-fatal
+// warnings (nil when there are none), such as a parameter it ignored.
+func (c *Sys) TuneAuthWithWarnings(ctx context.Context, path string, config map[string]any) ([]string, error) {
+	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
+	defer cancelFunc()
+
+	// A normalized mount path ("jwt/") must not put a double slash before
+	// the "/tune" suffix.
+	path = strings.TrimSuffix(path, "/")
+	r := c.c.NewRequest(http.MethodPost, fmt.Sprintf("/v1/sys/auth/%s/tune", path))
+	if err := r.SetJSONBody(config); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.c.rawRequestWithContext(ctx, r)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	resource, perr := ParseResource(resp.Body)
+	if perr != nil || resource == nil {
+		// The mount is tuned; a body that does not parse only loses warnings.
 		return nil, nil
 	}
 	return resource.Warnings, nil

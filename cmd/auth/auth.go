@@ -21,6 +21,10 @@ Usage: warden auth <subcommand> [options]
 
       $ warden auth enable jwt
 
+  Update an auth method's description:
+
+      $ warden auth tune jwt/ -description="Workloads"
+
   Please see the individual subcommand help for detailed usage information.
 `,
 	}
@@ -31,4 +35,5 @@ func init() {
 	AuthCmd.AddCommand(DisableCmd)
 	AuthCmd.AddCommand(ListCmd)
 	AuthCmd.AddCommand(ReadCmd)
+	AuthCmd.AddCommand(TuneCmd)
 }

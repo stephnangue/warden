@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,17 +23,22 @@ func TestSystemBackend_PathAuth(t *testing.T) {
 	backend, _, _ := setupTestSystemBackend(t)
 
 	paths := backend.pathAuth()
-	require.Len(t, paths, 2)
+	require.Len(t, paths, 3)
+
+	// Check auth/{path}/tune path, before auth/{path}, which also matches it
+	assert.Equal(t, "auth/"+framework.MatchAllRegex("path")+"/tune", paths[0].Pattern)
+	assert.Contains(t, paths[0].Fields, "path")
+	assert.Contains(t, paths[0].Fields, "description")
 
 	// Check auth/{path} path
-	assert.Equal(t, "auth/"+framework.MatchAllRegex("path"), paths[0].Pattern)
-	assert.Contains(t, paths[0].Fields, "path")
-	assert.Contains(t, paths[0].Fields, "type")
-	assert.Contains(t, paths[0].Fields, "description")
-	assert.Contains(t, paths[0].Fields, "config")
+	assert.Equal(t, "auth/"+framework.MatchAllRegex("path"), paths[1].Pattern)
+	assert.Contains(t, paths[1].Fields, "path")
+	assert.Contains(t, paths[1].Fields, "type")
+	assert.Contains(t, paths[1].Fields, "description")
+	assert.Contains(t, paths[1].Fields, "config")
 
 	// Check auth/ list path
-	assert.Equal(t, "auth/?$", paths[1].Pattern)
+	assert.Equal(t, "auth/?$", paths[2].Pattern)
 }
 
 func TestSystemBackend_HandleAuthCreate(t *testing.T) {
@@ -40,7 +47,7 @@ func TestSystemBackend_HandleAuthCreate(t *testing.T) {
 	// Register mock auth backend factory
 	core.authMethods["mock"] = MockProviderFactory
 
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	raw := map[string]interface{}{
 		"path":        "test-auth",
 		"type":        "mock",
@@ -104,7 +111,7 @@ func TestSystemBackend_EnableRefusesMaskedConfig(t *testing.T) {
 func TestSystemBackend_HandleAuthCreate_UnsupportedType(t *testing.T) {
 	backend, ctx, _ := setupTestSystemBackend(t)
 
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	raw := map[string]interface{}{
 		"path": "test-auth",
 		"type": "unsupported",
@@ -135,7 +142,7 @@ func TestSystemBackend_HandleAuthRead(t *testing.T) {
 	require.NoError(t, err)
 
 	// Now read it
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	raw := map[string]interface{}{
 		"path": "test-auth",
 	}
@@ -154,7 +161,7 @@ func TestSystemBackend_HandleAuthRead(t *testing.T) {
 func TestSystemBackend_HandleAuthRead_NotFound(t *testing.T) {
 	backend, ctx, _ := setupTestSystemBackend(t)
 
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	raw := map[string]interface{}{
 		"path": "nonexistent",
 	}
@@ -166,6 +173,185 @@ func TestSystemBackend_HandleAuthRead_NotFound(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+// A tune changes an auth mount's description in place: the mount keeps its
+// accessor, and storage holds the new description. An omitted description
+// leaves it, an empty one clears it. An unknown path, and a provider's, are
+// not found. A new mount can't take a path whose last segment is "tune",
+// which the route shadows; one from before it is still reached.
+func TestSystemBackend_HandleAuthTune(t *testing.T) {
+	_, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["mock"] = MockProviderFactory
+	entry := &MountEntry{Class: mountClassAuth, Type: "mock", Path: "test-auth/", Description: "before"}
+	require.NoError(t, core.mount(ctx, entry))
+	accessor := entry.Accessor
+
+	tune := func(path string, data map[string]any) *logical.Response {
+		t.Helper()
+		return roleRequest(t, core, ctx, logical.CreateOperation, "auth/"+path+"/tune", data)
+	}
+	read := func() map[string]any {
+		t.Helper()
+		resp := roleRequest(t, core, ctx, logical.ReadOperation, "auth/test-auth", nil)
+		require.Nil(t, resp.Err)
+		return resp.Data
+	}
+
+	resp := tune("test-auth", map[string]any{"description": "after"})
+	require.Nil(t, resp.Err)
+	assert.Equal(t, "test-auth/", resp.Data["path"])
+	assert.Equal(t, "after", resp.Data["description"])
+	assert.Equal(t, "after", read()["description"])
+	assert.Equal(t, accessor, read()["accessor"], "the same mount")
+	assert.Equal(t, "after", storedAuthEntry(t, core, entry.UUID).Description)
+
+	require.Nil(t, tune("test-auth", map[string]any{}).Err)
+	assert.Equal(t, "after", read()["description"], "an omitted description is left as it is")
+
+	require.Nil(t, tune("test-auth", map[string]any{"description": ""}).Err)
+	assert.Equal(t, "", read()["description"], "an empty one clears it")
+	assert.Equal(t, "", storedAuthEntry(t, core, entry.UUID).Description)
+
+	core.providers["mock"] = MockProviderFactory
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassProvider, Type: "mock", Path: "test-provider/"}))
+	for _, path := range []string{"nonexistent", "test-provider"} {
+		resp = tune(path, map[string]any{"description": "x"})
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode, path)
+	}
+
+	// "auth/x/tune" is a tune of x/: no new mount is enabled at x/tune/,
+	// whether its enable reaches the tune route or, by "auth/x/tune/", the
+	// enable's own.
+	for _, path := range []string{"auth/x/tune", "auth/x/tune/"} {
+		resp = roleRequest(t, core, ctx, logical.CreateOperation, path, map[string]any{"type": "mock"})
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, path)
+		require.NotNil(t, resp.Err, path)
+		assert.Contains(t, resp.Err.Error(),
+			`an auth method can't be enabled at x/tune/: its last segment is "tune", and sys/auth/x/tune tunes the mount at x/`, path)
+	}
+	assert.Nil(t, core.router.MatchingMountEntry(ctx, "auth/x/tune/"), "nothing was enabled")
+
+	// A mount at x/tune/ enabled before the route existed is read and
+	// disabled at "auth/x/tune", and tuned at "auth/x/tune/tune".
+	old := &MountEntry{Class: mountClassAuth, Type: "mock", Path: "x/tune/", Description: "old"}
+	require.NoError(t, core.mount(ctx, old))
+	resp = roleRequest(t, core, ctx, logical.ReadOperation, "auth/x/tune", nil)
+	require.Nil(t, resp.Err)
+	assert.Equal(t, "x/tune/", resp.Data["path"])
+	assert.Equal(t, old.Accessor, resp.Data["accessor"])
+	require.Nil(t, tune("x/tune", map[string]any{"description": "tuned"}).Err)
+	assert.Equal(t, "tuned", old.Description)
+	require.Nil(t, roleRequest(t, core, ctx, logical.DeleteOperation, "auth/x/tune", nil).Err)
+	assert.Nil(t, core.router.MatchingMountEntry(ctx, "auth/x/tune/"), "disabled")
+	assert.Equal(t, http.StatusNotFound, roleRequest(t, core, ctx, logical.ReadOperation, "auth/x/tune", nil).StatusCode)
+}
+
+// Between a step-down or a seal and the next unseal the auth table is
+// unloaded: a tune, a read and a list answer 503 rather than panic.
+func TestSystemBackend_AuthTableUnloaded(t *testing.T) {
+	_, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["mock"] = MockProviderFactory
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "test-auth/"}))
+
+	core.authLock.Lock()
+	table := core.auth
+	core.auth = nil
+	core.authLock.Unlock()
+	t.Cleanup(func() {
+		core.authLock.Lock()
+		core.auth = table
+		core.authLock.Unlock()
+	})
+
+	for _, req := range []struct {
+		op   logical.Operation
+		path string
+		data map[string]any
+	}{
+		{logical.CreateOperation, "auth/test-auth/tune", map[string]any{"description": "x"}},
+		{logical.ReadOperation, "auth/test-auth", nil},
+		{logical.ReadOperation, "auth/test-auth/tune", nil},
+		{logical.ListOperation, "auth", nil},
+	} {
+		resp := roleRequest(t, core, ctx, req.op, req.path, req.data)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "%s %s", req.op, req.path)
+	}
+}
+
+// A tune is authorized as any sys/auth write: a root path, so a token
+// without sudo is refused before the handler; one with it tunes. Both are
+// audited.
+func TestSystemBackend_HandleAuthTune_ThroughCore(t *testing.T) {
+	c := createTestCore(t)
+	rec := &entryCapture{}
+	c.auditManager = rec
+	c.authMethods["mock"] = MockProviderFactory
+	entry := &MountEntry{Class: mountClassAuth, Type: "mock", Path: "ops/", Description: "before"}
+	require.NoError(t, c.mount(rootCtx(), entry))
+
+	tune := func(token string) (*logical.Response, error) {
+		t.Helper()
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/sys/auth/ops/tune", nil).WithContext(context.Background())
+		req := &logical.Request{
+			Path:        "sys/auth/ops/tune",
+			Operation:   logical.CreateOperation,
+			Data:        map[string]any{"description": "after"},
+			HTTPRequest: httpReq,
+		}
+		presentCredential(req, httpReq, token)
+		return c.HandleRequest(rootCtx(), req)
+	}
+
+	noSudo := serviceTokenWith(t, c, "tune-nosudo", `path "sys/auth/*" { capabilities = ["create", "read", "update"] }`)
+	resp, err := tune(noSudo)
+	refused := err != nil || (resp != nil && resp.StatusCode == http.StatusForbidden)
+	assert.True(t, refused, "status %v, err %v", resp, err)
+	assert.Equal(t, "before", entry.Description)
+
+	withSudo := serviceTokenWith(t, c, "tune-sudo", `path "sys/auth/*" { capabilities = ["create", "read", "update", "sudo"] }`)
+	resp, err = tune(withSudo)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Nil(t, resp.Err)
+	assert.Equal(t, "after", entry.Description)
+
+	written := rec.written(t)
+	require.Len(t, written, 4, "a request and a response entry for each tune")
+	for _, line := range written {
+		assert.Contains(t, line, `auth/ops/tune"`)
+	}
+	assert.Contains(t, written[1], `"status_code":403`)
+	assert.Contains(t, written[3], `"status_code":200`)
+}
+
+// Tunes and reads of one auth mount run concurrently: readers hold the auth
+// table's lock and the tune holds it exclusively, which -race checks.
+func TestSystemBackend_HandleAuthTune_Concurrent(t *testing.T) {
+	_, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["mock"] = MockProviderFactory
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "test-auth/"}))
+
+	send := func(op logical.Operation, path string, data map[string]any) {
+		resp, err := core.systemBackend.HandleRequest(ctx, &logical.Request{Operation: op, Path: path, Data: data})
+		if assert.NoError(t, err, path) && assert.NotNil(t, resp, path) {
+			assert.Nil(t, resp.Err, path)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			send(logical.CreateOperation, "auth/test-auth/tune", map[string]any{"description": fmt.Sprintf("tune %d", i)})
+		}()
+		go func() {
+			defer wg.Done()
+			send(logical.ReadOperation, "auth/test-auth", nil)
+			send(logical.ListOperation, "auth", nil)
+		}()
+	}
+	wg.Wait()
 }
 
 func TestSystemBackend_HandleAuthDelete(t *testing.T) {
@@ -187,7 +373,7 @@ func TestSystemBackend_HandleAuthDelete(t *testing.T) {
 	setAutoAuthPath(t, core, ctx, "auth/ci/")
 
 	// Now delete it
-	schema := backend.pathAuth()[0].Fields
+	schema := backend.pathAuth()[1].Fields
 	del := func(path string) *logical.Response {
 		raw := map[string]interface{}{"path": path}
 		resp, err := backend.handleAuthDelete(ctx, createTestRequest(logical.DeleteOperation, "auth/"+path, raw), createFieldData(schema, raw))
@@ -355,7 +541,7 @@ func TestSystemBackend_AuthMountDeclaredNames(t *testing.T) {
 		t.Helper()
 		raw := map[string]any{"path": path, "type": "mock"}
 		resp, err := backend.handleAuthCreate(ctx, createTestRequest(logical.CreateOperation, "auth/"+path, raw),
-			createFieldData(backend.pathAuth()[0].Fields, raw))
+			createFieldData(backend.pathAuth()[1].Fields, raw))
 		require.NoError(t, err)
 		return resp
 	}
@@ -384,6 +570,56 @@ func TestSystemBackend_AuthMountDeclaredNames(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, create(withBootstrapWrite(ctx, "h"), "operators").StatusCode, "the bootstrap's own create")
 }
 
+// A tune is a write to the auth mount, decided as a write to its own paths
+// is: refused while the bootstrap block owns the mount, the block's own tune
+// passes; refused while it is released and this server's block declares it,
+// the mark kept; and for a released mount no block here declares, it passes
+// and drops the mark, in memory and in storage. A tune that changes nothing
+// writes nothing, so it keeps a released mount's mark.
+func TestSystemBackend_HandleAuthTune_Ownership(t *testing.T) {
+	_, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["mock"] = MockProviderFactory
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassAuth, Type: "mock", Path: "operators/", Description: "before"}))
+	tune := func(ctx context.Context, description string) *logical.Response {
+		t.Helper()
+		return roleRequest(t, core, ctx, logical.CreateOperation, "auth/operators/tune", map[string]any{"description": description})
+	}
+
+	entry := ownAuthMount(t, core, ctx, "operators/", true, &logical.DeclaredMark{Hash: "first-declaration"})
+	resp := tune(ctx, "from-the-api")
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NotNil(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(),
+		`auth mount "auth/operators/" is owned by the server's bootstrap block; edit the server config and restart instead`)
+	assert.Equal(t, "before", entry.Description)
+	resp = tune(ctx, "before")
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "a tune that changes nothing is refused all the same")
+
+	require.Nil(t, tune(withBootstrapWrite(ctx, "first-declaration"), "from-the-block").Err, "the bootstrap's own tune")
+	assert.Equal(t, "from-the-block", entry.Description)
+	assert.Equal(t, mountOwned, entry.ownershipState())
+
+	ownAuthMount(t, core, ctx, "operators/", false, &logical.DeclaredMark{Hash: "first-declaration", ReleasedAt: time.Now().UTC()})
+	require.Nil(t, tune(ctx, "from-the-block").Err)
+	assert.Equal(t, mountReleased, entry.ownershipState(), "a tune that changes nothing keeps the mark")
+	assert.NotNil(t, storedAuthEntry(t, core, entry.UUID).Declared)
+	noBlock := core.bootstrap
+	core.bootstrap = newBootstrapper(core, &config.BootstrapBlock{Auths: []*config.BootstrapAuth{{Type: "mock", Path: "operators"}}}, nil)
+	resp = tune(ctx, "from-the-api")
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NotNil(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), `auth mount "auth/operators/" is declared by the server's bootstrap block`)
+	assert.Equal(t, mountReleased, entry.ownershipState(), "the mark is kept")
+	core.bootstrap = noBlock
+
+	require.Nil(t, tune(ctx, "from-the-api").Err, "a released mount no block here declares")
+	assert.Equal(t, "from-the-api", entry.Description)
+	assert.Equal(t, mountAPI, entry.ownershipState())
+	stored := storedAuthEntry(t, core, entry.UUID)
+	assert.Equal(t, "from-the-api", stored.Description)
+	assert.Nil(t, stored.Declared, "dropped in storage too: never re-adopted")
+}
+
 // sensitiveAuth is an auth backend that lists client_secret as sensitive.
 type sensitiveAuth struct{ *mockAuthMethod }
 
@@ -407,7 +643,7 @@ func TestSystemBackend_HandleAuthRead_MasksSensitiveConfig(t *testing.T) {
 	read := func(path string) map[string]any {
 		raw := map[string]any{"path": path}
 		resp, err := backend.handleAuthRead(ctx, createTestRequest(logical.ReadOperation, "auth/"+path, raw),
-			createFieldData(backend.pathAuth()[0].Fields, raw))
+			createFieldData(backend.pathAuth()[1].Fields, raw))
 		require.NoError(t, err)
 		require.Nil(t, resp.Err)
 		return resp.Data["config"].(map[string]any)
@@ -438,7 +674,7 @@ func TestSystemBackend_HandleAuthList(t *testing.T) {
 	require.NoError(t, core.mount(ctx, entry2))
 
 	// List auth mounts
-	schema := backend.pathAuth()[1].Fields
+	schema := backend.pathAuth()[2].Fields
 	raw := map[string]interface{}{}
 
 	req := createTestRequest(logical.ListOperation, "auth/", raw)

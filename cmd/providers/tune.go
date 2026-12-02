@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -94,6 +95,7 @@ func runTune(cmd *cobra.Command, args []string) error {
 			"path":  path,
 			"tuned": true,
 		})
+		helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 		return helpers.RenderMap(data, func() {
 			fmt.Printf("Success! Tuned provider at: %s\n", path)
 		})
@@ -110,11 +112,17 @@ func runTune(cmd *cobra.Command, args []string) error {
 		return helpers.DryRun(c, "POST", "sys/providers/{path}/tune", data)
 	}
 
-	if err := c.Sys().TuneMount(path, data); err != nil {
+	warnings, err := c.Sys().TuneMountWithWarnings(context.Background(), path, data)
+	if err != nil {
 		return fmt.Errorf("error tuning provider: %w", err)
 	}
+	helpers.PrintWarnings(warnings)
 
-	return helpers.RenderMap(map[string]any{"path": path, "tuned": true}, func() {
+	out := map[string]any{"path": path, "tuned": true}
+	if len(warnings) > 0 {
+		out["warnings"] = warnings
+	}
+	return helpers.RenderMap(out, func() {
 		fmt.Printf("Success! Tuned provider at: %s\n", path)
 	})
 }
