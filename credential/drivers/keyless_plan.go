@@ -304,17 +304,19 @@ func (f *TokenExchangeDriverFactory) PlanKeyless(current credential.Config, inpu
 		}
 		if credential.GetString(current, "grant", "") == tokenExchangeGrantIDJAG && isClientSecretMethod(idpTarget) {
 			notes = append(notes, "a secret-based id_jag source needs a resource client of its own, or leg 2 sends the IdP's client secret "+
-				"to the resource authorization server: pass resource_client_auth, and put that client's credential in the same payload")
+				"to the resource authorization server: pass resource_client_auth, and put that client's id, and its credential if it has one, in the same payload")
 		}
 	} else {
 		// The resource client moves into the same referenced payload, and its own
 		// credential stays live at the resource authorization server until retired there.
+		// A public one moves its id alone, and has nothing to retire.
 		clear = append(clear, "resource_client_id", "resource_client_secret", "resource_private_key", "resource_client_assertion_kid")
-		if isClientSecretMethod(resource) {
-			// A secret carries no assertion, so nothing names an audience for it.
+		if isClientSecretMethod(resource) || resource == clientAuthNone {
+			// Neither a secret nor a public client carries an assertion, so nothing names
+			// an audience for it.
 			clear = append(clear, "resource_client_assertion_aud", "resource_issuer")
 		}
-		if id := current.Get("resource_client_id"); id != "" || current.Get("resource_client_secret") != "" || current.Get("resource_private_key") != "" {
+		if id := current.Get("resource_client_id"); current.Get("resource_client_secret") != "" || current.Get("resource_private_key") != "" {
 			resourceKind := "resource client secret"
 			if current.Get("resource_private_key") != "" {
 				resourceKind = "resource client assertion signing key"
@@ -344,6 +346,13 @@ func (f *TokenExchangeDriverFactory) KeylessPrerequisites(keyless credential.Con
 	case clientAuthKMSPrivateKeyJWT:
 		resource = ", and payload.resource_client_id naming the client at the resource authorization server, " +
 			"which signs with the same key under the same kid"
+	case clientAuthNone:
+		// A public resource client is its id alone, carried beside whichever kind of
+		// payload the IdP client takes.
+		resource = "; and resource_client_id naming the public client at the resource authorization server"
+		if credential.GetString(keyless, "client_auth", "") == clientAuthKMSPrivateKeyJWT {
+			resource = ", and payload.resource_client_id naming the public client at the resource authorization server"
+		}
 	}
 	switch credential.GetString(keyless, "client_auth", clientAuthSecretPost) {
 	case clientAuthNone:

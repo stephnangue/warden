@@ -192,8 +192,8 @@ func (f *TokenExchangeDriverFactory) ValidateConfig(config credential.Config) er
 			Example("https://auth.resourceapp.example.com"),
 
 		credential.StringField("resource_client_auth").
-			OneOf(clientAuthSecretBasic, clientAuthSecretPost, clientAuthPrivateKeyJWT, clientAuthKMSPrivateKeyJWT).
-			Describe("How id_jag's leg 2 authenticates at the resource authorization server, as the client registered there, which the ID-JAG's client_id names; omit to authenticate as the IdP client, which only an assertion-based client_auth may").
+			OneOf(clientAuthSecretBasic, clientAuthSecretPost, clientAuthPrivateKeyJWT, clientAuthKMSPrivateKeyJWT, clientAuthNone).
+			Describe("How id_jag's leg 2 authenticates at the resource authorization server, as the client registered there, which the ID-JAG's client_id names; none presents the client id alone, for a server that knows the client as public (leg 1 still authenticates); omit to authenticate as the IdP client, which only an assertion-based client_auth may").
 			Example("client_secret_post"),
 
 		credential.StringField("resource_client_id").
@@ -313,6 +313,8 @@ func (f *TokenExchangeDriverFactory) ValidateConfig(config credential.Config) er
 		return fmt.Errorf("resource_client_assertion_aud=%s requires resource_issuer, the issuer identifier of the server behind resource_token_url", clientAssertionAudIssuer)
 	case leg2Issuer && resourceIssuer == "":
 		return fmt.Errorf("resource_issuer is required for grant=id_jag when client_assertion_aud=%s: leg 2 authenticates to the resource authorization server, which has an issuer of its own", clientAssertionAudIssuer)
+	case resourceMethod == clientAuthNone && resourceIssuer != "":
+		return fmt.Errorf("resource_issuer must be omitted for resource_client_auth=%s: it is read only when leg 2's client assertion names the issuer, and a public client sends no assertion", clientAuthNone)
 	case !leg2Issuer && resourceIssuer != "":
 		return fmt.Errorf("resource_issuer is read only when leg 2's client assertion names the issuer: resource_client_assertion_aud=%s, or client_assertion_aud=%s without a resource client; set that, or omit resource_issuer",
 			clientAssertionAudIssuer, clientAssertionAudIssuer)
@@ -322,8 +324,9 @@ func (f *TokenExchangeDriverFactory) ValidateConfig(config credential.Config) er
 	chained := credential.GetString(config, credential.ConfigSecretSpec, "") != ""
 	if hasResource {
 		// The two clients share one referenced payload, which is either a signing
-		// capability or a stored credential, never both.
-		if (idpMethod == clientAuthKMSPrivateKeyJWT) != (resourceMethod == clientAuthKMSPrivateKeyJWT) {
+		// capability or a stored credential, never both. A public resource client takes
+		// only its id from it, which either kind carries beside the IdP client's.
+		if resourceMethod != clientAuthNone && (idpMethod == clientAuthKMSPrivateKeyJWT) != (resourceMethod == clientAuthKMSPrivateKeyJWT) {
 			return fmt.Errorf("client_auth and resource_client_auth must both be %s or neither: the clients share one referenced payload, which is either a signing capability or a stored credential", clientAuthKMSPrivateKeyJWT)
 		}
 		// The field selector picks the IdP client's secret; pointed at the resource
@@ -340,11 +343,25 @@ func (f *TokenExchangeDriverFactory) ValidateConfig(config credential.Config) er
 			return err
 		}
 	}
+	if resourceMethod == clientAuthNone {
+		// A public resource client is its id alone, which the ID-JAG names as the client
+		// it is issued to (§4.4.1). The id comes from where the source's clients come
+		// from: its own config, or the chained payload beside the IdP client's credential,
+		// so per-client payloads can each name their own.
+		if chained {
+			if err := rejectInlineClient(config, "resource_client_id"); err != nil {
+				return err
+			}
+		} else if credential.GetString(config, "resource_client_id", "") == "" {
+			return fmt.Errorf("resource_client_id is required for resource_client_auth=%s: it names the client the ID-JAG is issued to", clientAuthNone)
+		}
+	}
 	if idpMethod == clientAuthNone {
-		// A public client has no credential to store or to fetch. Anything that would
-		// supply one is refused rather than ignored: a secret left here would still be
-		// stored, and still be reported as stored, while never being sent.
-		for _, key := range []string{"client_secret", "private_key", "client_assertion_alg", "client_assertion_kid",
+		// A public client has no credential to fetch, and nothing that would fetch or
+		// shape one is kept either (validateClientCredential refuses the credential
+		// itself): a setting left here would still be stored, and still be reported as
+		// stored, while never being read.
+		for _, key := range []string{"client_assertion_alg",
 			credential.ConfigSecretSpec, credential.ConfigSecretField, "secret_cache_ttl"} {
 			if credential.GetString(config, key, "") != "" {
 				return fmt.Errorf("%s must be omitted for client_auth=%s; a public client presents no client credential", key, clientAuthNone)
@@ -529,6 +546,16 @@ func isClientAssertionMethod(method string) bool {
 func validateClientCredential(config credential.Config, keys clientKeys, method string, chained bool) error {
 	rejectInline := func(names ...string) error { return rejectInlineClient(config, keys.id, names...) }
 	switch method {
+	case clientAuthNone:
+		// A public client presents no credential, so none may be stored for it: one left
+		// here would still be stored, and reported as stored, while never being sent. Its
+		// id is the caller's to check — a public client at a token endpoint may go without
+		// one, where one at a resource authorization server may not.
+		for _, key := range []string{keys.secret, keys.privateKey, keys.kid} {
+			if credential.GetString(config, key, "") != "" {
+				return fmt.Errorf("%s must be omitted for %s=%s; a public client presents no client credential", key, keys.auth, clientAuthNone)
+			}
+		}
 	case clientAuthSecretBasic, clientAuthSecretPost:
 		if chained {
 			return rejectInline(keys.secret)
@@ -947,6 +974,18 @@ func (d *TokenExchangeDriver) mintIDJAG(ctx context.Context, spec *credential.Cr
 		attempts: oauth2MaxRetryAttempts,
 		classify: classifyIDJAGRedeemError,
 		rejected: "id_jag: the resource authorization server rejected the chained client credential",
+	}
+	// A public client presents nothing but its id, so a refusal of its client
+	// authentication is a refusal of that id, whether it came from the source or, chained,
+	// from the payload: the chained path still refetches once, which picks up a changed id.
+	if clients.redeemer().method == clientAuthNone {
+		redeem.rejected = idJAGPublicClientRefused
+		redeem.classify = func(err error) error {
+			if isChainedClientAuthRejection(err) {
+				return fmt.Errorf("%s: %w", idJAGPublicClientRefused, err)
+			}
+			return classifyIDJAGRedeemError(err)
+		}
 	}
 	var jti string
 	resp, err := d.postWithClientAuth(ctx, redeem, func() (url.Values, error) {
@@ -1557,3 +1596,9 @@ func classifyIDJAGRedeemError(err error) error {
 	}
 	return fmt.Errorf("id_jag: redeeming the ID-JAG at the resource authorization server failed: %w", err)
 }
+
+// idJAGPublicClientRefused is what a refused public resource client
+// (resource_client_auth=none) reports: invalid_client, or a bare 401, can only mean the
+// id it presented, in place of the client authentication it does not send.
+const idJAGPublicClientRefused = "id_jag: the resource authorization server refused the public client resource_client_id names: " +
+	"check that it is the client the ID-JAG names, in the form that server expects, and that the server accepts a public client"

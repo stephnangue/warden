@@ -730,3 +730,58 @@ func TestKMSAssertion_IDJAGResourceClient(t *testing.T) {
 	assert.ErrorIs(t, err, credential.ErrChainedSecretIncomplete)
 	assert.Contains(t, err.Error(), "resource_client_id")
 }
+
+// TestKMSAssertion_IDJAGPublicResourceClient: beside a KMS-signed IdP client, a public
+// resource client takes only its id from the capability's payload. Leg 1 carries the
+// signed assertion; leg 2 carries the id alone, so the capability signs once.
+func TestKMSAssertion_IDJAGPublicResourceClient(t *testing.T) {
+	kms, kmsURL := newFakeSigningBackend(t)
+	var (
+		mu         sync.Mutex
+		clients    []string
+		assertions []string
+	)
+	record := func(r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		mu.Lock()
+		defer mu.Unlock()
+		clients = append(clients, r.Form.Get("client_id"))
+		assertions = append(assertions, r.Form.Get("client_assertion"))
+	}
+	resSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "final-access", "expires_in": 600})
+	}))
+	defer resSrv.Close()
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token": "the-id-jag", "issued_token_type": tokenTypeIDJAG, "expires_in": 300})
+	}))
+	defer idpSrv.Close()
+
+	d := newExchangeDriver(map[string]string{
+		"token_url":            idpSrv.URL,
+		"resource_token_url":   resSrv.URL,
+		"grant":                tokenExchangeGrantIDJAG,
+		"client_auth":          clientAuthKMSPrivateKeyJWT,
+		"resource_client_auth": clientAuthNone,
+		"secret_spec":          "idp-client-signer",
+	}, &http.Client{})
+	_, meta, _, _, err := d.MintCredentialWithExchangeFromSecret(context.Background(),
+		&credential.CredSpec{Config: credential.NewConfig(map[string]string{"audience": "https://resource-as.example.com"})},
+		subjectInputs(makeUnsignedJWT(map[string]interface{}{"sub": "u1"})),
+		capabilityMaterial(kmsURL, map[string]string{"resource_client_id": "warden"}))
+	require.NoError(t, err)
+	assert.Equal(t, 1, kms.signCalls, "only leg 1 is signed")
+	assert.Equal(t, "warden", meta["resource_client_id"])
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"warden-gateway", "warden"}, clients)
+	require.Len(t, assertions, 2)
+	assert.NotEmpty(t, assertions[0], "leg 1 carries the KMS-signed assertion")
+	assert.Empty(t, assertions[1], "leg 2 carries the id alone")
+}

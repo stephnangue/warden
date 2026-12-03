@@ -551,6 +551,62 @@ func TestKeylessPlan_TokenExchangeIDJAGResourceClient(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.ValidateConfig(legacy.WithAll(plan.Delta)), "with a resource client the plan validates: %v", plan.Delta)
 	assert.Len(t, plan.Leftovers, 1, "only the IdP client had a credential here to retire")
+
+	// A public resource client moves its id into the payload and has nothing to retire;
+	// the prerequisite names the id alone.
+	public := credential.NewConfig(map[string]string{
+		"token_url": "https://idp.example/token", "resource_token_url": "https://as.example/token", "grant": tokenExchangeGrantIDJAG,
+		"client_id": "idp-app", "client_secret": "s",
+		"resource_client_auth": clientAuthNone, "resource_client_id": "warden",
+	})
+	require.NoError(t, f.ValidateConfig(public), "precondition: the source as it stands is valid")
+	plan, err = f.PlanKeyless(public, map[string]string{credential.ConfigSecretSpec: "xaa-clients"})
+	require.NoError(t, err)
+	keyless = public.WithAll(plan.Delta)
+	require.NoError(t, f.ValidateConfig(keyless), "the planned config validates: %v", plan.Delta)
+	assert.Empty(t, keyless.Get("resource_client_id"), "the id travels in the payload")
+	assert.Equal(t, clientAuthNone, keyless.Get("resource_client_auth"))
+	require.Len(t, plan.Leftovers, 1, "a public client has nothing to retire")
+	assert.Equal(t, "idp-app", plan.Leftovers[0].ID)
+	prereqs = f.KeylessPrerequisites(keyless, nil, testTrustEnv)
+	require.Len(t, prereqs, 1)
+	assert.Contains(t, prereqs[0].Body, "client_id and client_secret; and resource_client_id naming the public client")
+
+	// A resource client planned public drops its key and what only an assertion reads;
+	// the key it held is still named for retiring.
+	plan, err = f.PlanKeyless(current, map[string]string{credential.ConfigSecretSpec: "xaa-clients", "resource_client_auth": clientAuthNone})
+	require.NoError(t, err)
+	keyless = current.WithAll(plan.Delta)
+	require.NoError(t, f.ValidateConfig(keyless), "the planned config validates: %v", plan.Delta)
+	for _, key := range []string{"resource_private_key", "resource_client_assertion_aud", "resource_issuer"} {
+		assert.Empty(t, keyless.Get(key), key)
+	}
+	require.Len(t, plan.Leftovers, 2)
+	assert.Equal(t, "xaa-app", plan.Leftovers[1].ID)
+
+	// Without a resource client, leg 2's issuer is the IdP client's; moving leg 2 to a
+	// public client clears it, and the IdP client keeps its own.
+	keyed := credential.NewConfig(map[string]string{
+		"token_url": "https://idp.example/token", "resource_token_url": "https://as.example/token", "grant": tokenExchangeGrantIDJAG,
+		"client_auth": clientAuthPrivateKeyJWT, "client_id": "idp-app", "private_key": testRSAPrivateKeyPEM(t),
+		"client_assertion_aud": clientAssertionAudIssuer, "issuer": "https://idp.example", "resource_issuer": "https://as.example",
+	})
+	require.NoError(t, f.ValidateConfig(keyed), "precondition: the source as it stands is valid")
+	plan, err = f.PlanKeyless(keyed, map[string]string{credential.ConfigSecretSpec: "xaa-clients", "resource_client_auth": clientAuthNone})
+	require.NoError(t, err)
+	keyless = keyed.WithAll(plan.Delta)
+	require.NoError(t, f.ValidateConfig(keyless), "the planned config validates: %v", plan.Delta)
+	assert.Empty(t, keyless.Get("resource_issuer"))
+	assert.Equal(t, "https://idp.example", keyless.Get("issuer"))
+	assert.Len(t, plan.Leftovers, 1, "only the IdP client had a credential to retire")
+
+	// Beside a KMS-signed IdP client, the public client's id rides in the capability's payload.
+	prereqs = f.KeylessPrerequisites(credential.NewConfig(map[string]string{
+		"client_auth": clientAuthKMSPrivateKeyJWT, "resource_client_auth": clientAuthNone, "secret_spec": "signer",
+	}), nil, testTrustEnv)
+	require.Len(t, prereqs, 1)
+	assert.Contains(t, prereqs[0].Body, "payload.resource_client_id naming the public client")
+	assert.NotContains(t, prereqs[0].Body, "signs with the same key")
 }
 
 // A certificate source goes keyless like a static one: the certificate and its key are

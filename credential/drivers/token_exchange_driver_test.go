@@ -1215,6 +1215,102 @@ func TestTokenExchangeDriver_IDJAG_ResourceClient(t *testing.T) {
 		assert.Zero(t, p.idpCalls, "the resource secret never reaches the IdP")
 	})
 
+	// A public resource client presents its id alone; leg 1 still authenticates.
+	assertPublicLeg2 := func(t *testing.T, p *idJAGPair, id string) {
+		t.Helper()
+		assert.Equal(t, id, p.leg2.Get("client_id"))
+		for _, key := range []string{"client_secret", "client_assertion", "client_assertion_type"} {
+			assert.False(t, p.leg2.Has(key), "a public client sends no %s", key)
+		}
+		assert.Empty(t, p.leg2Auth, "nor an Authorization header")
+	}
+
+	t.Run("inline: a public client at the resource server", func(t *testing.T) {
+		p := newIDJAGPair(t)
+		_, meta, _, _, err := p.driver(map[string]string{
+			"resource_client_auth": clientAuthNone, "resource_client_id": "c-at-resource",
+		}).MintCredentialWithExchange(ctx, p.spec(nil), subject)
+		require.NoError(t, err)
+		assert.Equal(t, "s", p.leg1.Get("client_secret"), "leg 1 still authenticates")
+		assertPublicLeg2(t, p, "c-at-resource")
+		assert.Equal(t, "c-at-resource", meta["resource_client_id"], "audit names the public client")
+	})
+
+	t.Run("chained: a public client's id comes from the payload", func(t *testing.T) {
+		p := newIDJAGPair(t)
+		_, meta, _, _, err := p.driver(map[string]string{
+			"client_id": "", "client_secret": "", "secret_spec": "xaa-clients", "resource_client_auth": clientAuthNone,
+		}).MintCredentialWithExchangeFromSecret(ctx, p.spec(nil), subject, credential.SecretMaterial{Data: map[string]string{
+			"client_id": "idp-app", "client_secret": "idp-secret",
+			"resource_client_id": "agent-7", "resource_client_secret": "never-sent",
+		}})
+		require.NoError(t, err)
+		assert.Equal(t, "idp-secret", p.leg1.Get("client_secret"))
+		assertPublicLeg2(t, p, "agent-7")
+		assert.Equal(t, "agent-7", meta["resource_client_id"])
+	})
+
+	t.Run("chained: a payload without the public client's id", func(t *testing.T) {
+		p := newIDJAGPair(t)
+		_, _, _, _, err := p.driver(map[string]string{
+			"client_id": "", "client_secret": "", "secret_spec": "xaa-clients", "resource_client_auth": clientAuthNone,
+		}).MintCredentialWithExchangeFromSecret(ctx, p.spec(nil), subject, credential.SecretMaterial{Data: map[string]string{
+			"client_id": "idp-app", "client_secret": "idp-secret",
+		}})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, credential.ErrChainedSecretIncomplete, "a refetch may bring the id")
+		assert.Contains(t, err.Error(), "store it under 'resource_client_id')")
+		assert.Zero(t, p.idpCalls, "nothing is sent before both clients resolve")
+	})
+
+	t.Run("a refused public client", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, code string
+			status     int
+			want       string
+		}{
+			{"invalid_client", "invalid_client", http.StatusBadRequest, idJAGPublicClientRefused},
+			{"a bare 401", "", http.StatusUnauthorized, idJAGPublicClientRefused},
+			{"invalid_grant", "invalid_grant", http.StatusBadRequest, "its client_id the client redeeming it"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				refuse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					if tc.code != "" {
+						json.NewEncoder(w).Encode(map[string]string{"error": tc.code})
+					}
+				}))
+				t.Cleanup(refuse.Close)
+				clientRefused := tc.want == idJAGPublicClientRefused
+
+				p := newIDJAGPair(t)
+				_, _, _, _, err := p.driver(map[string]string{
+					"resource_token_url": refuse.URL, "resource_client_auth": clientAuthNone, "resource_client_id": "not-warden",
+				}).MintCredentialWithExchange(ctx, p.spec(nil), subject)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.want)
+				assert.NotErrorIs(t, err, credential.ErrChainedSecretRejected, "an inline id has nothing to refetch")
+
+				// Chained, a refused id asks for the one refetch that may bring a corrected one.
+				p = newIDJAGPair(t)
+				_, _, _, _, err = p.driver(map[string]string{
+					"resource_token_url": refuse.URL, "client_id": "", "client_secret": "", "secret_spec": "xaa-clients",
+					"resource_client_auth": clientAuthNone,
+				}).MintCredentialWithExchangeFromSecret(ctx, p.spec(nil), subject, credential.SecretMaterial{Data: map[string]string{
+					"client_id": "idp-app", "client_secret": "idp-secret", "resource_client_id": "not-warden",
+				}})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.want)
+				if clientRefused {
+					assert.ErrorIs(t, err, credential.ErrChainedSecretRejected)
+				} else {
+					assert.NotErrorIs(t, err, credential.ErrChainedSecretRejected, "a refused ID-JAG is not the client's to refetch")
+				}
+			})
+		}
+	})
+
 	t.Run("a cleared client_auth reads as unset", func(t *testing.T) {
 		// An update clears a field by storing it empty, which the pair's driver helper
 		// would drop; these configs keep it.
@@ -1372,6 +1468,8 @@ func TestTokenExchangeDriverFactory_ValidateConfig_ResourceClient(t *testing.T) 
 		maps.Copy(out, b)
 		return out
 	}
+	// A public resource client keeps its id and drops its secret.
+	public := map[string]string{"resource_client_auth": clientAuthNone, "resource_client_secret": ""}
 
 	for _, tc := range []struct {
 		name   string
@@ -1399,7 +1497,34 @@ func TestTokenExchangeDriverFactory_ValidateConfig_ResourceClient(t *testing.T) 
 			"resource_client_auth applies only to grant=id_jag"},
 		{"a resource client without its secret", cfg(map[string]string{"resource_client_secret": ""}),
 			"resource_client_secret (or secret_spec) is required for a secret-based resource_client_auth"},
-		{"a public resource client", cfg(map[string]string{"resource_client_auth": clientAuthNone}), "resource_client_auth"},
+		{"a public resource client", cfg(public), ""},
+		{"a public resource client in a chained payload", cfg(with(chained, map[string]string{"resource_client_auth": clientAuthNone})), ""},
+		{"a public resource client beside a KMS-signed IdP client", cfg(with(chained, map[string]string{
+			"client_auth": clientAuthKMSPrivateKeyJWT, "resource_client_auth": clientAuthNone})), ""},
+		{"a public resource client whose secret was cleared", credential.NewConfig(map[string]string{
+			"token_url": "https://idp.example.com/token", "grant": tokenExchangeGrantIDJAG, "resource_token_url": "https://res.example.com/token",
+			"client_id": "c", "client_secret": "s",
+			"resource_client_auth": clientAuthNone, "resource_client_id": "r", "resource_client_secret": ""}), ""},
+		{"a public resource client with a secret", cfg(map[string]string{"resource_client_auth": clientAuthNone}),
+			"resource_client_secret must be omitted for resource_client_auth=none; a public client presents no client credential"},
+		{"a public resource client with a key", cfg(with(public, map[string]string{"resource_private_key": key})),
+			"resource_private_key must be omitted for resource_client_auth=none"},
+		{"a public resource client with a key id", cfg(with(public, map[string]string{"resource_client_assertion_kid": "k"})),
+			"resource_client_assertion_kid must be omitted for resource_client_auth=none"},
+		{"a public resource client without its id", cfg(with(public, map[string]string{"resource_client_id": ""})),
+			"resource_client_id is required for resource_client_auth=none"},
+		{"an audience for a public resource client", cfg(with(public, map[string]string{"resource_client_assertion_aud": clientAssertionAudTokenURL})),
+			"resource_client_assertion_aud must be omitted for resource_client_auth=none"},
+		{"an issuer for a public resource client", cfg(with(public, map[string]string{"resource_issuer": "https://res.example.com"})),
+			"resource_issuer must be omitted for resource_client_auth=none"},
+		{"an inline public resource client on a chained source", cfg(with(chained, map[string]string{
+			"resource_client_auth": clientAuthNone, "resource_client_id": "r"})),
+			"resource_client_id must be omitted when secret_spec is set"},
+		{"secret_field naming a public resource client's id", cfg(with(chained, map[string]string{
+			"resource_client_auth": clientAuthNone, credential.ConfigSecretField: "resource_client_id"})),
+			"names the resource client's credential"},
+		{"public clients on both legs", cfg(with(public, map[string]string{"client_auth": clientAuthNone, "client_id": "", "client_secret": ""})),
+			"client_auth=none cannot be used with grant=id_jag"},
 		{"an inline resource client on a chained source", cfg(with(chained, map[string]string{"resource_client_id": "r"})),
 			"resource_client_id must be omitted when secret_spec is set"},
 		{"KMS on one leg only", cfg(with(chained, map[string]string{"client_auth": clientAuthKMSPrivateKeyJWT})),

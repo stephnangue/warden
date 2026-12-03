@@ -190,16 +190,24 @@ func chainedClientAuthFromPayload(clientAuth string, material credential.SecretM
 				break
 			}
 		}
+	case clientAuthNone:
+		// A public client presents its id alone, read below like any other. Only a client
+		// the payload carries beside the selected one can be public: the selected client
+		// is the one the source chains a credential for, and a public client has none.
+		if fields.selected {
+			return nil, unsupportedChainedClientAuth(clientAuth)
+		}
 	default:
-		// A source-config error, not a payload one: refetching cannot change the answer,
-		// so this must not carry the sentinel that asks the manager to try again.
-		return nil, fmt.Errorf("credential chaining supports client_auth=%s, %s, %s or %s, got %q",
-			clientAuthSecretPost, clientAuthSecretBasic, clientAuthPrivateKeyJWT, clientAuthKMSPrivateKeyJWT, clientAuth)
+		return nil, unsupportedChainedClientAuth(clientAuth)
 	}
 
 	clientID := material.Data[fields.id]
 	if clientID == "" {
-		return nil, fmt.Errorf("no client id in fetched secret material (store it under '%s' alongside the secret): %w", fields.id, credential.ErrChainedSecretIncomplete)
+		beside := " alongside the secret"
+		if clientAuth == clientAuthNone {
+			beside = ""
+		}
+		return nil, fmt.Errorf("no client id in fetched secret material (store it under '%s'%s): %w", fields.id, beside, credential.ErrChainedSecretIncomplete)
 	}
 
 	return &chainedClientAuth{clientID: clientID, secret: secret, kid: kid, kms: kms}, nil
@@ -212,6 +220,15 @@ func setSecretField(fields payloadFields) string {
 		return "set secret_field, or "
 	}
 	return ""
+}
+
+// unsupportedChainedClientAuth refuses a client_auth that credential chaining cannot
+// supply a credential for. It is a source-config error, not a payload one: refetching
+// cannot change the answer, so it must not carry the sentinel that asks the manager to
+// try again.
+func unsupportedChainedClientAuth(clientAuth string) error {
+	return fmt.Errorf("credential chaining supports client_auth=%s, %s, %s or %s, got %q",
+		clientAuthSecretPost, clientAuthSecretBasic, clientAuthPrivateKeyJWT, clientAuthKMSPrivateKeyJWT, clientAuth)
 }
 
 // basicClientAuthHeader is the client_secret_basic Authorization header: per RFC 6749

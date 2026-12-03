@@ -135,4 +135,25 @@ func TestChainedClientAuthFromMaterial(t *testing.T) {
 			assert.Nil(t, auth.kms)
 		})
 	}
+
+	// A public client the payload carries beside the selected one is its id alone, even
+	// where the payload holds a secret under its name.
+	t.Run("a public second client", func(t *testing.T) {
+		fields := resourceClientKeys.payload
+		auth, err := chainedClientAuthFromPayload(clientAuthNone, credential.SecretMaterial{Data: map[string]string{
+			"client_id": "c", "client_secret": "s", "resource_client_id": "r", "resource_client_secret": "ignored",
+		}}, fields)
+		require.NoError(t, err)
+		assert.Equal(t, "r", auth.clientID)
+		assert.Empty(t, auth.secret)
+		assert.Empty(t, auth.kid)
+		assert.Nil(t, auth.kms)
+
+		_, err = chainedClientAuthFromPayload(clientAuthNone, credential.SecretMaterial{Data: map[string]string{
+			"client_id": "c", "client_secret": "s",
+		}}, fields)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, credential.ErrChainedSecretIncomplete, "a refetch may bring the id")
+		assert.Contains(t, err.Error(), "store it under 'resource_client_id')", "a public client has no secret to sit beside")
+	})
 }
