@@ -93,7 +93,8 @@ type Config struct {
 	Address string
 
 	// HttpClient is the HTTP client to use. Warden sets sane defaults for the
-	// http.Client and its associated http.Transport created in DefaultConfig.
+	// http.Client and its associated http.Transport created in NewConfig, and
+	// so in DefaultConfig.
 	// If you must modify Warden's defaults, it is suggested that you start with
 	// that client and modify as needed rather than start with an empty client
 	// (or http.DefaultClient).
@@ -199,40 +200,75 @@ type TLSConfig struct {
 	Insecure bool
 }
 
-// DefaultConfig returns a default configuration for the client. It is
-// safe to modify the return value of this function.
-//
-// The default Address is http://127.0.0.1:8400, but this can be overridden by
-// setting the `WARDEN_ADDR` environment variable.
-//
-// If an error is encountered, the Error field on the returned *Config will be populated with the specific error.
-func DefaultConfig() *Config {
-	config := &Config{
-		Address:      "http://127.0.0.1:8400",
-		HttpClient:   cleanhttp.DefaultPooledClient(),
-		Timeout:      time.Second * 60,
-		MinRetryWait: time.Millisecond * 1000,
-		MaxRetryWait: time.Millisecond * 1500,
-		MaxRetries:   2,
-		Backoff:      retryablehttp.RateLimitLinearJitterBackoff,
-	}
+// defaultMinRetryWait and defaultMaxRetryWait are the retry waits a Config
+// starts with, and the ones a client fills in when its Config has none.
+const (
+	defaultMinRetryWait = 1000 * time.Millisecond
+	defaultMaxRetryWait = 1500 * time.Millisecond
+)
 
-	transport := config.HttpClient.Transport.(*http.Transport)
+// NewConfig returns the configuration DefaultConfig starts from, without
+// reading any WARDEN_* variable: a pooled HTTP client that requires TLS 1.2 or
+// later and speaks HTTP/2, a 60-second timeout, two retries with backoff,
+// redirects never followed, and no address. Its transport still honours the
+// standard HTTP_PROXY, HTTPS_PROXY and NO_PROXY variables, as Go's default
+// transport does. It is safe to modify the return value of this function.
+//
+// To take how to reach Warden from the environment, call
+// ReadConnectionEnvironment first: it overwrites fields. Then set the fields
+// of your own, Address among them, and hand the Config to
+// NewClientFromConfig.
+//
+// Each call builds its own HTTP client and transport. If an error is
+// encountered, the Error field on the returned *Config is set.
+func NewConfig() *Config {
+	httpClient, err := newPooledHTTPClient()
+	return &Config{
+		HttpClient:      httpClient,
+		Timeout:         time.Second * 60,
+		MinRetryWait:    defaultMinRetryWait,
+		MaxRetryWait:    defaultMaxRetryWait,
+		MaxRetries:      2,
+		Backoff:         retryablehttp.RateLimitLinearJitterBackoff,
+		Error:           err,
+		clientTLSConfig: httpClient.Transport.(*http.Transport).TLSClientConfig,
+	}
+}
+
+// newPooledHTTPClient returns the HTTP client a Config starts with: pooled,
+// TLS 1.2 or later with a 10-second handshake, HTTP/2, and redirects never
+// followed. It returns the client even with an error, which only configuring
+// HTTP/2 can raise.
+func newPooledHTTPClient() (*http.Client, error) {
+	httpClient := cleanhttp.DefaultPooledClient()
+	httpClient.CheckRedirect = noFollowRedirects
+	transport := httpClient.Transport.(*http.Transport)
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	transport.TLSClientConfig = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 	}
-	if err := http2.ConfigureTransport(transport); err != nil {
-		config.Error = err
+	return httpClient, http2.ConfigureTransport(transport)
+}
+
+// DefaultConfig returns a default configuration for the client: NewConfig's,
+// at the address http://127.0.0.1:8400, with ReadEnvironment applied. It is
+// safe to modify the return value of this function.
+//
+// The `WARDEN_ADDR` environment variable overrides the default Address. To
+// build a configuration that reads no environment, or only how to reach
+// Warden and never a credential, start from NewConfig.
+//
+// If an error is encountered, the Error field on the returned *Config will be populated with the specific error.
+func DefaultConfig() *Config {
+	config := NewConfig()
+	config.Address = "http://127.0.0.1:8400"
+	if config.Error != nil {
 		return config
 	}
 
 	if err := config.ReadEnvironment(); err != nil {
 		config.Error = err
-		return config
 	}
-
-	config.HttpClient.CheckRedirect = noFollowRedirects
 
 	return config
 }
@@ -249,12 +285,18 @@ func noFollowRedirects(*http.Request, []*http.Request) error {
 }
 
 // configureTLS is a lock free version of ConfigureTLS that can be used in
-// ReadEnvironment where the lock is already hold
+// ReadEnvironment where the lock is already held. It writes nothing when it
+// fails: the client certificate and the CA pool are loaded before anything is
+// set. A Config with no HttpClient gets NewConfig's, never the environment's.
 func (c *Config) configureTLS(t *TLSConfig) error {
-	if c.HttpClient == nil {
-		c.HttpClient = DefaultConfig().HttpClient
+	httpClient := c.HttpClient
+	if httpClient == nil {
+		var err error
+		if httpClient, err = newPooledHTTPClient(); err != nil {
+			return err
+		}
 	}
-	clientTLSConfig := c.HttpClient.Transport.(*http.Transport).TLSClientConfig
+	clientTLSConfig := httpClient.Transport.(*http.Transport).TLSClientConfig
 
 	var clientCert tls.Certificate
 	foundClientCert := false
@@ -267,23 +309,31 @@ func (c *Config) configureTLS(t *TLSConfig) error {
 			return err
 		}
 		foundClientCert = true
-		c.curlClientCert = t.ClientCert
-		c.curlClientKey = t.ClientKey
 	case t.ClientCert != "" || t.ClientKey != "":
 		return errors.New("both client cert and client key must be provided")
 	}
 
-	if t.CACert != "" || len(t.CACertBytes) != 0 || t.CAPath != "" {
-		c.curlCACert = t.CACert
-		c.curlCAPath = t.CAPath
+	foundCA := t.CACert != "" || len(t.CACertBytes) != 0 || t.CAPath != ""
+	if foundCA {
 		rootConfig := &certConfig{
 			CAFile:        t.CACert,
 			CACertificate: t.CACertBytes,
 			CAPath:        t.CAPath,
 		}
+		// The last step that can fail; it sets the roots only once they load.
 		if err := configureTLS(clientTLSConfig, rootConfig); err != nil {
 			return err
 		}
+	}
+
+	c.HttpClient = httpClient
+	if foundClientCert {
+		c.curlClientCert = t.ClientCert
+		c.curlClientKey = t.ClientKey
+	}
+	if foundCA {
+		c.curlCACert = t.CACert
+		c.curlCAPath = t.CAPath
 	}
 
 	if t.Insecure {
@@ -314,7 +364,8 @@ func (c *Config) TLSConfig() *tls.Config {
 }
 
 // ConfigureTLS takes a set of TLS configurations and applies those to the
-// HTTP client.
+// HTTP client. It reads no environment: a Config with no HttpClient gets
+// NewConfig's. If there is an error, no configuration value is updated.
 func (c *Config) ConfigureTLS(t *TLSConfig) error {
 	c.modifyLock.Lock()
 	defer c.modifyLock.Unlock()
@@ -322,133 +373,147 @@ func (c *Config) ConfigureTLS(t *TLSConfig) error {
 	return c.configureTLS(t)
 }
 
-// ReadEnvironment reads configuration information from the environment. If
-// there is an error, no configuration value is updated.
+// ReadEnvironment reads configuration information from the environment: what
+// ReadConnectionEnvironment reads, plus the client certificate named by
+// WARDEN_CLIENT_CERT and WARDEN_CLIENT_KEY, which it loads. If there is an
+// error, no configuration value is updated.
 func (c *Config) ReadEnvironment() error {
-	var envAddress string
-	var envCACert string
-	var envCACertBytes []byte
-	var envCAPath string
-	var envClientCert string
-	var envClientKey string
-	var envClientTimeout time.Duration
-	var envInsecure bool
-	var envTLSServerName string
-	var envMaxRetries *int
-	var envSRVLookup bool
-	var limit *rate.Limiter
-	var envWardenProxy string
-
-	// Parse the environment variables
-	if v := ReadWardenVariable(EnvWardenAddress); v != "" {
-		envAddress = v
+	env, err := readConnectionEnv()
+	if err != nil {
+		return err
 	}
+	env.tls.ClientCert = ReadWardenVariable(EnvWardenClientCert)
+	env.tls.ClientKey = ReadWardenVariable(EnvWardenClientKey)
+	return c.applyEnvironment(&env)
+}
+
+// ReadConnectionEnvironment reads from the environment how to reach Warden:
+// the address, the CA, the TLS server name, whether to skip verification, the
+// timeout, the retries, the rate limit, SRV lookup and the proxy. It never
+// reads a credential: not the client certificate, which ReadEnvironment adds,
+// nor the token, namespace, role or auth namespace, which only NewClient
+// reads. If there is an error, no configuration value is updated.
+//
+// It overwrites Address, Timeout and MaxRetries when their variables are set,
+// and always sets Limiter and SRVLookup, to nothing when their variables are
+// unset. Call it before setting fields of your own, and before wrapping the
+// transport: it needs the Config's transport to be an *http.Transport, as
+// NewConfig's is.
+func (c *Config) ReadConnectionEnvironment() error {
+	env, err := readConnectionEnv()
+	if err != nil {
+		return err
+	}
+	return c.applyEnvironment(&env)
+}
+
+// connectionEnv is what the environment says about reaching Warden.
+type connectionEnv struct {
+	address    string
+	maxRetries *int
+	limiter    *rate.Limiter
+	timeout    time.Duration
+	srvLookup  bool
+	proxy      *url.URL
+	tls        TLSConfig
+}
+
+// readConnectionEnv parses the variables ReadConnectionEnvironment reads. It
+// reads no credential variable; TestEnvironmentVariables_Classified checks
+// which variables every function in the package reads. The result is returned
+// by value, so reading the environment costs no allocation of its own.
+func readConnectionEnv() (connectionEnv, error) {
+	var env connectionEnv
+
+	env.address = ReadWardenVariable(EnvWardenAddress)
 	if v := ReadWardenVariable(EnvWardenMaxRetries); v != "" {
 		maxRetries, err := parseutil.SafeParseIntRange(v, 0, math.MaxInt)
 		if err != nil {
-			return err
+			return connectionEnv{}, err
 		}
 		mRetries := int(maxRetries)
-		envMaxRetries = &mRetries
+		env.maxRetries = &mRetries
 	}
-	if v := ReadWardenVariable(EnvWardenCACert); v != "" {
-		envCACert = v
-	}
+	env.tls.CACert = ReadWardenVariable(EnvWardenCACert)
 	if v := ReadWardenVariable(EnvWardenCACertBytes); v != "" {
-		envCACertBytes = []byte(v)
+		env.tls.CACertBytes = []byte(v)
 	}
-	if v := ReadWardenVariable(EnvWardenCAPath); v != "" {
-		envCAPath = v
-	}
-	if v := ReadWardenVariable(EnvWardenClientCert); v != "" {
-		envClientCert = v
-	}
-	if v := ReadWardenVariable(EnvWardenClientKey); v != "" {
-		envClientKey = v
-	}
+	env.tls.CAPath = ReadWardenVariable(EnvWardenCAPath)
 	if v := ReadWardenVariable(EnvRateLimit); v != "" {
 		rateLimit, burstLimit, err := parseRateLimit(v)
 		if err != nil {
-			return err
+			return connectionEnv{}, err
 		}
-		limit = rate.NewLimiter(rate.Limit(rateLimit), burstLimit)
+		env.limiter = rate.NewLimiter(rate.Limit(rateLimit), burstLimit)
 	}
 	if t := ReadWardenVariable(EnvWardenClientTimeout); t != "" {
 		clientTimeout, err := parseutil.ParseDurationSecond(t)
 		if err != nil {
-			return fmt.Errorf("could not parse %q", EnvWardenClientTimeout)
+			return connectionEnv{}, fmt.Errorf("could not parse %q", EnvWardenClientTimeout)
 		}
-		envClientTimeout = clientTimeout
+		env.timeout = clientTimeout
 	}
 	if v := ReadWardenVariable(EnvWardenSkipVerify); v != "" {
 		var err error
-		envInsecure, err = strconv.ParseBool(v)
+		env.tls.Insecure, err = strconv.ParseBool(v)
 		if err != nil {
-			return fmt.Errorf("could not parse %s", EnvWardenSkipVerify)
+			return connectionEnv{}, fmt.Errorf("could not parse %s", EnvWardenSkipVerify)
 		}
 	}
 	if v := ReadWardenVariable(EnvWardenSRVLookup); v != "" {
 		var err error
-		envSRVLookup, err = strconv.ParseBool(v)
+		env.srvLookup, err = strconv.ParseBool(v)
 		if err != nil {
-			return fmt.Errorf("could not parse %s", EnvWardenSRVLookup)
+			return connectionEnv{}, fmt.Errorf("could not parse %s", EnvWardenSRVLookup)
 		}
 	}
+	env.tls.TLSServerName = ReadWardenVariable(EnvWardenTLSServerName)
 
-	if v := ReadWardenVariable(EnvWardenTLSServerName); v != "" {
-		envTLSServerName = v
-	}
-
-	if v := ReadWardenVariable(EnvHTTPProxy); v != "" {
-		envWardenProxy = v
-	}
-
+	proxy := ReadWardenVariable(EnvHTTPProxy)
 	// WARDEN_PROXY_ADDR supersedes WARDEN_HTTP_PROXY
 	if v := ReadWardenVariable(EnvWardenProxyAddr); v != "" {
-		envWardenProxy = v
+		proxy = v
+	}
+	if proxy != "" {
+		u, err := url.Parse(proxy)
+		if err != nil {
+			return connectionEnv{}, err
+		}
+		env.proxy = u
 	}
 
-	// Configure the HTTP clients TLS configuration.
-	t := &TLSConfig{
-		CACert:        envCACert,
-		CACertBytes:   envCACertBytes,
-		CAPath:        envCAPath,
-		ClientCert:    envClientCert,
-		ClientKey:     envClientKey,
-		TLSServerName: envTLSServerName,
-		Insecure:      envInsecure,
-	}
+	return env, nil
+}
 
+// applyEnvironment writes env into c under its lock. configureTLS, the only
+// step that can fail, runs first and writes nothing when it does, so an error
+// leaves c as it was.
+func (c *Config) applyEnvironment(env *connectionEnv) error {
 	c.modifyLock.Lock()
 	defer c.modifyLock.Unlock()
 
-	c.SRVLookup = envSRVLookup
-	c.Limiter = limit
-
-	if err := c.configureTLS(t); err != nil {
+	if err := c.configureTLS(&env.tls); err != nil {
 		return err
 	}
 
-	if envAddress != "" {
-		c.Address = envAddress
+	c.SRVLookup = env.srvLookup
+	c.Limiter = env.limiter
+
+	if env.address != "" {
+		c.Address = env.address
 	}
 
-	if envMaxRetries != nil {
-		c.MaxRetries = *envMaxRetries
+	if env.maxRetries != nil {
+		c.MaxRetries = *env.maxRetries
 	}
 
-	if envClientTimeout != 0 {
-		c.Timeout = envClientTimeout
+	if env.timeout != 0 {
+		c.Timeout = env.timeout
 	}
 
-	if envWardenProxy != "" {
-		u, err := url.Parse(envWardenProxy)
-		if err != nil {
-			return err
-		}
-
+	if env.proxy != nil {
 		transport := c.HttpClient.Transport.(*http.Transport)
-		transport.Proxy = http.ProxyURL(u)
+		transport.Proxy = http.ProxyURL(env.proxy)
 	}
 
 	return nil
@@ -512,7 +577,8 @@ func parseRateLimit(val string) (rate float64, burst int, err error) {
 	return rate, burst, err
 }
 
-// Client is the client to the Warden API. Create a client with NewClient.
+// Client is the client to the Warden API. Create a client with NewClient, or
+// with NewClientFromConfig to read no environment.
 type Client struct {
 	modifyLock sync.RWMutex
 	addr       *url.URL
@@ -520,6 +586,11 @@ type Client struct {
 	token      string
 	headers    http.Header
 	signer     RequestSigner
+
+	// noEnvironment marks a client NewClientFromConfig built: its clones read
+	// no environment either. It is set before the client is returned and never
+	// written after.
+	noEnvironment bool
 }
 
 // RequestSigner signs one attempt of a request before it is sent: every attempt
@@ -556,7 +627,9 @@ func (c *Client) SetSession(token string, s RequestSigner) {
 //
 // If the environment variable `WARDEN_TOKEN` is present, the token will be
 // automatically added to the client. Otherwise, you must manually call
-// `SetToken()`.
+// `SetToken()`. `WARDEN_NAMESPACE`, `WARDEN_ROLE` and `WARDEN_AUTH_NAMESPACE`
+// set the matching headers. NewClient reads the environment even for a
+// configuration of the caller's own; NewClientFromConfig reads none.
 func NewClient(c *Config) (*Client, error) {
 	def := DefaultConfig()
 	if def == nil {
@@ -573,40 +646,9 @@ func NewClient(c *Config) (*Client, error) {
 	c.modifyLock.Lock()
 	defer c.modifyLock.Unlock()
 
-	if c.MinRetryWait == 0 {
-		c.MinRetryWait = def.MinRetryWait
-	}
-
-	if c.MaxRetryWait == 0 {
-		c.MaxRetryWait = def.MaxRetryWait
-	}
-
-	if c.HttpClient == nil {
-		c.HttpClient = def.HttpClient
-	}
-	if c.HttpClient.CheckRedirect == nil {
-		// A client of the caller's own with no redirect policy would follow
-		// redirects. It gets the default's, on a copy, so the caller's client
-		// is left as it was; a policy the caller set is kept.
-		hc := *c.HttpClient
-		hc.CheckRedirect = noFollowRedirects
-		c.HttpClient = &hc
-	}
-	if c.HttpClient.Transport == nil {
-		c.HttpClient.Transport = def.HttpClient.Transport
-	}
-
-	address := c.Address
-
-	u, err := c.ParseAddress(address)
+	client, err := c.newClientLocked(def.HttpClient)
 	if err != nil {
 		return nil, err
-	}
-
-	client := &Client{
-		addr:    u,
-		config:  c,
-		headers: make(http.Header),
 	}
 
 	if token := ReadWardenVariable(EnvWardenToken); token != "" {
@@ -626,6 +668,109 @@ func NewClient(c *Config) (*Client, error) {
 	}
 
 	return client, nil
+}
+
+// ErrNoConfig is returned by NewClientFromConfig for a nil Config.
+var ErrNoConfig = errors.New("no client configuration")
+
+// ErrNoAddress is returned by NewClientFromConfig for a Config with no
+// Address: a client built without the environment has no default address.
+var ErrNoAddress = errors.New("no Warden address")
+
+// NewClientFromConfig returns a new client for c and reads no environment
+// variable: not the token, namespace, role or auth namespace NewClient reads,
+// nor the configuration NewClient starts from. The client's clones read none
+// either. Start c from NewConfig; ReadConnectionEnvironment adds how to reach
+// Warden from the environment, and never a credential.
+//
+// It refuses a nil c (ErrNoConfig), a c whose Error is set (wrapped), and a c
+// with no Address (ErrNoAddress).
+//
+// It fills only what NewClient fills when c leaves it zero: the retry waits,
+// the HTTP client, its transport and its redirect policy. A missing client or
+// transport comes from NewConfig, and TLSConfig then reports that transport's
+// TLS configuration. A client of the caller's own with no redirect policy is
+// copied, and the copy gets one that never follows, and the transport if it
+// has none; a client with a policy gets a missing transport set in place.
+// Everything else stays as c has it: a Config built by hand, not from
+// NewConfig, keeps a zero Timeout (no timeout) and a zero MaxRetries (no
+// retry).
+func NewClientFromConfig(c *Config) (*Client, error) {
+	if c == nil {
+		return nil, ErrNoConfig
+	}
+
+	c.modifyLock.Lock()
+	defer c.modifyLock.Unlock()
+
+	if c.Error != nil {
+		return nil, fmt.Errorf("client configuration: %w", c.Error)
+	}
+	if c.Address == "" {
+		return nil, ErrNoAddress
+	}
+
+	// The default HTTP client is built only when c lacks one or its transport.
+	var def *http.Client
+	if c.HttpClient == nil || c.HttpClient.Transport == nil {
+		var err error
+		if def, err = newPooledHTTPClient(); err != nil {
+			return nil, err
+		}
+	}
+
+	client, err := c.newClientLocked(def)
+	if err != nil {
+		return nil, err
+	}
+	if def != nil {
+		// c's transport is def's now, so TLSConfig reports def's.
+		c.clientTLSConfig = def.Transport.(*http.Transport).TLSClientConfig
+	}
+	client.noEnvironment = true
+	return client, nil
+}
+
+// newClientLocked builds a client on c, which the caller holds locked, after
+// filling the fields c leaves zero that a client needs: the retry waits, the
+// HTTP client and its transport, taken from def (nil only when c has both),
+// and a redirect policy that never follows. A client of c's own with no
+// redirect policy is copied before anything is set on it; one with a policy
+// gets a missing transport set in place.
+func (c *Config) newClientLocked(def *http.Client) (*Client, error) {
+	if c.MinRetryWait == 0 {
+		c.MinRetryWait = defaultMinRetryWait
+	}
+
+	if c.MaxRetryWait == 0 {
+		c.MaxRetryWait = defaultMaxRetryWait
+	}
+
+	if c.HttpClient == nil {
+		c.HttpClient = def
+	}
+	if c.HttpClient.CheckRedirect == nil {
+		// A client of the caller's own with no redirect policy would follow
+		// redirects. It gets the default's, on a copy, so the caller's client
+		// is left as it was; a policy the caller set is kept.
+		hc := *c.HttpClient
+		hc.CheckRedirect = noFollowRedirects
+		c.HttpClient = &hc
+	}
+	if c.HttpClient.Transport == nil {
+		c.HttpClient.Transport = def.Transport
+	}
+
+	u, err := c.ParseAddress(c.Address)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		addr:    u,
+		config:  c,
+		headers: make(http.Header),
+	}, nil
 }
 
 // SetAddress sets the address of Warden in the client. The format of address should be
@@ -922,6 +1067,10 @@ func (c *Client) CloneHeaders() bool {
 // Also, only the client's config is currently copied; this means items not in
 // the api.Config struct, such as policy override and wrapping function
 // behavior, must currently then be set as desired on the new client.
+//
+// The clone is built as its source was: a client from NewClientFromConfig
+// clones without reading the environment, and one from NewClient reads it
+// again, as NewClient does.
 func (c *Client) Clone() (*Client, error) {
 	return c.clone(c.config.CloneHeaders)
 }
@@ -956,7 +1105,12 @@ func (c *Client) clone(cloneHeaders bool) (*Client, error) {
 		SRVLookup:    config.SRVLookup,
 		CloneHeaders: config.CloneHeaders,
 	}
-	client, err := NewClient(newConfig)
+	// A client built without the environment never picks it up later.
+	newClient := NewClient
+	if c.noEnvironment {
+		newClient = NewClientFromConfig
+	}
+	client, err := newClient(newConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -1040,11 +1194,12 @@ func (c *Client) shallowCopy() *Client {
 	c.modifyLock.RLock()
 	defer c.modifyLock.RUnlock()
 	return &Client{
-		addr:    c.addr,
-		config:  c.config,
-		token:   c.token,
-		headers: c.headers.Clone(),
-		signer:  c.signer,
+		addr:          c.addr,
+		config:        c.config,
+		token:         c.token,
+		headers:       c.headers.Clone(),
+		signer:        c.signer,
+		noEnvironment: c.noEnvironment,
 	}
 }
 
