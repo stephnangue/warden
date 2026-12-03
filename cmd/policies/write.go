@@ -1,11 +1,13 @@
 package policies
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/cmd/helpers"
 )
 
@@ -111,16 +113,21 @@ func runWrite(cmd *cobra.Command, args []string) error {
 
 	if helpers.ResolveDryRun() {
 		payload := map[string]any{"policy": policyContent}
-		return helpers.DryRun(c, "PUT", "sys/policies/"+pType+"/{name}", payload)
+		return helpers.DryRun(c, "POST", "sys/policies/"+pType+"/{name}", payload)
 	}
 
 	// Write the policy
-	err = c.Sys().PutPolicyOfType(pType, name, policyContent)
+	output, err := c.Sys().WritePolicy(context.Background(), pType, name, &api.PolicyInput{Policy: policyContent})
 	if err != nil {
 		return fmt.Errorf("error writing policy: %w", err)
 	}
+	helpers.PrintWarnings(output.Warnings)
 
-	return helpers.RenderMap(map[string]any{"name": name, "type": pType, "written": true}, func() {
+	data := map[string]any{"name": name, "type": pType, "written": true}
+	if len(output.Warnings) > 0 {
+		data["warnings"] = output.Warnings
+	}
+	return helpers.RenderMap(data, func() {
 		fmt.Printf("Success! Uploaded %s policy: %s\n", pType, name)
 	})
 }

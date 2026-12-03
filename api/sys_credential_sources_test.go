@@ -1,8 +1,11 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -188,6 +191,92 @@ func TestSys_UpdateCredentialSource(t *testing.T) {
 	}
 	if out.Message != "updated" {
 		t.Errorf("unexpected message: %s", out.Message)
+	}
+}
+
+// An update sends rotation_period in seconds when it is set, zero included,
+// since zero stops the rotation, and leaves it out when it is nil.
+func TestSys_UpdateCredentialSource_RotationPeriod(t *testing.T) {
+	bodies := make(chan map[string]any, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		dec := json.NewDecoder(r.Body)
+		dec.UseNumber()
+		if err := dec.Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		bodies <- body
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"data":{"name":"my-src","message":"updated"}}`))
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, _ := NewClient(config)
+
+	day, zero, fraction := 24*time.Hour, time.Duration(0), 1500*time.Millisecond
+	for _, tc := range []struct {
+		period *time.Duration
+		want   map[string]any
+	}{
+		{&day, map[string]any{"config": map[string]any{"k": "v"}, "rotation_period": json.Number("86400")}},
+		{&zero, map[string]any{"rotation_period": json.Number("0")}},
+		{&fraction, map[string]any{"rotation_period": json.Number("1")}},
+		{nil, map[string]any{}},
+	} {
+		input := &UpdateCredentialSourceInput{RotationPeriod: tc.period}
+		if tc.period == &day {
+			input.Config = map[string]string{"k": "v"}
+		}
+		if _, err := client.Sys().UpdateCredentialSource("my-src", input); err != nil {
+			t.Fatalf("UpdateCredentialSource failed: %v", err)
+		}
+		if got := <-bodies; !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("body = %v, want %v", got, tc.want)
+		}
+	}
+}
+
+// A rotation period under a second would be sent as 0, which means no
+// rotation, and a negative one means nothing: every credential write refuses
+// both before sending anything.
+func TestSys_CredentialWritesRefuseSubSecondRotationPeriod(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("nothing should be sent: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, _ := NewClient(config)
+	sys := client.Sys()
+
+	for _, bad := range []time.Duration{500 * time.Millisecond, -time.Second} {
+		writes := map[string]func() error{
+			"source create": func() error {
+				_, err := sys.CreateCredentialSource("s", &CreateCredentialSourceInput{Type: "aws", RotationPeriod: bad})
+				return err
+			},
+			"source update": func() error {
+				_, err := sys.UpdateCredentialSource("s", &UpdateCredentialSourceInput{RotationPeriod: &bad})
+				return err
+			},
+			"spec create": func() error {
+				_, err := sys.CreateCredentialSpec("p", &CreateCredentialSpecInput{Type: "kv", Source: "s", RotationPeriod: bad})
+				return err
+			},
+			"spec update": func() error {
+				_, err := sys.UpdateCredentialSpec("p", &UpdateCredentialSpecInput{RotationPeriod: &bad})
+				return err
+			},
+		}
+		for name, write := range writes {
+			if err := write(); err == nil || !strings.Contains(err.Error(), "a rotation period is at least one second") {
+				t.Errorf("%s with %s: err = %v", name, bad, err)
+			}
+		}
 	}
 }
 

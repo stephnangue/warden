@@ -18,6 +18,10 @@ type CreateCredentialSourceInput struct {
 
 // MarshalJSON sends rotation_period as seconds to match TypeDurationSecond on the server.
 func (i CreateCredentialSourceInput) MarshalJSON() ([]byte, error) {
+	seconds, err := rotationPeriodSeconds(i.RotationPeriod)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
 		Type           string            `json:"type"`
 		Config         map[string]string `json:"config,omitempty"`
@@ -25,8 +29,18 @@ func (i CreateCredentialSourceInput) MarshalJSON() ([]byte, error) {
 	}{
 		Type:           i.Type,
 		Config:         i.Config,
-		RotationPeriod: int64(i.RotationPeriod.Seconds()),
+		RotationPeriod: seconds,
 	})
+}
+
+// rotationPeriodSeconds is d in the whole seconds the server reads a
+// rotation_period in. A period under a second would be sent as 0, which
+// means no rotation, so it is refused, as is a negative one.
+func rotationPeriodSeconds(d time.Duration) (int64, error) {
+	if d < 0 || (d > 0 && d < time.Second) {
+		return 0, fmt.Errorf("rotation_period %s: a rotation period is at least one second, or 0 for none", d)
+	}
+	return int64(d / time.Second), nil
 }
 
 // CreateCredentialSourceOutput represents the output after creating a credential source
@@ -61,6 +75,12 @@ type CredentialSourceInfo struct {
 // UpdateCredentialSourceInput represents the input for updating a credential source
 type UpdateCredentialSourceInput struct {
 	Config map[string]string `json:"config,omitempty"`
+	// RotationPeriod, when set, replaces the source's rotation period, sent in
+	// whole seconds; one under a second is refused. Zero stops the rotation,
+	// which a source type that requires one refuses (hvault, unless it
+	// authenticates with oidc_federation). Nil keeps the period the source
+	// has.
+	RotationPeriod *time.Duration `json:"-"`
 }
 
 // UpdateCredentialSourceOutput represents the output after updating a credential source
@@ -256,7 +276,20 @@ func (c *Sys) UpdateCredentialSourceWithContext(ctx context.Context, name string
 		input = &UpdateCredentialSourceInput{}
 	}
 
-	if err := r.SetJSONBody(input); err != nil {
+	// Convert to API request format (durations to seconds)
+	reqBody := make(map[string]any)
+	if len(input.Config) > 0 {
+		reqBody["config"] = input.Config
+	}
+	if input.RotationPeriod != nil {
+		seconds, err := rotationPeriodSeconds(*input.RotationPeriod)
+		if err != nil {
+			return nil, err
+		}
+		reqBody["rotation_period"] = seconds
+	}
+
+	if err := r.SetJSONBody(reqBody); err != nil {
 		return nil, err
 	}
 

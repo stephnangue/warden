@@ -99,8 +99,12 @@ func (c *Sys) CreateCredentialSpecWithContext(ctx context.Context, name string, 
 	if input.Config != nil {
 		reqBody["config"] = input.Config
 	}
-	if input.RotationPeriod > 0 {
-		reqBody["rotation_period"] = int64(input.RotationPeriod.Seconds())
+	if input.RotationPeriod != 0 {
+		seconds, err := rotationPeriodSeconds(input.RotationPeriod)
+		if err != nil {
+			return nil, err
+		}
+		reqBody["rotation_period"] = seconds
 	}
 
 	if err := r.SetJSONBody(reqBody); err != nil {
@@ -307,7 +311,11 @@ func (c *Sys) UpdateCredentialSpecWithContext(ctx context.Context, name string, 
 		reqBody["max_ttl"] = int64(input.MaxTTL.Seconds())
 	}
 	if input.RotationPeriod != nil {
-		reqBody["rotation_period"] = int64(input.RotationPeriod.Seconds())
+		seconds, err := rotationPeriodSeconds(*input.RotationPeriod)
+		if err != nil {
+			return nil, err
+		}
+		reqBody["rotation_period"] = seconds
 	}
 
 	if err := r.SetJSONBody(reqBody); err != nil {
