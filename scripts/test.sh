@@ -13,7 +13,7 @@ export WARDEN_ADDR=http://127.0.0.1:8400
 ./warden namespace update test --metadata=env=dev --metadata=team=devops
 ./warden namespace delete test -f
 
-./warden write sys/namespaces/child
+./warden namespace create child
 ./warden list sys/namespaces
 ./warden read sys/namespaces/child
 ./warden write sys/namespaces/child custom_metadata='{"env":"dev","team":"devops"}'

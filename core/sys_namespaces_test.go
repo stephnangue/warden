@@ -287,6 +287,58 @@ func TestSystemBackend_NamespaceUpdate_KeepsMetadataUnlessSent(t *testing.T) {
 	assert.True(t, acme.EnableBuiltinRoles, "and leaves the flag")
 }
 
+// A create on a path that holds a namespace is a conflict and changes nothing;
+// an update on a path that holds none is not found and creates nothing. The
+// same for a nested path written from its parent.
+func TestSystemBackend_NamespaceCreateExisting_UpdateMissing(t *testing.T) {
+	b, ctx, c := setupTestSystemBackend(t)
+
+	resp := nsWrite(t, b, ctx, logical.CreateOperation, "acme", map[string]any{
+		"custom_metadata": map[string]any{"owner": "platform"},
+	})
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	acme, err := c.namespaceStore.GetNamespaceByPath(ctx, "acme")
+	require.NoError(t, err)
+
+	resp = nsWrite(t, b, ctx, logical.CreateOperation, "acme", map[string]any{})
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	require.Error(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), `namespace "acme" already exists`)
+	again, err := c.namespaceStore.GetNamespaceByPath(ctx, "acme")
+	require.NoError(t, err)
+	assert.Equal(t, acme.UUID, again.UUID)
+	assert.Equal(t, map[string]string{"owner": "platform"}, again.CustomMetadata, "a second create keeps the metadata")
+
+	resp = nsWrite(t, b, ctx, logical.UpdateOperation, "ghost", map[string]any{
+		"custom_metadata": map[string]any{"owner": "platform"},
+	})
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	require.Error(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), `namespace "ghost" not found`)
+	raw := map[string]any{"path": "ghost"}
+	read, err := b.handleNamespaceRead(ctx, createTestRequest(logical.ReadOperation, "namespaces/ghost", raw),
+		createFieldData(b.pathNamespaces()[0].Fields, raw))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, read.StatusCode, "the update created nothing")
+
+	acmeCtx := namespace.ContextWithNamespace(context.Background(), acme)
+	resp = nsWrite(t, b, acmeCtx, logical.CreateOperation, "dev", map[string]any{
+		"custom_metadata": map[string]any{"env": "dev"},
+	})
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	resp = nsWrite(t, b, acmeCtx, logical.CreateOperation, "dev", map[string]any{})
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	dev, err := c.namespaceStore.GetNamespaceByPath(ctx, "acme/dev")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"env": "dev"}, dev.CustomMetadata)
+
+	resp = nsWrite(t, b, acmeCtx, logical.UpdateOperation, "ghost", map[string]any{})
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+	ghost, err := c.namespaceStore.GetNamespaceByPath(ctx, "acme/ghost")
+	require.NoError(t, err)
+	assert.Nil(t, ghost, "the nested update created nothing")
+}
+
 // custom_metadata is labels only: a create or update that sets auto_auth_path
 // is refused, pointing at the namespace's identity config, and changes
 // nothing. A key an earlier version left behind is named by the namespace's

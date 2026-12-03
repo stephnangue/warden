@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -105,8 +106,9 @@ func (b *SystemBackend) handleNamespaceCreate(ctx context.Context, req *logical.
 
 	b.logger.Info("creating namespace", logger.String("path", path))
 
-	// Create namespace via namespace store
-	entry, err := b.core.namespaceStore.ModifyNamespaceByPath(ctx, path, func(ctx context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
+	// Create only: a namespace already at the path is a conflict, never
+	// overwritten.
+	entry, err := b.core.namespaceStore.CreateNamespaceByPath(ctx, path, func(ctx context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
 		ns.CustomMetadata = convertMetadataToStringMap(customMetadata)
 		if setBuiltinRoles {
 			if err := b.setEnableBuiltinRoles(ctx, ns, enableBuiltinRoles.(bool)); err != nil {
@@ -117,6 +119,9 @@ func (b *SystemBackend) handleNamespaceCreate(ctx context.Context, req *logical.
 	})
 
 	if err != nil {
+		if errors.Is(err, ErrNamespaceAlreadyExists) {
+			return logical.ErrorResponse(logical.ErrConflictf("namespace %q already exists", path)), nil
+		}
 		return logical.ErrorResponse(err), nil
 	}
 
@@ -218,8 +223,8 @@ func (b *SystemBackend) handleNamespaceUpdate(ctx context.Context, req *logical.
 
 	b.logger.Info("updating namespace", logger.String("path", path))
 
-	// Update namespace via ModifyNamespaceByPath
-	updatedNs, err := b.core.namespaceStore.ModifyNamespaceByPath(ctx, path, func(ctx context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
+	// Update only: a path that holds no namespace is not found, never created.
+	updatedNs, err := b.core.namespaceStore.UpdateNamespaceByPath(ctx, path, func(ctx context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
 		if setMetadata {
 			ns.CustomMetadata = convertMetadataToStringMap(customMetadata)
 		}
@@ -232,6 +237,9 @@ func (b *SystemBackend) handleNamespaceUpdate(ctx context.Context, req *logical.
 	})
 
 	if err != nil {
+		if errors.Is(err, ErrNamespaceNotFound) {
+			return logical.ErrorResponse(logical.ErrNotFoundf("namespace %q not found", path)), nil
+		}
 		return logical.ErrorResponse(err), nil
 	}
 
