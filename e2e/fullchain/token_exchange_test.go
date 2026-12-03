@@ -367,6 +367,11 @@ type idjagServers struct {
 	// assertion's signature is not what these rows are about, so it is not verified;
 	// its issuer and audience are.
 	pkjwtClients map[string]bool
+	// publicClients are the clients the resource server accepts with no client
+	// authentication at all, as AWS Sign-In does. That departs from §4.4, which has the
+	// server refuse an unauthenticated redemption whose ID-JAG is not sender-constrained;
+	// the IdP never accepts one.
+	publicClients map[string]bool
 }
 
 // serveIDJAG starts the two servers. The IdP accepts idjagIdPClient by secret, and any
@@ -375,14 +380,33 @@ type idjagServers struct {
 // idjagResourceClient by secret, and pkjwtClients by assertion.
 func serveIDJAG(t *testing.T, loseFirst bool, pkjwtClients ...string) *idjagServers {
 	t.Helper()
+	s := &idjagServers{loseFirst: loseFirst, pkjwtClients: map[string]bool{}}
+	for _, c := range pkjwtClients {
+		s.pkjwtClients[c] = true
+	}
+	return startIDJAG(t, s)
+}
+
+// servePublicIDJAG starts the two servers as serveIDJAG does, with a resource server
+// that also accepts publicClients by their client_id alone.
+func servePublicIDJAG(t *testing.T, publicClients ...string) *idjagServers {
+	t.Helper()
+	s := &idjagServers{pkjwtClients: map[string]bool{}, publicClients: map[string]bool{}}
+	for _, c := range publicClients {
+		s.publicClients[c] = true
+	}
+	return startIDJAG(t, s)
+}
+
+// startIDJAG gives s the key its IdP signs ID-JAGs with and starts its servers. What s
+// accepts is set before, so no request can see it change.
+func startIDJAG(t *testing.T, s *idjagServers) *idjagServers {
+	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate the ID-JAG signing key: %v", err)
 	}
-	s := &idjagServers{key: key, spentJTIs: map[string]bool{}, loseFirst: loseFirst, pkjwtClients: map[string]bool{}}
-	for _, c := range pkjwtClients {
-		s.pkjwtClients[c] = true
-	}
+	s.key, s.spentJTIs = key, map[string]bool{}
 	s.ras = httptest.NewServer(http.HandlerFunc(s.redeem))
 	s.idp = httptest.NewServer(http.HandlerFunc(s.issue))
 	t.Cleanup(func() { s.idp.Close(); s.ras.Close() })
@@ -407,6 +431,16 @@ func (s *idjagServers) authenticated(r *http.Request, secrets map[string]string,
 		return id
 	}
 	return ""
+}
+
+// public returns the public client a redemption names, or "": one in publicClients that
+// presents its client_id and no client authentication of any kind.
+func (s *idjagServers) public(r *http.Request) string {
+	id := r.Form.Get("client_id")
+	if !s.publicClients[id] || r.Form.Has("client_secret") || r.Form.Has("client_assertion") || r.Header.Get("Authorization") != "" {
+		return ""
+	}
+	return id
 }
 
 // issue is the IdP's token endpoint, answering ID-JAG requests (§4.3).
@@ -503,6 +537,9 @@ func (s *idjagServers) redeem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	client := s.authenticated(r, map[string]string{idjagResourceClient: idjagResourceSecret}, s.ras.URL)
+	if client == "" {
+		client = s.public(r)
+	}
 	if client == "" {
 		refuse(http.StatusUnauthorized, "invalid_client", "unknown client")
 		return
@@ -675,23 +712,8 @@ func TestIDJAG_EachLegAsTheDraftAsks(t *testing.T) {
 	}
 
 	// The credential's audit names whom it was minted for, the client each leg
-	// authenticated as, the scope issued and the ID-JAG redeemed. Audit writes trail
-	// the response, so the entry is waited for.
-	node := h.NodeNumberForPort(leaderPort)
-	var md map[string]string
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && md == nil; {
-		for _, e := range h.ReadAuditEntries(t, node, probe) {
-			if e.Response != nil && e.Response.Credential != nil {
-				md = e.Response.Credential.Metadata
-			}
-		}
-		if md == nil {
-			time.Sleep(200 * time.Millisecond)
-		}
-	}
-	if md == nil {
-		t.Fatal("no audited credential for the request")
-	}
+	// authenticated as, the scope issued and the ID-JAG redeemed.
+	md := auditedCredential(t, probe)
 	redeemedJTI, _ := jwtPart(ras[0].Get("assertion"), 1)["jti"].(string)
 	if redeemedJTI == "" {
 		t.Fatal("the redeemed ID-JAG carries no jti")
@@ -705,6 +727,22 @@ func TestIDJAG_EachLegAsTheDraftAsks(t *testing.T) {
 		}
 	}
 	h.AssertAuditUser(t, leaderPort, probe, "")
+}
+
+// auditedCredential is the metadata the audit records for the credential minted for the
+// request to probe. Audit writes trail the response, so the entry is waited for.
+func auditedCredential(t *testing.T, probe string) map[string]string {
+	t.Helper()
+	node := h.NodeNumberForPort(leaderPort)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		for _, e := range h.ReadAuditEntries(t, node, probe) {
+			if e.Response != nil && e.Response.Credential != nil {
+				return e.Response.Credential.Metadata
+			}
+		}
+	}
+	t.Fatal("no audited credential for the request")
+	return nil
 }
 
 // injectedBearers are the credentials the upstream received under restEnv's header.
@@ -743,10 +781,55 @@ func TestIDJAG_RetriedRedemptionRedeemsANewIDJAG(t *testing.T) {
 	}
 }
 
-// TestIDJAG_WritesRefuseAnUnauthenticatedOrSharedSecretClient: a public client, which
-// the draft forbids (the IdP must authenticate the client), and a secret-based client
-// that would present the IdP's secret at the resource authorization server, which
-// Warden forbids, are refused when the source is written.
+// TestIDJAG_APublicResourceClient: a resource authorization server that knows Warden as
+// a public client, as AWS Sign-In does, is sent the client id alone on leg 2, while leg
+// 1 still authenticates at the IdP. The upstream receives what the redemption
+// returned, and the audit names the public client.
+func TestIDJAG_APublicResourceClient(t *testing.T) {
+	ensureEnv(t)
+	useJWTAgentLeg(t, restEnv)
+	s := servePublicIDJAG(t, idjagResourceClient)
+	setupIDJAG(t, s, map[string]string{"resource_client_auth": "none", "resource_client_secret": ""}, nil)
+
+	probe := h.ProbePath("idjag-public")
+	status, body, _ := h.ChainRequest(t, leaderPort, restEnv, h.ChainOpts{
+		AgentToken: h.GetJWT(t, txAgentA, "agent-secret"),
+		Role:       idjagRole,
+		Path:       probe,
+	})
+	if status != 200 {
+		t.Fatalf("status %d: %s", status, body)
+	}
+
+	idp, ras, _ := s.forms()
+	if len(idp) != 1 || len(ras) != 1 {
+		t.Fatalf("the IdP was asked %d times and the resource server %d, want once each", len(idp), len(ras))
+	}
+	if got := idp[0].Get("client_secret"); got != idjagIdPSecret {
+		t.Errorf("leg 1 presented client_secret %q, want the IdP client's: the IdP still authenticates the client", got)
+	}
+	if got := ras[0].Get("client_id"); got != idjagResourceClient {
+		t.Errorf("the redemption named client %q, want the public client %q", got, idjagResourceClient)
+	}
+	for _, key := range []string{"client_secret", "client_assertion", "client_assertion_type"} {
+		if ras[0].Has(key) {
+			t.Errorf("the public client sent %s", key)
+		}
+	}
+	want := fmt.Sprintf("Token idjag:%s|%s", idjagScope, idjagResource)
+	if injected := injectedBearers(); len(injected) != 1 || injected[0] != want {
+		t.Errorf("the upstream received %v, want [%s]", injected, want)
+	}
+	if got := auditedCredential(t, probe)["resource_client_id"]; got != idjagResourceClient {
+		t.Errorf("audited resource_client_id = %q, want %q", got, idjagResourceClient)
+	}
+}
+
+// TestIDJAG_WritesRefuseAnUnauthenticatedOrSharedSecretClient: a public client at the
+// IdP, which the draft forbids (the IdP must authenticate the client), a secret-based
+// client that would present the IdP's secret at the resource authorization server,
+// which Warden forbids, and a public resource client that names no client or holds a
+// credential it would never send, are refused when the source is written.
 func TestIDJAG_WritesRefuseAnUnauthenticatedOrSharedSecretClient(t *testing.T) {
 	ensureEnv(t)
 	const name = "fc-idjag-refused"
@@ -761,6 +844,14 @@ func TestIDJAG_WritesRefuseAnUnauthenticatedOrSharedSecretClient(t *testing.T) {
 		{"a secret with no resource client", map[string]string{
 			"client_auth": "client_secret_post", "client_id": idjagIdPClient, "client_secret": idjagIdPSecret,
 		}, "leg 2 would otherwise send the IdP's client secret"},
+		{"a public resource client without its id", map[string]string{
+			"client_auth": "client_secret_post", "client_id": idjagIdPClient, "client_secret": idjagIdPSecret,
+			"resource_client_auth": "none",
+		}, "resource_client_id is required for resource_client_auth=none"},
+		{"a public resource client with a secret", map[string]string{
+			"client_auth": "client_secret_post", "client_id": idjagIdPClient, "client_secret": idjagIdPSecret,
+			"resource_client_auth": "none", "resource_client_id": idjagResourceClient, "resource_client_secret": idjagResourceSecret,
+		}, "resource_client_secret must be omitted for resource_client_auth=none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := map[string]string{
