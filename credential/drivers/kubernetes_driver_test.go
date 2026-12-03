@@ -653,8 +653,10 @@ func TestKubernetesDriver_PrepareRotation_Success(t *testing.T) {
 		httpClient: &http.Client{Timeout: 5 * time.Second},
 	}
 
+	before := d.credSource.Config
 	newConfig, cleanupConfig, activateAfter, err := d.PrepareRotation(context.TODO())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &KubernetesDriverFactory{}, false, before, newConfig)
 
 	// New config should have a fresh token
 	assert.Equal(t, "minted-token-for-warden-sa", newConfig["token"])

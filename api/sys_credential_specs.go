@@ -49,6 +49,11 @@ type CredentialSpecInfo struct {
 	// StoredSecrets names the long-lived secrets the spec holds in its own
 	// config; nil when it holds none.
 	StoredSecrets []string `json:"stored_secrets,omitempty"`
+	// RotationManaged names the config keys the source's spec rotation
+	// rewrites, of those the spec's config holds: from the first rotation on,
+	// their values are the rotation's, not the ones written. Nil when there
+	// are none.
+	RotationManaged []string `json:"rotation_managed,omitempty"`
 }
 
 // UpdateCredentialSpecInput represents the input for updating a credential spec
@@ -198,6 +203,7 @@ func (c *Sys) GetCredentialSpecWithContext(ctx context.Context, name string) (*C
 		spec.Connected = v
 	}
 	spec.StoredSecrets = parseStringList(resource.Data["stored_secrets"])
+	spec.RotationManaged = parseStringList(resource.Data["rotation_managed"])
 
 	return spec, nil
 }
@@ -265,6 +271,7 @@ func (c *Sys) ListCredentialSpecsWithContext(ctx context.Context) ([]*Credential
 			spec.RotationPeriod = parseDurationFromSeconds(v)
 		}
 		spec.StoredSecrets = parseStringList(specMap["stored_secrets"])
+		spec.RotationManaged = parseStringList(specMap["rotation_managed"])
 
 		specs = append(specs, spec)
 	}

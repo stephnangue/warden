@@ -107,6 +107,7 @@ const gcpRotationVerifyTimeout = 60 * time.Second
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*GCPDriver)(nil)
 var _ credential.Rotatable = (*GCPDriver)(nil)
+var _ credential.RotationManagedConfig = (*GCPDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*GCPDriver)(nil)
 var _ credential.ExchangeMinter = (*GCPDriver)(nil)
 
@@ -360,6 +361,12 @@ func (f *GCPDriverFactory) ValidateRotationConfig(config credential.Config) erro
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *GCPDriverFactory) SensitiveConfigFields() []string {
 	return []string{"service_account_key", "ca_data"}
+}
+
+// RotationManagedFields names the key PrepareRotation rewrites: the new
+// service account key.
+func (f *GCPDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"service_account_key"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

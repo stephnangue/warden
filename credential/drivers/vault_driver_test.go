@@ -799,6 +799,46 @@ func TestVaultDriver_PrepareRotation_SecretIDGenerationIsNotRetried(t *testing.T
 	assert.Contains(t, err.Error(), `may still have been generated on role "warden-source-role"`)
 }
 
+// An AppRole rotation rewrites the secret_id and its accessor, the keys its
+// factory declares, and nothing else; the old accessor is the cleanup's.
+func TestVaultDriver_PrepareRotation_RewritesOnlyDeclaredKeys(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/login"):
+			_, _ = w.Write([]byte(`{"auth":{"client_token":"s.source","accessor":"acc","lease_duration":3600}}`))
+		case strings.HasSuffix(r.URL.Path, "/secret-id"):
+			_, _ = w.Write([]byte(`{"data":{"secret_id":"secret-id-next","secret_id_accessor":"accessor-next"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":{"token_ttl":3600}}`))
+		}
+	}))
+	defer srv.Close()
+
+	factory := &VaultDriverFactory{}
+	raw, err := factory.Create(credential.NewConfig(map[string]string{
+		"vault_address":      srv.URL,
+		"tls_skip_verify":    "true",
+		"auth_method":        "approle",
+		"role_id":            "role-id",
+		"secret_id":          "secret-id",
+		"secret_id_accessor": "accessor",
+		"approle_mount":      "approle",
+		"role_name":          "warden-source-role",
+	}), testGatedLogger())
+	require.NoError(t, err)
+	driver := raw.(*VaultDriver)
+
+	before := driver.credSource.Config
+	newConfig, cleanupConfig, activateAfter, err := driver.PrepareRotation(context.TODO())
+	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, factory, false, before, newConfig)
+	assert.Equal(t, "secret-id-next", newConfig["secret_id"])
+	assert.Equal(t, "accessor-next", newConfig["secret_id_accessor"])
+	assert.Equal(t, "accessor", cleanupConfig["secret_id_accessor"])
+	assert.Zero(t, activateAfter)
+}
+
 func TestVaultDriver_CleanupRotation_EmptyAccessor(t *testing.T) {
 	driver := &VaultDriver{
 		credSource: &credential.CredSource{

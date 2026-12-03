@@ -433,8 +433,10 @@ func TestAzureDriver_PrepareRotation_AddsOnlyAndUsesGraphAppIdForm(t *testing.T)
 	)
 	d := newStubbedAzureDriver(stub)
 
+	before := d.credSource.Config
 	newConfig, cleanup, activateAfter, err := d.PrepareRotation(context.Background())
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &AzureDriverFactory{}, false, before, newConfig)
 
 	assert.EqualValues(t, 1, stub.addCalls.Load())
 	assert.EqualValues(t, 0, stub.removeCalls.Load(), "prepare must never remove a credential it cannot prove is its own")
@@ -567,6 +569,7 @@ func TestAzureDriver_PrepareSpecRotation_NeverRemovesOtherCredentials(t *testing
 	})}
 	newConfig, cleanup, _, err := d.PrepareSpecRotation(context.Background(), spec)
 	require.NoError(t, err)
+	assertRotationRewritesOnlyDeclared(t, &AzureDriverFactory{}, true, spec.Config, newConfig)
 
 	assert.EqualValues(t, 0, stub.removeCalls.Load())
 	assert.Len(t, stub.credsOf(workload), 3)

@@ -137,6 +137,27 @@ type RotationConfigValidator interface {
 	ValidateRotationConfig(config Config) error
 }
 
+// RotationManagedConfig is implemented by the factory of a driver that rotates.
+// It names the config keys a rotation rewrites with values of its own: the
+// operator writes them once, and from the first rotation on the stored value is
+// the rotation's while the one the operator wrote is revoked. Source and spec
+// reads list those a config holds as rotation_managed, so a client that keeps
+// config declared elsewhere (Terraform) stops comparing them instead of sending
+// a revoked value back.
+//
+// The lists are static: every key any configuration of the driver may have
+// rewritten, whatever its auth method. They are never enforced on a rotation,
+// whose new credential already exists upstream when its config is stored: a
+// rotation that rewrites a key its list misses is stored all the same and
+// logged. Each driver's rotation tests check its list.
+type RotationManagedConfig interface {
+	// RotationManagedFields returns the keys of a source's config that its
+	// PrepareRotation rewrites, and the keys of the config of a spec drawing on
+	// the source that its PrepareSpecRotation rewrites. Either may be nil. The
+	// caller only reads them.
+	RotationManagedFields() (source, spec []string)
+}
+
 // Rotatable is an optional interface for drivers that support credential rotation.
 // Credential sources can implement this to allow periodic rotation of their
 // authentication credentials (e.g., Vault AppRole secret_id, AWS IAM keys).

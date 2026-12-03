@@ -62,6 +62,7 @@ const alicloudTimestampFormat = "2006-01-02T15:04:05Z"
 var _ credential.SourceDriver = (*AlicloudDriver)(nil)
 var _ credential.SpecVerifier = (*AlicloudDriver)(nil)
 var _ credential.Rotatable = (*AlicloudDriver)(nil)
+var _ credential.RotationManagedConfig = (*AlicloudDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*AlicloudDriver)(nil)
 var _ credential.ExchangeMinter = (*AlicloudDriver)(nil)
 var _ credential.RotationConfigValidator = (*AlicloudDriverFactory)(nil)
@@ -192,6 +193,12 @@ func (f *AlicloudDriverFactory) ValidateConfig(config credential.Config) error {
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *AlicloudDriverFactory) SensitiveConfigFields() []string {
 	return []string{"access_key_secret", "ca_data"}
+}
+
+// RotationManagedFields names the keys PrepareRotation rewrites: the new
+// access key pair.
+func (f *AlicloudDriverFactory) RotationManagedFields() (source, spec []string) {
+	return []string{"access_key_id", "access_key_secret"}, nil
 }
 
 // StoredSecrets reports the secret config keys this source holds.

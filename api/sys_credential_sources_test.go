@@ -79,7 +79,7 @@ func TestSys_GetCredentialSource(t *testing.T) {
 			t.Errorf("expected GET, got %s", r.Method)
 		}
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data":{"name":"my-src","type":"vault","config":{"addr":"http://localhost:8200"},"rotation_period":7200,"next_rotation":"2026-01-01T00:00:00Z","last_rotation":"2025-12-31T00:00:00Z"}}`))
+		w.Write([]byte(`{"data":{"name":"my-src","type":"vault","config":{"addr":"http://localhost:8200"},"rotation_period":7200,"next_rotation":"2026-01-01T00:00:00Z","last_rotation":"2025-12-31T00:00:00Z","rotation_managed":["secret_id"]}}`))
 	}))
 	defer server.Close()
 
@@ -103,6 +103,9 @@ func TestSys_GetCredentialSource(t *testing.T) {
 	if out.LastRotation != "2025-12-31T00:00:00Z" {
 		t.Errorf("unexpected last_rotation: %s", out.LastRotation)
 	}
+	if len(out.RotationManaged) != 1 || out.RotationManaged[0] != "secret_id" {
+		t.Errorf("unexpected rotation_managed: %v", out.RotationManaged)
+	}
 }
 
 func TestSys_ListCredentialSources(t *testing.T) {
@@ -111,7 +114,7 @@ func TestSys_ListCredentialSources(t *testing.T) {
 			t.Error("expected warden-list=true")
 		}
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data":{"sources":[{"name":"s1","type":"vault","rotation_period":3600},{"name":"s2","type":"aws","config":{"region":"us-east-1"},"rotation_period":1800}]}}`))
+		w.Write([]byte(`{"data":{"sources":[{"name":"s1","type":"vault","rotation_period":3600},{"name":"s2","type":"aws","config":{"region":"us-east-1"},"rotation_period":1800,"rotation_managed":["access_key_id","secret_access_key"]}]}}`))
 	}))
 	defer server.Close()
 
@@ -131,6 +134,12 @@ func TestSys_ListCredentialSources(t *testing.T) {
 	}
 	if sources[1].Config["region"] != "us-east-1" {
 		t.Errorf("unexpected config: %v", sources[1].Config)
+	}
+	if sources[0].RotationManaged != nil {
+		t.Errorf("expected no rotation_managed, got %v", sources[0].RotationManaged)
+	}
+	if rm := sources[1].RotationManaged; len(rm) != 2 || rm[0] != "access_key_id" || rm[1] != "secret_access_key" {
+		t.Errorf("unexpected rotation_managed: %v", rm)
 	}
 }
 
