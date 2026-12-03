@@ -151,14 +151,12 @@ func runWrite(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to write to %s: %w", path, err)
 	}
 
-	// The server's warnings (a forced change, a deprecated key) go to stderr
-	// and stay in the structured output.
+	// The server's warnings (a forced change, a deprecated key, a parameter
+	// the endpoint ignored) go to stderr and stay in the structured output.
 	out := map[string]any{"path": path, "written": true}
-	if resource != nil {
-		if warnings := helpers.WarningsFromData(resource.Data); len(warnings) > 0 {
-			helpers.PrintWarnings(warnings)
-			out["warnings"] = warnings
-		}
+	if warnings := helpers.ResponseWarnings(resource); len(warnings) > 0 {
+		helpers.PrintWarnings(warnings)
+		out["warnings"] = warnings
 	}
 	return helpers.RenderMap(out, func() {
 		fmt.Printf("Success! Data written to: %s\n", path)

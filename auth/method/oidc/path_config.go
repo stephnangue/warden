@@ -326,8 +326,9 @@ func (b *oidcAuthBackend) handleConfigWrite(ctx context.Context, req *logical.Re
 		warnings = append(warnings, next.MFAOptions.Warnings()...)
 	}
 	if len(warnings) > 0 {
-		// In the data, where clients read warnings (the HTTP layer writes no
-		// other), and in Warnings, which the audit records.
+		// In the data, where every client reads warnings (one older than the
+		// response's own reads no other), and in Warnings, which the audit
+		// records; a client reading both shows each once.
 		resp.Data["warnings"] = warnings
 		for _, w := range warnings {
 			resp.AddWarning(w)

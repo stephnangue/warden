@@ -731,8 +731,8 @@ func (b *SystemBackend) handleCredentialSpecCreate(ctx context.Context, req *log
 // start failing unrelated edits (see credential.ConfigAssertionTTL). The warning keeps
 // the cap from being silent at the one moment an operator is looking.
 //
-// It rides in the response DATA under "warnings", not logical.Response.Warnings: the
-// HTTP layer serializes only the data, so the latter would never reach the operator.
+// It rides in the response DATA under "warnings", where every client reads warnings:
+// one older than the response's own warnings reads no other.
 // Nil when nothing is requested, nothing would be capped, or no issuer is configured.
 func (c *Core) assertionTTLWarnings(config credential.Config) []string {
 	requested := credential.RequestedAssertionTTL(config)

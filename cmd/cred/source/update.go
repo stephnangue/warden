@@ -82,7 +82,7 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 			"name":    name,
 			"updated": true,
 		})
-		helpers.PrintWarnings(helpers.WarningsFromData(resData))
+		helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 		return helpers.RenderMap(data, func() {
 			fmt.Printf("Success! Updated credential source: %s\n", name)
 		})

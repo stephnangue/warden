@@ -103,10 +103,8 @@ func runList(cmd *cobra.Command, args []string) error {
 	}
 
 	var rawRoles []any
-	var data map[string]any
 	if resource != nil && resource.Data != nil {
-		data = resource.Data
-		rawRoles, _ = data["roles"].([]any)
+		rawRoles, _ = resource.Data["roles"].([]any)
 	}
 
 	items := projectRoles(rawRoles)
@@ -114,7 +112,7 @@ func runList(cmd *cobra.Command, args []string) error {
 	// Failing mounts are reported on stderr without changing the exit code:
 	// one mount erroring must not hide the rest of the namespace's roles.
 	// Agents reading stdout JSON see a clean role list.
-	helpers.PrintWarnings(helpers.WarningsFromData(data))
+	helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 
 	return helpers.RenderList(items, func() {
 		printRolesTable(items)

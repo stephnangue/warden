@@ -192,7 +192,7 @@ func runCreateWithJSON(c *api.Client, name string, payload map[string]any) error
 		"name":    name,
 		"created": true,
 	})
-	helpers.PrintWarnings(helpers.WarningsFromData(resData))
+	helpers.PrintWarnings(helpers.ResponseWarnings(resource))
 	return helpers.RenderMap(data, func() {
 		fmt.Printf("Success! Created credential source: %s\n", name)
 	})

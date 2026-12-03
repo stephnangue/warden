@@ -352,6 +352,87 @@ func TestWriteLogicalResponse_NilBody(t *testing.T) {
 	assert.Empty(t, w.Body.String())
 }
 
+// A response's warnings ride beside its data, and alone when it has none.
+// Without warnings the body is the data alone, as before; an error's body
+// stays its errors.
+func TestWriteLogicalResponse_Warnings(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		resp *logical.Response
+		want string
+	}{
+		{"data and warnings", &logical.Response{Data: map[string]any{"a": 1}, Warnings: []string{"w1", "w2"}}, `{"data":{"a":1},"warnings":["w1","w2"]}`},
+		{"warnings alone", &logical.Response{Warnings: []string{"w1"}}, `{"warnings":["w1"]}`},
+		{"data alone", &logical.Response{Data: map[string]any{"a": 1}}, `{"data":{"a":1}}`},
+		{"an empty warning list", &logical.Response{Data: map[string]any{"a": 1}, Warnings: []string{}}, `{"data":{"a":1}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			writeLogicalResponse(w, tc.resp)
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			assert.Equal(t, tc.want, w.Body.String())
+		})
+	}
+
+	w := httptest.NewRecorder()
+	writeLogicalResponse(w, &logical.Response{StatusCode: http.StatusBadRequest, Err: errors.New("bad"), Warnings: []string{"w1"}})
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), `"errors"`)
+	assert.NotContains(t, w.Body.String(), "w1")
+
+	// A handler that answers 204 with warnings answers 200, since a 204
+	// carries no body; with nothing to report it stays 204.
+	w = httptest.NewRecorder()
+	writeLogicalResponse(w, &logical.Response{StatusCode: http.StatusNoContent, Warnings: []string{"w1"}})
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, `{"warnings":["w1"]}`, w.Body.String())
+	w = httptest.NewRecorder()
+	writeLogicalResponse(w, &logical.Response{StatusCode: http.StatusNoContent})
+	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Empty(t, w.Body.String())
+
+	// A body of its own, as gateway traffic carries, is written as it is, and a
+	// streamed response is left alone: warnings never change either.
+	w = httptest.NewRecorder()
+	writeLogicalResponse(w, &logical.Response{StatusCode: http.StatusAccepted, Body: []byte("upstream"), Warnings: []string{"w1"}})
+	assert.Equal(t, http.StatusAccepted, w.Code)
+	assert.Equal(t, "upstream", w.Body.String())
+	w = httptest.NewRecorder()
+	writeLogicalResponse(w, &logical.Response{Streamed: true, Warnings: []string{"w1"}})
+	assert.Empty(t, w.Body.String())
+	assert.Empty(t, w.Header())
+}
+
+// discardResponseWriter is an http.ResponseWriter that keeps nothing, so a
+// benchmark measures the writer alone.
+type discardResponseWriter struct{ h http.Header }
+
+func (d *discardResponseWriter) Header() http.Header         { return d.h }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(int)             {}
+
+// The writer's cost for the common answer, data and no warnings, and for one
+// that carries warnings.
+func BenchmarkWriteLogicalResponse(b *testing.B) {
+	w := &discardResponseWriter{h: http.Header{}}
+	data := map[string]any{"name": "deploy", "policies": []string{"deploy"}, "ttl": 3600}
+	for _, bc := range []struct {
+		name string
+		resp *logical.Response
+	}{
+		{"data", &logical.Response{Data: data}},
+		{"data+warnings", &logical.Response{Data: data, Warnings: []string{"Endpoint ignored these unrecognized parameters: [max_age]"}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				writeLogicalResponse(w, bc.resp)
+			}
+		})
+	}
+}
+
 // =============================================================================
 // Integration Tests for handleLogical
 // =============================================================================

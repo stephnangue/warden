@@ -141,7 +141,7 @@ func (c *Sys) CreateCredentialSpecWithContext(ctx context.Context, name string, 
 	if v, ok := resource.Data["rotation_period"]; ok {
 		output.RotationPeriod = parseDurationFromSeconds(v)
 	}
-	output.Warnings = parseWarnings(resource.Data["warnings"])
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }
@@ -328,7 +328,7 @@ func (c *Sys) UpdateCredentialSpecWithContext(ctx context.Context, name string, 
 	if msg, ok := resource.Data["message"].(string); ok {
 		output.Message = msg
 	}
-	output.Warnings = parseWarnings(resource.Data["warnings"])
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }
@@ -438,7 +438,7 @@ func (c *Sys) AuthorizeCredentialSpecWithContext(ctx context.Context, name strin
 	if v, ok := resource.Data["issuer"].(string); ok {
 		output.Issuer = v
 	}
-	output.Warnings = parseWarnings(resource.Data["warnings"])
+	output.Warnings = resource.Warnings
 	return output, nil
 }
 
@@ -488,6 +488,6 @@ func (c *Sys) ConnectCredentialSpecWithContext(ctx context.Context, name string,
 	if v, ok := resource.Data["message"].(string); ok {
 		output.Message = v
 	}
-	output.Warnings = parseWarnings(resource.Data["warnings"])
+	output.Warnings = resource.Warnings
 	return output, nil
 }

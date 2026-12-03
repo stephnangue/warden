@@ -53,6 +53,37 @@ func TestWrite_PrintsWarnings(t *testing.T) {
 	assert.Contains(t, stdout.String(), `"written": true`)
 }
 
+// A parameter the endpoint ignored comes back as a warning of the response,
+// with no data: the write prints it like the others.
+func TestWrite_PrintsIgnoredParameters(t *testing.T) {
+	const warning = "Endpoint ignored these unrecognized parameters: [max_age]"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"warnings":["` + warning + `"]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	client.SetMaxRetries(0)
+	helpers.SetTestClient(client)
+	helpers.SetOutputFormat("json")
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	helpers.SetErrorWriter(stderr)
+	t.Cleanup(func() {
+		helpers.SetTestClient(nil)
+		helpers.SetOutputFormat("")
+		helpers.ResetWriters()
+	})
+
+	require.NoError(t, runWrite(nil, []string{"sys/identity/group/ci", "max_age=10m"}))
+	assert.Equal(t, "warning: "+warning+"\n", stderr.String())
+	assert.Contains(t, stdout.String(), warning, "the structured output keeps it")
+}
+
 // writeWithStdin runs a write with stdin replaced and returns the body the
 // server received. A write that blocks on stdin fails the test.
 func writeWithStdin(t *testing.T, stdin *os.File, args ...string) string {

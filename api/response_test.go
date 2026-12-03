@@ -1,9 +1,11 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -230,5 +232,74 @@ func TestResponse_Error_NonHealthPathStillErrors(t *testing.T) {
 				t.Errorf("StatusCode = %d; want %d", respErr.StatusCode, tc.code)
 			}
 		})
+	}
+}
+
+// A resource's warnings are its data's, then the response's own, each once;
+// its data keeps them as sent. Warnings alone are an answer with no data. A
+// raw body stays the data, its warnings read when they are a list of strings.
+func TestParseResource_Warnings(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		body         string
+		wantData     map[string]any
+		wantWarnings []string
+	}{
+		{
+			name:         "data and response",
+			body:         `{"data":{"a":"b","warnings":["capped"]},"warnings":["Endpoint ignored these unrecognized parameters: [max_age]"]}`,
+			wantData:     map[string]any{"a": "b", "warnings": []any{"capped"}},
+			wantWarnings: []string{"capped", "Endpoint ignored these unrecognized parameters: [max_age]"},
+		},
+		{
+			name:         "the same warning in both",
+			body:         `{"data":{"warnings":["bearer from now on"]},"warnings":["bearer from now on"]}`,
+			wantData:     map[string]any{"warnings": []any{"bearer from now on"}},
+			wantWarnings: []string{"bearer from now on"},
+		},
+		{
+			name:         "warnings alone",
+			body:         `{"warnings":["Endpoint ignored these unrecognized parameters: [typo]"]}`,
+			wantWarnings: []string{"Endpoint ignored these unrecognized parameters: [typo]"},
+		},
+		{
+			name:         "a raw body",
+			body:         `{"status":"ok","warnings":["degraded"]}`,
+			wantData:     map[string]any{"status": "ok", "warnings": []any{"degraded"}},
+			wantWarnings: []string{"degraded"},
+		},
+		{
+			name:     "warnings of another shape",
+			body:     `{"warnings":5}`,
+			wantData: map[string]any{"warnings": json.Number("5")},
+		},
+		{
+			name:     "no warnings",
+			body:     `{"data":{"a":"b"}}`,
+			wantData: map[string]any{"a": "b"},
+		},
+		{
+			name:         "null data with warnings",
+			body:         `{"data":null,"warnings":["Endpoint ignored these unrecognized parameters: [typo]"]}`,
+			wantWarnings: []string{"Endpoint ignored these unrecognized parameters: [typo]"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := ParseResource(strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("ParseResource: %v", err)
+			}
+			if !reflect.DeepEqual(r.Data, tc.wantData) {
+				t.Errorf("Data = %#v; want %#v", r.Data, tc.wantData)
+			}
+			if !reflect.DeepEqual(r.Warnings, tc.wantWarnings) {
+				t.Errorf("Warnings = %q; want %q", r.Warnings, tc.wantWarnings)
+			}
+		})
+	}
+
+	// Errors beside warnings are an error: the warnings don't make it data.
+	if _, err := ParseResource(strings.NewReader(`{"errors":["denied"],"warnings":["w"]}`)); err == nil || err.Error() != "denied" {
+		t.Errorf("errors with warnings: err = %v; want denied", err)
 	}
 }

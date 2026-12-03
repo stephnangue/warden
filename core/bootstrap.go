@@ -783,8 +783,18 @@ func (r *bootstrapRun) send(ctx context.Context, op logical.Operation, path stri
 	if res.err != nil && res.code < 400 {
 		res.code = http.StatusInternalServerError
 	}
-	if resp != nil && resp.Data != nil {
-		res.warnings, _ = resp.Data["warnings"].([]string)
+	if resp != nil {
+		// The data's warnings, then the response's own (a key of the
+		// declaration the endpoint ignored), each once: an endpoint may put
+		// the same warning in both. Clipped, so appending never writes into
+		// an array the handler may still hold.
+		data, _ := resp.Data["warnings"].([]string)
+		res.warnings = slices.Clip(data)
+		for _, w := range resp.Warnings {
+			if !slices.Contains(res.warnings, w) {
+				res.warnings = append(res.warnings, w)
+			}
+		}
 	}
 	return res
 }

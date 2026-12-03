@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stephnangue/warden/api"
 )
 
 // setupCapture swaps the package-level writers for in-memory buffers and
@@ -423,14 +425,11 @@ func TestPrintWarnings_None(t *testing.T) {
 	}
 }
 
-func TestWarningsFromData(t *testing.T) {
-	if got := WarningsFromData(nil); got != nil {
-		t.Errorf("nil data: got %q", got)
+func TestResponseWarnings(t *testing.T) {
+	if got := ResponseWarnings(nil); got != nil {
+		t.Errorf("no response: got %q", got)
 	}
-	if got := WarningsFromData(map[string]any{"name": "x"}); got != nil {
-		t.Errorf("absent warnings: got %q", got)
-	}
-	got := WarningsFromData(map[string]any{"warnings": []any{"a", 7, "", "b"}})
+	got := ResponseWarnings(&api.Resource{Data: map[string]any{"warnings": []any{"a"}}, Warnings: []string{"a", "b"}})
 	if !reflect.DeepEqual(got, []string{"a", "b"}) {
 		t.Errorf("got %q, want [a b]", got)
 	}

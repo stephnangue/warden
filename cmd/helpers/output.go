@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mattn/go-isatty"
+	"github.com/stephnangue/warden/api"
 )
 
 type Format string
@@ -493,19 +494,12 @@ func PrintWarnings(warnings []string) {
 	}
 }
 
-// WarningsFromData extracts a server response's "warnings" (a JSON array) as
-// strings, for commands that read the raw response data rather than a typed API
-// output. Nil when absent.
-func WarningsFromData(data map[string]any) []string {
-	items, ok := data["warnings"].([]any)
-	if !ok {
+// ResponseWarnings returns a server response's warnings, those of its data and
+// its own (a parameter the endpoint ignored), for commands that read the raw
+// response rather than a typed API output. Nil for no response.
+func ResponseWarnings(resource *api.Resource) []string {
+	if resource == nil {
 		return nil
 	}
-	var out []string
-	for _, it := range items {
-		if s, ok := it.(string); ok && s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
+	return resource.Warnings
 }

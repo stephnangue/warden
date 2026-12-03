@@ -55,7 +55,7 @@ func (c *Sys) ListAuthWithWarnings(ctx context.Context) (map[string]*AuthMountOu
 		return nil, nil, err
 	}
 
-	return mounts, parseWarnings(resource.Data["warnings"]), nil
+	return mounts, resource.Warnings, nil
 }
 
 func (c *Sys) EnableAuth(path string, authInfo *AuthMountInput) error {
@@ -124,11 +124,11 @@ func (c *Sys) DisableAuthWithOptions(ctx context.Context, path string, opts *Dis
 	}
 
 	resource, perr := ParseResource(resp.Body)
-	if perr != nil || resource == nil || resource.Data == nil {
+	if perr != nil || resource == nil {
 		// The mount is disabled; a body that does not parse only loses warnings.
 		return nil, nil
 	}
-	return parseWarnings(resource.Data["warnings"]), nil
+	return resource.Warnings, nil
 }
 
 func (c *Sys) AuthInfo(path string) (*AuthMountOutput, error) {
@@ -160,7 +160,7 @@ func (c *Sys) AuthInfoWithContext(ctx context.Context, path string) (*AuthMountO
 	if err != nil {
 		return nil, err
 	}
-	result.Warnings = parseWarnings(resource.Data["warnings"])
+	result.Warnings = resource.Warnings
 
 	return &result, err
 }

@@ -147,15 +147,18 @@ func (b *Backend) HandleRequest(ctx context.Context, req *logical.Request) (*log
 	var ignored []string
 	for k, v := range req.Data {
 		raw[k] = v
-		if !path.TakesArbitraryInput && path.Fields[k] == nil {
+		if !path.TakesArbitraryInput && path.Fields[k] == nil && !req.IsControlParameter(k) {
 			ignored = append(ignored, k)
 		}
 	}
 
 	var replaced []string
 	for k, v := range captures {
-		if raw[k] != nil {
-			replaced = append(replaced, k)
+		// A body that repeats the path's value replaces nothing.
+		if old := raw[k]; old != nil {
+			if s, ok := old.(string); !ok || s != v {
+				replaced = append(replaced, k)
+			}
 		}
 		raw[k] = v
 	}
@@ -214,14 +217,19 @@ func (b *Backend) HandleRequest(ctx context.Context, req *logical.Request) (*log
 		return resp, err
 	}
 
-	switch resp {
-	case nil:
-	default:
-		sort.Strings(ignored)
+	// A handler that answers nothing still reports what the request sent in
+	// vain: without a response to carry it, a misspelled parameter would go
+	// unnoticed.
+	if resp == nil && (len(ignored) != 0 || len(replaced) != 0) {
+		resp = &logical.Response{}
+	}
+	if resp != nil {
 		if len(ignored) != 0 {
+			sort.Strings(ignored)
 			resp.AddWarning(fmt.Sprintf("Endpoint ignored these unrecognized parameters: %v", ignored))
 		}
 		if len(replaced) != 0 {
+			sort.Strings(replaced)
 			resp.AddWarning(fmt.Sprintf("Endpoint replaced the value of these parameters with the values captured from the endpoint's path: %v", replaced))
 		}
 	}

@@ -118,7 +118,7 @@ func (c *Sys) CreateCredentialSourceWithContext(ctx context.Context, name string
 	if rp, ok := resource.Data["rotation_period"]; ok {
 		output.RotationPeriod = parseDurationFromSeconds(rp)
 	}
-	output.Warnings = parseWarnings(resource.Data["warnings"])
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }
@@ -275,7 +275,7 @@ func (c *Sys) UpdateCredentialSourceWithContext(ctx context.Context, name string
 	if msg, ok := resource.Data["message"].(string); ok {
 		output.Message = msg
 	}
-	output.Warnings = parseWarnings(resource.Data["warnings"])
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }

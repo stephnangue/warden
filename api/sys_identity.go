@@ -195,7 +195,7 @@ func (c *Sys) groupRequest(ctx context.Context, r *Request) (*Group, error) {
 	if resource == nil || resource.Data == nil {
 		return nil, errors.New("data from server response is empty")
 	}
-	return decodeGroup(resource.Data)
+	return decodeGroup(resource.dataWithWarnings())
 }
 
 // CreateGroup creates the group name in the client's namespace.
@@ -281,11 +281,11 @@ func (c *Sys) DeleteGroupWithContext(ctx context.Context, name, groupType, expec
 		return nil, err
 	}
 	resource, perr := ParseResource(resp.Body)
-	if perr != nil || resource == nil || resource.Data == nil {
+	if perr != nil || resource == nil {
 		// The group is deleted; a body that does not parse only loses warnings.
 		return nil, nil
 	}
-	return parseWarnings(resource.Data["warnings"]), nil
+	return resource.Warnings, nil
 }
 
 // GroupFilter narrows a group listing. Zero fields match every group.
@@ -613,7 +613,7 @@ func (c *Sys) dataRequest(ctx context.Context, r *Request, out any, what string)
 	if resource == nil || resource.Data == nil {
 		return errors.New("data from server response is empty")
 	}
-	return decodeData(resource.Data, out, what)
+	return decodeData(resource.dataWithWarnings(), out, what)
 }
 
 func (c *Sys) entityRequest(ctx context.Context, r *Request) (*Entity, error) {
@@ -978,11 +978,11 @@ func (c *Sys) DeleteEntityWithContext(ctx context.Context, name, expectedHash st
 		return nil, err
 	}
 	resource, perr := ParseResource(resp.Body)
-	if perr != nil || resource == nil || resource.Data == nil {
+	if perr != nil || resource == nil {
 		// The entity is deleted; a body that does not parse only loses warnings.
 		return nil, nil
 	}
-	return parseWarnings(resource.Data["warnings"]), nil
+	return resource.Warnings, nil
 }
 
 // ListEntities lists the entities of the client's namespace that f selects

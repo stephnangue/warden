@@ -101,9 +101,9 @@ func RemovedConfigWarnings(keys []string) []string {
 	return out
 }
 
-// SetWarnings puts warnings under data["warnings"] when there are any. A
-// config read's warnings reach an HTTP client only in the response data: a
-// response's Warnings field is not serialized.
+// SetWarnings puts warnings under data["warnings"] when there are any: in the
+// data, where every client reads warnings, one older than the response's own
+// warnings reading no other.
 func SetWarnings(data map[string]any, warnings []string) {
 	if len(warnings) > 0 {
 		data["warnings"] = warnings

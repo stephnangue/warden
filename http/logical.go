@@ -163,7 +163,9 @@ func errorToStatusCode(err error) int {
 }
 
 // writeLogicalResponse writes the logical.Response to the HTTP response.
-// It copies headers, status code, and body from the logical response.
+// It copies headers, status code, and body from the logical response: its
+// Body as is, else its error, else {"data", "warnings"} with each key only
+// when it has a value.
 func writeLogicalResponse(w http.ResponseWriter, resp *logical.Response) {
 	if resp == nil {
 		w.WriteHeader(http.StatusNoContent)
@@ -184,6 +186,10 @@ func writeLogicalResponse(w http.ResponseWriter, resp *logical.Response) {
 
 	// Determine the body to write
 	var body []byte
+	status := resp.StatusCode
+	if status <= 0 {
+		status = http.StatusOK
+	}
 	if resp.Body != nil && len(resp.Body) > 0 {
 		body = resp.Body
 	} else if resp.Err != nil {
@@ -193,21 +199,29 @@ func writeLogicalResponse(w http.ResponseWriter, resp *logical.Response) {
 		if err == nil {
 			body = jsonBody
 		}
-	} else if resp.Data != nil {
-		// Serialize Data to JSON if Body is not set
+	} else if resp.Data != nil || len(resp.Warnings) > 0 {
+		// The data, and the warnings the request raised (a parameter the
+		// endpoint ignored, a value it replaced), each only when present.
 		w.Header().Set("Content-Type", "application/json")
-		jsonBody, err := json.Marshal(map[string]any{"data": resp.Data})
+		payload := make(map[string]any, 2)
+		if resp.Data != nil {
+			payload["data"] = resp.Data
+		}
+		if len(resp.Warnings) > 0 {
+			payload["warnings"] = resp.Warnings
+		}
+		jsonBody, err := json.Marshal(payload)
 		if err == nil {
 			body = jsonBody
 		}
+		// A 204 carries no body, so a handler that answered 204 with warnings
+		// to report answers 200: the warnings are what the caller must see.
+		if status == http.StatusNoContent {
+			status = http.StatusOK
+		}
 	}
 
-	// Write status code
-	if resp.StatusCode > 0 {
-		w.WriteHeader(resp.StatusCode)
-	} else {
-		w.WriteHeader(http.StatusOK)
-	}
+	w.WriteHeader(status)
 
 	// Write body
 	if len(body) > 0 {
