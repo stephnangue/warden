@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,6 +17,25 @@ import (
 
 // maskMountConfigValue is the default mask used for sensitive mount config fields
 const maskMountConfigValue = "*************"
+
+// refuseMaskedMountConfig refuses an enable whose config holds the mask a read
+// shows in place of a sensitive value. The config is read output sent back, as
+// enabling a mount again from its read does, and a new mount has nothing
+// stored behind the mask: stored, the mask would become the secret.
+func refuseMaskedMountConfig(config map[string]any) error {
+	var keys []string
+	for k, v := range config {
+		if s, ok := v.(string); ok && s == maskMountConfigValue {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	return logical.ErrBadRequestf("config %s: %q is what a read shows in place of a secret, and a new mount has none stored behind it; send the value itself",
+		strings.Join(keys, ", "), maskMountConfigValue)
+}
 
 // maskMountConfig masks sensitive fields in mount configuration based on the backend's
 // SensitiveFieldsProvider implementation
@@ -133,6 +153,9 @@ func (b *SystemBackend) handleAuthCreate(ctx context.Context, req *logical.Reque
 	// Configuration keys of the role era load ignored (with a warning) from
 	// an existing mount, but a new mount is refused them.
 	if err := authhelper.RefuseRemovedConfigKeys(config); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+	if err := refuseMaskedMountConfig(config); err != nil {
 		return logical.ErrorResponse(err), nil
 	}
 

@@ -59,6 +59,48 @@ func TestSystemBackend_HandleAuthCreate(t *testing.T) {
 	assert.Equal(t, "test-auth/", resp.Data["path"])
 }
 
+// An enable whose config holds the read mask is read output sent back: a new
+// mount has nothing stored behind it, so it is refused rather than stored as
+// the secret. Auth methods and providers alike.
+func TestSystemBackend_EnableRefusesMaskedConfig(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	core.authMethods["mock"] = MockProviderFactory
+	core.providers["mock"] = MockProviderFactory
+
+	var authSchema map[string]*framework.FieldSchema
+	for _, p := range backend.pathAuth() {
+		if p.Fields["type"] != nil {
+			authSchema = p.Fields
+		}
+	}
+	require.NotNil(t, authSchema, "the enable path")
+	raw := map[string]interface{}{
+		"path":   "copied",
+		"type":   "mock",
+		"config": map[string]interface{}{"token_reviewer_jwt": maskMountConfigValue, "host": "https://kube"},
+	}
+	resp, err := backend.handleAuthCreate(ctx, createTestRequest(logical.CreateOperation, "auth/copied", raw),
+		createFieldData(authSchema, raw))
+	require.NoError(t, err)
+	require.NotNil(t, resp.Err)
+	assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+	assert.Contains(t, resp.Err.Error(), "config token_reviewer_jwt:")
+	core.authLock.RLock()
+	entry, err := core.auth.findByPath(ctx, "copied/")
+	core.authLock.RUnlock()
+	require.NoError(t, err)
+	assert.Nil(t, entry, "nothing was mounted")
+
+	raw["path"] = "copied-provider"
+	resp, err = backend.handleProviderCreate(ctx, createTestRequest(logical.CreateOperation, "providers/copied-provider", raw),
+		createFieldData(backend.pathProviders()[1].Fields, raw))
+	require.NoError(t, err)
+	require.NotNil(t, resp.Err)
+	assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+
+	assert.NoError(t, refuseMaskedMountConfig(map[string]any{"token_reviewer_jwt": "real", "n": 5}))
+}
+
 func TestSystemBackend_HandleAuthCreate_UnsupportedType(t *testing.T) {
 	backend, ctx, _ := setupTestSystemBackend(t)
 

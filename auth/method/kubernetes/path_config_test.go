@@ -155,3 +155,48 @@ func TestHandleConfigWrite_PartialUpdate_PreservesUnsetFields(t *testing.T) {
 	assert.Equal(t, maskedSecret, rResp.Data["token_reviewer_jwt"])
 	assert.Equal(t, "https://initial-issuer", rResp.Data["issuer"])
 }
+
+// A config read and written back, merged or replacing, keeps the stored
+// token: the mask a read returns stands for it. A token sent is stored.
+func TestHandleConfigWrite_MaskWrittenBackKeepsToken(t *testing.T) {
+	b, ctx := newTestBackend(t)
+	write := func(raw map[string]any, replace bool) {
+		t.Helper()
+		resp, err := b.handleConfigWrite(ctx, &logical.Request{Replace: replace},
+			&framework.FieldData{Raw: raw, Schema: b.pathConfig().Fields})
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+	}
+	readBack := func() map[string]any {
+		t.Helper()
+		resp, err := b.handleConfigRead(ctx, &logical.Request{},
+			&framework.FieldData{Raw: map[string]any{}, Schema: b.pathConfig().Fields})
+		require.NoError(t, err)
+		delete(resp.Data, "warnings")
+		return resp.Data
+	}
+
+	write(map[string]any{"kubernetes_host": "https://kube", "tls_skip_verify": true, "token_reviewer_jwt": "reviewer-initial"}, false)
+	for _, replace := range []bool{false, true} {
+		data := readBack()
+		require.Equal(t, maskedSecret, data["token_reviewer_jwt"])
+		write(data, replace)
+		assert.Equal(t, "reviewer-initial", b.config.TokenReviewerJWT, "replace=%v", replace)
+	}
+
+	data := readBack()
+	data["token_reviewer_jwt"] = "reviewer-next"
+	write(data, false)
+	assert.Equal(t, "reviewer-next", b.config.TokenReviewerJWT)
+
+	// With no token stored the mask stands for nothing: it is refused, not
+	// read as an empty token that would switch the mount to self-review.
+	write(map[string]any{"token_reviewer_jwt": ""}, false)
+	resp, err := b.handleConfigWrite(ctx, &logical.Request{},
+		&framework.FieldData{Raw: map[string]any{"token_reviewer_jwt": maskedSecret}, Schema: b.pathConfig().Fields})
+	require.NoError(t, err)
+	require.NotNil(t, resp.Err)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), "none is stored")
+	assert.Empty(t, b.config.TokenReviewerJWT, "the refused write changed nothing")
+}

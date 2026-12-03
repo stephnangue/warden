@@ -120,6 +120,9 @@ func (b *SystemBackend) handleProviderCreate(ctx context.Context, req *logical.R
 	if err := framework.RefuseUserAuthRole(config); err != nil {
 		return logical.ErrorResponse(err), nil
 	}
+	if err := refuseMaskedMountConfig(config); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 
 	// Create mount entry
 	entry := &MountEntry{
