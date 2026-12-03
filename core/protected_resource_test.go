@@ -3,6 +3,9 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,6 +119,40 @@ func TestProtectedResourceMetadata(t *testing.T) {
 		var doc ProtectedResourceMetadata
 		require.NoError(t, json.Unmarshal(body, &doc))
 		assert.Equal(t, "nodesc", doc.ResourceName)
+	})
+
+	t.Run("a description tuned while the document is served", func(t *testing.T) {
+		// A provider's tune rewrites the router's own entry under the mounts
+		// lock, while this unauthenticated endpoint reads it; -race checks the
+		// read is under the lock too.
+		core := prmTestCore(t, cfg)
+		entry := core.router.MatchingMountEntry(rootCtx(), "github/")
+		require.NotNil(t, entry)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := range 50 {
+				core.mountsLock.Lock()
+				entry.Description = fmt.Sprintf("GitHub, tuned %d", i)
+				core.mountsLock.Unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				body, _, err := core.ProtectedResourceMetadata(ctx, "/v1/github")
+				if !assert.NoError(t, err) {
+					return
+				}
+				var doc ProtectedResourceMetadata
+				if assert.NoError(t, json.Unmarshal(body, &doc)) {
+					assert.True(t, strings.HasPrefix(doc.ResourceName, "GitHub"), doc.ResourceName)
+				}
+			}
+		}()
+		wg.Wait()
 	})
 
 	t.Run("non-canonical paths are refused", func(t *testing.T) {

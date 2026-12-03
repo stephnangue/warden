@@ -95,11 +95,18 @@ func (c *Core) ProtectedResourceMetadata(ctx context.Context, suffix string) ([]
 		return nil, 0, err
 	}
 
+	// A provider's tune rewrites the description of this very entry, the
+	// router's, under the mounts lock: it is read under that lock, held for
+	// the copy alone.
+	c.mountsLock.RLock()
+	name := entry.Description
+	c.mountsLock.RUnlock()
+
 	doc := &ProtectedResourceMetadata{
 		Resource:               joinResourceURL(cfg.ResourceURL, suffix),
 		AuthorizationServers:   servers,
 		BearerMethodsSupported: []string{"header"},
-		ResourceName:           entry.Description,
+		ResourceName:           name,
 		ResourceDocumentation:  cfg.ResourceDocumentation,
 	}
 	if doc.ResourceName == "" {
