@@ -541,6 +541,10 @@ func (m *RotationManager) RegisterSpec(ctx context.Context, specName, sourceName
 func (m *RotationManager) register(ctx context.Context, entry *RotationEntry) error {
 	key := m.buildEntryKey(entry)
 
+	// Once stored, the entry is shared: a worker or a period update writes
+	// these under entry.mu, so the log takes them now.
+	period, next := entry.RotationPeriod, entry.NextAction
+
 	// Persist entry to storage FIRST (durability)
 	if m.storage != nil {
 		if err := m.persistEntry(entry); err != nil {
@@ -582,14 +586,14 @@ func (m *RotationManager) register(ctx context.Context, entry *RotationEntry) er
 		m.log.Debug("registered spec for rotation",
 			logger.String("spec", entry.SpecName),
 			logger.String("source", entry.SourceName),
-			logger.String("period", entry.RotationPeriod.String()),
-			logger.Time("next_rotation", entry.NextAction))
+			logger.String("period", period.String()),
+			logger.Time("next_rotation", next))
 	} else {
 		m.log.Debug("registered source for rotation",
 			logger.String("source", entry.SourceName),
 			logger.String("type", entry.SourceType),
-			logger.String("period", entry.RotationPeriod.String()),
-			logger.Time("next_rotation", entry.NextAction))
+			logger.String("period", period.String()),
+			logger.Time("next_rotation", next))
 	}
 
 	return nil
