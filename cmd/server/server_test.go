@@ -374,6 +374,7 @@ func TestPreflight_Errors(t *testing.T) {
 		"auth0":     {"bootstrap {\n auth \"jwt\" \"auth0\" { config = {} }\n}", `bootstrap: auth "auth0": path cannot start with reserved prefix: auth`},
 		"system":    {"bootstrap {\n auth \"jwt\" \"system\" { config = {} }\n}", `bootstrap: auth "system": path cannot start with reserved prefix: sys`},
 		"_x":        {"bootstrap {\n auth \"jwt\" \"_x\" { config = {} }\n}", `bootstrap: auth "_x": path cannot start with hyphen or underscore`},
+		"ci/tune":   {"bootstrap {\n auth \"jwt\" \"ci/tune\" { config = {} }\n}", `bootstrap: auth "ci/tune": an auth method can't be enabled at ci/tune/: its last segment is "tune"`},
 		"a prefix":  {"bootstrap {\n auth \"jwt\" \"ci\" { config = {} }\n auth \"jwt\" \"ci/sub\" { config = {} }\n}", `bootstrap: auth "ci/sub": its path is under the declared path "ci"`},
 		"33 groups": {"bootstrap {\n" + pfOIDC + "\n" + groups(32) + "}", "bootstrap: 33 group blocks; a bootstrap block holds at most 32"},
 		// 17 groups of 16 rules of 2 selectors, beside platform-admins: 546.

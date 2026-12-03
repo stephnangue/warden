@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -751,6 +752,34 @@ func TestSys_TuneMount(t *testing.T) {
 			t.Fatalf("TuneMount with empty config failed: %v", err)
 		}
 	})
+
+	t.Run("returns the server's warnings", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/sys/providers/aws/tune" {
+				t.Errorf("expected path /v1/sys/providers/aws/tune, got %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"data":{"path":"aws/","description":"Production AWS"},"warnings":["Endpoint ignored these unrecognized parameters: [descripton]"]}`))
+		}))
+		defer server.Close()
+
+		config := DefaultConfig()
+		config.Address = server.URL
+
+		client, err := NewClient(config)
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		warnings, err := client.Sys().TuneMountWithWarnings(context.Background(), "aws/",
+			map[string]any{"descripton": "Production AWS"})
+		if err != nil {
+			t.Fatalf("TuneMountWithWarnings failed: %v", err)
+		}
+		if len(warnings) != 1 || warnings[0] != "Endpoint ignored these unrecognized parameters: [descripton]" {
+			t.Fatalf("warnings = %q, want the ignored parameter", warnings)
+		}
+	})
 }
 
 func TestSys_TuneMountWithContext(t *testing.T) {
@@ -811,8 +840,9 @@ func TestSys_TuneMountWithContext(t *testing.T) {
 func TestSys_MountConfig(t *testing.T) {
 	t.Run("successfully retrieves mount configuration", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/sys/providers/database/tune" {
-				t.Errorf("expected path /v1/sys/providers/database/tune, got %s", r.URL.Path)
+			// The mount itself: its tune path takes writes only.
+			if r.URL.Path != "/v1/sys/providers/database" {
+				t.Errorf("expected path /v1/sys/providers/database, got %s", r.URL.Path)
 			}
 			if r.Method != http.MethodGet {
 				t.Errorf("expected GET method, got %s", r.Method)
@@ -844,6 +874,9 @@ func TestSys_MountConfig(t *testing.T) {
 
 		if mountConfig == nil {
 			t.Fatal("expected mount config, got nil")
+		}
+		if _, err := client.Sys().MountConfig("database/"); err != nil {
+			t.Fatalf("MountConfig of a normalized path failed: %v", err)
 		}
 
 		// The values might come back as float64 or as other numeric types depending on JSON parsing
@@ -1181,8 +1214,7 @@ func TestSys_MountE2E(t *testing.T) {
 	t.Run("complete mount lifecycle", func(t *testing.T) {
 		// Track state across multiple requests
 		mounted := false
-		defaultLeaseTTL := 3600
-		maxLeaseTTL := 7200
+		description := "Database secrets engine"
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -1208,30 +1240,26 @@ func TestSys_MountE2E(t *testing.T) {
 				// Mount
 				mounted = true
 				w.WriteHeader(http.StatusNoContent)
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/sys/providers/database/tune":
-				// Get mount config
-				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(fmt.Sprintf(`{
-					"data": {
-						"default_lease_ttl": %d,
-						"max_lease_ttl": %d
-					}
-				}`, defaultLeaseTTL, maxLeaseTTL)))
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/sys/providers/database/tune":
 				// Tune mount
-				defaultLeaseTTL = 7200
-				maxLeaseTTL = 14400
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("tune body: %v", err)
+				}
+				if d, ok := body["description"].(string); ok {
+					description = d
+				}
 				w.WriteHeader(http.StatusNoContent)
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/sys/providers/database":
 				// Get mount info
 				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(`{
+				w.Write([]byte(fmt.Sprintf(`{
 					"data": {
 						"type": "database",
-						"description": "Database secrets engine",
+						"description": %q,
 						"accessor": "database_accessor_123"
 					}
-				}`))
+				}`, description)))
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/sys/providers/database":
 				// Unmount
 				mounted = false
@@ -1292,16 +1320,12 @@ func TestSys_MountE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MountConfig failed: %v", err)
 		}
-		if _, ok := mountConfig["default_lease_ttl"]; !ok {
-			t.Error("expected default_lease_ttl in config")
+		if mountConfig["description"] != "Database secrets engine" {
+			t.Errorf("expected the mount's description, got %v", mountConfig["description"])
 		}
 
 		// Tune mount
-		tuneConfig := map[string]any{
-			"default_lease_ttl": 7200,
-			"max_lease_ttl":     14400,
-		}
-		err = client.Sys().TuneMount("database", tuneConfig)
+		err = client.Sys().TuneMount("database", map[string]any{"description": "Tuned"})
 		if err != nil {
 			t.Fatalf("TuneMount failed: %v", err)
 		}
@@ -1311,8 +1335,8 @@ func TestSys_MountE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MountConfig failed: %v", err)
 		}
-		if _, ok := mountConfig["default_lease_ttl"]; !ok {
-			t.Error("expected default_lease_ttl in config after tune")
+		if mountConfig["description"] != "Tuned" {
+			t.Errorf("expected the tuned description, got %v", mountConfig["description"])
 		}
 
 		// Unmount the secrets engine

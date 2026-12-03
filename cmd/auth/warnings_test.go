@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -104,6 +105,62 @@ func TestDisable_Force(t *testing.T) {
 	disableForce = true
 	require.NoError(t, runDisable(nil, []string{"jwt/"}))
 	assert.Equal(t, "force=true", query)
+}
+
+// warden auth tune sends the description, typed or as -json, and prints the
+// server's warnings on stderr. A bare tune sends no description, which leaves
+// it as it is.
+func TestTune_SendsDescriptionAndPrintsWarnings(t *testing.T) {
+	const ignored = "Endpoint ignored these unrecognized parameters: [type]"
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/sys/auth/jwt/tune" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("tune body: %v", err)
+		}
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"path":"jwt/","description":"Workloads"},"warnings":["` + ignored + `"]}`))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	client.SetMaxRetries(0)
+	helpers.SetTestClient(client)
+	helpers.SetOutputFormat("json")
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	helpers.SetErrorWriter(stderr)
+	description := TuneCmd.Flags().Lookup("description")
+	t.Cleanup(func() {
+		helpers.SetTestClient(nil)
+		helpers.SetOutputFormat("")
+		helpers.ResetWriters()
+		description.Changed = false
+		tuneDescription, tuneJSON = "", ""
+	})
+
+	require.NoError(t, TuneCmd.Flags().Set("description", "Workloads"))
+	require.NoError(t, runTune(TuneCmd, []string{"jwt"}))
+	assert.Equal(t, map[string]any{"description": "Workloads"}, bodies[0])
+	assert.Equal(t, "warning: "+ignored+"\n", stderr.String())
+	assert.Contains(t, stdout.String(), `"warnings"`, "the structured output keeps them")
+
+	description.Changed = false
+	stderr.Reset()
+	tuneJSON = `{"description": "Workloads", "type": "jwt"}`
+	require.NoError(t, runTune(TuneCmd, []string{"jwt/"}))
+	assert.Equal(t, map[string]any{"description": "Workloads", "type": "jwt"}, bodies[1])
+	assert.Equal(t, "warning: "+ignored+"\n", stderr.String())
+
+	tuneJSON = ""
+	require.NoError(t, runTune(TuneCmd, []string{"jwt/"}))
+	assert.Empty(t, bodies[2], "a bare tune sends no description")
 }
 
 func TestRead_PrintsWarnings(t *testing.T) {

@@ -358,6 +358,8 @@ func (p *preflight) auth(a *config.BootstrapAuth) *config.BootstrapAuth {
 		p.errorf(a.DefRange, "%s: each segment of a path holds letters, digits, \"_\", \"-\" and \".\" only", where)
 	} else if err := ValidateMountPath(a.Path); err != nil {
 		p.errorf(a.DefRange, "%s: %v", where, err)
+	} else if err := refuseTuneSegmentAuthPath(a.Path); err != nil {
+		p.errorf(a.DefRange, "%s: %v", where, err)
 	}
 	desc, ok := p.in.Methods[a.Type]
 	if !ok {
