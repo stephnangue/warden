@@ -3,13 +3,20 @@ package api
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1559,4 +1566,809 @@ func TestClient_ReadEnvironment_WardenAddress(t *testing.T) {
 	if config.Address != "http://custom:9999" {
 		t.Errorf("expected http://custom:9999, got %s", config.Address)
 	}
+}
+
+// connectionVariables classifies every WARDEN_* variable package api names:
+// true when ReadConnectionEnvironment reads it, false when it never does.
+// TestEnvironmentVariables_Classified fails until a new variable is added here.
+var connectionVariables = map[string]bool{
+	EnvWardenAddress:       true,
+	EnvWardenCACert:        true,
+	EnvWardenCACertBytes:   true,
+	EnvWardenCAPath:        true,
+	EnvWardenClientTimeout: true,
+	EnvWardenSRVLookup:     true,
+	EnvWardenSkipVerify:    true,
+	EnvWardenTLSServerName: true,
+	EnvWardenMaxRetries:    true,
+	EnvRateLimit:           true,
+	EnvHTTPProxy:           true,
+	EnvWardenProxyAddr:     true,
+
+	// A credential: ReadEnvironment loads it, ReadConnectionEnvironment never
+	// reads it.
+	EnvWardenClientCert: false,
+	EnvWardenClientKey:  false,
+
+	// Read by NewClient alone, into the client, never into a Config.
+	EnvWardenToken:         false,
+	EnvWardenNamespace:     false,
+	EnvWardenRole:          false,
+	EnvWardenAuthNamespace: false,
+}
+
+// brokenEnvironment gives every variable in connectionVariables a value that
+// fails to parse or to load, or that a request would show, wherever it is read.
+var brokenEnvironment = map[string]string{
+	EnvWardenAddress:       "http://env.invalid:8400",
+	EnvWardenCACert:        "/nonexistent/ca.pem",
+	EnvWardenCACertBytes:   "not a certificate",
+	EnvWardenCAPath:        "/nonexistent/ca",
+	EnvWardenClientTimeout: "soon",
+	EnvWardenSRVLookup:     "maybe",
+	EnvWardenSkipVerify:    "maybe",
+	EnvWardenTLSServerName: "env.invalid",
+	EnvWardenMaxRetries:    "many",
+	EnvRateLimit:           "fast",
+	EnvHTTPProxy:           "http://[::1",
+	EnvWardenProxyAddr:     "http://[::1",
+	EnvWardenClientCert:    "/nonexistent/tls.crt",
+	EnvWardenClientKey:     "/nonexistent/tls.key",
+	EnvWardenToken:         "env-token",
+	EnvWardenNamespace:     "env-namespace",
+	EnvWardenRole:          "env-role",
+	EnvWardenAuthNamespace: "env-auth-namespace",
+}
+
+// clearWardenEnv blanks every variable in connectionVariables for the test, so
+// the shell running it can't change what it sees. ReadWardenVariable treats an
+// empty variable as unset.
+func clearWardenEnv(t *testing.T) {
+	t.Helper()
+	for name := range connectionVariables {
+		t.Setenv(name, "")
+	}
+}
+
+// writeServerCertificate writes the certificate and key server presents to PEM
+// files and returns their paths. httptest's certificate is its own CA, so the
+// certificate file is also a CA file that verifies server.
+func writeServerCertificate(t *testing.T, server *httptest.Server) (certFile, keyFile string) {
+	t.Helper()
+	cert := server.TLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile = filepath.Join(dir, "tls.crt")
+	keyFile = filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+// hasClientCertificate reports whether c's transport presents a client
+// certificate.
+func hasClientCertificate(c *Config) bool {
+	tlsConfig := c.HttpClient.Transport.(*http.Transport).TLSClientConfig
+	return tlsConfig.GetClientCertificate != nil || len(tlsConfig.Certificates) != 0
+}
+
+func TestNewConfig(t *testing.T) {
+	clearWardenEnv(t)
+	t.Setenv(EnvWardenAddress, "http://env.example.com:8400")
+	t.Setenv(EnvWardenMaxRetries, "7")
+	t.Setenv(EnvWardenClientTimeout, "5s")
+
+	config := NewConfig()
+	if config.Error != nil {
+		t.Fatalf("NewConfig: %v", config.Error)
+	}
+	if config.Address != "" {
+		t.Errorf("Address = %q, want none: NewConfig reads no environment", config.Address)
+	}
+	if config.MaxRetries != 2 {
+		t.Errorf("MaxRetries = %d, want 2", config.MaxRetries)
+	}
+	if config.Timeout != 60*time.Second {
+		t.Errorf("Timeout = %v, want 60s", config.Timeout)
+	}
+	if config.MinRetryWait != time.Second || config.MaxRetryWait != 1500*time.Millisecond {
+		t.Errorf("retry waits = %v and %v, want 1s and 1.5s", config.MinRetryWait, config.MaxRetryWait)
+	}
+	if config.Backoff == nil {
+		t.Error("no Backoff")
+	}
+	if err := config.HttpClient.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
+		t.Errorf("CheckRedirect = %v, want redirects never followed", err)
+	}
+
+	transport := config.HttpClient.Transport.(*http.Transport)
+	if transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Errorf("TLS MinVersion = %x, want TLS 1.2", transport.TLSClientConfig.MinVersion)
+	}
+	if transport.TLSHandshakeTimeout != 10*time.Second {
+		t.Errorf("TLSHandshakeTimeout = %v, want 10s", transport.TLSHandshakeTimeout)
+	}
+	// x/net enables HTTP/2 in Protocols from Go 1.27, in NextProtos before.
+	if !(transport.Protocols != nil && transport.Protocols.HTTP2()) &&
+		!slices.Contains(transport.TLSClientConfig.NextProtos, "h2") {
+		t.Errorf("HTTP/2 isn't configured: Protocols %v, NextProtos %v",
+			transport.Protocols, transport.TLSClientConfig.NextProtos)
+	}
+	if config.TLSConfig() == nil {
+		t.Error("TLSConfig() is nil; a DefaultConfig answers it")
+	}
+
+	if NewConfig().HttpClient.Transport == config.HttpClient.Transport {
+		t.Error("two NewConfig calls share a transport")
+	}
+}
+
+// NewClientFromConfig reads no environment: not the variables that fail
+// DefaultConfig, nor the token, namespace, role and auth namespace NewClient
+// copies into its client. Its clones read none either.
+func TestNewClientFromConfig_ReadsNoEnvironment(t *testing.T) {
+	for v := range connectionVariables {
+		if _, ok := brokenEnvironment[v]; !ok {
+			t.Fatalf("brokenEnvironment sets no %s", v)
+		}
+	}
+
+	var mu sync.Mutex
+	var seen http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = r.Header.Clone()
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	for name, overrides := range map[string]map[string]string{
+		"a client certificate naming a missing file": {},
+		"a client key without its certificate":       {EnvWardenClientCert: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range brokenEnvironment {
+				t.Setenv(k, v)
+			}
+			for k, v := range overrides {
+				t.Setenv(k, v)
+			}
+
+			config := NewConfig()
+			config.Address = server.URL
+			client, err := NewClientFromConfig(config)
+			if err != nil {
+				t.Fatalf("NewClientFromConfig: %v", err)
+			}
+			clone, err := client.Clone()
+			if err != nil {
+				t.Fatalf("Clone: %v", err)
+			}
+			cloneWithHeaders, err := client.CloneWithHeaders()
+			if err != nil {
+				t.Fatalf("CloneWithHeaders: %v", err)
+			}
+			// The With methods copy the client through shallowCopy, which
+			// keeps it free of the environment for its own clones.
+			withClone, err := client.WithNamespace("team-a").Clone()
+			if err != nil {
+				t.Fatalf("WithNamespace(…).Clone: %v", err)
+			}
+
+			for label, c := range map[string]*Client{
+				"the client":                 client,
+				"its Clone":                  clone,
+				"its CloneWithHeaders":       cloneWithHeaders,
+				"its WithNamespace(…).Clone": withClone,
+			} {
+				if got := c.Address(); got != server.URL {
+					t.Errorf("%s: Address() = %q, want the Config's %q", label, got, server.URL)
+				}
+				if got := c.Token(); got != "" {
+					t.Errorf("%s: Token() = %q, from the environment", label, got)
+				}
+				if hasClientCertificate(c.config) {
+					t.Errorf("%s presents a client certificate", label)
+				}
+
+				resp, err := c.RawRequestWithContext(context.Background(), c.NewRequest(http.MethodGet, "/v1/sys/mounts"))
+				if err != nil {
+					t.Fatalf("%s: request: %v", label, err)
+				}
+				resp.Body.Close()
+				mu.Lock()
+				got := seen
+				mu.Unlock()
+				for _, header := range []string{TokenHeaderName, NamespaceHeaderName, RoleHeaderName, AuthNamespaceHeaderName} {
+					if v := got.Get(header); v != "" {
+						t.Errorf("%s sent %s: %q, from the environment", label, header, v)
+					}
+				}
+			}
+		})
+	}
+
+	// The contrast, as it has always been: NewClient's clone reads the
+	// environment again.
+	t.Run("NewClient's clone still reads WARDEN_TOKEN", func(t *testing.T) {
+		clearWardenEnv(t)
+		t.Setenv(EnvWardenToken, "env-token")
+		config := NewConfig()
+		config.Address = server.URL
+		client, err := NewClient(config)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.ClearToken()
+		clone, err := client.Clone()
+		if err != nil {
+			t.Fatalf("Clone: %v", err)
+		}
+		if got := clone.Token(); got != "env-token" {
+			t.Errorf("clone's Token() = %q, want WARDEN_TOKEN's", got)
+		}
+	})
+}
+
+func TestNewClientFromConfig_Refuses(t *testing.T) {
+	t.Run("a nil Config", func(t *testing.T) {
+		if _, err := NewClientFromConfig(nil); !errors.Is(err, ErrNoConfig) {
+			t.Errorf("err = %v, want ErrNoConfig", err)
+		}
+	})
+
+	t.Run("a Config whose Error is set", func(t *testing.T) {
+		setUpErr := errors.New("set-up failed")
+		config := NewConfig()
+		config.Address = "http://127.0.0.1:8400"
+		config.Error = setUpErr
+		if _, err := NewClientFromConfig(config); !errors.Is(err, setUpErr) {
+			t.Errorf("err = %v, want one wrapping %v", err, setUpErr)
+		}
+	})
+
+	t.Run("a Config with no address", func(t *testing.T) {
+		clearWardenEnv(t)
+		t.Setenv(EnvWardenAddress, "http://env.example.com:8400")
+		if _, err := NewClientFromConfig(NewConfig()); !errors.Is(err, ErrNoAddress) {
+			t.Errorf("err = %v, want ErrNoAddress", err)
+		}
+	})
+}
+
+// A client of the caller's own with no transport and no redirect policy is
+// left as it was: the client NewClientFromConfig builds works on a copy that
+// has NewConfig's transport and never follows a redirect.
+func TestNewClientFromConfig_CallersHTTPClient(t *testing.T) {
+	var followed atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		followed.Add(1)
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/moved" {
+			http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		}
+	}))
+	defer server.Close()
+
+	callers := &http.Client{}
+	config := &Config{Address: server.URL, HttpClient: callers}
+	client, err := NewClientFromConfig(config)
+	if err != nil {
+		t.Fatalf("NewClientFromConfig: %v", err)
+	}
+	if callers.Transport != nil || callers.CheckRedirect != nil {
+		t.Error("the caller's client was written")
+	}
+	if client.TLSConfig() == nil {
+		t.Error("TLSConfig() is nil, though the client has NewConfig's transport")
+	}
+
+	resp, err := client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/sys/mounts"))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp.Body.Close()
+
+	_, err = client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/moved"))
+	var re *RedirectError
+	if !errors.As(err, &re) {
+		t.Errorf("a redirect gave %v, want a *RedirectError", err)
+	}
+	if n := followed.Load(); n != 0 {
+		t.Errorf("the redirect was followed %d times", n)
+	}
+}
+
+func TestConfig_ReadConnectionEnvironment(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	certFile, keyFile := writeServerCertificate(t, server)
+
+	t.Run("reads the address, the CA and the TLS server name", func(t *testing.T) {
+		clearWardenEnv(t)
+		t.Setenv(EnvWardenAddress, server.URL)
+		t.Setenv(EnvWardenCACert, certFile)
+		t.Setenv(EnvWardenTLSServerName, "example.com")
+
+		config := NewConfig()
+		if err := config.ReadConnectionEnvironment(); err != nil {
+			t.Fatalf("ReadConnectionEnvironment: %v", err)
+		}
+		if config.Address != server.URL {
+			t.Errorf("Address = %q, want WARDEN_ADDR's %q", config.Address, server.URL)
+		}
+		if got := config.TLSConfig().ServerName; got != "example.com" {
+			t.Errorf("ServerName = %q, want WARDEN_TLS_SERVER_NAME's", got)
+		}
+
+		// The server's certificate verifies only against the CA read.
+		client, err := NewClientFromConfig(config)
+		if err != nil {
+			t.Fatalf("NewClientFromConfig: %v", err)
+		}
+		resp, err := client.RawRequestWithContext(context.Background(), client.NewRequest(http.MethodGet, "/v1/sys/mounts"))
+		if err != nil {
+			t.Fatalf("request over TLS: %v", err)
+		}
+		resp.Body.Close()
+	})
+
+	t.Run("reads skip-verify, the timeout, the retries, the rate limit and SRV lookup", func(t *testing.T) {
+		clearWardenEnv(t)
+		t.Setenv(EnvWardenSkipVerify, "true")
+		t.Setenv(EnvWardenClientTimeout, "5s")
+		t.Setenv(EnvWardenMaxRetries, "7")
+		t.Setenv(EnvRateLimit, "10:5")
+		t.Setenv(EnvWardenSRVLookup, "true")
+
+		config := NewConfig()
+		if err := config.ReadConnectionEnvironment(); err != nil {
+			t.Fatalf("ReadConnectionEnvironment: %v", err)
+		}
+		if !config.TLSConfig().InsecureSkipVerify {
+			t.Error("WARDEN_SKIP_VERIFY wasn't read")
+		}
+		if config.Timeout != 5*time.Second {
+			t.Errorf("Timeout = %v, want WARDEN_CLIENT_TIMEOUT's 5s", config.Timeout)
+		}
+		if config.MaxRetries != 7 {
+			t.Errorf("MaxRetries = %d, want WARDEN_MAX_RETRIES's 7", config.MaxRetries)
+		}
+		if config.Limiter == nil || config.Limiter.Burst() != 5 {
+			t.Errorf("Limiter = %v, want WARDEN_RATE_LIMIT's burst of 5", config.Limiter)
+		}
+		if !config.SRVLookup {
+			t.Error("WARDEN_SRV_LOOKUP wasn't read")
+		}
+	})
+
+	t.Run("reads the proxy, WARDEN_PROXY_ADDR over WARDEN_HTTP_PROXY", func(t *testing.T) {
+		clearWardenEnv(t)
+		t.Setenv(EnvHTTPProxy, "http://http-proxy.example:3128")
+		t.Setenv(EnvWardenProxyAddr, "http://proxy.example:3128")
+
+		config := NewConfig()
+		if err := config.ReadConnectionEnvironment(); err != nil {
+			t.Fatalf("ReadConnectionEnvironment: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://warden.example/v1/sys/mounts", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := config.HttpClient.Transport.(*http.Transport).Proxy(req)
+		if err != nil || proxy == nil || proxy.Host != "proxy.example:3128" {
+			t.Errorf("proxy = %v (%v), want WARDEN_PROXY_ADDR's proxy.example:3128", proxy, err)
+		}
+	})
+
+	for name, env := range map[string]map[string]string{
+		"a client certificate naming a missing file": {EnvWardenClientCert: "/nonexistent/tls.crt", EnvWardenClientKey: "/nonexistent/tls.key"},
+		"a client key without its certificate":       {EnvWardenClientKey: keyFile},
+	} {
+		t.Run("ignores "+name, func(t *testing.T) {
+			clearWardenEnv(t)
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+
+			config := NewConfig()
+			if err := config.ReadConnectionEnvironment(); err != nil {
+				t.Fatalf("ReadConnectionEnvironment: %v", err)
+			}
+			if hasClientCertificate(config) {
+				t.Error("a client certificate was configured")
+			}
+			// The CLI's ReadEnvironment still refuses it.
+			if err := NewConfig().ReadEnvironment(); err == nil {
+				t.Error("ReadEnvironment accepted it")
+			}
+		})
+	}
+
+	// Every variable ReadConnectionEnvironment must not read, set to a value
+	// that would fail it or show wherever it landed, changes nothing.
+	t.Run("reads nothing but the connection variables", func(t *testing.T) {
+		read := func(poison bool) configState {
+			clearWardenEnv(t)
+			t.Setenv(EnvWardenAddress, "http://env.example.com:8400")
+			t.Setenv(EnvWardenClientTimeout, "5s")
+			t.Setenv(EnvWardenMaxRetries, "7")
+			t.Setenv(EnvRateLimit, "10:5")
+			t.Setenv(EnvWardenTLSServerName, "example.com")
+			if poison {
+				for v, reads := range connectionVariables {
+					if !reads {
+						t.Setenv(v, brokenEnvironment[v])
+					}
+				}
+			}
+			config := NewConfig()
+			if err := config.ReadConnectionEnvironment(); err != nil {
+				t.Fatalf("ReadConnectionEnvironment, poisoned %v: %v", poison, err)
+			}
+			return stateOf(t, config)
+		}
+		if clean, poisoned := read(false), read(true); poisoned != clean {
+			t.Errorf("the other variables changed the Config:\nclean    %+v\npoisoned %+v", clean, poisoned)
+		}
+	})
+
+	t.Run("never loads a valid client certificate", func(t *testing.T) {
+		clearWardenEnv(t)
+		t.Setenv(EnvWardenClientCert, certFile)
+		t.Setenv(EnvWardenClientKey, keyFile)
+
+		config := NewConfig()
+		if err := config.ReadConnectionEnvironment(); err != nil {
+			t.Fatalf("ReadConnectionEnvironment: %v", err)
+		}
+		if hasClientCertificate(config) {
+			t.Error("ReadConnectionEnvironment loaded the client certificate")
+		}
+
+		// Nor on a Config with no HTTP client, which once got the environment's.
+		bare := &Config{}
+		if err := bare.ReadConnectionEnvironment(); err != nil {
+			t.Fatalf("ReadConnectionEnvironment on a bare Config: %v", err)
+		}
+		if hasClientCertificate(bare) {
+			t.Error("ReadConnectionEnvironment loaded the client certificate into a bare Config")
+		}
+		bare = &Config{}
+		if err := bare.ConfigureTLS(&TLSConfig{}); err != nil {
+			t.Fatalf("ConfigureTLS on a bare Config: %v", err)
+		}
+		if hasClientCertificate(bare) {
+			t.Error("ConfigureTLS took the environment's client certificate")
+		}
+
+		// ReadEnvironment still loads it.
+		withCert := NewConfig()
+		if err := withCert.ReadEnvironment(); err != nil {
+			t.Fatalf("ReadEnvironment: %v", err)
+		}
+		if !hasClientCertificate(withCert) {
+			t.Error("ReadEnvironment didn't load the client certificate")
+		}
+	})
+}
+
+// configState is what reading the environment can change in a Config, as
+// values two Configs can be compared by. The CA pool is compared by identity:
+// reading writes a new one.
+type configState struct {
+	address    string
+	maxRetries int
+	timeout    time.Duration
+	srvLookup  bool
+	limited    bool
+	limit      rate.Limit
+	burst      int
+	insecure   bool
+	serverName string
+	rootCAs    *x509.CertPool
+	clientCert bool
+	proxy      string
+	curl       [4]string
+}
+
+func stateOf(t *testing.T, c *Config) configState {
+	t.Helper()
+	transport := c.HttpClient.Transport.(*http.Transport)
+	req, err := http.NewRequest(http.MethodGet, "https://warden.example/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxy string
+	if u, _ := transport.Proxy(req); u != nil {
+		proxy = u.String()
+	}
+	state := configState{
+		address:    c.Address,
+		maxRetries: c.MaxRetries,
+		timeout:    c.Timeout,
+		srvLookup:  c.SRVLookup,
+		insecure:   transport.TLSClientConfig.InsecureSkipVerify,
+		serverName: transport.TLSClientConfig.ServerName,
+		rootCAs:    transport.TLSClientConfig.RootCAs,
+		clientCert: hasClientCertificate(c),
+		proxy:      proxy,
+		curl:       [4]string{c.curlCACert, c.curlCAPath, c.curlClientCert, c.curlClientKey},
+	}
+	if c.Limiter != nil {
+		state.limited, state.limit, state.burst = true, c.Limiter.Limit(), c.Limiter.Burst()
+	}
+	return state
+}
+
+// Reading the environment writes nothing when it fails, whichever variable is
+// broken and whichever function reads it.
+func TestConfig_ReadEnvironment_WritesNothingOnError(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	certFile, keyFile := writeServerCertificate(t, server)
+
+	for readerName, read := range map[string]func(*Config) error{
+		"ReadEnvironment":           (*Config).ReadEnvironment,
+		"ReadConnectionEnvironment": (*Config).ReadConnectionEnvironment,
+	} {
+		for brokenName, broken := range map[string]map[string]string{
+			"an unreadable CA":               {EnvWardenCACert: "/nonexistent/ca.pem"},
+			"a proxy URL that doesn't parse": {EnvWardenProxyAddr: "http://[::1"},
+		} {
+			t.Run(readerName+" with "+brokenName, func(t *testing.T) {
+				clearWardenEnv(t)
+				// Everything else is valid, and would be written on success.
+				t.Setenv(EnvWardenAddress, "http://env.example.com:8400")
+				t.Setenv(EnvWardenMaxRetries, "7")
+				t.Setenv(EnvWardenClientTimeout, "5s")
+				t.Setenv(EnvRateLimit, "10:5")
+				t.Setenv(EnvWardenSRVLookup, "true")
+				t.Setenv(EnvWardenSkipVerify, "true")
+				t.Setenv(EnvWardenTLSServerName, "example.com")
+				t.Setenv(EnvWardenClientCert, certFile)
+				t.Setenv(EnvWardenClientKey, keyFile)
+				for k, v := range broken {
+					t.Setenv(k, v)
+				}
+
+				config := NewConfig()
+				before := stateOf(t, config)
+				if err := read(config); err == nil {
+					t.Fatal("no error")
+				}
+				if after := stateOf(t, config); after != before {
+					t.Errorf("the Config changed on an error:\nbefore %+v\nafter  %+v", before, after)
+				}
+			})
+		}
+	}
+}
+
+// otherEnvironmentReaders names the functions of package api that read the
+// environment besides readConnectionEnv, which reads the variables
+// connectionVariables marks true, and the variables each reads.
+// ReadWardenVariable, the primitive they call, is the only other reader.
+var otherEnvironmentReaders = map[string][]string{
+	"Config.ReadEnvironment": {EnvWardenClientCert, EnvWardenClientKey},
+	"NewClient":              {EnvWardenToken, EnvWardenNamespace, EnvWardenRole, EnvWardenAuthNamespace},
+}
+
+// Every WARDEN_* variable package api declares, as a constant or a variable,
+// literal or concatenated, says in connectionVariables whether
+// ReadConnectionEnvironment reads it. Every read of the environment anywhere
+// in the package is one the tables allow: readConnectionEnv reads exactly the
+// variables marked true, each function in otherEnvironmentReaders exactly its
+// own, and no other code reads any. A read whose variable the test can't work
+// out fails too, so a credential can't slip into the connection half unseen.
+func TestEnvironmentVariables_Classified(t *testing.T) {
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+
+	values := packageStringValues(files)
+	declared := make(map[string]bool)
+	for name, v := range values {
+		if !isWardenVariable(v) {
+			continue
+		}
+		declared[v] = true
+		if _, ok := connectionVariables[v]; !ok {
+			t.Errorf("%s (%s) isn't in connectionVariables: say whether ReadConnectionEnvironment reads it", name, v)
+		}
+	}
+	for v := range connectionVariables {
+		if !declared[v] {
+			t.Errorf("connectionVariables names %s, which package api no longer declares", v)
+		}
+	}
+
+	allowed := map[string]map[string]bool{"readConnectionEnv": {}}
+	for v, reads := range connectionVariables {
+		if reads {
+			allowed["readConnectionEnv"][v] = true
+		}
+	}
+	for fn, vs := range otherEnvironmentReaders {
+		allowed[fn] = make(map[string]bool)
+		for _, v := range vs {
+			allowed[fn][v] = true
+		}
+	}
+
+	read := make(map[string]map[string]bool)
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fn := "a package-level declaration"
+			if d, ok := decl.(*ast.FuncDecl); ok {
+				if fn = funcName(d); fn == "ReadWardenVariable" {
+					continue
+				}
+			}
+			called := make(map[ast.Expr]bool)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					reader := environmentReader(n.Fun)
+					if reader == "" {
+						return true
+					}
+					called[n.Fun] = true
+					at := fset.Position(n.Pos())
+					if len(n.Args) == 0 || reader == "os.Environ" || reader == "syscall.Environ" || reader == "os.ExpandEnv" {
+						t.Errorf("%s: %s calls %s, which reads variables the test can't name", at, fn, reader)
+						return true
+					}
+					v, ok := stringValue(n.Args[0], values)
+					if !ok {
+						t.Errorf("%s: %s calls %s with a variable the test can't work out", at, fn, reader)
+						return true
+					}
+					if read[fn] == nil {
+						read[fn] = make(map[string]bool)
+					}
+					read[fn][v] = true
+				case *ast.Ident, *ast.SelectorExpr:
+					if reader := environmentReader(n.(ast.Expr)); reader != "" && !called[n.(ast.Expr)] {
+						t.Errorf("%s: %s refers to %s without calling it", fset.Position(n.Pos()), fn, reader)
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	for fn, vs := range read {
+		for v := range vs {
+			if !allowed[fn][v] {
+				t.Errorf("%s reads %s, which the tables don't allow it to", fn, v)
+			}
+		}
+	}
+	for fn, vs := range allowed {
+		for v := range vs {
+			if !read[fn][v] {
+				t.Errorf("the tables say %s reads %s, but it doesn't", fn, v)
+			}
+		}
+	}
+}
+
+// packageStringValues returns the value of every package-level constant and
+// variable whose initializer is a string the test can work out: a literal,
+// another such name, or a concatenation of those.
+func packageStringValues(files []*ast.File) map[string]string {
+	var specs []*ast.ValueSpec
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			if d, ok := decl.(*ast.GenDecl); ok && (d.Tok == token.CONST || d.Tok == token.VAR) {
+				for _, spec := range d.Specs {
+					specs = append(specs, spec.(*ast.ValueSpec))
+				}
+			}
+		}
+	}
+	values := make(map[string]string)
+	for progress := true; progress; {
+		progress = false
+		for _, vs := range specs {
+			for i, id := range vs.Names {
+				if _, done := values[id.Name]; done || i >= len(vs.Values) {
+					continue
+				}
+				if v, ok := stringValue(vs.Values[i], values); ok {
+					values[id.Name] = v
+					progress = true
+				}
+			}
+		}
+	}
+	return values
+}
+
+// stringValue works out the string e evaluates to, given the package-level
+// values known so far.
+func stringValue(e ast.Expr, values map[string]string) (string, bool) {
+	switch e := e.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", false
+		}
+		v, err := strconv.Unquote(e.Value)
+		return v, err == nil
+	case *ast.Ident:
+		v, ok := values[e.Name]
+		return v, ok
+	case *ast.ParenExpr:
+		return stringValue(e.X, values)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		l, lok := stringValue(e.X, values)
+		r, rok := stringValue(e.Y, values)
+		return l + r, lok && rok
+	}
+	return "", false
+}
+
+// environmentReader names the environment reader e refers to, or "".
+func environmentReader(e ast.Expr) string {
+	switch e := e.(type) {
+	case *ast.Ident:
+		if e.Name == "ReadWardenVariable" {
+			return e.Name
+		}
+	case *ast.SelectorExpr:
+		if pkg, ok := e.X.(*ast.Ident); ok && (pkg.Name == "os" || pkg.Name == "syscall") {
+			switch e.Sel.Name {
+			case "Getenv", "LookupEnv", "Environ", "ExpandEnv":
+				return pkg.Name + "." + e.Sel.Name
+			}
+		}
+	}
+	return ""
+}
+
+// funcName names a function as otherEnvironmentReaders does: Type.Method for a
+// method, the name alone for a function.
+func funcName(d *ast.FuncDecl) string {
+	if d.Recv == nil || len(d.Recv.List) == 0 {
+		return d.Name.Name
+	}
+	typ := d.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	if id, ok := typ.(*ast.Ident); ok {
+		return id.Name + "." + d.Name.Name
+	}
+	return d.Name.Name
+}
+
+// isWardenVariable reports whether v names a WARDEN_* variable.
+func isWardenVariable(v string) bool {
+	return strings.HasPrefix(v, WardenEnvPrefix) && v != WardenEnvPrefix
 }
