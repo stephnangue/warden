@@ -100,6 +100,34 @@ func TestSystemBackend_HandleAuditCreate_GeneratesHMACKey(t *testing.T) {
 	assert.Len(t, hmacKey, 64) // 32 bytes hex-encoded = 64 chars
 }
 
+// An enable whose hmac_key is the mask a read shows is read output sent back:
+// stored, the mask would become the device's HMAC key. It is refused and
+// nothing is enabled.
+func TestSystemBackend_HandleAuditCreate_RefusesMaskedHMACKey(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+
+	core.auditDevices = make(map[string]audit.Factory)
+	core.auditDevices["mock"] = &mockAuditFactory{}
+	core.audit = NewMountTable()
+	core.auditManager = newMockAuditManagerFull()
+
+	schema := backend.pathAudit()[0].Fields
+	raw := map[string]interface{}{
+		"path":   "test-audit",
+		"type":   "mock",
+		"config": map[string]interface{}{"skip_test": "true", "hmac_key": maskMountConfigValue},
+	}
+
+	req := createTestRequest(logical.CreateOperation, "audit/test-audit", raw)
+	resp, err := backend.handleAuditCreate(ctx, req, createFieldData(schema, raw))
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NotNil(t, resp.Err)
+	assert.Contains(t, resp.Err.Error(), "config hmac_key")
+	assert.Empty(t, core.audit.Entries, "nothing was enabled")
+}
+
 func TestSystemBackend_HandleAuditCreate_UnsupportedType(t *testing.T) {
 	backend, ctx, core := setupTestSystemBackend(t)
 

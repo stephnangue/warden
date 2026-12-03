@@ -335,6 +335,14 @@ func (b *SystemBackend) handleAuditCreate(ctx context.Context, req *logical.Requ
 		config = make(map[string]any)
 	}
 
+	// A read shows the mask in place of the key. Sent back, as enabling a
+	// device again from its read does, it would be stored as the key.
+	if config["hmac_key"] == maskMountConfigValue {
+		return logical.ErrorResponse(logical.ErrBadRequestf(
+			"config hmac_key: %q is what a read shows in place of the key; omit hmac_key to have one generated, or send the key itself",
+			maskMountConfigValue)), nil
+	}
+
 	// Generate HMAC salt if not provided
 	if config["hmac_key"] == nil || config["hmac_key"] == "" {
 		salt, err := generateHMACSalt()
