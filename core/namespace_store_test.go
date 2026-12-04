@@ -255,6 +255,68 @@ func TestNamespaceStore_ModifyNamespaceByPath_Update(t *testing.T) {
 	assert.Equal(t, "2", updated.CustomMetadata["version"])
 }
 
+// A create never adopts: a path that holds a namespace is refused, and the
+// namespace there is left as it was. An update never creates: a path that holds
+// none is refused, and nothing is made. Both hold for a nested path written
+// from an ancestor.
+func TestNamespaceStore_CreateAndUpdateByPath(t *testing.T) {
+	core := createTestCore(t)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	never := func(called *bool) func(context.Context, *namespace.Namespace) (*namespace.Namespace, error) {
+		return func(_ context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
+			*called = true
+			ns.CustomMetadata = nil
+			return ns, nil
+		}
+	}
+
+	created, err := core.namespaceStore.CreateNamespaceByPath(ctx, "team", func(_ context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
+		ns.CustomMetadata = map[string]string{"owner": "platform"}
+		return ns, nil
+	})
+	require.NoError(t, err)
+
+	called := false
+	_, err = core.namespaceStore.CreateNamespaceByPath(ctx, "team", never(&called))
+	require.ErrorIs(t, err, ErrNamespaceAlreadyExists)
+	assert.False(t, called, "the callback never sees an existing namespace")
+	kept, err := core.namespaceStore.GetNamespaceByPath(ctx, "team/")
+	require.NoError(t, err)
+	require.NotNil(t, kept)
+	assert.Equal(t, created.UUID, kept.UUID)
+	assert.Equal(t, map[string]string{"owner": "platform"}, kept.CustomMetadata)
+
+	updated, err := core.namespaceStore.UpdateNamespaceByPath(ctx, "team", func(_ context.Context, ns *namespace.Namespace) (*namespace.Namespace, error) {
+		ns.CustomMetadata["owner"] = "security"
+		return ns, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, created.UUID, updated.UUID)
+	assert.Equal(t, "security", updated.CustomMetadata["owner"])
+
+	before, err := core.namespaceStore.ListAllNamespaces(ctx, true)
+	require.NoError(t, err)
+	called = false
+	_, err = core.namespaceStore.UpdateNamespaceByPath(ctx, "ghost", never(&called))
+	require.ErrorIs(t, err, ErrNamespaceNotFound)
+	assert.False(t, called, "the callback never sees a namespace made up for the path")
+	ghost, err := core.namespaceStore.GetNamespaceByPath(ctx, "ghost/")
+	require.NoError(t, err)
+	assert.Nil(t, ghost, "an update never creates")
+
+	_, err = core.namespaceStore.CreateNamespaceByPath(ctx, "team/dev", nil)
+	require.NoError(t, err)
+	_, err = core.namespaceStore.CreateNamespaceByPath(ctx, "team/dev", never(&called))
+	require.ErrorIs(t, err, ErrNamespaceAlreadyExists)
+	_, err = core.namespaceStore.UpdateNamespaceByPath(ctx, "team/ghost", never(&called))
+	require.ErrorIs(t, err, ErrNamespaceNotFound)
+	assert.False(t, called)
+
+	after, err := core.namespaceStore.ListAllNamespaces(ctx, true)
+	require.NoError(t, err)
+	assert.Len(t, after, len(before)+1, "only team/dev was made")
+}
+
 // TestNamespaceStore_ModifyNamespaceByPath_RootRefused tests that modifying root namespace is refused
 func TestNamespaceStore_ModifyNamespaceByPath_RootRefused(t *testing.T) {
 	core := createTestCore(t)
@@ -923,6 +985,14 @@ func TestNamespaceStore_TaintedNamespace(t *testing.T) {
 	// Should fail because namespace is tainted
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tainted")
+	assert.Equal(t, http.StatusConflict, wlogical.GetErrorCode(err), "the path is taken until the deletion completes")
+
+	// A create there is the same conflict, not "already exists": the path frees
+	// up once the deletion is done.
+	_, err = core.namespaceStore.CreateNamespaceByPath(ctx, "to-taint", nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNamespaceAlreadyExists)
+	assert.Equal(t, http.StatusConflict, wlogical.GetErrorCode(err))
 }
 
 // namespaceTestJob runs a function on the namespace job dispatcher.

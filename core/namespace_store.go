@@ -822,10 +822,52 @@ func (ns *NamespaceStore) getNamespaceByPathLocked(
 	return entry, nil
 }
 
-// ModifyNamespace is used to perform modifications to a namespace while
-// holding a write lock to prevent other changes to namespaces from occurring
-// at the same time.
+// ErrNamespaceAlreadyExists is returned by CreateNamespaceByPath when the path
+// already holds a namespace.
+var ErrNamespaceAlreadyExists = errors.New("namespace already exists")
+
+// ErrNamespaceNotFound is returned by UpdateNamespaceByPath when the path holds
+// no namespace.
+var ErrNamespaceNotFound = errors.New("namespace not found")
+
+// namespaceWriteMode says what a namespace write may do with the path it names.
+type namespaceWriteMode int
+
+const (
+	// namespaceUpsert creates the namespace when the path holds none, and
+	// updates it otherwise.
+	namespaceUpsert namespaceWriteMode = iota
+	// namespaceCreateOnly refuses a path that holds a namespace.
+	namespaceCreateOnly
+	// namespaceUpdateOnly refuses a path that holds none.
+	namespaceUpdateOnly
+)
+
+// ModifyNamespaceByPath creates the namespace at path, or updates the one there,
+// while holding a write lock to prevent other changes to namespaces from
+// occurring at the same time.
 func (ns *NamespaceStore) ModifyNamespaceByPath(ctx context.Context, path string, callback func(context.Context, *namespace.Namespace) (*namespace.Namespace, error)) (*namespace.Namespace, error) {
+	return ns.modifyNamespaceByPath(ctx, path, namespaceUpsert, callback)
+}
+
+// CreateNamespaceByPath creates the namespace at path, as ModifyNamespaceByPath
+// does, and refuses a path that already holds one with ErrNamespaceAlreadyExists.
+// The callback never sees an existing namespace.
+func (ns *NamespaceStore) CreateNamespaceByPath(ctx context.Context, path string, callback func(context.Context, *namespace.Namespace) (*namespace.Namespace, error)) (*namespace.Namespace, error) {
+	return ns.modifyNamespaceByPath(ctx, path, namespaceCreateOnly, callback)
+}
+
+// UpdateNamespaceByPath updates the namespace at path, as ModifyNamespaceByPath
+// does, and refuses a path that holds none with ErrNamespaceNotFound rather than
+// creating it.
+func (ns *NamespaceStore) UpdateNamespaceByPath(ctx context.Context, path string, callback func(context.Context, *namespace.Namespace) (*namespace.Namespace, error)) (*namespace.Namespace, error) {
+	return ns.modifyNamespaceByPath(ctx, path, namespaceUpdateOnly, callback)
+}
+
+// modifyNamespaceByPath is the write behind the three: whether the path holds a
+// namespace is decided under the same write lock the write is made under, so
+// two writes can't both see the path free.
+func (ns *NamespaceStore) modifyNamespaceByPath(ctx context.Context, path string, mode namespaceWriteMode, callback func(context.Context, *namespace.Namespace) (*namespace.Namespace, error)) (*namespace.Namespace, error) {
 	//defer metrics.MeasureSince([]string{"namespace", "modify_namespace"}, time.Now())
 
 	parent, err := namespace.FromContext(ctx)
@@ -852,17 +894,27 @@ func (ns *NamespaceStore) ModifyNamespaceByPath(ctx context.Context, path string
 
 	entry := ns.namespacesByPath.Get(path)
 	if entry != nil {
+		// A create or delete of the path still running: a conflict that a
+		// retry gets past once that work is done.
 		if entry.Tainted {
 			unlock()
-			return nil, errors.New("namespace with that name exists and is currently tainted")
+			return nil, wlogical.ErrConflict("namespace with that name exists and is currently tainted")
 		}
 		if value := ns.creationDeletionMap[entry.UUID]; value {
 			unlock()
-			return nil, errors.New("namespace with that name exists and is currently being created or deleted")
+			return nil, wlogical.ErrConflict("namespace with that name exists and is currently being created or deleted")
+		}
+		if mode == namespaceCreateOnly {
+			unlock()
+			return nil, fmt.Errorf("%q: %w", path, ErrNamespaceAlreadyExists)
 		}
 
 		entry = entry.Clone(true /* preserve unlock key so we can copy it */)
 	} else {
+		if mode == namespaceUpdateOnly {
+			unlock()
+			return nil, fmt.Errorf("%q: %w", path, ErrNamespaceNotFound)
+		}
 		entry = &namespace.Namespace{
 			Path:           path,
 			CustomMetadata: make(map[string]string),

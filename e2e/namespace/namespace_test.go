@@ -11,13 +11,15 @@ import (
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
 
-// TestNamespaceCRUD verifies create and read of a namespace (T21).
+// TestNamespaceCRUD verifies create and read of a namespace (T21): a second
+// create is a conflict that keeps the first one's metadata, and an update of a
+// missing namespace is not found and creates nothing.
 func TestNamespaceCRUD(t *testing.T) {
 	port := h.GetLeaderPort(t)
-	h.CleanupNamespaces(t, port, "e2e-ci-ns1")
+	h.CleanupNamespaces(t, port, "e2e-ci-ns1", "e2e-ci-ns1-ghost")
 
 	createStatus, _ := h.APIRequest(t, "POST", "sys/namespaces/e2e-ci-ns1", port,
-		`{"metadata":{"env":"ci"}}`)
+		`{"custom_metadata":{"env":"ci"}}`)
 	if createStatus != 201 {
 		t.Fatalf("create: expected 201, got %d", createStatus)
 	}
@@ -32,7 +34,23 @@ func TestNamespaceCRUD(t *testing.T) {
 		t.Fatalf("expected path 'e2e-ci-ns1/', got %q", path)
 	}
 
-	h.CleanupNamespaces(t, port, "e2e-ci-ns1")
+	if status, body := h.APIRequest(t, "POST", "sys/namespaces/e2e-ci-ns1", port, ""); status != 409 {
+		t.Fatalf("second create: expected 409, got %d: %s", status, body)
+	}
+	_, body = h.APIRequest(t, "GET", "sys/namespaces/e2e-ci-ns1", port, "")
+	if env := h.JSONString(t, body, "data.custom_metadata.env"); env != "ci" {
+		t.Fatalf("metadata after a second create: expected env %q, got %q", "ci", env)
+	}
+
+	if status, body := h.APIRequest(t, "PUT", "sys/namespaces/e2e-ci-ns1-ghost", port,
+		`{"custom_metadata":{"env":"ci"}}`); status != 404 {
+		t.Fatalf("update of a missing namespace: expected 404, got %d: %s", status, body)
+	}
+	if status, _ := h.APIRequest(t, "GET", "sys/namespaces/e2e-ci-ns1-ghost", port, ""); status != 404 {
+		t.Fatalf("read after the update of a missing namespace: expected 404, got %d", status)
+	}
+
+	h.CleanupNamespaces(t, port, "e2e-ci-ns1", "e2e-ci-ns1-ghost")
 }
 
 // TestNestedNamespaces verifies creating child namespace within parent (T22).
@@ -145,6 +163,9 @@ func TestNamespaceViaStandby(t *testing.T) {
 	createStatus, _ := h.APIRequest(t, "POST", "sys/namespaces/e2e-ci-fwd-ns", standby, "")
 	if createStatus != 201 {
 		t.Fatalf("create via standby: expected 201, got %d", createStatus)
+	}
+	if status, body := h.APIRequest(t, "POST", "sys/namespaces/e2e-ci-fwd-ns", standby, ""); status != 409 {
+		t.Fatalf("second create via standby: expected 409, got %d: %s", status, body)
 	}
 
 	readStatus, _ := h.APIRequest(t, "GET", "sys/namespaces/e2e-ci-fwd-ns", leader, "")

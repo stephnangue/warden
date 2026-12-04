@@ -379,7 +379,8 @@ func (c *Core) moveLegacyAutoAuthPath(ctx context.Context, ns *namespace.Namespa
 		}
 	}
 	rootCtx := namespace.ContextWithNamespace(ctx, namespace.RootNamespace)
-	_, err = c.namespaceStore.ModifyNamespaceByPath(rootCtx, ns.Path, func(_ context.Context, n *namespace.Namespace) (*namespace.Namespace, error) {
+	// Update only: a namespace deleted since it was listed is not brought back.
+	_, err = c.namespaceStore.UpdateNamespaceByPath(rootCtx, ns.Path, func(_ context.Context, n *namespace.Namespace) (*namespace.Namespace, error) {
 		delete(n.CustomMetadata, legacyAutoAuthPathKey)
 		return n, nil
 	})
