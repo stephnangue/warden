@@ -26,6 +26,12 @@ func fakeSysAudit(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["type"] != "file" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"errors":["type is required"]}`))
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"data":{"accessor":"audit_file_ci","path":"ci/","message":"Successfully enabled file audit device at ci/"},` +
 			`"warnings":["` + enableWarning + `"]}`))
@@ -51,10 +57,10 @@ func fakeSysAudit(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 }
 
 // An enable prints the new device's accessor and the server's warnings, typed
-// or -json.
+// or -json; a payload that leaves out "type" sends TYPE.
 func TestEnable_PrintsAccessorAndWarnings(t *testing.T) {
 	t.Cleanup(func() { enablePath, enableJSON = "", "" })
-	for _, payload := range []string{"", `{"type": "file", "bogus": true}`} {
+	for _, payload := range []string{"", `{"type": "file", "bogus": true}`, `{"bogus": true}`} {
 		stdout, stderr := fakeSysAudit(t)
 		enablePath, enableJSON = "ci", payload
 		require.NoError(t, runEnable(EnableCmd, []string{"file"}))
