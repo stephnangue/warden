@@ -197,6 +197,63 @@ func TestHandleRequest_NamespaceHeader(t *testing.T) {
 	_ = err // err may contain permission denied
 }
 
+// TestHandleRequest_NamespaceBeingDeleted tests that a request inside a
+// namespace being created or deleted answers 409 naming the namespace, named
+// by path or by header, read or write. The HTTP layer answers with the status
+// and messages of the returned error; the audit log records the response's
+// status, and the two agree.
+func TestHandleRequest_NamespaceBeingDeleted(t *testing.T) {
+	core := createTestCore(t)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	rootToken, err := core.tokenStore.GenerateRootToken()
+	require.NoError(t, err)
+
+	require.NoError(t, core.namespaceStore.SetNamespace(ctx, &namespace.Namespace{Path: "team-a/"}))
+	teamA, err := core.namespaceStore.GetNamespaceByPath(ctx, "team-a/")
+	require.NoError(t, err)
+
+	// What DeleteNamespace and a create in progress both set.
+	core.namespaceStore.lock.Lock()
+	core.namespaceStore.creationDeletionMap[teamA.UUID] = true
+	core.namespaceStore.lock.Unlock()
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		header bool
+		op     logical.Operation
+	}{
+		{"read by path", http.MethodGet, "sys/policies/cbp/default", false, logical.ReadOperation},
+		{"read by header", http.MethodGet, "sys/policies/cbp/default", true, logical.ReadOperation},
+		{"list", http.MethodGet, "sys/providers", false, logical.ListOperation},
+		{"write", http.MethodPost, "sys/policies/cbp/p1", false, logical.CreateOperation},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqPath := "team-a/" + tc.path
+			if tc.header {
+				reqPath = tc.path
+			}
+			httpReq := httptest.NewRequest(tc.method, "/v1/"+reqPath, nil)
+			httpReq.Header.Set("X-Warden-Token", rootToken)
+			if tc.header {
+				httpReq.Header.Set("X-Warden-Namespace", "team-a")
+			}
+
+			resp, err := core.HandleRequest(context.Background(), &logical.Request{
+				Path: reqPath, Operation: tc.op, HTTPRequest: httpReq,
+			})
+			require.Error(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, http.StatusConflict, logical.GetErrorCode(err), "the client's status")
+			assert.Equal(t, http.StatusConflict, resp.StatusCode, "the audit log's status, the same")
+			assert.Equal(t, []string{`namespace "team-a/" is being created or deleted`}, logical.ErrorMessages(err))
+		})
+	}
+}
+
 // TestSynthesizeGatewayPath covers the normalization rules for the
 // X-Warden-Provider header value and the role-empty / role-present
 // branches of the path-synthesis helper.
