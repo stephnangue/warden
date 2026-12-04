@@ -55,6 +55,7 @@ func runRead(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("error reading provider at path %s: %w", path, err)
 	}
+	helpers.PrintWarnings(mountInfo.Warnings)
 
 	data := map[string]any{
 		"path":        path,
@@ -69,6 +70,9 @@ func runRead(cmd *cobra.Command, args []string) error {
 			cfg[k] = v
 		}
 		data["config"] = cfg
+	}
+	if len(mountInfo.Warnings) > 0 {
+		data["warnings"] = mountInfo.Warnings
 	}
 
 	return helpers.RenderMap(data, func() {

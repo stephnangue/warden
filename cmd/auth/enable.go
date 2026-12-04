@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -107,9 +108,8 @@ func runEnable(cmd *cobra.Command, args []string) error {
 			"path":    path,
 			"enabled": true,
 		})
-		return helpers.RenderMap(data, func() {
-			fmt.Printf("Success! Enabled auth method at: %s\n", path)
-		})
+		return helpers.RenderEnabled(data, helpers.ResponseWarnings(resource),
+			fmt.Sprintf("Success! Enabled auth method at: %s", path))
 	}
 
 	authInput := &api.AuthMountInput{
@@ -125,12 +125,15 @@ func runEnable(cmd *cobra.Command, args []string) error {
 		return helpers.DryRun(c, "POST", "sys/auth/{path}", payload)
 	}
 
-	err = c.Sys().EnableAuth(path, authInput)
+	enabled, err := c.Sys().EnableAuthWithWarnings(context.Background(), path, authInput)
 	if err != nil {
 		return fmt.Errorf("error enabling auth method: %w", err)
 	}
 
-	return helpers.RenderMap(map[string]any{"path": path, "type": enableType, "enabled": true}, func() {
-		fmt.Printf("Success! Enabled %s auth method at: %s\n", enableType, path)
-	})
+	data := map[string]any{"path": path, "type": enableType, "enabled": true}
+	if enabled.Accessor != "" {
+		data["accessor"] = enabled.Accessor
+	}
+	return helpers.RenderEnabled(data, enabled.Warnings,
+		fmt.Sprintf("Success! Enabled %s auth method at: %s", enableType, path))
 }

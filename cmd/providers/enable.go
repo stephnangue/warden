@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -106,9 +107,8 @@ func runEnable(cmd *cobra.Command, args []string) error {
 			"path":    path,
 			"enabled": true,
 		})
-		return helpers.RenderMap(data, func() {
-			fmt.Printf("Success! Enabled provider at: %s\n", path)
-		})
+		return helpers.RenderEnabled(data, helpers.ResponseWarnings(resource),
+			fmt.Sprintf("Success! Enabled provider at: %s", path))
 	}
 
 	mountInput := &api.MountInput{
@@ -124,12 +124,15 @@ func runEnable(cmd *cobra.Command, args []string) error {
 		return helpers.DryRun(c, "POST", "sys/providers/{path}", payload)
 	}
 
-	err = c.Sys().Mount(path, mountInput)
+	enabled, err := c.Sys().MountWithWarnings(context.Background(), path, mountInput)
 	if err != nil {
 		return fmt.Errorf("error enabling provider: %w", err)
 	}
 
-	return helpers.RenderMap(map[string]any{"path": path, "type": enableType, "enabled": true}, func() {
-		fmt.Printf("Success! Enabled %s provider at: %s\n", enableType, path)
-	})
+	data := map[string]any{"path": path, "type": enableType, "enabled": true}
+	if enabled.Accessor != "" {
+		data["accessor"] = enabled.Accessor
+	}
+	return helpers.RenderEnabled(data, enabled.Warnings,
+		fmt.Sprintf("Success! Enabled %s provider at: %s", enableType, path))
 }

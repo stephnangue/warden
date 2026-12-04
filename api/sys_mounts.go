@@ -57,21 +57,62 @@ func (c *Sys) Mount(path string, mountInfo *MountInput) error {
 }
 
 func (c *Sys) MountWithContext(ctx context.Context, path string, mountInfo *MountInput) error {
+	_, err := c.MountWithWarnings(ctx, path, mountInfo)
+	return err
+}
+
+// MountWithWarnings is MountWithContext that also returns the server's
+// answer: the new provider's accessor and path, and its non-fatal warnings.
+// The output is non-nil whenever the error is nil.
+func (c *Sys) MountWithWarnings(ctx context.Context, path string, mountInfo *MountInput) (*EnableOutput, error) {
+	return c.enable(ctx, http.MethodPost, fmt.Sprintf("/v1/sys/providers/%s", path), mountInfo)
+}
+
+// EnableOutput is the server's answer to enabling an auth method, a provider
+// or an audit device.
+type EnableOutput struct {
+	// Accessor is the new mount's accessor. Empty when the answer carried
+	// none, as a server answering 204 does.
+	Accessor string `json:"accessor,omitempty"`
+	// Path is the mount path as the server answers it, with its trailing
+	// slash (e.g. "github/").
+	Path    string `json:"path,omitempty"`
+	Message string `json:"message,omitempty"`
+	// Warnings are non-fatal notices about the write, such as a parameter the
+	// server did not recognize. Nil when there are none.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// enable sends an enable request and reads the server's answer. The mount
+// exists once the server answered without an error, so an answer that does
+// not parse, or none, gives an empty output rather than an error.
+func (c *Sys) enable(ctx context.Context, method, path string, body any) (*EnableOutput, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
-	r := c.c.NewRequest(http.MethodPost, fmt.Sprintf("/v1/sys/providers/%s", path))
-	if err := r.SetJSONBody(mountInfo); err != nil {
-		return err
+	r := c.c.NewRequest(method, path)
+	if err := r.SetJSONBody(body); err != nil {
+		return nil, err
 	}
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
-	if err != nil {
-		return err
+	if resp != nil {
+		defer resp.Body.Close()
 	}
-	defer resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
 
-	return nil
+	out := &EnableOutput{}
+	resource, perr := ParseResource(resp.Body)
+	if perr != nil || resource == nil {
+		return out, nil
+	}
+	out.Accessor, _ = resource.Data["accessor"].(string)
+	out.Path, _ = resource.Data["path"].(string)
+	out.Message, _ = resource.Data["message"].(string)
+	out.Warnings = resource.Warnings
+	return out, nil
 }
 
 func (c *Sys) Unmount(path string) error {
@@ -200,6 +241,7 @@ func (c *Sys) MountInfoWithContext(ctx context.Context, path string) (*MountOutp
 	if err != nil {
 		return nil, err
 	}
+	result.Warnings = resource.Warnings
 
 	return &result, err
 }

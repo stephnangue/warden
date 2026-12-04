@@ -17,15 +17,21 @@ import (
 const (
 	leftoverWarning = `auth mount "jwt/" holds 2 role(s) of a removed format`
 	disableWarning  = `1 group(s) have a rule whose mount selector names auth/jwt/`
+	enableWarning   = `Endpoint ignored these unrecognized parameters: [bogus]`
 )
 
 // fakeSysAuth answers sys/auth listings and reads with a warning, as a server
-// with leftover role storage does.
+// with leftover role storage does, and an enable at ci/ with the new mount's
+// accessor and a warning.
 func fakeSysAuth(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/v1/sys/auth/ci/", "/v1/sys/auth/ci":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"data":{"accessor":"auth_jwt_ci","path":"ci/","message":"Successfully mounted jwt auth method at ci/"},` +
+				`"warnings":["` + enableWarning + `"]}`))
 		case "/v1/sys/auth":
 			_, _ = w.Write([]byte(`{"data":{"mounts":{"jwt/":{"type":"jwt","accessor":"auth_jwt_1","description":"","config":{}}},` +
 				`"warnings":["` + `auth mount \"jwt/\" holds 2 role(s) of a removed format` + `"]}}`))
@@ -168,4 +174,20 @@ func TestRead_PrintsWarnings(t *testing.T) {
 	require.NoError(t, runRead(nil, []string{"jwt/"}))
 	assert.Equal(t, "warning: "+leftoverWarning+"\n", stderr.String())
 	assert.Contains(t, stdout.String(), `"warnings"`, "the structured output keeps them")
+}
+
+// An enable prints the new mount's accessor and the server's warnings, typed
+// or -json.
+func TestEnable_PrintsAccessorAndWarnings(t *testing.T) {
+	t.Cleanup(func() { enablePath, enableJSON = "", "" })
+	for _, payload := range []string{"", `{"type": "jwt", "bogus": true}`} {
+		stdout, stderr := fakeSysAuth(t)
+		enablePath, enableJSON = "ci", payload
+		require.NoError(t, runEnable(nil, []string{"jwt"}))
+		assert.Equal(t, "warning: "+enableWarning+"\n", stderr.String(), "payload %q", payload)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &out), "stdout: %s", stdout.String())
+		assert.Equal(t, "auth_jwt_ci", out["accessor"], "payload %q", payload)
+		assert.Equal(t, []any{enableWarning}, out["warnings"], "payload %q", payload)
+	}
 }

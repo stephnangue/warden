@@ -64,21 +64,15 @@ func (c *Sys) EnableAuth(path string, authInfo *AuthMountInput) error {
 }
 
 func (c *Sys) EnableAuthWithContext(ctx context.Context, path string, authInfo *AuthMountInput) error {
-	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
-	defer cancelFunc()
+	_, err := c.EnableAuthWithWarnings(ctx, path, authInfo)
+	return err
+}
 
-	r := c.c.NewRequest(http.MethodPost, fmt.Sprintf("/v1/sys/auth/%s", path))
-	if err := r.SetJSONBody(authInfo); err != nil {
-		return err
-	}
-
-	resp, err := c.c.rawRequestWithContext(ctx, r)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	return nil
+// EnableAuthWithWarnings is EnableAuthWithContext that also returns the
+// server's answer: the new auth method's accessor and path, and its non-fatal
+// warnings. The output is non-nil whenever the error is nil.
+func (c *Sys) EnableAuthWithWarnings(ctx context.Context, path string, authInfo *AuthMountInput) (*EnableOutput, error) {
+	return c.enable(ctx, http.MethodPost, fmt.Sprintf("/v1/sys/auth/%s", path), authInfo)
 }
 
 func (c *Sys) DisableAuth(path string) error {
