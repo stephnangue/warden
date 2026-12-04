@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net/http"
 	"testing"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
@@ -839,13 +840,54 @@ func TestRouter_Route(t *testing.T) {
 			Operation: logical.ReadOperation,
 		}
 		resp, err := router.Route(ctx, req)
-		require.Error(t, err)
+		require.ErrorIs(t, err, sdklogical.ErrUnsupportedPath)
 		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusNotFound, logical.GetErrorCode(err), "the client's status")
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode, "the audit log's status, the same")
 
 		// Untaint for cleanup
 		err = router.Untaint(ctx, "test/")
 		require.NoError(t, err)
 	})
+}
+
+// TestRouter_Route_NamespaceBeingCreatedOrDeleted asserts that a request inside
+// a namespace being created or deleted is refused with a 409 naming the
+// namespace, carried by both the response and the error so the client and the
+// audit log agree. The existence check still reports an unsupported path, so a
+// create or update reaches Route and meets the same 409.
+func TestRouter_Route_NamespaceBeingCreatedOrDeleted(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	router := NewRouter(log)
+
+	teamA := &namespace.Namespace{ID: "ns-team-a", UUID: "uuid-a", Path: "team-a/"}
+	entry := &MountEntry{
+		Path: "aws/", Type: "mock", Class: mountClassProvider,
+		UUID: "team-a-aws-uuid", Accessor: "mock_team_a_aws",
+		NamespaceID: teamA.ID, namespace: teamA,
+	}
+	view := &mockBarrierView{prefix: "provider/" + entry.UUID + "/"}
+	require.NoError(t, router.Mount("aws/", newFrameworkTestBackend(t, "aws"), entry, view))
+
+	going := teamA.Clone(false)
+	going.Tainted = true
+	ctx := namespace.ContextWithNamespace(context.Background(), going)
+
+	resp, err := router.Route(ctx, &logical.Request{Path: "aws/config", Operation: logical.ReadOperation})
+	require.Error(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusConflict, logical.GetErrorCode(err), "the client's status")
+	assert.Equal(t, http.StatusConflict, resp.StatusCode, "the audit log's status, the same")
+	assert.Equal(t, []string{`namespace "team-a/" is being created or deleted`}, logical.ErrorMessages(err))
+	assert.NotErrorIs(t, err, sdklogical.ErrUnsupportedPath)
+
+	_, _, _, err = router.RouteExistenceCheck(ctx, &logical.Request{Path: "aws/config", Operation: logical.UpdateOperation})
+	assert.ErrorIs(t, err, sdklogical.ErrUnsupportedPath)
+
+	// The same mount serves again once the namespace is no longer tainted.
+	ctx = namespace.ContextWithNamespace(context.Background(), teamA)
+	_, err = router.Route(ctx, &logical.Request{Path: "aws/config", Operation: logical.ReadOperation})
+	require.NoError(t, err)
 }
 
 // TestRouter_LoginPath tests checking login paths

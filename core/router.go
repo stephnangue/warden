@@ -651,9 +651,19 @@ func (r *Router) routeInternal(ctx context.Context, req *logical.Request) (*logi
 		return logical.ErrorResponse(logical.ErrNotFoundf("no handler for route %q. route entry found, but backend is nil.", req.Path)), sdklogical.ErrUnsupportedPath
 	}
 
-	// If the path or namespace is tainted, we reject any operation
-	if re.tainted || ns.Tainted {
-		return logical.ErrorResponse(logical.ErrForbiddenf("no handler for route %q on namespace %q. route entry or namespace is tainted.", req.Path, ns.Path)), sdklogical.ErrUnsupportedPath
+	// A namespace being created or deleted refuses every request inside it
+	// until that ends. The response and the error carry the same refusal, so
+	// the client and the audit log record the same status. Creating and
+	// deleting share the flag, so the message names both.
+	if ns.Tainted {
+		err := logical.ErrConflictf("namespace %q is being created or deleted", ns.Path)
+		return logical.ErrorResponse(err), err
+	}
+
+	// A mount being disabled serves nothing: the client gets the 404 that
+	// ErrUnsupportedPath maps to, and the response records the same status.
+	if re.tainted {
+		return logical.ErrorResponse(logical.ErrNotFoundf("no handler for route %q on namespace %q: the mount is being disabled", req.Path, ns.Path)), sdklogical.ErrUnsupportedPath
 	}
 
 	// Adjust the path to exclude the routing prefix
