@@ -208,7 +208,139 @@ func (b *SystemBackend) pathCredentials() []*framework.Path {
 			HelpSynopsis:    "Plan a keyless credential spec",
 			HelpDescription: "Returns the spec to create next to the keyed one, fetching its secret through credential chaining, and the stored secret to revoke once roles use it. Writes nothing.",
 		},
+		// Types: which config keys a read masks, known before anything is written.
+		{
+			Pattern: "cred/source-types/" + framework.GenericNameRegex("name"),
+			Fields: map[string]*framework.FieldSchema{
+				"name": {Type: framework.TypeString, Required: true, Description: "The credential source type"},
+			},
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.ReadOperation: &framework.PathOperation{
+					Callback: b.handleCredentialSourceTypeRead,
+					Summary:  "Name the config keys a credential source read masks",
+				},
+			},
+			HelpSynopsis:    "Describe a credential source type",
+			HelpDescription: credentialTypeHelp,
+		},
+		{
+			Pattern: "cred/source-types/?$",
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.ListOperation: &framework.PathOperation{
+					Callback: b.handleCredentialSourceTypeList,
+					Summary:  "List the credential source types",
+				},
+			},
+			HelpSynopsis:    "List credential source types",
+			HelpDescription: "Lists the credential source types this server supports.",
+		},
+		{
+			Pattern: "cred/spec-types/" + framework.GenericNameRegex("name"),
+			Fields: map[string]*framework.FieldSchema{
+				"name": {Type: framework.TypeString, Required: true, Description: "The credential spec type"},
+			},
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.ReadOperation: &framework.PathOperation{
+					Callback: b.handleCredentialSpecTypeRead,
+					Summary:  "Name the config keys a credential spec read masks",
+				},
+			},
+			HelpSynopsis:    "Describe a credential spec type",
+			HelpDescription: credentialTypeHelp,
+		},
+		{
+			Pattern: "cred/spec-types/?$",
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.ListOperation: &framework.PathOperation{
+					Callback: b.handleCredentialSpecTypeList,
+					Summary:  "List the credential spec types",
+				},
+			},
+			HelpSynopsis:    "List credential spec types",
+			HelpDescription: "Lists the credential spec types this server supports.",
+		},
 	}
+}
+
+// credentialTypeHelp states the rule a client applies to a type's description.
+const credentialTypeHelp = "A read of a source or spec of this type masks a non-empty config value " +
+	"under a key in sensitive_fields, and, when undeclared_fields_sensitive is true, under any key " +
+	"not in declared_fields. An empty value is never masked."
+
+// credentialTypeData is the read of a source or spec type: the config keys a
+// read masks. A key in sensitive is masked; when perConfig is set, so is every
+// key not in declared. The lists are copied before sorting: a type or driver
+// may hand back a slice it shares.
+func credentialTypeData(name string, sensitive, declared []string, perConfig bool) map[string]any {
+	sorted := func(fields []string) []string {
+		out := slices.Clone(fields)
+		if out == nil {
+			out = []string{}
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	if !perConfig {
+		declared = nil
+	}
+	return map[string]any{
+		"type":                        name,
+		"sensitive_fields":            sorted(sensitive),
+		"undeclared_fields_sensitive": perConfig,
+		"declared_fields":             sorted(declared),
+	}
+}
+
+// handleCredentialSourceTypeRead handles GET /sys/cred/source-types/{name}.
+// A source masks its type's fixed list: no source type masks per config.
+func (b *SystemBackend) handleCredentialSourceTypeRead(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	name := d.Get("name").(string)
+	if b.core.credentialDriverRegistry == nil {
+		return logical.ErrorResponse(logical.ErrNotFoundf("credential source type %q not found", name)), nil
+	}
+	factory, err := b.core.credentialDriverRegistry.GetFactory(name)
+	if err != nil {
+		return logical.ErrorResponse(logical.ErrNotFoundf("credential source type %q not found", name)), nil
+	}
+	return b.respondSuccess(credentialTypeData(name, factory.SensitiveConfigFields(), nil, false)), nil
+}
+
+// handleCredentialSourceTypeList handles LIST /sys/cred/source-types.
+func (b *SystemBackend) handleCredentialSourceTypeList(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	keys := []string{}
+	if b.core.credentialDriverRegistry != nil {
+		keys = b.core.credentialDriverRegistry.ListFactories()
+		slices.Sort(keys)
+	}
+	return b.respondSuccess(map[string]any{"keys": keys}), nil
+}
+
+// handleCredentialSpecTypeRead handles GET /sys/cred/spec-types/{name}. A type
+// that masks per config (credential.ConfigSensitivity) says so, with the keys
+// it leaves to its fixed list.
+func (b *SystemBackend) handleCredentialSpecTypeRead(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	name := d.Get("name").(string)
+	if b.core.credentialTypeRegistry == nil {
+		return logical.ErrorResponse(logical.ErrNotFoundf("credential spec type %q not found", name)), nil
+	}
+	credType, err := b.core.credentialTypeRegistry.GetByName(name)
+	if err != nil {
+		return logical.ErrorResponse(logical.ErrNotFoundf("credential spec type %q not found", name)), nil
+	}
+	if dynamic, ok := credType.(credential.ConfigSensitivity); ok {
+		return b.respondSuccess(credentialTypeData(name, credType.SensitiveConfigFields(), dynamic.DeclaredConfigFields(), true)), nil
+	}
+	return b.respondSuccess(credentialTypeData(name, credType.SensitiveConfigFields(), nil, false)), nil
+}
+
+// handleCredentialSpecTypeList handles LIST /sys/cred/spec-types.
+func (b *SystemBackend) handleCredentialSpecTypeList(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
+	keys := []string{}
+	if b.core.credentialTypeRegistry != nil {
+		keys = b.core.credentialTypeRegistry.ListTypes()
+		slices.Sort(keys)
+	}
+	return b.respondSuccess(map[string]any{"keys": keys}), nil
 }
 
 // convertToStringMap converts map[string]any to map[string]string

@@ -143,6 +143,12 @@ type ConfigSensitivity interface {
 	// config. It supersedes SensitiveConfigFields rather than adding to it, so an
 	// implementation must include everything that list would have returned.
 	SensitiveConfigFieldsFor(config Config) []string
+
+	// DeclaredConfigFields returns the keys SensitiveConfigFieldsFor masks only
+	// when SensitiveConfigFields names them; it masks every other key a config
+	// holds. This states the rule without a config, so a client can tell which
+	// keys a read will mask before it writes any.
+	DeclaredConfigFields() []string
 }
 
 // SystemManagedConfig is an optional interface a credential Type implements when

@@ -3,7 +3,9 @@
 package credential
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -201,4 +203,79 @@ func TestCredentialIssuanceAfterLeaderFailover(t *testing.T) {
 
 	h.RestartNode(t, nodeNum)
 	h.WaitForCluster(t, 15, 2*time.Second)
+}
+
+// TestCredentialTypesNameMaskedKeys verifies the type routes over HTTP, on the
+// leader and through a standby: a list of each kind, a spec type that masks its
+// undeclared keys, a source type that does not, and an unknown type as 404.
+func TestCredentialTypesNameMaskedKeys(t *testing.T) {
+	for _, port := range []int{h.GetLeaderPort(t), h.GetStandbyPort(t)} {
+		for _, kind := range []string{"source-types", "spec-types"} {
+			status, body := h.APIRequest(t, "GET", "sys/cred/"+kind+"?warden-list=true", port, "")
+			if status != 200 {
+				t.Fatalf("list %s on %d: expected 200, got %d: %s", kind, port, status, body)
+			}
+			var list struct {
+				Data struct {
+					Keys []string `json:"keys"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(body, &list); err != nil || len(list.Data.Keys) == 0 {
+				t.Fatalf("list %s on %d: no keys (%v): %s", kind, port, err, body)
+			}
+		}
+
+		var apiKey struct {
+			Data struct {
+				Sensitive  []string `json:"sensitive_fields"`
+				Undeclared bool     `json:"undeclared_fields_sensitive"`
+				Declared   []string `json:"declared_fields"`
+			} `json:"data"`
+		}
+		status, body := h.APIRequest(t, "GET", "sys/cred/spec-types/api_key", port, "")
+		if status != 200 {
+			t.Fatalf("read api_key on %d: expected 200, got %d: %s", port, status, body)
+		}
+		if err := json.Unmarshal(body, &apiKey); err != nil {
+			t.Fatalf("read api_key: %v", err)
+		}
+		if !slices.Contains(apiKey.Data.Sensitive, "api_key") || !apiKey.Data.Undeclared || !slices.Contains(apiKey.Data.Declared, "organization_id") {
+			t.Fatalf("api_key on %d: unexpected rule: %s", port, body)
+		}
+
+		status, body = h.APIRequest(t, "GET", "sys/cred/source-types/hvault", port, "")
+		if status != 200 {
+			t.Fatalf("read hvault on %d: expected 200, got %d: %s", port, status, body)
+		}
+		if h.JSONBool(t, body, "data.undeclared_fields_sensitive") {
+			t.Fatalf("hvault on %d: a source type masks a fixed list: %s", port, body)
+		}
+
+		if status, body := h.APIRequest(t, "GET", "sys/cred/spec-types/no-such-type", port, ""); status != 404 {
+			t.Fatalf("unknown type on %d: expected 404, got %d: %s", port, status, body)
+		}
+	}
+
+	// The CLI renders the same rule.
+	port := h.GetLeaderPort(t)
+	stdout, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "cred", "spec", "types", "api_key", "-o", "json")
+	if err != nil {
+		t.Fatalf("cred spec types api_key: %v\n%s", err, stderr)
+	}
+	var info struct {
+		Type       string   `json:"type"`
+		Sensitive  []string `json:"sensitive_fields"`
+		Undeclared bool     `json:"undeclared_fields_sensitive"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &info); err != nil || info.Type != "api_key" || !info.Undeclared || !slices.Contains(info.Sensitive, "api_key") {
+		t.Fatalf("cred spec types api_key -o json: unexpected (%v): %s", err, stdout)
+	}
+	stdout, stderr, err = h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "cred", "source", "types", "-o", "json")
+	if err != nil {
+		t.Fatalf("cred source types: %v\n%s", err, stderr)
+	}
+	var sources []string
+	if err := json.Unmarshal([]byte(stdout), &sources); err != nil || !slices.Contains(sources, "hvault") {
+		t.Fatalf("cred source types -o json: hvault not listed (%v): %s", err, stdout)
+	}
 }

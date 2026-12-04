@@ -15,4 +15,5 @@ func init() {
 	SourceCmd.AddCommand(UpdateCmd)
 	SourceCmd.AddCommand(DeleteCmd)
 	SourceCmd.AddCommand(KeylessPlanCmd)
+	SourceCmd.AddCommand(TypesCmd)
 }
