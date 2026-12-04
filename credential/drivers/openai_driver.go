@@ -129,7 +129,7 @@ func (f *OpenAIDriverFactory) ValidateConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *OpenAIDriverFactory) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	return nil
 }
 
 // StoredSecrets reports nothing. It has no secret-bearing config: the only mode is federation.

@@ -2268,5 +2268,5 @@ func TestTokenExchangeDriverFactory_Basics(t *testing.T) {
 	ct, err := f.InferCredentialType(credential.NewConfig(nil))
 	require.NoError(t, err)
 	assert.Equal(t, credential.TypeOAuthBearerToken, ct)
-	assert.ElementsMatch(t, []string{"client_secret", "private_key", "resource_client_secret", "resource_private_key", "ca_data"}, f.SensitiveConfigFields())
+	assert.ElementsMatch(t, []string{"client_secret", "private_key", "resource_client_secret", "resource_private_key"}, f.SensitiveConfigFields())
 }

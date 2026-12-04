@@ -55,9 +55,9 @@ func TestAzureDriverFactory_SensitiveConfigFields(t *testing.T) {
 	fields := factory.SensitiveConfigFields()
 	assert.Contains(t, fields, "client_secret")
 	assert.Contains(t, fields, "private_key")
-	assert.Contains(t, fields, "ca_data")
 	assert.NotContains(t, fields, "certificate", "the certificate is public and shown on read")
-	assert.Len(t, fields, 3)
+	assert.NotContains(t, fields, "ca_data", "ca_data is public and shown on read")
+	assert.Len(t, fields, 2)
 }
 
 func TestAzureDriverFactory_ValidateConfig(t *testing.T) {

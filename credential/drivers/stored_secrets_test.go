@@ -130,18 +130,20 @@ func TestSourceStoredSecrets(t *testing.T) {
 	}
 }
 
-// ca_data is masked on read but is not a secret, so no source reports it.
+// ca_data is a public certificate: no source reports it as a secret, and none
+// masks it, so a read shows the authority a source trusts.
 func TestSourceStoredSecrets_IgnoresCAData(t *testing.T) {
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	registry := credential.NewDriverRegistry(log)
 	require.NoError(t, RegisterBuiltinDrivers(registry))
 
 	for _, sourceType := range registry.ListFactories() {
+		factory, err := registry.GetFactory(sourceType)
+		require.NoError(t, err)
+		assert.NotContainsf(t, factory.SensitiveConfigFields(), "ca_data", "source type %q masks ca_data", sourceType)
 		if sourceType == credential.SourceTypeVault {
 			continue // reports the environment token for a config with no auth_method
 		}
-		factory, err := registry.GetFactory(sourceType)
-		require.NoError(t, err)
 		got := factory.StoredSecrets(credential.NewConfig(map[string]string{"ca_data": "pem"}))
 		assert.Nilf(t, got, "source type %q reported ca_data", sourceType)
 	}

@@ -203,7 +203,7 @@ func validateElasticChainedConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *ElasticDriverFactory) SensitiveConfigFields() []string {
-	return []string{"api_key", "ca_data"}
+	return []string{"api_key"}
 }
 
 // RotationManagedFields names the keys PrepareRotation rewrites: the new API

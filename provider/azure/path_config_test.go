@@ -236,7 +236,7 @@ func TestConfigWrite(t *testing.T) {
 func TestSensitiveConfigFields(t *testing.T) {
 	b := setupBackend(t)
 	fields := b.SensitiveConfigFields()
-	assert.Contains(t, fields, "ca_data")
+	assert.Empty(t, fields, "ca_data is a public certificate")
 }
 
 // --- getAzureCredentialInfo tests ---

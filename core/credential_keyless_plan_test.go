@@ -146,7 +146,8 @@ func TestPlanKeylessSource_ResponseCarriesNoSecret(t *testing.T) {
 }
 
 // A plan shows nothing a read would not: a key the read path masks stays masked,
-// except ca_data, which is not a secret and keeps the create command pasteable.
+// and ca_data, a public certificate a read shows, is kept, so the create command
+// stays pasteable.
 func TestKeylessPlanData_MasksWhatAReadMasks(t *testing.T) {
 	backend, _, _ := setupTestSystemBackend(t)
 	data := backend.keylessPlanData(&KeylessPlan{

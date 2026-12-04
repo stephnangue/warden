@@ -238,8 +238,8 @@ func TestAnthropicDriverFactory_ValidateConfig(t *testing.T) {
 }
 
 func TestAnthropicDriverFactory_SensitiveConfigFields(t *testing.T) {
-	// The source holds no key; only the CA bundle is masked, as on every other driver.
-	assert.Equal(t, []string{"ca_data"}, (&AnthropicDriverFactory{}).SensitiveConfigFields())
+	// The source holds no key, and its CA bundle is public: nothing is masked.
+	assert.Empty(t, (&AnthropicDriverFactory{}).SensitiveConfigFields())
 }
 
 func TestAnthropicDriverFactory_InferCredentialType(t *testing.T) {

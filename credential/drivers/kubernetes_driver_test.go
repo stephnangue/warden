@@ -28,8 +28,7 @@ func TestKubernetesDriverFactory_Type(t *testing.T) {
 func TestKubernetesDriverFactory_SensitiveConfigFields(t *testing.T) {
 	f := &KubernetesDriverFactory{}
 	fields := f.SensitiveConfigFields()
-	assert.Contains(t, fields, "token")
-	assert.Contains(t, fields, "ca_data")
+	assert.Equal(t, []string{"token"}, fields)
 }
 
 func TestKubernetesDriverFactory_InferCredentialType(t *testing.T) {

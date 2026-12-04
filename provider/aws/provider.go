@@ -305,7 +305,9 @@ func newProcessorRegistry(proxyDomains []string, log *logger.GatedLogger) *proce
 
 // SensitiveConfigFields returns the list of config fields that should be masked in output
 func (b *awsBackend) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	// None: ca_data is a public certificate, readable so the authority the
+	// mount trusts can be checked.
+	return nil
 }
 
 const awsBackendHelp = `

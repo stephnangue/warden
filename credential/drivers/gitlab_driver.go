@@ -214,7 +214,7 @@ func (f *GitLabDriverFactory) ValidateConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *GitLabDriverFactory) SensitiveConfigFields() []string {
-	return []string{"personal_access_token", "application_secret", "ca_data"}
+	return []string{"personal_access_token", "application_secret"}
 }
 
 // RotationManagedFields names the keys PrepareRotation rewrites: the personal

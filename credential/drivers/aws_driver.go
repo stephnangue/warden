@@ -269,7 +269,7 @@ func (f *AWSDriverFactory) ValidateRotationConfig(config credential.Config) erro
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *AWSDriverFactory) SensitiveConfigFields() []string {
-	return []string{"secret_access_key", "ca_data"}
+	return []string{"secret_access_key"}
 }
 
 // RotationManagedFields names the keys PrepareRotation rewrites: the new

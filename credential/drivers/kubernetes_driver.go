@@ -189,7 +189,7 @@ func (f *KubernetesDriverFactory) ValidateConfig(config credential.Config) error
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *KubernetesDriverFactory) SensitiveConfigFields() []string {
-	return []string{"token", "ca_data"}
+	return []string{"token"}
 }
 
 // RotationManagedFields names the key PrepareRotation rewrites: the new
