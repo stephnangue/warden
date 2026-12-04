@@ -106,21 +106,43 @@ var Spec = &httpproxy.ProviderSpec{
 	ExtractToken:         extractTokens,
 	ExtraHeadersToRemove: []string{"PRIVATE-TOKEN"},
 	ExtraConfigFields: map[string]*framework.FieldSchema{
-		"git_max_body_size": githttp.MaxBodySizeField(),
+		"git_max_body_size":     githttp.MaxBodySizeField(),
+		"preserve_escaped_path": {Type: framework.TypeBool, Default: false, Description: "Validate and preserve escaped GitLab request paths"},
+		"rewrite_link_headers":  {Type: framework.TypeBool, Default: false, Description: "Rewrite REST pagination links onto this gateway and refuse redirects"},
+		"graphql_documents":     {Type: framework.TypeString, Description: "JSON array of admitted GraphQL documents and variable shapes"},
 	},
 	OnConfigRead: func(state map[string]any) map[string]any {
 		return map[string]any{
-			"git_max_body_size": githttp.ReadMaxBodySize(state),
+			"git_max_body_size":     githttp.ReadMaxBodySize(state),
+			"preserve_escaped_path": optionBool(state, "preserve_escaped_path"),
+			"rewrite_link_headers":  optionBool(state, "rewrite_link_headers"),
+			"graphql_documents":     optionString(state, "graphql_documents"),
 		}
 	},
 	OnConfigWrite: func(d *framework.FieldData, state map[string]any) (map[string]any, error) {
 		if err := githttp.WriteMaxBodySize(d, state); err != nil {
 			return nil, err
 		}
+		for _, key := range []string{"preserve_escaped_path", "rewrite_link_headers"} {
+			if v, ok := d.GetOk(key); ok {
+				state[key] = v.(bool)
+			}
+		}
+		if v, ok := d.GetOk("graphql_documents"); ok {
+			if _, err := parseDocuments(v.(string)); err != nil {
+				return nil, err
+			}
+			state["graphql_documents"] = v.(string)
+		}
 		return state, nil
 	},
 	OnInitialize: func(config map[string]any, state map[string]any) map[string]any {
 		githttp.InitializeMaxBodySize(config, state)
+		for _, key := range []string{"preserve_escaped_path", "rewrite_link_headers", "graphql_documents"} {
+			if v, ok := config[key]; ok {
+				state[key] = v
+			}
+		}
 		return state
 	},
 	ValidateExtraConfig: func(conf map[string]any) error {
@@ -128,9 +150,19 @@ var Spec = &httpproxy.ProviderSpec{
 		if !ok || addr == "" {
 			return fmt.Errorf("gitlab_address is required")
 		}
+		if docs, ok := conf["graphql_documents"].(string); ok {
+			if _, err := parseDocuments(docs); err != nil {
+				return err
+			}
+		}
 		return nil
 	},
 	ResolveUpstream:          gitHooks.ResolveUpstream,
+	RefuseRequest:            refuseRequest,
+	PreserveEscapedPath:      func(_ *http.Request, state map[string]any) bool { return optionBool(state, "preserve_escaped_path") },
+	RewriteResponse:          func(_ *http.Request, state map[string]any) bool { return optionBool(state, "rewrite_link_headers") },
+	ModifyResponse:           rewriteResponse,
+	ResponseWithoutPrefix:    true,
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
 }
@@ -246,6 +278,16 @@ Configuration:
 - max_body_size: Cap on REST request bodies (default: 10MB, max: 100MB).
     Do not raise to accommodate Git pushes — git_max_body_size is the
     knob for that.
+- preserve_escaped_path: Opt in to strict path validation and forwarding of
+    escaped slashes in GitLab project, group, file, and branch identifiers.
+    Requires a listener that preserves the escaped request target.
+- rewrite_link_headers: Opt in to same-route REST Link rewriting. Malformed,
+    unsafe, or foreign Link headers are dropped; upstream redirects are
+    refused with a gateway error. Requires an external base URL.
+- graphql_documents: JSON array of admitted query documents, each with a
+    variables object mapping names to type (ID, String, or SHA), required,
+    and optional allowed_values. When configured, only a single JSON POST
+    to the exact /api/graphql endpoint matching a document is forwarded.
 - timeout: Request timeout duration (e.g., '30s', '5m'). Tune up for
     large Git pushes.
 - auto_auth_path: Auth mount path for implicit authentication (e.g.,

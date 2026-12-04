@@ -187,6 +187,11 @@ type ProviderSpec struct {
 	// ResolveUpstream apply: cheap, side-effect free, state read and never mutated.
 	RefuseRequest func(r *http.Request, providerURL string, state map[string]any) (int, error)
 
+	// PreserveEscapedPath opts a request into forwarding the validated escaped
+	// target captured at HTTP ingress. The provider must validate its operation
+	// in both decoded and escaped views in RefuseRequest.
+	PreserveEscapedPath func(r *http.Request, state map[string]any) bool
+
 	// RewriteResponse and ModifyResponse optionally let a provider rewrite an
 	// upstream response — Graph's absolute paging links, say, back onto the
 	// gateway. RewriteResponse decides per request (state as for ResolveUpstream:
@@ -203,6 +208,9 @@ type ProviderSpec struct {
 	// an MCP list filter handles, so it is no enforcement point for MCP lists.
 	RewriteResponse func(r *http.Request, state map[string]any) bool
 	ModifyResponse  func(resp *http.Response, rc RewriteContext) error
+	// ResponseWithoutPrefix allows a provider to reject unsafe responses even
+	// when no external base URL is configured for link rewriting.
+	ResponseWithoutPrefix bool
 
 	// RewriteWithoutPrefix has ModifyResponse run even when Warden's external
 	// address cannot be determined, with an empty RewriteContext.Prefix, so the

@@ -21,8 +21,39 @@ type RewriteContext struct {
 	// compressed; only the status and headers can be relied on.
 	Prefix string
 
+	// GatewayAPIPath is the path after the gateway segment before the proxy
+	// replaces the request URL with the upstream URL. Empty means the gateway
+	// shape could not be established unambiguously.
+	GatewayAPIPath string
+
+	// UpstreamBaseURL is the configured base selected for this request, before
+	// the gateway path is appended. Providers use it to bound absolute links.
+	UpstreamBaseURL string
+
 	// MaxBodySize bounds how much of a response the hook may buffer.
 	MaxBodySize int64
+}
+
+// rewriteGatewayAPIPath checks the mount-relative path core authorized before
+// routing. A path with a gateway-named role or mount cannot be inferred by
+// searching the outbound URL for the first "/gateway" segment.
+func rewriteGatewayAPIPath(auditPath, inboundPath string) string {
+	api, ok := PathAfterGateway(inboundPath)
+	if !ok || auditPath == "" {
+		return ""
+	}
+	rest := auditPath
+	if rolePath, ok := strings.CutPrefix(rest, "role/"); ok {
+		role, tail, found := strings.Cut(rolePath, "/")
+		if !found || role == "" {
+			return ""
+		}
+		rest = tail
+	}
+	if !strings.HasPrefix(rest, "gateway/") || rest[len("gateway"):] != api {
+		return ""
+	}
+	return api
 }
 
 type rewriteCtxKeyT struct{}

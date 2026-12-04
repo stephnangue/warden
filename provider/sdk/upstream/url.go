@@ -39,3 +39,19 @@ func URL(base, path, rawQuery string) (*url.URL, error) {
 	u.Fragment, u.RawFragment = "", ""
 	return u, nil
 }
+
+// URLWithEscapedPath appends a separately validated wire path. RawPath is
+// retained only if it decodes to precisely the authorized decoded path.
+func URLWithEscapedPath(base, path, escapedPath, rawQuery string) (*url.URL, error) {
+	decoded, err := url.PathUnescape(escapedPath)
+	if err != nil || decoded != path {
+		return nil, fmt.Errorf("escaped path does not match authorized path")
+	}
+	u, err := URL(base, path, rawQuery)
+	if err != nil {
+		return nil, err
+	}
+	baseURL, _ := url.Parse(base)
+	u.RawPath = baseURL.EscapedPath() + escapedPath
+	return u, nil
+}

@@ -134,8 +134,20 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 		}
 	}
 
+	// Preserve the authorized gateway operation for response link policy before
+	// the request URL is replaced with the upstream URL.
+	gatewayAPIPath := rewriteGatewayAPIPath(req.AuditPath, req.HTTPRequest.URL.Path)
+
 	// Build target URL
 	parsedURL, err := buildTargetURL(providerURL, req.HTTPRequest.URL.Path, req.HTTPRequest.URL.RawQuery, dispatch.DropSegments)
+	if b.spec.PreserveEscapedPath != nil && b.spec.PreserveEscapedPath(req.HTTPRequest, state) {
+		if dispatch.DropSegments != 0 {
+			b.writeInternalFailure(req)
+			return
+		}
+		parsedURL, err = buildEscapedTargetURL(providerURL, req.HTTPRequest.URL.Path,
+			req.OriginalPath, req.OriginalEscapedPath, req.HTTPRequest.URL.RawQuery)
+	}
 	if err != nil {
 		b.Logger.Error("Failed to build target URL", logger.Err(err))
 		b.writeInternalFailure(req)
@@ -183,8 +195,12 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 	// uncompressed and can be read; a request with no prefix to rewrite onto is
 	// left exactly as it was, unless the spec asked to decide that case itself.
 	if b.spec.ModifyResponse != nil && b.spec.RewriteResponse != nil && b.spec.RewriteResponse(r, state) {
-		if prefix := b.rewritePrefix(ctx, req); prefix != "" {
-			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{Prefix: prefix, MaxBodySize: maxBody}))
+		prefix := b.rewritePrefix(ctx, req)
+		if prefix != "" || b.spec.ResponseWithoutPrefix {
+			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{
+				Prefix: prefix, MaxBodySize: maxBody,
+				GatewayAPIPath: gatewayAPIPath, UpstreamBaseURL: providerURL,
+			}))
 			r.Header.Del("Accept-Encoding")
 		} else if b.spec.RewriteWithoutPrefix {
 			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{MaxBodySize: maxBody}))
@@ -283,6 +299,28 @@ func gatewayAPIFromAuditPath(audit string) (string, bool) {
 		return rest[len("gateway"):], true
 	}
 	return "", false
+}
+
+// buildEscapedTargetURL keeps the original wire spelling after an exact
+// gateway segment. It refuses a routing rewrite that changed the operation.
+func buildEscapedTargetURL(base, routed, original, escaped, query string) (*url.URL, error) {
+	want, ok := PathAfterGateway(routed)
+	if !ok || original == "" || escaped == "" {
+		return nil, fmt.Errorf("missing gateway target")
+	}
+	got, ok := PathAfterGateway(original)
+	if !ok || got != want {
+		return nil, fmt.Errorf("gateway target changed during routing")
+	}
+	raw, ok := PathAfterGateway(escaped)
+	if !ok {
+		return nil, fmt.Errorf("missing escaped gateway segment")
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || decoded != want {
+		return nil, fmt.Errorf("escaped and decoded gateway targets disagree")
+	}
+	return upstream.URLWithEscapedPath(base, want, raw, query)
 }
 
 // resolveAcceptDefault returns the Accept value to inject when the client did

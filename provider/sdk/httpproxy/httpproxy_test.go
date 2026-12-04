@@ -2152,6 +2152,38 @@ func TestHandleGateway_RewriteResponse(t *testing.T) {
 	assert.Equal(t, "identity", acceptEncoding[1], "nothing to rewrite onto, so the client's encoding is kept")
 }
 
+func TestHandleGateway_PreservesEscapedTarget(t *testing.T) {
+	var target string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target = r.RequestURI
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	spec := testSpec()
+	spec.PreserveEscapedPath = func(*http.Request, map[string]any) bool { return true }
+	pb := setupBackend(t, spec).(*proxyBackend)
+	pb.providerURL = upstream.URL
+	pb.StreamingBackend.InitProxy(upstream.Client().Transport)
+
+	for _, encoded := range []string{"team%2Fproject", "team%2fproject"} {
+		path := "/v1/test/role/r/gateway/api/v4/projects/" + encoded
+		r := httptest.NewRequest(http.MethodGet, path+"?page=2", nil)
+		rec := httptest.NewRecorder()
+		pb.handleGateway(context.Background(), &logical.Request{
+			HTTPRequest: r, ResponseWriter: rec,
+			OriginalPath: r.URL.Path, OriginalEscapedPath: r.URL.EscapedPath(),
+			Credential: &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "test"}},
+		})
+		assert.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Equal(t, "/api/v4/projects/"+encoded+"?page=2", target)
+	}
+	_, err := buildEscapedTargetURL(upstream.URL,
+		"/v1/test/role/r/gateway/api/v4/projects/other",
+		"/v1/test/role/r/gateway/api/v4/projects/team/project",
+		"/v1/test/role/r/gateway/api/v4/projects/team%2Fproject", "")
+	assert.Error(t, err, "a routed operation cannot differ from the original target")
+}
+
 // With a renderer the refusal is answered in the provider's error shape.
 func TestHandleGateway_RefuseRequestRendered(t *testing.T) {
 	spec := testSpec()

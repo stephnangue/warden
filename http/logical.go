@@ -105,13 +105,15 @@ func buildLogicalRequest(w http.ResponseWriter, r *http.Request) *logical.Reques
 
 	// Build the logical request
 	return &logical.Request{
-		Operation:      op,
-		Path:           path,
-		HTTPRequest:    r,
-		ResponseWriter: srw,
-		ClientIP:       clientIP,
-		RequestID:      middleware.GetReqID(r.Context()),
-		ReceivedAt:     time.Now(),
+		Operation:           op,
+		Path:                path,
+		OriginalPath:        r.URL.Path,
+		OriginalEscapedPath: r.URL.EscapedPath(),
+		HTTPRequest:         r,
+		ResponseWriter:      srw,
+		ClientIP:            clientIP,
+		RequestID:           middleware.GetReqID(r.Context()),
+		ReceivedAt:          time.Now(),
 	}
 }
 
