@@ -483,9 +483,11 @@ func (s *TokenStore) generateWithCollisionDetection(
 		}
 
 		// Register token with expiration manager for timer-based TTL enforcement.
-		// Transparent and stateless token types are cache-only, so don't persist
-		// their expiration entries.
-		if expMgr := s.core.GetExpirationManager(); expMgr != nil && ttl > 0 {
+		// A stateless token is not registered: it has nothing to revoke, every
+		// lookup refuses it once expired, and the cache drops it on its own TTL.
+		// Transparent token types are cache-only, so don't persist their
+		// expiration entries.
+		if expMgr := s.core.GetExpirationManager(); expMgr != nil && ttl > 0 && !meta.Stateless {
 			persist := !s.registry.isCacheOnly(entry.Type)
 			if err := expMgr.RegisterToken(ctx, entry.ID, ttl, persist); err != nil {
 				s.logger.Warn("failed to register token with expiration manager",
