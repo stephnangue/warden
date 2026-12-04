@@ -62,26 +62,28 @@ func TestTicket_ResolveToken(t *testing.T) {
 	assert.ErrorIs(t, err, ErrTokenNotFound)
 }
 
-// The expiry timer's revocation of a ticket, which has no accessor, drops the
-// cache entry and nothing else; the value still decodes until its expiry.
-func TestTicket_RevokeByExpiration(t *testing.T) {
+// A login registers a ticket with no expiry timer and writes no expiration
+// record: a ticket has nothing to revoke, and every lookup checks its expiry.
+func TestTicket_NoExpirationEntry(t *testing.T) {
 	e := newTicketEnv(t)
-	value, _ := e.login(e.ctx, e.issuer, e.mount, time.Hour)
-	id := tokenID(ticketIDPrefix, value)
-	require.NoError(t, e.c.tokenStore.RevokeByExpiration(id))
-	_, cached := e.c.tokenStore.byID.Get(id)
-	assert.False(t, cached)
-	_, err := e.c.LookupToken(e.ctx, value)
-	require.NoError(t, err)
-}
+	require.NoError(t, e.c.setupExpirationManager(e.ctx))
+	t.Cleanup(func() { _ = e.c.stopExpirationManager() })
+	expMgr := e.c.GetExpirationManager()
 
-// A login writes no expiration record either: the expiry timer is in memory.
-func TestTicket_NoPersistedExpiration(t *testing.T) {
-	e := newTicketEnv(t)
-	e.login(e.ctx, e.issuer, e.mount, time.Hour)
+	// An identity token is registered: the manager is wired in.
+	_, err := e.c.tokenStore.GenerateToken(e.ctx, TypeIdentityToken, &AuthData{
+		TokenValue: "cred", MountAccessor: e.mount.Accessor, ExpireAt: time.Now().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, expMgr.GetPendingTokenCount())
+
+	value, _ := e.login(e.ctx, e.issuer, e.mount, time.Hour)
+	assert.EqualValues(t, 1, expMgr.GetPendingTokenCount())
 	keys, err := e.c.barrier.List(e.ctx, expirationStoragePath)
 	require.NoError(t, err)
 	assert.Empty(t, keys)
+	_, err = e.c.LookupToken(e.ctx, value)
+	require.NoError(t, err)
 }
 
 // The audit's token_accessor: an identity token keeps it, a ticket has none.
