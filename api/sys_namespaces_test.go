@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -221,6 +223,59 @@ func TestSys_DeleteNamespace(t *testing.T) {
 	err := client.Sys().DeleteNamespace("ns1")
 	if err != nil {
 		t.Fatalf("DeleteNamespace failed: %v", err)
+	}
+}
+
+// A delete returns the server's answer: its status, message and warnings. A
+// 204 gives an empty output and no error; a refusal gives an error and no
+// output.
+func TestSys_DeleteNamespaceWithWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   *DeleteNamespaceOutput // nil: refused
+	}{
+		{"in progress", http.StatusOK,
+			`{"data":{"status":"in_progress","message":"Deleting namespace ns1"},"warnings":["w"]}`,
+			&DeleteNamespaceOutput{Status: NamespaceDeleteInProgress, Message: "Deleting namespace ns1", Warnings: []string{"w"}}},
+		{"absent", http.StatusOK,
+			`{"data":{"status":"absent","message":"Namespace ns1 does not exist; nothing to delete"}}`,
+			&DeleteNamespaceOutput{Status: NamespaceDeleteAbsent, Message: "Namespace ns1 does not exist; nothing to delete"}},
+		{"no content", http.StatusNoContent, ``, &DeleteNamespaceOutput{}},
+		{"refused", http.StatusConflict, `{"errors":["namespace has child namespaces"]}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodDelete || r.URL.Path != "/v1/sys/namespaces/ns1" {
+					t.Errorf("got %s %s, want DELETE /v1/sys/namespaces/ns1", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			config := DefaultConfig()
+			config.Address = server.URL
+			config.MaxRetries = 0
+			client, err := NewClient(config)
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+
+			got, err := client.Sys().DeleteNamespaceWithWarnings(context.Background(), "ns1")
+			if tc.want == nil {
+				if err == nil || got != nil {
+					t.Errorf("got %+v, %v; want no output and an error", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DeleteNamespaceWithWarnings failed: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

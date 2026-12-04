@@ -348,7 +348,9 @@ func ValidateConfig(config map[string]any) error {
 
 // SensitiveConfigFields returns the list of config fields that should be masked in output
 func (b *gcpBackend) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	// None: ca_data is a public certificate, readable so the authority the
+	// mount trusts can be checked.
+	return nil
 }
 
 const gcpBackendHelp = `

@@ -2,6 +2,7 @@ package credential
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -238,6 +239,19 @@ func TestIsReservedSpecConfigKey(t *testing.T) {
 	for _, k := range []string{"api_key", "organization_id", "email", "application_key", "username"} {
 		assert.False(t, IsReservedSpecConfigKey(k), "%q must not be reserved", k)
 	}
+}
+
+// The listed names are exactly the named reserved keys, sorted: never the "__"
+// prefix, which names no key.
+func TestReservedSpecConfigNames(t *testing.T) {
+	names := ReservedSpecConfigNames()
+	assert.Len(t, names, len(reservedSpecConfigKeys))
+	assert.True(t, slices.IsSorted(names))
+	for _, name := range names {
+		assert.True(t, IsReservedSpecConfigName(name), name)
+	}
+	assert.Contains(t, names, "secret_path")
+	assert.NotContains(t, names, RawAdjunctFieldsKey)
 }
 
 func TestParseAdjunctNames(t *testing.T) {

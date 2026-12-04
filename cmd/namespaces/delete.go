@@ -2,6 +2,7 @@ package namespaces
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -24,6 +25,10 @@ Usage: warden namespace delete <path> [options]
   Deletes a namespace. The namespace must not contain any child namespaces
   before it can be deleted. All providers, auth methods, and roles within
   the namespace will be removed.
+
+  The deletion runs in the background: until it is done, the namespace
+  reads as tainted and no namespace can be created at its path. Deleting
+  a path that holds no namespace is not an error, and says so.
 
   WARNING: This is a destructive operation and cannot be undone!
 
@@ -87,12 +92,29 @@ func runDelete(cmd *cobra.Command, args []string) error {
 	}
 
 	// Delete the namespace
-	err = c.Sys().DeleteNamespace(path)
+	deleted, err := c.Sys().DeleteNamespaceWithWarnings(context.Background(), path)
 	if err != nil {
 		return fmt.Errorf("error deleting namespace: %w", err)
 	}
 
-	return helpers.RenderMap(map[string]any{"path": path, "deleted": true}, func() {
+	// status says whether the deletion runs in the background or there was
+	// no namespace to delete; a server that answers none says neither.
+	data := map[string]any{"path": path, "deleted": true}
+	if deleted.Status != "" {
+		data["status"] = deleted.Status
+	}
+	if deleted.Message != "" {
+		data["message"] = deleted.Message
+	}
+	if len(deleted.Warnings) > 0 {
+		helpers.PrintWarnings(deleted.Warnings)
+		data["warnings"] = deleted.Warnings
+	}
+	return helpers.RenderMap(data, func() {
+		if deleted.Message != "" {
+			fmt.Println(deleted.Message)
+			return
+		}
 		fmt.Printf("Success! Deleted namespace: %s\n", path)
 	})
 }

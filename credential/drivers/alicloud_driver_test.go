@@ -50,8 +50,7 @@ func TestAlicloudDriverFactory_InferCredentialType(t *testing.T) {
 func TestAlicloudDriverFactory_SensitiveConfigFields(t *testing.T) {
 	f := &AlicloudDriverFactory{}
 	fields := f.SensitiveConfigFields()
-	assert.Contains(t, fields, "access_key_secret")
-	assert.Contains(t, fields, "ca_data")
+	assert.Equal(t, []string{"access_key_secret"}, fields)
 }
 
 func TestAlicloudDriverFactory_ValidateConfig(t *testing.T) {

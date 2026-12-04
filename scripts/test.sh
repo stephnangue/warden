@@ -148,7 +148,7 @@ EOF
 # a caller may do; a virtual group grants roles to the callers its rules match.
 # Hydra tokens must carry the "warden" audience (request it with audience=warden).
 
-./warden auth enable --type=jwt --description="jwt test auth method"
+./warden auth enable -description="jwt test auth method" jwt
 ./warden write auth/jwt/config \
     jwks_url=http://localhost:4444/.well-known/jwks.json \
     bound_issuer=http://localhost:4444 \
@@ -156,7 +156,7 @@ EOF
     user_claim=sub \
     token_ttl=1h
 ./warden read auth/jwt/config
-./warden auth enable --type=jwt test-jwt --description="test auth method"
+./warden auth enable -path=test-jwt -description="test auth method" jwt
 ./warden write auth/test-jwt/config \
     jwks_url=http://localhost:4444/.well-known/jwks.json \
     bound_audiences=warden
@@ -201,7 +201,7 @@ EOF
 # test providers management
 
 ./warden provider list
-./warden provider enable --type=aws --description="aws provider"
+./warden provider enable -description="aws provider" aws
 ./warden provider read aws
 ./warden write aws/config proxy_domains="localhost,warden"
 ./warden read aws/config
@@ -251,7 +251,7 @@ EOF
   --min-ttl 600s \
   --max-ttl 8h
 
-./warden -n PROD/SEC auth enable --type=jwt --description="jwt test auth method"
+./warden -n PROD/SEC auth enable -description="jwt test auth method" jwt
 ./warden -n PROD/SEC write auth/jwt/config \
     jwks_url=http://localhost:4444/.well-known/jwks.json \
     bound_issuer=http://localhost:4444 \
@@ -268,7 +268,7 @@ EOF
     "cred_spec_name": "aws_static"
   }'
 
-./warden -n PROD/SEC provider enable --type=aws --description="aws provider"
+./warden -n PROD/SEC provider enable -description="aws provider" aws
 ./warden -n PROD/SEC write aws/config proxy_domains="localhost,warden"
 
 # test vault streaming
@@ -321,12 +321,12 @@ EOF
     "cred_spec_name": "terraform"
   }'
 
-  ./warden -n PROD/SEC provider enable --type=vault --description="vault provider"
+  ./warden -n PROD/SEC provider enable -description="vault provider" vault
   ./warden -n PROD/SEC write vault/config vault_address="http://127.0.0.1:8200" tls_skip_verify=true
 
 # test vault streaming in transparent mode
 
-./warden -n PROD/SEC provider enable --type=vault --description="vault provider with transparent auth" vault-auto 
+./warden -n PROD/SEC provider enable -path=vault-auto -description="vault provider with transparent auth" vault
 ./warden -n PROD/SEC write vault-auto/config vault_address="http://127.0.0.1:8200" transparent_mode=true auto_auth_path=auth/jwt tls_skip_verify=true default_role=ephemeral
 
 ./warden -n PROD/SEC cred spec create provisionner \
@@ -403,7 +403,7 @@ path "+/role/+/gateway*" {
 }
 EOF
 
-./warden -n PROD/DEV auth enable --type=jwt --description="jwt test auth method"
+./warden -n PROD/DEV auth enable -description="jwt test auth method" jwt
 ./warden -n PROD/DEV write auth/jwt/config \
     jwks_url=http://localhost:4444/.well-known/jwks.json \
     bound_issuer=http://localhost:4444 \
@@ -426,7 +426,7 @@ EOF
     "provider_path": "vault/"
   }'
 
-./warden -n PROD/DEV provider enable --type=vault --description="vault provider with transparent auth"
+./warden -n PROD/DEV provider enable -description="vault provider with transparent auth" vault
 ./warden -n PROD/DEV write vault/config vault_address="http://127.0.0.1:8200" transparent_mode=true auto_auth_path=auth/jwt tls_skip_verify=true default_role=provisionner
 
 export VAULT_TOKEN=$(curl -s -X POST http://localhost:4444/oauth2/token \
@@ -451,7 +451,7 @@ export VAULT_ADDR=http://localhost:8400/v1/PROD/DEV/vault/role/provisionner/gate
     "cred_spec_name": "aws_static"
   }'
 
-./warden -n PROD/DEV provider enable --type=aws --description="aws provider"
+./warden -n PROD/DEV provider enable -description="aws provider" aws
 ./warden -n PROD/DEV write aws/config proxy_domains="localhost,warden"
 
 ./warden -n PROD/DEV cred source create vault \

@@ -741,7 +741,7 @@ func TestStreamBodyLimit(t *testing.T) {
 func TestSensitiveConfigFields(t *testing.T) {
 	b := setupBackend(t, testSpec())
 	type sf interface{ SensitiveConfigFields() []string }
-	assert.Equal(t, []string{"ca_data"}, b.(sf).SensitiveConfigFields())
+	assert.Empty(t, b.(sf).SensitiveConfigFields(), "ca_data is a public certificate")
 }
 
 // --- Config CRUD tests ---

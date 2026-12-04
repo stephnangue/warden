@@ -135,11 +135,49 @@ func TestSystemBackend_HandleNamespaceDelete(t *testing.T) {
 	_, err := backend.handleNamespaceCreate(ctx, req, fieldData)
 	require.NoError(t, err)
 
-	// Now delete it
+	// Now delete it: the deletion runs in the background.
 	resp, err := backend.handleNamespaceDelete(ctx, req, fieldData)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "in_progress", resp.Data["status"])
+	assert.Equal(t, "Deleting namespace test-ns: the deletion runs in the background", resp.Data["message"])
+
+	// A path that holds no namespace is not an error, and says so.
+	ghost := map[string]interface{}{"path": "ghost"}
+	resp, err = backend.handleNamespaceDelete(ctx, createTestRequest(logical.DeleteOperation, "namespaces/ghost", ghost),
+		createFieldData(schema, ghost))
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "absent", resp.Data["status"])
+	assert.Equal(t, "Namespace ghost does not exist; nothing to delete", resp.Data["message"])
+}
+
+// A namespace that still holds child namespaces is a conflict, not a server
+// error, and is left as it is.
+func TestSystemBackend_HandleNamespaceDelete_WithChildren(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	schema := backend.pathNamespaces()[0].Fields
+	for _, p := range []string{"parent", "parent/child"} {
+		raw := map[string]any{"path": p}
+		resp, err := backend.handleNamespaceCreate(ctx, createTestRequest(logical.CreateOperation, "namespaces/"+p, raw),
+			createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	}
+
+	raw := map[string]any{"path": "parent"}
+	resp, err := backend.handleNamespaceDelete(ctx, createTestRequest(logical.DeleteOperation, "namespaces/parent", raw),
+		createFieldData(schema, raw))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), "containing child namespaces")
+
+	got, err := core.namespaceStore.GetNamespaceByPath(ctx, "parent/")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.False(t, got.Tainted)
 }
 
 func TestSystemBackend_HandleNamespaceList(t *testing.T) {

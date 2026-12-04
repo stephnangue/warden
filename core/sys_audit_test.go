@@ -148,7 +148,16 @@ func TestSystemBackend_HandleAuditCreate_UnsupportedType(t *testing.T) {
 	resp, err := backend.handleAuditCreate(ctx, req, fieldData)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	assert.NotEqual(t, http.StatusCreated, resp.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), "audit device type not supported: unsupported")
+
+	// No type at all is refused before anything is looked up.
+	delete(raw, "type")
+	resp, err = backend.handleAuditCreate(ctx, createTestRequest(logical.CreateOperation, "audit/test-audit", raw),
+		createFieldData(schema, raw))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Equal(t, "type is required", resp.Err.Error())
 }
 
 func TestSystemBackend_HandleAuditRead(t *testing.T) {

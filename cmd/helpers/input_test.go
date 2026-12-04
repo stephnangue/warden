@@ -345,3 +345,39 @@ func TestMergeServerResponseInto_NilResource(t *testing.T) {
 		t.Errorf("markers should still apply when resource data is nil; got %v", data)
 	}
 }
+
+// A payload's "type" defaults to the TYPE positional and may only repeat it.
+func TestSetPayloadType(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantErr string // "" = accepted, and "type" is then "jwt"
+	}{
+		{"left out", `{"description": "d"}`, ""},
+		{"null", `{"type": null}`, ""},
+		{"empty", `{"type": ""}`, ""},
+		{"same", `{"type": "jwt"}`, ""},
+		{"another", `{"type": "oidc"}`, `"type":"oidc"`},
+		{"not a string", `{"type": 5}`, `"type":5`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := ResolveJSONInput(tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = SetPayloadType(payload, "jwt")
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if payload["type"] != "jwt" {
+					t.Errorf("type = %v, want jwt", payload["type"])
+				}
+				return
+			}
+			if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err = %v, want a usage error naming %s", err, tc.wantErr)
+			}
+		})
+	}
+}

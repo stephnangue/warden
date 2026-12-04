@@ -619,9 +619,10 @@ func (f *AzureDriverFactory) ValidateRotationConfig(config credential.Config) er
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *AzureDriverFactory) SensitiveConfigFields() []string {
-	// certificate is public, and left readable so its thumbprint can be compared with
-	// the one registered on the app.
-	return []string{"client_secret", "private_key", "ca_data"}
+	// certificate and ca_data are public, and left readable: the certificate so its
+	// thumbprint can be compared with the one registered on the app, ca_data so the
+	// authority the source trusts can be checked.
+	return []string{"client_secret", "private_key"}
 }
 
 // RotationManagedFields names the keys PrepareRotation rewrites in a source's

@@ -333,7 +333,7 @@ func (f *OAuth2DriverFactory) ValidateConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns the list of source config keys that should be masked.
 func (f *OAuth2DriverFactory) SensitiveConfigFields() []string {
-	return []string{"client_secret", "private_key", "ca_data"}
+	return []string{"client_secret", "private_key"}
 }
 
 // StoredSecrets reports the secret config keys this source holds.

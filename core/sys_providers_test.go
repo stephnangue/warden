@@ -118,6 +118,40 @@ func TestSystemBackend_HandleProviderCreate_InvalidPath(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
+// A provider of a type the server does not have, or of no type, is a bad
+// request, and nothing is mounted.
+func TestSystemBackend_HandleProviderCreate_UnsupportedType(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+	schema := backend.pathProviders()[1].Fields
+
+	for _, tc := range []struct {
+		name string
+		typ  any
+		want string
+	}{
+		{"unknown", "unsupported", "provider type not supported: unsupported"},
+		{"empty", "", "type is required"},
+		{"absent", nil, "type is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]any{"path": "test-provider"}
+			if tc.typ != nil {
+				raw["type"] = tc.typ
+			}
+			resp, err := backend.handleProviderCreate(ctx, createTestRequest(logical.CreateOperation, "providers/test-provider", raw),
+				createFieldData(schema, raw))
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Contains(t, resp.Err.Error(), tc.want)
+		})
+	}
+
+	entry, err := backend.core.mounts.findByPath(ctx, "test-provider/")
+	require.NoError(t, err)
+	assert.Nil(t, entry)
+}
+
 func TestSystemBackend_HandleProviderRead(t *testing.T) {
 	backend, ctx, core := setupTestSystemBackend(t)
 

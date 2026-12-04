@@ -228,8 +228,8 @@ func TestOpenAIDriverFactory_ValidateConfig(t *testing.T) {
 
 func TestOpenAIDriverFactory_SensitiveFieldsAndStoredSecrets(t *testing.T) {
 	f := &OpenAIDriverFactory{}
-	// The source holds no key; only the CA bundle is masked, as on every other driver.
-	assert.Equal(t, []string{"ca_data"}, f.SensitiveConfigFields())
+	// The source holds no key, and its CA bundle is public: nothing is masked.
+	assert.Empty(t, f.SensitiveConfigFields())
 	// Keyless: nothing for keyless_enforcement_level to object to.
 	assert.Nil(t, f.StoredSecrets(credential.NewConfig(openaiTestSourceConfig(nil))))
 }

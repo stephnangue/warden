@@ -131,3 +131,29 @@ func TestProviderList_MountURLIncludesNamespace(t *testing.T) {
 		t.Errorf("mount_url = %q, want %q", got, want)
 	}
 }
+
+// TestProviderEnable_UnknownTypeIsBadRequest verifies a provider of a type the
+// server does not have, or of no type, is refused with 400, not 500, and
+// nothing is mounted.
+func TestProviderEnable_UnknownTypeIsBadRequest(t *testing.T) {
+	port := h.GetLeaderPort(t)
+	const mountName = "e2e-unknown-type"
+
+	for _, tc := range []struct{ body, want string }{
+		{`{"type":"no-such-type"}`, "provider type not supported: no-such-type"},
+		{`{"type":""}`, "type is required"},
+		{`{}`, "type is required"},
+	} {
+		status, body := h.APIRequest(t, "POST", "sys/providers/"+mountName, port, tc.body)
+		if status != 400 {
+			t.Errorf("enable with %s: expected 400, got %d: %s", tc.body, status, body)
+		}
+		if !strings.Contains(string(body), tc.want) {
+			t.Errorf("enable with %s: body %s does not say %q", tc.body, body, tc.want)
+		}
+	}
+
+	if status, _ := h.APIRequest(t, "GET", "sys/providers/"+mountName, port, ""); status != 404 {
+		t.Errorf("read after refused enables: expected 404, got %d", status)
+	}
+}

@@ -52,8 +52,7 @@ func TestGrafanaDriverFactory_Type(t *testing.T) {
 func TestGrafanaDriverFactory_SensitiveConfigFields(t *testing.T) {
 	factory := &GrafanaDriverFactory{}
 	fields := factory.SensitiveConfigFields()
-	assert.Contains(t, fields, "admin_token")
-	assert.Contains(t, fields, "ca_data")
+	assert.Equal(t, []string{"admin_token"}, fields)
 }
 
 func TestGrafanaDriverFactory_InferCredentialType(t *testing.T) {

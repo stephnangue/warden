@@ -178,7 +178,7 @@ func validateChainedConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *ScalewayDriverFactory) SensitiveConfigFields() []string {
-	return []string{"management_secret_key", "ca_data"}
+	return []string{"management_secret_key"}
 }
 
 // RotationManagedFields names the keys PrepareRotation rewrites: the new

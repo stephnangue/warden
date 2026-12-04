@@ -360,7 +360,7 @@ func (f *GCPDriverFactory) ValidateRotationConfig(config credential.Config) erro
 
 // SensitiveConfigFields returns the list of config keys that should be masked in output
 func (f *GCPDriverFactory) SensitiveConfigFields() []string {
-	return []string{"service_account_key", "ca_data"}
+	return []string{"service_account_key"}
 }
 
 // RotationManagedFields names the key PrepareRotation rewrites: the new

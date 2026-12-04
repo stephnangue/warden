@@ -99,12 +99,7 @@ func (b *SystemBackend) keylessPlanData(plan *KeylessPlan) map[string]any {
 			cfg = b.maskSpecConfig(o.Type, o.Config)
 		}
 		for k, v := range cfg {
-			switch {
-			case k == "ca_data":
-				// A CA certificate is masked for tidiness, not secrecy; keeping it
-				// leaves the create command ready to paste.
-				cfg[k] = o.Config[k]
-			case v == maskValue && o.Config[k] != maskValue:
+			if v == maskValue && o.Config[k] != maskValue {
 				masked = append(masked, fmt.Sprintf("%s (from %s)", k, o.Replaces))
 			}
 		}

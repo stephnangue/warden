@@ -192,7 +192,7 @@ func (f *AlicloudDriverFactory) ValidateConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *AlicloudDriverFactory) SensitiveConfigFields() []string {
-	return []string{"access_key_secret", "ca_data"}
+	return []string{"access_key_secret"}
 }
 
 // RotationManagedFields names the keys PrepareRotation rewrites: the new

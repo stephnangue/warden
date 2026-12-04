@@ -74,8 +74,7 @@ func TestScalewayDriverFactory_ValidateConfig(t *testing.T) {
 func TestScalewayDriverFactory_SensitiveConfigFields(t *testing.T) {
 	f := &ScalewayDriverFactory{}
 	fields := f.SensitiveConfigFields()
-	assert.Contains(t, fields, "management_secret_key")
-	assert.Contains(t, fields, "ca_data")
+	assert.Equal(t, []string{"management_secret_key"}, fields)
 }
 
 func TestScalewayDriverFactory_Create(t *testing.T) {

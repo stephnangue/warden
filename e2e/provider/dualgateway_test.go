@@ -231,6 +231,24 @@ func TestDualGateway_PrivateCAUpstream(t *testing.T) {
 		t.Fatalf("private-CA upstream: status %d, body %s", status, string(body))
 	}
 
+	// ca_data is a public certificate: the mount's read returns it, so the
+	// authority the mount trusts can be checked.
+	status, body = h.APIRequest(t, "GET", "sys/providers/"+dgMount, port, "")
+	if status != 200 {
+		t.Fatalf("read mount: status %d, body %s", status, string(body))
+	}
+	var mount struct {
+		Data struct {
+			Config map[string]any `json:"config"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &mount); err != nil {
+		t.Fatalf("decode mount read: %v", err)
+	}
+	if got := mount.Data.Config["ca_data"]; got != caData {
+		t.Errorf("mount read ca_data = %v, want the authority written", got)
+	}
+
 	// The same upstream without the authority must fail, or the row above
 	// proves only that the handshake happened, not that ca_data caused it.
 	mustDG(t, port, "PUT", dgMount+"/config", `{"ca_data":""}`, "drop ca_data")

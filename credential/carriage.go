@@ -1,6 +1,9 @@
 package credential
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Adjunct carriage: how a credential comes to hold more than its primary field.
 //
@@ -166,6 +169,17 @@ const reservedRawDataPrefix = "__"
 func IsReservedSpecConfigName(name string) bool {
 	_, reserved := reservedSpecConfigKeys[name]
 	return reserved
+}
+
+// ReservedSpecConfigNames returns, sorted, every name IsReservedSpecConfigName
+// reports.
+func ReservedSpecConfigNames() []string {
+	names := make([]string, 0, len(reservedSpecConfigKeys))
+	for name := range reservedSpecConfigKeys {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // IsReservedSpecConfigKey reports whether a name may be declared as an adjunct or

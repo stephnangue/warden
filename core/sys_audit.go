@@ -334,6 +334,9 @@ func (b *SystemBackend) handleAuditCreate(ctx context.Context, req *logical.Requ
 	if config == nil {
 		config = make(map[string]any)
 	}
+	if auditType == "" {
+		return logical.ErrorResponse(logical.ErrBadRequest("type is required")), nil
+	}
 
 	// A read shows the mask in place of the key. Sent back, as enabling a
 	// device again from its read does, it would be stored as the key.
