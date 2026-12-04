@@ -1,6 +1,9 @@
 package spiffe
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"net/http"
 	"testing"
 
@@ -75,6 +78,78 @@ func TestTrustDomainRead_JWTOnly(t *testing.T) {
 	assert.Equal(t, 0, resp.Data["x509_authority_count"])
 	assert.Equal(t, 1, resp.Data["jwt_authority_count"])
 	assert.Equal(t, "bundle_json", resp.Data["bundle_source"])
+}
+
+func sha256HexOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// The read carries a digest of each bundle value as written, and of no value
+// not written; the values themselves are never returned.
+func TestTrustDomainRead_DigestsOfWrittenValues(t *testing.T) {
+	_, _, caPEM := testCA(t)
+	m, ctx := newTestManager(t)
+	writeTrustDomain(t, m, ctx, map[string]any{"name": "prod.example.org", "bundle_pem": caPEM})
+
+	data := readTrustDomain(t, m, ctx, "prod.example.org").Data
+	assert.Equal(t, sha256HexOf(caPEM), data["bundle_pem_sha256"])
+	assert.NotContains(t, data, "bundle_json_sha256")
+	assert.NotContains(t, data, "web_pki_ca_pem_sha256")
+	for _, raw := range []string{"bundle_pem", "bundle_json", "web_pki_ca_pem"} {
+		assert.NotContains(t, data, raw, "raw value must not be echoed")
+	}
+}
+
+// A refresh replaces the stored bundle, but the digests stay those of the
+// values written, so a client comparing its own values sees no change.
+func TestTrustDomainRead_DigestsSurviveRefresh(t *testing.T) {
+	caCert, _, caPEM := testCA(t)
+	srv := startBundleEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 1), nil)
+	webCA := certPEM(srv.Certificate())
+
+	m, ctx := newTestManager(t)
+	writeTrustDomain(t, m, ctx, map[string]any{
+		"name":                    fedTestTD,
+		"bundle_endpoint_url":     srv.URL,
+		"bundle_endpoint_profile": "https_web",
+		"web_pki_ca_pem":          webCA,
+		"bundle_pem":              caPEM, // bootstrap, replaced by the fetch
+	})
+	require.Equal(t, true, refreshTrustDomain(t, m, ctx, fedTestTD).Data["changed"])
+
+	stored, err := m.GetTrustDomain(ctx, fedTestTD)
+	require.NoError(t, err)
+	require.Empty(t, stored.BundlePEM, "the refresh did not replace the bundle")
+
+	data := readTrustDomain(t, m, ctx, fedTestTD).Data
+	assert.Equal(t, sha256HexOf(caPEM), data["bundle_pem_sha256"])
+	assert.Equal(t, sha256HexOf(webCA), data["web_pki_ca_pem_sha256"])
+	assert.NotContains(t, data, "bundle_json_sha256", "the fetched bundle was never written")
+}
+
+// An entry stored before digests were has them computed from its values while
+// no refresh has run, and none after.
+func TestTrustDomainRead_DigestsOfEntryStoredWithout(t *testing.T) {
+	_, _, caPEM := testCA(t)
+	m, ctx := newTestManager(t)
+
+	require.NoError(t, m.SetTrustDomain(ctx, &TrustDomain{Name: "static.example.org", BundlePEM: caPEM}))
+	data := readTrustDomain(t, m, ctx, "static.example.org").Data
+	assert.Equal(t, sha256HexOf(caPEM), data["bundle_pem_sha256"])
+
+	require.NoError(t, m.SetTrustDomain(ctx, &TrustDomain{
+		Name:                  fedTestTD,
+		BundleEndpointURL:     "https://bundle.example.org",
+		BundleEndpointProfile: "https_web",
+		WebPKICAPEM:           caPEM,
+		BundleJSON:            `{"keys":[]}`, // fetched, not written
+		LastRefreshUnix:       1,
+	}))
+	data = readTrustDomain(t, m, ctx, fedTestTD).Data
+	for _, key := range []string{"bundle_pem_sha256", "bundle_json_sha256", "web_pki_ca_pem_sha256"} {
+		assert.NotContains(t, data, key, "a digest unknown after a refresh is left out")
+	}
 }
 
 func TestTrustDomainWrite_Validation(t *testing.T) {

@@ -118,6 +118,9 @@ func (m *Manager) HandleTrustDomainWrite(ctx context.Context, req *logical.Reque
 		EndpointSPIFFEID:      d.Get("endpoint_spiffe_id").(string),
 		WebPKICAPEM:           d.Get("web_pki_ca_pem").(string),
 	}
+	entry.BundlePEMSHA256 = sha256Hex(entry.BundlePEM)
+	entry.BundleJSONSHA256 = sha256Hex(entry.BundleJSON)
+	entry.WebPKICAPEMSHA256 = sha256Hex(entry.WebPKICAPEM)
 
 	if err := validateTrustDomainConfig(entry); err != nil {
 		return &logical.Response{StatusCode: http.StatusBadRequest, Err: err}, nil
@@ -261,6 +264,11 @@ func (m *Manager) HandleTrustDomainRead(ctx context.Context, req *logical.Reques
 		"x509_authority_count":    x509Count,
 		"x509_authority_subjects": subjects,
 		"jwt_authority_count":     jwtCount,
+	}
+	// Digests of the values as last written, never as fetched, so a client can
+	// compare what it wrote without the raw bytes.
+	for key, digest := range entry.writtenDigests() {
+		data[key] = digest
 	}
 	if entry.IsFederated() {
 		data["bundle_endpoint_url"] = entry.BundleEndpointURL
