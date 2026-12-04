@@ -2,6 +2,7 @@ package spiffe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -65,61 +66,110 @@ func fetchFederatedBundle(ctx context.Context, d *TrustDomain) (*spiffebundle.Bu
 	return federation.FetchBundle(ctx, td, d.BundleEndpointURL, opt)
 }
 
-// RefreshFederatedTrustDomain fetches d's bundle, and — when it changed — stores
-// it as the active bundle and rebuilds the verification set. It is stale-tolerant:
-// on fetch error the last-good bundle is kept and the error recorded. The bool
-// reports whether the active bundle changed. Must run on the active node (it writes
-// storage); d is mutated and persisted in place.
-func (m *Manager) RefreshFederatedTrustDomain(ctx context.Context, d *TrustDomain) (bool, error) {
+// errTrustDomainDeleted reports a trust domain deleted while its bundle was
+// fetched. Nothing fetched is applied.
+var errTrustDomainDeleted = errors.New("trust domain was deleted while its bundle was fetched")
+
+// RefreshResult is what a refresh left stored.
+type RefreshResult struct {
+	// Changed reports whether the active bundle changed.
+	Changed bool
+	// Sequence is the stored entry's sequence after the refresh.
+	Sequence uint64
+	// Superseded reports that the trust domain changed while its bundle was
+	// fetched: the change stands, and nothing fetched was applied.
+	Superseded bool
+}
+
+// RefreshFederatedTrustDomain fetches d's bundle and applies it to the stored
+// entry: when it changed, it becomes the active bundle and the verification set
+// is rebuilt. It is stale-tolerant: on a fetch error the last-good bundle is
+// kept and the error recorded. d is not modified.
+//
+// The fetch runs outside writeMu, on the entry as d holds it. The result is
+// applied under writeMu, and only if the stored entry still equals d in every
+// field: a write, a delete or another refresh made during the fetch stands, and
+// the fetch is dropped, its error included. A deleted entry returns
+// errTrustDomainDeleted. Must run on the active node: it writes storage, and
+// writes nothing once ctx is done.
+func (m *Manager) RefreshFederatedTrustDomain(ctx context.Context, d *TrustDomain) (RefreshResult, error) {
+	base := *d
+
 	fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
+	bundle, fetchErr := fetchFederatedBundle(fetchCtx, &base)
 
-	bundle, err := fetchFederatedBundle(fetchCtx, d)
-	if err != nil {
-		// Keep the last-good bundle; record the failure (best-effort persist).
-		d.LastError = err.Error()
-		_ = m.SetTrustDomain(ctx, d)
-		return false, err
+	var (
+		marshaled []byte
+		lastError string // recorded on the entry when the fetch failed
+	)
+	switch {
+	case fetchErr != nil:
+		lastError = fetchErr.Error()
+	case bundle.Empty():
+		// A bundle with no authorities would erase the trust domain's verification
+		// material and break the set rebuild for every domain. Reject it (a remote
+		// endpoint controls this input) and keep the last-good bundle.
+		lastError = "fetched bundle has no authorities"
+		fetchErr = fmt.Errorf("fetched bundle for %q has no authorities", base.Name)
+	default:
+		var err error
+		if marshaled, err = bundle.Marshal(); err != nil {
+			return RefreshResult{}, fmt.Errorf("failed to marshal fetched bundle: %w", err)
+		}
 	}
 
-	// A bundle with no authorities would erase the trust domain's verification
-	// material and break the set rebuild for every domain. Reject it (a remote
-	// endpoint controls this input) and keep the last-good bundle.
-	if bundle.Empty() {
-		d.LastError = "fetched bundle has no authorities"
-		_ = m.SetTrustDomain(ctx, d)
-		return false, fmt.Errorf("fetched bundle for %q has no authorities", d.Name)
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	// After a step-down the next active node owns storage.
+	if err := ctx.Err(); err != nil {
+		return RefreshResult{}, err
+	}
+	cur, err := m.GetTrustDomain(ctx, base.Name)
+	if err != nil {
+		return RefreshResult{}, err
+	}
+	if cur == nil {
+		return RefreshResult{}, errTrustDomainDeleted
+	}
+	// Whole-entry equality, so a change to any field counts, the bootstrap
+	// bundle that authenticated the fetch included.
+	if *cur != base {
+		return RefreshResult{Sequence: cur.Sequence, Superseded: true}, nil
+	}
+
+	if fetchErr != nil {
+		// Keep the last-good bundle; record the failure (best-effort persist).
+		cur.LastError = lastError
+		_ = m.SetTrustDomain(ctx, cur)
+		return RefreshResult{Sequence: cur.Sequence}, fetchErr
 	}
 
 	newSeq, hasSeq := bundle.SequenceNumber()
-	fetchedBefore := d.LastRefreshUnix != 0
-	d.LastRefreshUnix = time.Now().Unix()
-	d.LastError = ""
+	fetchedBefore := cur.LastRefreshUnix != 0
+	cur.LastRefreshUnix = time.Now().Unix()
+	cur.LastError = ""
 
 	// De-dup: a prior fetch with the same sequence means no change.
-	if fetchedBefore && hasSeq && d.Sequence == newSeq {
-		return false, m.SetTrustDomain(ctx, d)
-	}
-
-	marshaled, err := bundle.Marshal()
-	if err != nil {
-		return false, fmt.Errorf("failed to marshal fetched bundle: %w", err)
+	if fetchedBefore && hasSeq && cur.Sequence == newSeq {
+		return RefreshResult{Sequence: cur.Sequence}, m.SetTrustDomain(ctx, cur)
 	}
 
 	// The fetched bundle becomes the single active source.
-	d.BundleJSON = string(marshaled)
-	d.BundlePEM = ""
+	cur.BundleJSON = string(marshaled)
+	cur.BundlePEM = ""
 	if hasSeq {
-		d.Sequence = newSeq
+		cur.Sequence = newSeq
 	}
 
-	if err := m.SetTrustDomain(ctx, d); err != nil {
-		return false, err
+	if err := m.SetTrustDomain(ctx, cur); err != nil {
+		return RefreshResult{}, err
 	}
-	if err := m.RebuildBundleSet(ctx); err != nil {
-		return false, err
+	if err := m.rebuildBundleSetLocked(ctx); err != nil {
+		return RefreshResult{}, err
 	}
-	return true, nil
+	return RefreshResult{Changed: true, Sequence: cur.Sequence}, nil
 }
 
 func (m *Manager) fedTick() time.Duration {
@@ -206,24 +256,35 @@ func (m *Manager) federationRefreshLoop(ctx context.Context) {
 // refreshDueTrustDomains refreshes every federated trust domain whose refresh
 // interval has elapsed. A never-fetched domain is always due, which primes it.
 func (m *Manager) refreshDueTrustDomains(ctx context.Context) {
-	entries, err := m.listTrustDomainEntries(ctx)
+	names, err := m.ListTrustDomains(ctx)
 	if err != nil {
 		m.logger.Warn("federation: failed to list trust domains", lgr.Err(err))
 		return
 	}
-	now := time.Now()
-	for _, d := range entries {
+	for _, name := range names {
 		if ctx.Err() != nil { // stop promptly on step-down/unmount
 			return
 		}
-		if !d.IsFederated() {
+		// Loaded now, not with the list: each refresh before it may have waited
+		// a fetch timeout, and a fetch uses the entry's config as it stands.
+		d, err := m.GetTrustDomain(ctx, name)
+		if err != nil {
+			m.logger.Warn("federation: failed to load trust domain", lgr.String("trust_domain", name), lgr.Err(err))
 			continue
 		}
-		if d.LastRefreshUnix != 0 && now.Before(time.Unix(d.LastRefreshUnix, 0).Add(m.refreshInterval(d))) {
+		if d == nil || !d.IsFederated() {
 			continue
 		}
-		if _, err := m.RefreshFederatedTrustDomain(ctx, d); err != nil {
+		if d.LastRefreshUnix != 0 && time.Now().Before(time.Unix(d.LastRefreshUnix, 0).Add(m.refreshInterval(d))) {
+			continue
+		}
+		res, err := m.RefreshFederatedTrustDomain(ctx, d)
+		switch {
+		case errors.Is(err, errTrustDomainDeleted):
+		case err != nil:
 			m.logger.Warn("federation: refresh failed", lgr.String("trust_domain", d.Name), lgr.Err(err))
+		case res.Superseded:
+			m.logger.Debug("federation: trust domain changed during its refresh; the fetched bundle was dropped", lgr.String("trust_domain", d.Name))
 		}
 	}
 }

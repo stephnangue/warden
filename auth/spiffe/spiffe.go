@@ -36,6 +36,9 @@ const (
 // A federated trust domain (BundleEndpointProfile set) instead pulls its bundle
 // from a remote endpoint; the fetched bundle is stored back into BundleJSON (the
 // active bundle), so verification via BuildBundleSet is identical for both kinds.
+//
+// A refresh compares the stored entry with the one it fetched for using ==, so
+// every field must stay comparable: no slices, maps or pointers.
 type TrustDomain struct {
 	Name       string `json:"name"`
 	BundlePEM  string `json:"bundle_pem,omitempty"`

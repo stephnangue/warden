@@ -31,6 +31,12 @@ type Manager struct {
 	set   *spiffebundle.Set
 	setMu sync.RWMutex
 
+	// writeMu orders every trust-domain write with the rebuild that follows it:
+	// a write, a delete or a refresh holds it across the store change and
+	// rebuildBundleSetLocked, so the last set swapped in reflects the last
+	// change. A refresh fetches outside it. Lock order: writeMu, then setMu.
+	writeMu sync.Mutex
+
 	// Federation refresh loop (active-node only). fedCancel stops the goroutine;
 	// the *Interval fields override the package defaults and exist for tests.
 	fedCancel      context.CancelFunc
@@ -105,6 +111,13 @@ func (m *Manager) listTrustDomainEntries(ctx context.Context) ([]*TrustDomain, e
 // RebuildBundleSet loads every configured trust-domain bundle from storage and
 // atomically replaces the in-memory verification set.
 func (m *Manager) RebuildBundleSet(ctx context.Context) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	return m.rebuildBundleSetLocked(ctx)
+}
+
+// rebuildBundleSetLocked is RebuildBundleSet for a caller holding writeMu.
+func (m *Manager) rebuildBundleSetLocked(ctx context.Context) error {
 	entries, err := m.listTrustDomainEntries(ctx)
 	if err != nil {
 		return err

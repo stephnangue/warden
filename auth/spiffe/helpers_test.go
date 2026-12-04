@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +190,54 @@ func startBundleEndpoint(t *testing.T, body []byte, tlsCert *tls.Certificate) *h
 	return srv
 }
 
+// gatedEndpoint serves a bundle over TLS. While gated, a request signals arrived
+// and waits for open before answering, so a test can act while a refresh is
+// mid-fetch.
+type gatedEndpoint struct {
+	srv     *httptest.Server
+	body    atomic.Value // []byte
+	gated   atomic.Bool
+	arrived chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newGatedEndpoint(t *testing.T, body []byte, tlsCert *tls.Certificate) *gatedEndpoint {
+	t.Helper()
+	g := &gatedEndpoint{arrived: make(chan struct{}, 8), release: make(chan struct{})}
+	g.body.Store(body)
+	g.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if g.gated.Load() {
+			g.arrived <- struct{}{}
+			select {
+			case <-g.release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write(g.body.Load().([]byte))
+	}))
+	if tlsCert != nil {
+		g.srv.TLS = &tls.Config{Certificates: []tls.Certificate{*tlsCert}}
+	}
+	g.srv.StartTLS()
+	t.Cleanup(g.srv.Close)
+	t.Cleanup(g.open) // runs first: Close waits for handlers still gated
+	return g
+}
+
+// open answers every gated request, now and after.
+func (g *gatedEndpoint) open() { g.once.Do(func() { close(g.release) }) }
+
+func (g *gatedEndpoint) waitArrived(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refresh never reached the bundle endpoint")
+	}
+}
+
 // endpointSVIDCert mints an X.509-SVID (single spiffe:// URI SAN) usable as a TLS
 // server certificate, signed by the given CA.
 func endpointSVIDCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, spiffeID string) tls.Certificate {
@@ -289,6 +338,37 @@ func refreshTrustDomain(t *testing.T, m *Manager, ctx context.Context, name stri
 	t.Helper()
 	d := &framework.FieldData{Raw: map[string]any{"name": name}, Schema: m.pathTrustDomainRefresh().Fields}
 	resp, err := m.HandleTrustDomainRefresh(ctx, &logical.Request{}, d)
+	require.NoError(t, err)
+	return resp
+}
+
+// refreshAsync starts a manual refresh of name; awaitResponse collects it.
+func refreshAsync(m *Manager, ctx context.Context, name string) <-chan *logical.Response {
+	ch := make(chan *logical.Response, 1)
+	go func() {
+		d := &framework.FieldData{Raw: map[string]any{"name": name}, Schema: m.pathTrustDomainRefresh().Fields}
+		resp, _ := m.HandleTrustDomainRefresh(ctx, &logical.Request{}, d) // never returns an error
+		ch <- resp
+	}()
+	return ch
+}
+
+func awaitResponse(t *testing.T, ch <-chan *logical.Response) *logical.Response {
+	t.Helper()
+	select {
+	case resp := <-ch:
+		require.NotNil(t, resp)
+		return resp
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refresh never answered")
+		return nil
+	}
+}
+
+func deleteTrustDomain(t *testing.T, m *Manager, ctx context.Context, name string) *logical.Response {
+	t.Helper()
+	d := &framework.FieldData{Raw: map[string]any{"name": name}, Schema: m.pathTrustDomain().Fields}
+	resp, err := m.HandleTrustDomainDelete(ctx, &logical.Request{}, d)
 	require.NoError(t, err)
 	return resp
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stephnangue/warden/logical"
 )
 
 const fedTestTD = "partner.example.org"
@@ -149,9 +151,11 @@ func TestFederation_SequenceDedup(t *testing.T) {
 
 	first := refreshTrustDomain(t, m, ctx, td)
 	assert.Equal(t, true, first.Data["changed"])
+	assert.EqualValues(t, 5, first.Data["sequence"])
 
 	second := refreshTrustDomain(t, m, ctx, td) // same sequence -> no change
 	assert.Equal(t, false, second.Data["changed"])
+	assert.EqualValues(t, 5, second.Data["sequence"])
 }
 
 func TestFederation_EmptyBundleKeepsLastGood(t *testing.T) {
@@ -199,6 +203,163 @@ func TestFederation_RefreshRejectsStaticTrustDomain(t *testing.T) {
 	rr := refreshTrustDomain(t, m, ctx, td)
 	assert.Equal(t, http.StatusBadRequest, rr.StatusCode)
 	assert.Contains(t, rr.Err.Error(), "no bundle endpoint")
+}
+
+// --- a refresh racing a change ---
+
+func webTrustDomain(srv *httptest.Server) map[string]any {
+	return map[string]any{
+		"name":                    fedTestTD,
+		"bundle_endpoint_url":     srv.URL,
+		"bundle_endpoint_profile": "https_web",
+		"web_pki_ca_pem":          certPEM(srv.Certificate()),
+	}
+}
+
+// A write made while a refresh fetches stands: the bundle fetched under the
+// old config is dropped, not stored over the new one.
+func TestFederation_RefreshKeepsWriteMadeDuringFetch(t *testing.T) {
+	caCert, _, _ := testCA(t)
+	oldEP := newGatedEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 1), nil)
+	oldEP.gated.Store(true)
+	newEP := startBundleEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 2), nil)
+
+	m, ctx := newTestManager(t)
+	writeTrustDomain(t, m, ctx, webTrustDomain(oldEP.srv))
+
+	done := refreshAsync(m, ctx, fedTestTD)
+	oldEP.waitArrived(t)
+	require.Equal(t, http.StatusOK, writeTrustDomain(t, m, ctx, webTrustDomain(newEP)).StatusCode)
+	oldEP.open()
+
+	resp := awaitResponse(t, done)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, false, resp.Data["changed"])
+	assert.EqualValues(t, 0, resp.Data["sequence"])
+	assert.Contains(t, resp.Data["reason"], "changed during the refresh")
+
+	stored, err := m.GetTrustDomain(ctx, fedTestTD)
+	require.NoError(t, err)
+	assert.Equal(t, newEP.URL, stored.BundleEndpointURL)
+	assert.Empty(t, stored.BundleJSON, "the bundle fetched under the old config was stored")
+	assert.Zero(t, stored.LastRefreshUnix)
+}
+
+// A rewrite of only the bootstrap bundle that authenticates an https_spiffe
+// endpoint stands too, though every other field is unchanged.
+func TestFederation_RefreshKeepsBootstrapBundleWrittenDuringFetch(t *testing.T) {
+	caCert, caKey, caPEM := testCA(t)
+	_, _, otherPEM := testCA(t)
+	endpointID := "spiffe://" + fedTestTD + "/spire/server"
+	endpointCert := endpointSVIDCert(t, caCert, caKey, endpointID)
+	ep := newGatedEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 1), &endpointCert)
+	ep.gated.Store(true)
+
+	m, ctx := newTestManager(t)
+	cfg := map[string]any{
+		"name":                    fedTestTD,
+		"bundle_endpoint_url":     ep.srv.URL,
+		"bundle_endpoint_profile": "https_spiffe",
+		"endpoint_spiffe_id":      endpointID,
+		"bundle_pem":              caPEM,
+	}
+	writeTrustDomain(t, m, ctx, cfg)
+
+	done := refreshAsync(m, ctx, fedTestTD)
+	ep.waitArrived(t)
+	cfg["bundle_pem"] = otherPEM
+	require.Equal(t, http.StatusOK, writeTrustDomain(t, m, ctx, cfg).StatusCode)
+	ep.open()
+
+	resp := awaitResponse(t, done)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, false, resp.Data["changed"])
+
+	stored, err := m.GetTrustDomain(ctx, fedTestTD)
+	require.NoError(t, err)
+	assert.Equal(t, otherPEM, stored.BundlePEM)
+	assert.Empty(t, stored.BundleJSON)
+}
+
+// A domain deleted while a refresh fetches stays deleted, in storage and in the
+// verification set.
+func TestFederation_RefreshDoesNotRestoreDeletedDomain(t *testing.T) {
+	caCert, _, _ := testCA(t)
+	ep := newGatedEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 1), nil)
+
+	m, ctx := newTestManager(t)
+	writeTrustDomain(t, m, ctx, webTrustDomain(ep.srv))
+	require.Equal(t, true, refreshTrustDomain(t, m, ctx, fedTestTD).Data["changed"])
+	td := mustTD(t, fedTestTD)
+	require.True(t, m.SnapshotBundleSet().Has(td))
+
+	// The next fetch brings a new sequence, so it would apply and rebuild.
+	ep.body.Store(marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 2))
+	ep.gated.Store(true)
+	done := refreshAsync(m, ctx, fedTestTD)
+	ep.waitArrived(t)
+	require.Equal(t, http.StatusOK, deleteTrustDomain(t, m, ctx, fedTestTD).StatusCode)
+	ep.open()
+
+	resp := awaitResponse(t, done)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	stored, err := m.GetTrustDomain(ctx, fedTestTD)
+	require.NoError(t, err)
+	assert.Nil(t, stored, "the refresh restored the deleted domain")
+	assert.False(t, m.SnapshotBundleSet().Has(td), "the deleted domain is still trusted")
+}
+
+// Two refreshes fetching at once apply once: the second finds the entry the
+// first stored, not the one it fetched for.
+func TestFederation_ConcurrentRefreshesApplyOnce(t *testing.T) {
+	caCert, _, _ := testCA(t)
+	ep := newGatedEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 3), nil)
+	ep.gated.Store(true)
+
+	m, ctx := newTestManager(t)
+	writeTrustDomain(t, m, ctx, webTrustDomain(ep.srv))
+
+	a := refreshAsync(m, ctx, fedTestTD)
+	b := refreshAsync(m, ctx, fedTestTD)
+	ep.waitArrived(t)
+	ep.waitArrived(t)
+	ep.open()
+
+	changed := 0
+	for _, resp := range []*logical.Response{awaitResponse(t, a), awaitResponse(t, b)} {
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.EqualValues(t, 3, resp.Data["sequence"])
+		if resp.Data["changed"] == true {
+			changed++
+		} else {
+			assert.NotEmpty(t, resp.Data["reason"])
+		}
+	}
+	assert.Equal(t, 1, changed)
+}
+
+// A refresh whose context ends during the fetch, as at step-down, writes
+// nothing: not even the fetch error.
+func TestFederation_RefreshWritesNothingAfterContextEnds(t *testing.T) {
+	caCert, _, _ := testCA(t)
+	ep := newGatedEndpoint(t, marshalBundle(t, fedTestTD, []*x509.Certificate{caCert}, 1), nil)
+	ep.gated.Store(true)
+
+	m, ctx := newTestManager(t)
+	writeTrustDomain(t, m, ctx, webTrustDomain(ep.srv))
+	before, err := m.GetTrustDomain(ctx, fedTestTD)
+	require.NoError(t, err)
+
+	refreshCtx, cancel := context.WithCancel(ctx)
+	done := refreshAsync(m, refreshCtx, fedTestTD)
+	ep.waitArrived(t)
+	cancel()
+
+	assert.Equal(t, http.StatusBadGateway, awaitResponse(t, done).StatusCode)
+	after, err := m.GetTrustDomain(ctx, fedTestTD)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
 }
 
 // --- background refresh loop ---

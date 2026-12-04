@@ -2,6 +2,7 @@ package spiffe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -122,11 +123,13 @@ func (m *Manager) HandleTrustDomainWrite(ctx context.Context, req *logical.Reque
 		return &logical.Response{StatusCode: http.StatusBadRequest, Err: err}, nil
 	}
 
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	if err := m.SetTrustDomain(ctx, entry); err != nil {
 		return logical.ErrorResponse(logical.ErrInternal(err.Error())), nil
 	}
 	// Refresh the in-memory verification set so the change takes effect at once.
-	if err := m.RebuildBundleSet(ctx); err != nil {
+	if err := m.rebuildBundleSetLocked(ctx); err != nil {
 		return logical.ErrorResponse(logical.ErrInternal(err.Error())), nil
 	}
 
@@ -280,10 +283,12 @@ func (m *Manager) HandleTrustDomainDelete(ctx context.Context, req *logical.Requ
 		name = td.Name()
 	}
 
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	if err := m.DeleteTrustDomain(ctx, name); err != nil {
 		return logical.ErrorResponse(logical.ErrInternal(err.Error())), nil
 	}
-	if err := m.RebuildBundleSet(ctx); err != nil {
+	if err := m.rebuildBundleSetLocked(ctx); err != nil {
 		return logical.ErrorResponse(logical.ErrInternal(err.Error())), nil
 	}
 	return &logical.Response{StatusCode: http.StatusOK, Data: map[string]any{"message": fmt.Sprintf("Successfully deleted trust domain %s", name)}}, nil
@@ -314,14 +319,18 @@ func (m *Manager) HandleTrustDomainRefresh(ctx context.Context, req *logical.Req
 		return &logical.Response{StatusCode: http.StatusBadRequest, Err: fmt.Errorf("trust domain %q has no bundle endpoint configured", name)}, nil
 	}
 
-	changed, err := m.RefreshFederatedTrustDomain(ctx, entry)
+	res, err := m.RefreshFederatedTrustDomain(ctx, entry)
+	if errors.Is(err, errTrustDomainDeleted) {
+		return logical.ErrorResponse(logical.ErrNotFoundf("trust domain %q was deleted during the refresh", name)), nil
+	}
 	if err != nil {
 		// 502: the upstream bundle endpoint fetch failed; the last-good bundle is kept.
 		return &logical.Response{StatusCode: http.StatusBadGateway, Err: fmt.Errorf("bundle refresh failed: %w", err)}, nil
 	}
 
-	return &logical.Response{
-		StatusCode: http.StatusOK,
-		Data:       map[string]any{"name": name, "changed": changed, "sequence": entry.Sequence},
-	}, nil
+	data := map[string]any{"name": name, "changed": res.Changed, "sequence": res.Sequence}
+	if res.Superseded {
+		data["reason"] = "the trust domain was changed during the refresh; the fetched bundle was not applied"
+	}
+	return &logical.Response{StatusCode: http.StatusOK, Data: data}, nil
 }
