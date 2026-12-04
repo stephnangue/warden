@@ -40,8 +40,8 @@ Usage: warden provider enable [options] TYPE
       $ cat provider-aws.json | warden provider enable aws -json -
 
   -json is mutually exclusive with -description. The mount path defaults to
-  TYPE; override it with -path. If the JSON payload includes a "type" field,
-  it must match TYPE. Combine with -dry-run to validate the payload locally
+  TYPE; override it with -path. The payload's "type" defaults to TYPE, and
+  must match it if set. Combine with -dry-run to validate the payload locally
   without enabling the provider.
 
   For a full list of providers and examples, please see the documentation.
@@ -86,10 +86,8 @@ func runEnable(cmd *cobra.Command, args []string) error {
 		}); err != nil {
 			return err
 		}
-		if payloadType, ok := jsonPayload["type"].(string); ok && payloadType != "" && payloadType != enableType {
-			return fmt.Errorf(
-				"TYPE positional %q disagrees with -json payload \"type\":%q: %w",
-				enableType, payloadType, helpers.ErrUsage)
+		if err := helpers.SetPayloadType(jsonPayload, enableType); err != nil {
+			return err
 		}
 		if helpers.ResolveDryRun() {
 			return helpers.DryRun(c, "POST", "sys/providers/{path}", jsonPayload)

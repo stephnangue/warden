@@ -92,6 +92,22 @@ func RejectFlagsWithJSON(jsonProvided bool, flags map[string]bool) error {
 		strings.Join(conflicting, ", "), ErrUsage)
 }
 
+// SetPayloadType makes a -json payload's "type" the TYPE positional
+// argument: it is set when the payload leaves it out, null or empty, and a
+// payload naming another type is ErrUsage.
+func SetPayloadType(payload map[string]any, positional string) error {
+	switch v := payload["type"]; v {
+	case nil, "":
+		payload["type"] = positional
+		return nil
+	case positional:
+		return nil
+	}
+	shown, _ := json.Marshal(payload["type"])
+	return fmt.Errorf("TYPE positional %q disagrees with -json payload \"type\":%s: %w",
+		positional, shown, ErrUsage)
+}
+
 // ResolvePath returns the explicit path from either the positional
 // argument or the -path flag, with a usage error when both are
 // supplied. Returns "" when neither is set — callers may then fall

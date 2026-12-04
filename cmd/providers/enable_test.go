@@ -34,6 +34,12 @@ func fakeSysProviders(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
 				`"warnings":["` + readWarning + `"]}`))
 			return
 		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["type"] != "vault" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"errors":["type is required"]}`))
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"data":{"accessor":"vault_ci","path":"ci/","message":"Successfully mounted vault provider at ci/"},` +
 			`"warnings":["` + enableWarning + `"]}`))
@@ -66,10 +72,10 @@ func decode(t *testing.T, stdout *bytes.Buffer) map[string]any {
 }
 
 // An enable prints the new mount's accessor and the server's warnings, typed
-// or -json.
+// or -json; a payload that leaves out "type" sends TYPE.
 func TestEnable_PrintsAccessorAndWarnings(t *testing.T) {
 	t.Cleanup(func() { enablePath, enableJSON = "", "" })
-	for _, payload := range []string{"", `{"type": "vault", "bogus": true}`} {
+	for _, payload := range []string{"", `{"type": "vault", "bogus": true}`, `{"bogus": true}`} {
 		stdout, stderr := fakeSysProviders(t)
 		enablePath, enableJSON = "ci", payload
 		require.NoError(t, runEnable(nil, []string{"vault"}))
