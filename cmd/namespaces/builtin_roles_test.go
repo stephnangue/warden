@@ -174,3 +174,24 @@ func TestNamespaceCommands_PrintWarnings(t *testing.T) {
 	assert.Empty(t, f.stderr.String())
 	assert.NotContains(t, decode(t, stdout), "warnings")
 }
+
+// A delete renders the server's status and message, and its warnings on
+// stderr.
+func TestDelete_RendersStatusAndMessage(t *testing.T) {
+	deleteForce = true
+	t.Cleanup(func() { deleteForce = false })
+	const message = "Deleting namespace acme: the deletion runs in the background"
+	f, stdout := setupFake(t, `{"data":{"status":"in_progress","message":"`+message+`"},"warnings":["w"]}`)
+
+	require.NoError(t, runDelete(nil, []string{"acme"}))
+	assert.Equal(t, http.MethodDelete, f.method)
+	assert.Equal(t, "/v1/sys/namespaces/acme", f.path)
+	assert.Equal(t, map[string]any{
+		"path":     "acme",
+		"deleted":  true,
+		"status":   "in_progress",
+		"message":  message,
+		"warnings": []any{"w"},
+	}, decode(t, stdout))
+	assert.Equal(t, "warning: w\n", f.stderr.String())
+}

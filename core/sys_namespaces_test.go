@@ -135,11 +135,23 @@ func TestSystemBackend_HandleNamespaceDelete(t *testing.T) {
 	_, err := backend.handleNamespaceCreate(ctx, req, fieldData)
 	require.NoError(t, err)
 
-	// Now delete it
+	// Now delete it: the deletion runs in the background.
 	resp, err := backend.handleNamespaceDelete(ctx, req, fieldData)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "in_progress", resp.Data["status"])
+	assert.Equal(t, "Deleting namespace test-ns: the deletion runs in the background", resp.Data["message"])
+
+	// A path that holds no namespace is not an error, and says so.
+	ghost := map[string]interface{}{"path": "ghost"}
+	resp, err = backend.handleNamespaceDelete(ctx, createTestRequest(logical.DeleteOperation, "namespaces/ghost", ghost),
+		createFieldData(schema, ghost))
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "absent", resp.Data["status"])
+	assert.Equal(t, "Namespace ghost does not exist; nothing to delete", resp.Data["message"])
 }
 
 func TestSystemBackend_HandleNamespaceList(t *testing.T) {

@@ -302,6 +302,29 @@ func (c *Sys) UpdateNamespaceWithContext(ctx context.Context, path string, input
 	return output, nil
 }
 
+// The Status of a DeleteNamespaceOutput.
+const (
+	// NamespaceDeleteInProgress: the namespace is being deleted. The
+	// deletion runs in the background; the namespace reads as tainted until
+	// it is done.
+	NamespaceDeleteInProgress = "in_progress"
+	// NamespaceDeleteAbsent: the path held no namespace. Not an error: a
+	// delete is idempotent.
+	NamespaceDeleteAbsent = "absent"
+)
+
+// DeleteNamespaceOutput is the server's answer to deleting a namespace.
+type DeleteNamespaceOutput struct {
+	// Status is NamespaceDeleteInProgress or NamespaceDeleteAbsent. Empty
+	// when the answer carried none, as a server answering 204 does.
+	Status string `json:"status,omitempty"`
+	// Message is the server's prose; read Status, not Message.
+	Message string `json:"message,omitempty"`
+	// Warnings are non-fatal notices about the delete. Nil when there are
+	// none.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
 // DeleteNamespace deletes a namespace
 func (c *Sys) DeleteNamespace(path string) error {
 	return c.DeleteNamespaceWithContext(context.Background(), path)
@@ -309,16 +332,37 @@ func (c *Sys) DeleteNamespace(path string) error {
 
 // DeleteNamespaceWithContext deletes a namespace with context
 func (c *Sys) DeleteNamespaceWithContext(ctx context.Context, path string) error {
+	_, err := c.DeleteNamespaceWithWarnings(ctx, path)
+	return err
+}
+
+// DeleteNamespaceWithWarnings is DeleteNamespaceWithContext that also returns
+// the server's answer: whether the namespace is being deleted or was not
+// there, and the server's warnings. The output is non-nil whenever the error
+// is nil.
+func (c *Sys) DeleteNamespaceWithWarnings(ctx context.Context, path string) (*DeleteNamespaceOutput, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
 	r := c.c.NewRequest(http.MethodDelete, fmt.Sprintf("/v1/sys/namespaces/%s", path))
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
-	if err != nil {
-		return err
+	if resp != nil {
+		defer resp.Body.Close()
 	}
-	defer resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
 
-	return nil
+	// The delete is made once the server answered without an error, so an
+	// answer that does not parse, or none, gives an empty output.
+	out := &DeleteNamespaceOutput{}
+	resource, perr := ParseResource(resp.Body)
+	if perr != nil || resource == nil {
+		return out, nil
+	}
+	out.Status, _ = resource.Data["status"].(string)
+	out.Message, _ = resource.Data["message"].(string)
+	out.Warnings = resource.Warnings
+	return out, nil
 }

@@ -252,6 +252,17 @@ func (b *SystemBackend) handleNamespaceUpdate(ctx context.Context, req *logical.
 	}), nil
 }
 
+// The status of a namespace delete's answer, for clients to read instead of
+// its message.
+const (
+	// namespaceDeleteInProgress: the namespace is being deleted; the
+	// deletion runs in the background.
+	namespaceDeleteInProgress = "in_progress"
+	// namespaceDeleteAbsent: the path held no namespace. Not an error: a
+	// delete is idempotent.
+	namespaceDeleteAbsent = "absent"
+)
+
 // handleNamespaceDelete handles DELETE /sys/namespaces/{path}
 func (b *SystemBackend) handleNamespaceDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	path := d.Get("path").(string)
@@ -264,15 +275,15 @@ func (b *SystemBackend) handleNamespaceDelete(ctx context.Context, req *logical.
 		return logical.ErrorResponse(err), nil
 	}
 
-	var message string
 	if status == "in-progress" {
-		message = fmt.Sprintf("Namespace deletion in progress for %s", path)
-	} else {
-		message = fmt.Sprintf("Successfully deleted namespace at %s", path)
+		return b.respondSuccess(map[string]any{
+			"status":  namespaceDeleteInProgress,
+			"message": fmt.Sprintf("Deleting namespace %s: the deletion runs in the background", path),
+		}), nil
 	}
-
 	return b.respondSuccess(map[string]any{
-		"message": message,
+		"status":  namespaceDeleteAbsent,
+		"message": fmt.Sprintf("Namespace %s does not exist; nothing to delete", path),
 	}), nil
 }
 
