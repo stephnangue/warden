@@ -503,3 +503,20 @@ func ResponseWarnings(resource *api.Resource) []string {
 	}
 	return resource.Warnings
 }
+
+// RenderEnabled renders the answer to enabling an auth method, a provider or an
+// audit device: the warnings on stderr, kept in data under "warnings", then
+// data, whose table form is the success line and the new mount's accessor
+// (data["accessor"], when the server answered one).
+func RenderEnabled(data map[string]any, warnings []string, success string) error {
+	if len(warnings) > 0 {
+		PrintWarnings(warnings)
+		data["warnings"] = warnings
+	}
+	return RenderMap(data, func() {
+		fmt.Fprintln(outWriter, success)
+		if accessor, _ := data["accessor"].(string); accessor != "" {
+			fmt.Fprintf(outWriter, "Accessor: %s\n", accessor)
+		}
+	})
+}

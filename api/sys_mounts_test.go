@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -1398,4 +1399,110 @@ func TestMountTypes(t *testing.T) {
 			t.Errorf("expected accessor database_accessor_123, got %s", mountOutput.Accessor)
 		}
 	})
+}
+
+// Enabling an auth method, a provider or an audit device returns the server's
+// answer: the accessor, path, message and warnings of a 201. A 204, or a body
+// that does not parse, gives an empty output and no error: the mount is
+// enabled. A refusal gives an error and no output. The calls without
+// WithWarnings answer as before.
+func TestSys_EnableWithWarnings(t *testing.T) {
+	const warning = "Endpoint ignored these unrecognized parameters: [bogus]"
+	ctx := context.Background()
+	calls := []struct {
+		name, method, path string
+		withWarnings       func(*Sys) (*EnableOutput, error)
+		plain              func(*Sys) error
+	}{
+		{"auth", http.MethodPost, "/v1/sys/auth/ci",
+			func(s *Sys) (*EnableOutput, error) {
+				return s.EnableAuthWithWarnings(ctx, "ci", &AuthMountInput{Type: "jwt"})
+			},
+			func(s *Sys) error { return s.EnableAuth("ci", &AuthMountInput{Type: "jwt"}) }},
+		{"provider", http.MethodPost, "/v1/sys/providers/ci",
+			func(s *Sys) (*EnableOutput, error) {
+				return s.MountWithWarnings(ctx, "ci", &MountInput{Type: "vault"})
+			},
+			func(s *Sys) error { return s.Mount("ci", &MountInput{Type: "vault"}) }},
+		{"audit", http.MethodPut, "/v1/sys/audit/ci",
+			func(s *Sys) (*EnableOutput, error) {
+				return s.EnableAuditWithWarnings(ctx, "ci", &AuditInput{Type: "file"})
+			},
+			func(s *Sys) error { return s.EnableAudit("ci", &AuditInput{Type: "file"}) }},
+	}
+	answers := []struct {
+		name   string
+		status int
+		body   string
+		want   *EnableOutput // nil: refused
+	}{
+		{"created", http.StatusCreated,
+			`{"data":{"accessor":"acc_1","path":"ci/","message":"enabled"},"warnings":["` + warning + `"]}`,
+			&EnableOutput{Accessor: "acc_1", Path: "ci/", Message: "enabled", Warnings: []string{warning}}},
+		{"no content", http.StatusNoContent, ``, &EnableOutput{}},
+		{"unparsable", http.StatusCreated, `not json`, &EnableOutput{}},
+		{"refused", http.StatusBadRequest, `{"errors":["unknown type"]}`, nil},
+	}
+	for _, call := range calls {
+		for _, answer := range answers {
+			t.Run(call.name+"/"+answer.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != call.method || r.URL.Path != call.path {
+						t.Errorf("got %s %s, want %s %s", r.Method, r.URL.Path, call.method, call.path)
+					}
+					w.WriteHeader(answer.status)
+					w.Write([]byte(answer.body))
+				}))
+				defer server.Close()
+				config := DefaultConfig()
+				config.Address = server.URL
+				config.MaxRetries = 0
+				client, err := NewClient(config)
+				if err != nil {
+					t.Fatalf("NewClient failed: %v", err)
+				}
+
+				got, err := call.withWarnings(client.Sys())
+				plainErr := call.plain(client.Sys())
+				if answer.want == nil {
+					if err == nil || got != nil {
+						t.Errorf("got %+v, %v; want no output and an error", got, err)
+					}
+					if plainErr == nil {
+						t.Error("without WithWarnings: want an error")
+					}
+					return
+				}
+				if err != nil || plainErr != nil {
+					t.Fatalf("got errors %v and %v, want none", err, plainErr)
+				}
+				if !reflect.DeepEqual(got, answer.want) {
+					t.Errorf("got %+v, want %+v", got, answer.want)
+				}
+			})
+		}
+	}
+}
+
+// A provider's read returns the server's warnings, as an auth method's does.
+func TestSys_MountInfo_Warnings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"data":{"type":"vault","path":"ci/","accessor":"acc_1","warnings":["in the data"]},"warnings":["in the response"]}`))
+	}))
+	defer server.Close()
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	info, err := client.Sys().MountInfo("ci")
+	if err != nil {
+		t.Fatalf("MountInfo failed: %v", err)
+	}
+	if want := []string{"in the data", "in the response"}; !reflect.DeepEqual(info.Warnings, want) {
+		t.Errorf("warnings: got %q, want %q", info.Warnings, want)
+	}
 }

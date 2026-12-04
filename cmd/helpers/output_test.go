@@ -434,3 +434,46 @@ func TestResponseWarnings(t *testing.T) {
 		t.Errorf("got %q, want [a b]", got)
 	}
 }
+
+// An enable's answer: warnings on stderr and in the structured output; the
+// table form is the success line and the accessor, when there is one.
+func TestRenderEnabled(t *testing.T) {
+	t.Cleanup(func() { SetOutputFormat("") })
+
+	stdout, stderr := setupCapture(t)
+	SetOutputFormat("table")
+	data := map[string]any{"path": "ci/", "accessor": "auth_jwt_1"}
+	if err := RenderEnabled(data, []string{"w"}, "Success! Enabled jwt auth method at: ci/"); err != nil {
+		t.Fatalf("RenderEnabled: %v", err)
+	}
+	if got, want := stdout.String(), "Success! Enabled jwt auth method at: ci/\nAccessor: auth_jwt_1\n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, want := stderr.String(), "warning: w\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+
+	stdout, stderr = setupCapture(t)
+	if err := RenderEnabled(map[string]any{"path": "ci/"}, nil, "Success!"); err != nil {
+		t.Fatalf("RenderEnabled: %v", err)
+	}
+	if got, want := stdout.String(), "Success!\n"; got != want {
+		t.Errorf("no accessor: stdout = %q, want %q", got, want)
+	}
+
+	stdout, stderr = setupCapture(t)
+	SetOutputFormat("json")
+	if err := RenderEnabled(map[string]any{"accessor": "auth_jwt_1"}, []string{"w"}, "Success!"); err != nil {
+		t.Fatalf("RenderEnabled: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if want := map[string]any{"accessor": "auth_jwt_1", "warnings": []any{"w"}}; !reflect.DeepEqual(out, want) {
+		t.Errorf("structured output = %v, want %v", out, want)
+	}
+	if got, want := stderr.String(), "warning: w\n"; got != want {
+		t.Errorf("json: stderr = %q, want %q", got, want)
+	}
+}

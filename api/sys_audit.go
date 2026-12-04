@@ -49,21 +49,16 @@ func (c *Sys) EnableAudit(path string, auditInput *AuditInput) error {
 }
 
 func (c *Sys) EnableAuditWithContext(ctx context.Context, path string, auditInput *AuditInput) error {
-	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
-	defer cancelFunc()
+	_, err := c.EnableAuditWithWarnings(ctx, path, auditInput)
+	return err
+}
 
-	r := c.c.NewRequest(http.MethodPut, fmt.Sprintf("/v1/sys/audit/%s", path))
-	if err := r.SetJSONBody(auditInput); err != nil {
-		return err
-	}
-
-	resp, err := c.c.rawRequestWithContext(ctx, r)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	return nil
+// EnableAuditWithWarnings is EnableAuditWithContext that also returns the
+// server's answer: the new audit device's accessor and path, and its non-fatal
+// warnings. The device's HMAC key is never returned. The output is non-nil
+// whenever the error is nil.
+func (c *Sys) EnableAuditWithWarnings(ctx context.Context, path string, auditInput *AuditInput) (*EnableOutput, error) {
+	return c.enable(ctx, http.MethodPut, fmt.Sprintf("/v1/sys/audit/%s", path), auditInput)
 }
 
 func (c *Sys) DisableAudit(path string) error {

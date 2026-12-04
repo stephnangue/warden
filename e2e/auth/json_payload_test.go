@@ -4,6 +4,7 @@ package auth
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	h "github.com/stephnangue/warden/e2e/helpers"
@@ -21,12 +22,13 @@ func TestJSON_AuthEnableWithJSON(t *testing.T) {
 		h.APIRequest(t, "DELETE", "sys/auth/"+path, port, "")
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable", "jwt",
+	// stdout alone: warnings go to stderr, and would precede the JSON.
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable", "jwt",
 		"-path", path,
 		"-json", `{"type":"jwt","description":"e2e -json auth enable"}`,
 		"-o", "json")
 	if err != nil {
-		t.Fatalf("auth enable --json failed: %v\nOutput:\n%s", err, out)
+		t.Fatalf("auth enable --json failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, stderr)
 	}
 
 	var resp map[string]any
@@ -60,12 +62,12 @@ func TestJSON_AuthEnableWithPathFlag(t *testing.T) {
 		h.APIRequest(t, "DELETE", "sys/auth/"+path, port, "")
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable",
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "auth", "enable",
 		"-path", path,
 		"-o", "json",
 		"jwt")
 	if err != nil {
-		t.Fatalf("auth enable -path failed: %v\nOutput:\n%s", err, out)
+		t.Fatalf("auth enable -path failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, stderr)
 	}
 
 	var resp map[string]any
@@ -77,6 +79,9 @@ func TestJSON_AuthEnableWithPathFlag(t *testing.T) {
 	}
 	if resp["path"] != path+"/" {
 		t.Errorf("expected path %q in response; got %v", path+"/", resp["path"])
+	}
+	if accessor, _ := resp["accessor"].(string); !strings.HasPrefix(accessor, "auth_jwt_") {
+		t.Errorf("expected the new mount's accessor (auth_jwt_...); got %v", resp["accessor"])
 	}
 }
 
