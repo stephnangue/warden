@@ -23,11 +23,12 @@ func TestJSON_NamespaceCreateWithJSON(t *testing.T) {
 		h.CleanupNamespaces(t, port, path)
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "namespace", "create", path,
+	// stdout alone: warnings go to stderr, and would precede the JSON.
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "namespace", "create", path,
 		"--json", `{"custom_metadata":{"environment":"e2e","team":"agents"}}`,
 		"-o", "json")
 	if err != nil {
-		t.Fatalf("namespace create --json failed: %v\nOutput:\n%s", err, out)
+		t.Fatalf("namespace create --json failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, stderr)
 	}
 
 	var resp map[string]any
@@ -62,11 +63,11 @@ func TestJSON_NamespaceUpdateWithJSON(t *testing.T) {
 		h.CleanupNamespaces(t, port, path)
 	})
 
-	out, err := h.WardenCLIWithPort(t, port, h.OperatorCLIEnv(), "namespace", "update", path,
+	out, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "namespace", "update", path,
 		"--json", `{"custom_metadata":{"environment":"updated","team":"agents"}}`,
 		"-o", "json")
 	if err != nil {
-		t.Fatalf("namespace update --json failed: %v\nOutput:\n%s", err, out)
+		t.Fatalf("namespace update --json failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, stderr)
 	}
 
 	var resp map[string]any

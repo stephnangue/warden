@@ -95,6 +95,11 @@ func runCreate(cmd *cobra.Command, args []string) error {
 			"path":    path,
 			"created": true,
 		})
+		// The server's warnings go to stderr and stay in the structured output.
+		if warnings := helpers.ResponseWarnings(resource); len(warnings) > 0 {
+			helpers.PrintWarnings(warnings)
+			data["warnings"] = warnings
+		}
 		return helpers.RenderMap(data, func() {
 			fmt.Printf("Success! Created namespace: %s\n", path)
 		})
@@ -141,6 +146,10 @@ func runCreate(cmd *cobra.Command, args []string) error {
 			md[k] = v
 		}
 		data["custom_metadata"] = md
+	}
+	if len(output.Warnings) > 0 {
+		helpers.PrintWarnings(output.Warnings)
+		data["warnings"] = output.Warnings
 	}
 
 	return helpers.RenderMap(data, func() {

@@ -22,6 +22,9 @@ type CreateNamespaceOutput struct {
 	CustomMetadata     map[string]string `json:"custom_metadata,omitempty"`
 	EnableBuiltinRoles bool              `json:"enable_builtin_roles"`
 	Message            string            `json:"message"`
+	// Warnings are non-fatal notices about the write, such as a parameter the
+	// server did not recognize. Nil when there are none.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // GetNamespaceOutput represents namespace information
@@ -35,6 +38,9 @@ type GetNamespaceOutput struct {
 	// EnableBuiltinRoles reports whether the built-in operator roles resolve
 	// in the namespace.
 	EnableBuiltinRoles bool `json:"enable_builtin_roles"`
+	// Warnings are non-fatal notices about the namespace, such as a metadata
+	// key that no longer has an effect. Nil when there are none.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // NamespaceInfo represents namespace metadata
@@ -47,7 +53,9 @@ type NamespaceInfo struct {
 
 // UpdateNamespaceInput represents the input for updating a namespace
 type UpdateNamespaceInput struct {
-	CustomMetadata map[string]string `json:"custom_metadata,omitempty"`
+	// CustomMetadata, when non-nil, replaces the namespace's metadata: an
+	// empty map clears it. Nil leaves the metadata as it is.
+	CustomMetadata map[string]string `json:"custom_metadata,omitzero"`
 	// EnableBuiltinRoles, when set, turns the built-in operator roles on or
 	// off in the namespace. Nil leaves the setting as it is.
 	EnableBuiltinRoles *bool `json:"enable_builtin_roles,omitempty"`
@@ -60,6 +68,9 @@ type UpdateNamespaceOutput struct {
 	CustomMetadata     map[string]string `json:"custom_metadata,omitempty"`
 	EnableBuiltinRoles bool              `json:"enable_builtin_roles"`
 	Message            string            `json:"message"`
+	// Warnings are non-fatal notices about the write, such as a parameter the
+	// server did not recognize. Nil when there are none.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // CreateNamespace creates a new namespace at the specified path
@@ -112,6 +123,7 @@ func (c *Sys) CreateNamespaceWithContext(ctx context.Context, path string, input
 	if e, ok := resource.Data["enable_builtin_roles"].(bool); ok {
 		output.EnableBuiltinRoles = e
 	}
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }
@@ -164,6 +176,7 @@ func (c *Sys) GetNamespaceWithContext(ctx context.Context, path string) (*GetNam
 	if e, ok := resource.Data["enable_builtin_roles"].(bool); ok {
 		output.EnableBuiltinRoles = e
 	}
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }
@@ -284,6 +297,7 @@ func (c *Sys) UpdateNamespaceWithContext(ctx context.Context, path string, input
 	if e, ok := resource.Data["enable_builtin_roles"].(bool); ok {
 		output.EnableBuiltinRoles = e
 	}
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }
