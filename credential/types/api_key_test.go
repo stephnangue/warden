@@ -654,6 +654,26 @@ func TestAPIKeyCredType_SensitiveConfigFieldsFor(t *testing.T) {
 	assert.Contains(t, fields, "totally_unknown")
 }
 
+// DeclaredConfigFields states the rule SensitiveConfigFieldsFor applies: a
+// config holding every declared key masks only the fixed secrets among them,
+// and adds each key it does not declare. A "__" key is not declared.
+func TestAPIKeyCredType_DeclaredConfigFields(t *testing.T) {
+	ct := NewAPIKeyCredType()
+	declared := ct.DeclaredConfigFields()
+	assert.Contains(t, declared, "workspace_id", "a schema field")
+	assert.Contains(t, declared, "secret_path", "a reserved name")
+	assert.Contains(t, declared, "api_key", "a secret is declared too; SensitiveConfigFields masks it")
+	assert.NotContains(t, declared, "__whatever")
+
+	config := map[string]string{"totally_unknown": "x", "__whatever": "x"}
+	for _, key := range declared {
+		config[key] = "x"
+	}
+	assert.ElementsMatch(t,
+		append(ct.SensitiveConfigFields(), "totally_unknown", "__whatever"),
+		ct.SensitiveConfigFieldsFor(credential.NewConfig(config)))
+}
+
 // TestAPIKeyCredType_SensitiveConfigFieldsFor_AssertionProfileReadable pins why
 // assertion_profile has to be in reservedSpecConfigKeys, which is not bookkeeping:
 // an api_key spec masks every key it does not recognise, so without the reserved

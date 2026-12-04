@@ -5,6 +5,9 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSys_CreateCredentialSpec(t *testing.T) {
@@ -268,5 +271,76 @@ func TestSys_DeleteCredentialSpec(t *testing.T) {
 	err := client.Sys().DeleteCredentialSpec("my-spec")
 	if err != nil {
 		t.Fatalf("DeleteCredentialSpec failed: %v", err)
+	}
+}
+
+// A type read decodes the masking rule, and Masks applies it: a sensitive key
+// first, then, when undeclared keys are sensitive, every key not declared.
+func TestSys_GetCredentialTypes(t *testing.T) {
+	client, rec := newRoleServer(t, http.StatusOK, `{"data":{
+		"type":"api_key",
+		"sensitive_fields":["api_key","application_key"],
+		"undeclared_fields_sensitive":true,
+		"declared_fields":["api_key","application_key","organization_id","secret_path"]
+	},"warnings":["w1"]}`)
+
+	info, err := client.Sys().GetCredentialSpecType("api_key")
+	require.NoError(t, err)
+	assert.Equal(t, http.MethodGet, rec.method)
+	assert.Equal(t, "/v1/sys/cred/spec-types/api_key", rec.path)
+	assert.Equal(t, &CredentialTypeInfo{
+		Type:                      "api_key",
+		SensitiveFields:           []string{"api_key", "application_key"},
+		UndeclaredFieldsSensitive: true,
+		DeclaredFields:            []string{"api_key", "application_key", "organization_id", "secret_path"},
+		Warnings:                  []string{"w1"},
+	}, info)
+	assert.True(t, info.Masks("api_key"), "sensitive, though declared")
+	assert.False(t, info.Masks("organization_id"))
+	assert.False(t, info.Masks("secret_path"))
+	assert.True(t, info.Masks("totally_unknown"))
+
+	client, rec = newRoleServer(t, http.StatusOK, `{"data":{
+		"type":"hvault",
+		"sensitive_fields":["secret_id","token"],
+		"undeclared_fields_sensitive":false,
+		"declared_fields":[]
+	}}`)
+	info, err = client.Sys().GetCredentialSourceType("hvault")
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/sys/cred/source-types/hvault", rec.path)
+	assert.True(t, info.Masks("token"))
+	assert.False(t, info.Masks("vault_address"))
+	assert.False(t, info.Masks("totally_unknown"))
+
+	client, _ = newRoleServer(t, http.StatusNotFound, `{"errors":["credential spec type \"nope\" not found"]}`)
+	_, err = client.Sys().GetCredentialSpecType("nope")
+	var respErr *ResponseError
+	require.ErrorAs(t, err, &respErr)
+	assert.Equal(t, http.StatusNotFound, respErr.StatusCode)
+}
+
+func TestSys_ListCredentialTypes(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		list func(*Sys) ([]string, error)
+	}{
+		{"source-types", (*Sys).ListCredentialSourceTypes},
+		{"spec-types", (*Sys).ListCredentialSpecTypes},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			client, rec := newRoleServer(t, http.StatusOK, `{"data":{"keys":["a","b"]}}`)
+			keys, err := tc.list(client.Sys())
+			require.NoError(t, err)
+			assert.Equal(t, http.MethodGet, rec.method)
+			assert.Equal(t, "/v1/sys/cred/"+tc.kind, rec.path)
+			assert.Equal(t, "true", rec.query.Get("warden-list"))
+			assert.Equal(t, []string{"a", "b"}, keys)
+
+			client, _ = newRoleServer(t, http.StatusOK, `{"data":{}}`)
+			keys, err = tc.list(client.Sys())
+			require.NoError(t, err)
+			assert.Equal(t, []string{}, keys)
+		})
 	}
 }

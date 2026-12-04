@@ -16,4 +16,5 @@ func init() {
 	SpecCmd.AddCommand(DeleteCmd)
 	SpecCmd.AddCommand(ConnectCmd)
 	SpecCmd.AddCommand(KeylessPlanCmd)
+	SpecCmd.AddCommand(TypesCmd)
 }

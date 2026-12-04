@@ -15,6 +15,10 @@ type APIKeyCredType struct {
 	*BaseTokenType
 }
 
+// Masking finds the per-config rule by assertion: losing a method of the
+// interface would quietly read undeclared keys back in the clear.
+var _ credential.ConfigSensitivity = (*APIKeyCredType)(nil)
+
 // NewAPIKeyCredType creates a new API key credential type
 func NewAPIKeyCredType() *APIKeyCredType {
 	return &APIKeyCredType{
@@ -487,21 +491,35 @@ func (t *APIKeyCredType) StoredSecrets(config credential.Config) []string {
 func (t *APIKeyCredType) SensitiveConfigFieldsFor(config credential.Config) []string {
 	fields := t.SensitiveConfigFields()
 
-	known := make(map[string]bool, len(t.ConfigSchema()))
-	for _, v := range t.ConfigSchema() {
-		known[v.FieldName()] = true
+	declared := t.DeclaredConfigFields()
+	known := make(map[string]bool, len(declared))
+	for _, name := range declared {
+		known[name] = true
 	}
 
 	for key := range config.All() {
-		// Named reserved keys only. IsReservedSpecConfigKey also matches the "__"
-		// prefix, which is right for carriage — those belong to the mint pipeline
-		// — but wrong here: nothing rejects a spec-config key called "__whatever",
-		// so exempting the prefix would leave the one shape of unknown key that
-		// reads back in the clear.
-		if known[key] || credential.IsReservedSpecConfigName(key) {
-			continue
+		if !known[key] {
+			fields = append(fields, key)
 		}
-		fields = append(fields, key)
 	}
 	return fields
+}
+
+// DeclaredConfigFields returns the keys SensitiveConfigFieldsFor leaves to
+// SensitiveConfigFields (credential.ConfigSensitivity): the schema's fields and
+// the named reserved keys.
+//
+// Named reserved keys only. IsReservedSpecConfigKey also matches the "__"
+// prefix, which is right for carriage — those belong to the mint pipeline — but
+// wrong here: nothing rejects a spec-config key called "__whatever", so exempting
+// the prefix would leave the one shape of unknown key that reads back in the
+// clear.
+func (t *APIKeyCredType) DeclaredConfigFields() []string {
+	schema := t.ConfigSchema()
+	reserved := credential.ReservedSpecConfigNames()
+	declared := make([]string, 0, len(schema)+len(reserved))
+	for _, v := range schema {
+		declared = append(declared, v.FieldName())
+	}
+	return append(declared, reserved...)
 }

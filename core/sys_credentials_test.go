@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func TestSystemBackend_PathCredentials(t *testing.T) {
 	backend, _, _ := setupTestSystemBackend(t)
 
 	paths := backend.pathCredentials()
-	require.Len(t, paths, 8) // sources CRUD, sources list, specs CRUD, specs list, specs authorize, specs connect, keyless plans
+	require.Len(t, paths, 12) // sources CRUD, sources list, specs CRUD, specs list, specs authorize, specs connect, keyless plans, types
 
 	// Check sources/{name} path
 	assert.Equal(t, "cred/sources/"+framework.GenericNameRegex("name"), paths[0].Pattern)
@@ -76,6 +77,12 @@ func TestSystemBackend_PathCredentials(t *testing.T) {
 	// Check keyless-plan paths
 	assert.Equal(t, "cred/sources/"+framework.GenericNameRegex("name")+"/keyless-plan", paths[6].Pattern)
 	assert.Equal(t, "cred/specs/"+framework.GenericNameRegex("name")+"/keyless-plan", paths[7].Pattern)
+
+	// Check the type paths
+	assert.Equal(t, "cred/source-types/"+framework.GenericNameRegex("name"), paths[8].Pattern)
+	assert.Equal(t, "cred/source-types/?$", paths[9].Pattern)
+	assert.Equal(t, "cred/spec-types/"+framework.GenericNameRegex("name"), paths[10].Pattern)
+	assert.Equal(t, "cred/spec-types/?$", paths[11].Pattern)
 }
 
 func TestSystemBackend_HandleCredentialSourceCreate(t *testing.T) {
@@ -1442,4 +1449,132 @@ func TestSystemBackend_HandleCredentialSpecUpdate_SealedKeyCanBeCleared(t *testi
 	spec, err := backend.core.credConfigStore.GetSpec(ctx, "gh")
 	require.NoError(t, err)
 	assert.Empty(t, spec.Config.Get("refresh_token"))
+}
+
+// readCredentialType reads sys/cred/<kind>-types/<name>, kind being "source" or
+// "spec".
+func readCredentialType(t *testing.T, backend *SystemBackend, ctx context.Context, kind, name string) *logical.Response {
+	t.Helper()
+	raw := map[string]any{"name": name}
+	req := createTestRequest(logical.ReadOperation, "cred/"+kind+"-types/"+name, raw)
+	var resp *logical.Response
+	var err error
+	if kind == "source" {
+		resp, err = backend.handleCredentialSourceTypeRead(ctx, req, createFieldData(backend.pathCredentials()[8].Fields, raw))
+	} else {
+		resp, err = backend.handleCredentialSpecTypeRead(ctx, req, createFieldData(backend.pathCredentials()[10].Fields, raw))
+	}
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	return resp
+}
+
+// The type routes list the registered types, sorted, and name the keys a read
+// of one masks; an unknown type is not found.
+func TestSystemBackend_CredentialTypes(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+
+	resp, err := backend.handleCredentialSourceTypeList(ctx, createTestRequest(logical.ListOperation, "cred/source-types", nil), createFieldData(nil, nil))
+	require.NoError(t, err)
+	sources := resp.Data["keys"].([]string)
+	assert.Contains(t, sources, credential.SourceTypeVault)
+	assert.True(t, slices.IsSorted(sources))
+
+	resp, err = backend.handleCredentialSpecTypeList(ctx, createTestRequest(logical.ListOperation, "cred/spec-types", nil), createFieldData(nil, nil))
+	require.NoError(t, err)
+	specs := resp.Data["keys"].([]string)
+	assert.Contains(t, specs, credential.TypeAPIKey)
+	assert.Contains(t, specs, credential.TypeAWSAccessKeys)
+	assert.True(t, slices.IsSorted(specs))
+
+	assert.Equal(t, map[string]any{
+		"type":                        credential.SourceTypeVault,
+		"sensitive_fields":            []string{"secret_id", "secret_id_accessor", "token"},
+		"undeclared_fields_sensitive": false,
+		"declared_fields":             []string{},
+	}, readCredentialType(t, backend, ctx, "source", credential.SourceTypeVault).Data)
+
+	assert.Equal(t, map[string]any{
+		"type":                        credential.TypeAWSAccessKeys,
+		"sensitive_fields":            []string{"secret_access_key"},
+		"undeclared_fields_sensitive": false,
+		"declared_fields":             []string{},
+	}, readCredentialType(t, backend, ctx, "spec", credential.TypeAWSAccessKeys).Data)
+
+	// api_key masks every key it does not declare; a declared key is masked
+	// only when sensitive_fields names it.
+	apiKey := readCredentialType(t, backend, ctx, "spec", credential.TypeAPIKey).Data
+	assert.Equal(t, []string{"api_key", "application_key"}, apiKey["sensitive_fields"])
+	assert.Equal(t, true, apiKey["undeclared_fields_sensitive"])
+	declared := apiKey["declared_fields"].([]string)
+	assert.Subset(t, declared, []string{"api_key", "application_key", "workspace_id", "secret_path"})
+	assert.True(t, slices.IsSorted(declared))
+
+	for _, kind := range []string{"source", "spec"} {
+		resp := readCredentialType(t, backend, ctx, kind, "no-such-type")
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode, kind)
+	}
+}
+
+// The guard: for every registered type, a read masks exactly the keys its type
+// route predicts. A type that changes its masking, or a stored secret its list
+// misses, without the route following fails here.
+func TestSystemBackend_CredentialTypes_PredictMasking(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+
+	predict := func(desc map[string]any, key string) bool {
+		if slices.Contains(desc["sensitive_fields"].([]string), key) {
+			return true
+		}
+		return desc["undeclared_fields_sensitive"].(bool) && !slices.Contains(desc["declared_fields"].([]string), key)
+	}
+	check := func(desc map[string]any, full, masked map[string]string) {
+		t.Helper()
+		for key := range full {
+			assert.Equal(t, predict(desc, key), masked[key] == maskValue, "%s: key %q", desc["type"], key)
+		}
+	}
+
+	// Specs: every field the type's schema knows, its secrets, the reserved
+	// names, and two keys no type declares.
+	for _, name := range core.credentialTypeRegistry.ListTypes() {
+		credType, err := core.credentialTypeRegistry.GetByName(name)
+		require.NoError(t, err)
+		full := map[string]string{"undeclared_probe": "x", "__probe": "x"}
+		for _, field := range credType.ConfigSchema() {
+			full[field.FieldName()] = "x"
+		}
+		for _, field := range credType.SensitiveConfigFields() {
+			full[field] = "x"
+		}
+		for _, field := range credential.ReservedSpecConfigNames() {
+			full[field] = "x"
+		}
+		check(readCredentialType(t, backend, ctx, "spec", name).Data, full, backend.maskSpecConfig(name, full))
+	}
+
+	// Sources have no schema: every field any driver masks, the secrets a
+	// driver could hold without listing them, and a key none declares.
+	full := map[string]string{"auth_method": "x", "undeclared_probe": "x"}
+	for _, name := range core.credentialDriverRegistry.ListFactories() {
+		factory, err := core.credentialDriverRegistry.GetFactory(name)
+		require.NoError(t, err)
+		for _, field := range factory.SensitiveConfigFields() {
+			full[field] = "x"
+		}
+	}
+	for _, field := range []string{
+		"secret_access_key", "access_key_secret", "client_secret", "private_key", "service_account_key",
+		"api_key", "token", "secret_id", "admin_token", "personal_access_token", "application_secret",
+		"management_secret_key", "password", "refresh_token", "access_token",
+	} {
+		full[field] = "x"
+	}
+	for _, name := range core.credentialDriverRegistry.ListFactories() {
+		check(readCredentialType(t, backend, ctx, "source", name).Data, full, backend.maskSourceConfig(name, full))
+	}
+
+	// An empty value is never masked, whatever the rule says of its key.
+	masked := backend.maskSpecConfig(credential.TypeAPIKey, map[string]string{"api_key": "", "undeclared_probe": ""})
+	assert.Equal(t, map[string]string{"api_key": "", "undeclared_probe": ""}, masked)
 }
