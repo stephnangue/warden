@@ -110,8 +110,7 @@ func TestOVHDriverFactory_ValidateConfig(t *testing.T) {
 func TestOVHDriverFactory_SensitiveConfigFields(t *testing.T) {
 	f := &OVHDriverFactory{}
 	fields := f.SensitiveConfigFields()
-	assert.Contains(t, fields, "client_secret")
-	assert.Contains(t, fields, "ca_data")
+	assert.Equal(t, []string{"client_secret"}, fields)
 }
 
 func TestOVHDriverFactory_Create(t *testing.T) {

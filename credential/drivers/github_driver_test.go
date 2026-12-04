@@ -47,8 +47,7 @@ func TestGitHubDriverFactory_Type(t *testing.T) {
 
 func TestGitHubDriverFactory_SensitiveConfigFields(t *testing.T) {
 	factory := &GitHubDriverFactory{}
-	fields := factory.SensitiveConfigFields()
-	assert.Contains(t, fields, "ca_data")
+	assert.Empty(t, factory.SensitiveConfigFields(), "no secret is stored on the source, and ca_data is public")
 }
 
 func TestGitHubDriverFactory_ValidateConfig(t *testing.T) {

@@ -469,13 +469,9 @@ func freshConfig(cfg credential.Config) credential.Config {
 
 // refuseSecretInputs rejects plan inputs that set a secret field. A plan is
 // returned as it was asked for, so a secret passed in would be echoed back in
-// the clear, and a keyless object never needs one. ca_data is masked for
-// tidiness, not because it is secret, so it may be passed.
+// the clear, and a keyless object never needs one.
 func refuseSecretInputs(inputs map[string]string, sensitive []string, what string) error {
 	for _, key := range sensitive {
-		if key == "ca_data" {
-			continue
-		}
 		if inputs[key] != "" {
 			return logical.ErrBadRequestf("%s input %q is a secret field; a keyless object never sets one", what, key)
 		}

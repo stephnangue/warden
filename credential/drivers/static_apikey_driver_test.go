@@ -24,7 +24,7 @@ func TestStaticAPIKeyDriverFactory_Type(t *testing.T) {
 
 func TestStaticAPIKeyDriverFactory_SensitiveConfigFields(t *testing.T) {
 	f := &StaticAPIKeyDriverFactory{}
-	assert.Contains(t, f.SensitiveConfigFields(), "ca_data")
+	assert.Empty(t, f.SensitiveConfigFields(), "no secret is stored on the source, and ca_data is public")
 }
 
 func TestStaticAPIKeyDriverFactory_InferCredentialType(t *testing.T) {

@@ -245,7 +245,7 @@ func TestNewFactory_NoOnConfigParsed(t *testing.T) {
 
 func TestSensitiveConfigFields(t *testing.T) {
 	b := createBackend(t, headerAuthSpec)
-	assert.Contains(t, b.SensitiveConfigFields(), "ca_data")
+	assert.Empty(t, b.SensitiveConfigFields(), "ca_data is a public certificate")
 }
 
 // --- Paths ---

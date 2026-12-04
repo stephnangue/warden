@@ -50,8 +50,8 @@ type SourceDriverFactory interface {
 	//
 	// It is decided from the fields present, never from auth_method or
 	// secret_spec, so a config that names a keyless mode while still carrying a
-	// secret is reported. It is not a masking list: it leaves out keys such as
-	// ca_data that are masked for tidiness but are not secret.
+	// secret is reported. It is not a masking list: SensitiveConfigFields may
+	// name more keys than the secrets held.
 	StoredSecrets(config Config) []string
 
 	// InferCredentialType determines the credential type from the spec config.

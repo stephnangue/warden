@@ -194,7 +194,7 @@ func validateOVHEndpointOverride(config credential.Config) func(string) error {
 
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *OVHDriverFactory) SensitiveConfigFields() []string {
-	return []string{"client_secret", "ca_data"}
+	return []string{"client_secret"}
 }
 
 // StoredSecrets reports the secret config keys this source holds.

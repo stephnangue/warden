@@ -608,7 +608,7 @@ func validateClientCredential(config credential.Config, keys clientKeys, method 
 
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *TokenExchangeDriverFactory) SensitiveConfigFields() []string {
-	return []string{"client_secret", "private_key", "resource_client_secret", "resource_private_key", "ca_data"}
+	return []string{"client_secret", "private_key", "resource_client_secret", "resource_private_key"}
 }
 
 // StoredSecrets reports the secret config keys this source holds.

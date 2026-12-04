@@ -497,7 +497,7 @@ func TestValidateConfig(t *testing.T) {
 func TestSensitiveConfigFields(t *testing.T) {
 	b := &awsBackend{}
 	fields := b.SensitiveConfigFields()
-	assert.Contains(t, fields, "ca_data")
+	assert.Empty(t, fields, "ca_data is a public certificate")
 }
 
 // --- Initialize tests ---

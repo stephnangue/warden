@@ -456,7 +456,9 @@ func (b *mcpAWSBackend) snapshot() backendSnapshot {
 
 // SensitiveConfigFields returns the list of config fields masked in output.
 func (b *mcpAWSBackend) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	// None: ca_data is a public certificate, readable so the authority the
+	// mount trusts can be checked.
+	return nil
 }
 
 const mcpAWSBackendHelp = `

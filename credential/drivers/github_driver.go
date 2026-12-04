@@ -143,7 +143,7 @@ func (f *GitHubDriverFactory) ValidateConfig(config credential.Config) error {
 // SensitiveConfigFields returns the list of source config keys that should be masked.
 // No secrets are stored on the source — they live in the spec config.
 func (f *GitHubDriverFactory) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	return nil
 }
 
 // StoredSecrets reports nothing. The source holds only the API URL; a PAT or App key lives on the spec.

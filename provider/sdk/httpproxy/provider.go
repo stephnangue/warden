@@ -646,7 +646,9 @@ func (b *proxyBackend) handleTransparentGatewayStreaming(ctx context.Context, re
 
 // SensitiveConfigFields returns the list of config fields that should be masked in output.
 func (b *proxyBackend) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	// None: ca_data is a public certificate, readable so the authority the
+	// mount trusts can be checked.
+	return nil
 }
 
 // Compile-time assertion that proxyBackend satisfies the role-extractor

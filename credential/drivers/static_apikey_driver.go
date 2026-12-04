@@ -139,7 +139,7 @@ func (f *StaticAPIKeyDriverFactory) ValidateConfig(config credential.Config) err
 // SensitiveConfigFields returns the list of source config keys that should be masked.
 // No secrets are stored on the source — they live in the spec config.
 func (f *StaticAPIKeyDriverFactory) SensitiveConfigFields() []string {
-	return []string{"ca_data"}
+	return nil
 }
 
 // StoredSecrets reports nothing. The source holds no key; it lives on the spec or is fetched through secret_spec.

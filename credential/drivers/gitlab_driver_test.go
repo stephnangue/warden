@@ -41,8 +41,7 @@ func TestGitLabDriverFactory_SensitiveConfigFields(t *testing.T) {
 	fields := factory.SensitiveConfigFields()
 	assert.Contains(t, fields, "personal_access_token")
 	assert.Contains(t, fields, "application_secret")
-	assert.Contains(t, fields, "ca_data")
-	assert.Len(t, fields, 3)
+	assert.Len(t, fields, 2)
 }
 
 func TestGitLabDriverFactory_ValidateConfig(t *testing.T) {

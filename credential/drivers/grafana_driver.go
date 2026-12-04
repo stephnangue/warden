@@ -173,7 +173,7 @@ func validateGrafanaChainedConfig(config credential.Config) error {
 
 // SensitiveConfigFields returns source config keys that should be masked.
 func (f *GrafanaDriverFactory) SensitiveConfigFields() []string {
-	return []string{"admin_token", "ca_data"}
+	return []string{"admin_token"}
 }
 
 // StoredSecrets reports the secret config keys this source holds.
