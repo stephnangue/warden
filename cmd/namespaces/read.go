@@ -69,6 +69,10 @@ func runRead(cmd *cobra.Command, args []string) error {
 		}
 		data["custom_metadata"] = meta
 	}
+	if len(ns.Warnings) > 0 {
+		helpers.PrintWarnings(ns.Warnings)
+		data["warnings"] = ns.Warnings
+	}
 
 	return helpers.RenderMap(data, func() {
 		headers := []string{"Key", "Value"}

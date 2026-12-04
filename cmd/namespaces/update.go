@@ -96,6 +96,11 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 			"path":    path,
 			"updated": true,
 		})
+		// The server's warnings go to stderr and stay in the structured output.
+		if warnings := helpers.ResponseWarnings(resource); len(warnings) > 0 {
+			helpers.PrintWarnings(warnings)
+			data["warnings"] = warnings
+		}
 		return helpers.RenderMap(data, func() {
 			fmt.Printf("Success! Updated namespace: %s\n", path)
 		})
@@ -150,6 +155,10 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 		data["custom_metadata"] = md
 	} else {
 		data["custom_metadata"] = map[string]any{}
+	}
+	if len(output.Warnings) > 0 {
+		helpers.PrintWarnings(output.Warnings)
+		data["warnings"] = output.Warnings
 	}
 
 	return helpers.RenderMap(data, func() {

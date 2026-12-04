@@ -1,8 +1,12 @@
 package api
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -217,5 +221,99 @@ func TestSys_DeleteNamespace(t *testing.T) {
 	err := client.Sys().DeleteNamespace("ns1")
 	if err != nil {
 		t.Fatalf("DeleteNamespace failed: %v", err)
+	}
+}
+
+// Create, read and update return the server's warnings: those in the data and
+// those of the response, each once. A response without any gives nil.
+func TestSys_NamespaceWarnings(t *testing.T) {
+	var mu sync.Mutex
+	body := `{"data":{"id":"ns-1","path":"ns1/","warnings":["in the data","in both"]},"warnings":["in both","in the response"]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		answer := body
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(answer))
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, _ := NewClient(config)
+	want := []string{"in the data", "in both", "in the response"}
+
+	created, err := client.Sys().CreateNamespace("ns1", nil)
+	if err != nil {
+		t.Fatalf("CreateNamespace failed: %v", err)
+	}
+	if !slices.Equal(created.Warnings, want) {
+		t.Errorf("create warnings: got %q, want %q", created.Warnings, want)
+	}
+	read, err := client.Sys().GetNamespace("ns1")
+	if err != nil {
+		t.Fatalf("GetNamespace failed: %v", err)
+	}
+	if !slices.Equal(read.Warnings, want) {
+		t.Errorf("read warnings: got %q, want %q", read.Warnings, want)
+	}
+	updated, err := client.Sys().UpdateNamespace("ns1", nil)
+	if err != nil {
+		t.Fatalf("UpdateNamespace failed: %v", err)
+	}
+	if !slices.Equal(updated.Warnings, want) {
+		t.Errorf("update warnings: got %q, want %q", updated.Warnings, want)
+	}
+
+	mu.Lock()
+	body = `{"data":{"id":"ns-1","path":"ns1/"}}`
+	mu.Unlock()
+	read, err = client.Sys().GetNamespace("ns1")
+	if err != nil {
+		t.Fatalf("GetNamespace failed: %v", err)
+	}
+	if read.Warnings != nil {
+		t.Errorf("no warnings: got %q, want nil", read.Warnings)
+	}
+}
+
+// An update sends custom_metadata only when it is non-nil: nil keeps the
+// namespace's metadata, an empty map clears it.
+func TestSys_UpdateNamespace_CustomMetadataBody(t *testing.T) {
+	var mu sync.Mutex
+	var sent string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		sent = string(raw)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"data":{"id":"ns-1","path":"ns1/"}}`))
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, _ := NewClient(config)
+	on := true
+
+	for _, tc := range []struct {
+		name  string
+		input *UpdateNamespaceInput
+		want  string
+	}{
+		{"nil keeps", &UpdateNamespaceInput{EnableBuiltinRoles: &on}, `{"enable_builtin_roles":true}`},
+		{"empty clears", &UpdateNamespaceInput{CustomMetadata: map[string]string{}}, `{"custom_metadata":{}}`},
+		{"set replaces", &UpdateNamespaceInput{CustomMetadata: map[string]string{"env": "prod"}}, `{"custom_metadata":{"env":"prod"}}`},
+	} {
+		if _, err := client.Sys().UpdateNamespace("ns1", tc.input); err != nil {
+			t.Fatalf("%s: UpdateNamespace failed: %v", tc.name, err)
+		}
+		mu.Lock()
+		got := strings.TrimSpace(sent)
+		mu.Unlock()
+		if got != tc.want {
+			t.Errorf("%s: sent %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }

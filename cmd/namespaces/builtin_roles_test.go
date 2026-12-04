@@ -16,18 +16,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeNamespaces records every request and answers body.
+// fakeNamespaces records every request and answers body. stderr is what the
+// command wrote there.
 type fakeNamespaces struct {
 	mu     sync.Mutex
 	method string
 	path   string
 	sent   map[string]any
 	body   string
+	stderr *bytes.Buffer
 }
 
 func setupFake(t *testing.T, body string) (*fakeNamespaces, *bytes.Buffer) {
 	t.Helper()
-	f := &fakeNamespaces{body: body}
+	f := &fakeNamespaces{body: body, stderr: &bytes.Buffer{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.method, f.path, f.sent = r.Method, r.URL.Path, nil
@@ -47,7 +49,7 @@ func setupFake(t *testing.T, body string) (*fakeNamespaces, *bytes.Buffer) {
 	helpers.SetOutputFormat("json")
 	stdout := &bytes.Buffer{}
 	helpers.SetOutputWriter(stdout)
-	helpers.SetErrorWriter(&bytes.Buffer{})
+	helpers.SetErrorWriter(f.stderr)
 	t.Cleanup(func() {
 		srv.Close()
 		helpers.SetTestClient(nil)
@@ -128,4 +130,47 @@ func TestUpdate_NeedsAFlag(t *testing.T) {
 	err := runUpdate(freshUpdate(), []string{"acme"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "-metadata or -enable-builtin-roles is required")
+}
+
+// The server's warnings go to stderr and stay in the structured output: on
+// create and update, typed or -json, and on read. A response without any
+// prints none.
+func TestNamespaceCommands_PrintWarnings(t *testing.T) {
+	const warning = "Endpoint ignored these unrecognized parameters: [metadata]"
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"create", func() error { return runCreate(freshCreate(), []string{"acme"}) }},
+		{"create -json", func() error {
+			cmd := freshCreate()
+			createJSON = `{"metadata": {"env": "prod"}}`
+			return runCreate(cmd, []string{"acme"})
+		}},
+		{"update", func() error {
+			cmd := freshUpdate()
+			if err := cmd.Flags().Set("enable-builtin-roles", "true"); err != nil {
+				return err
+			}
+			return runUpdate(cmd, []string{"acme"})
+		}},
+		{"update -json", func() error {
+			cmd := freshUpdate()
+			updateJSON = `{"metadata": {"env": "prod"}}`
+			return runUpdate(cmd, []string{"acme"})
+		}},
+		{"read", func() error { return runRead(nil, []string{"acme"}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, stdout := setupFake(t, `{"data":{"id":"a1","path":"acme/"},"warnings":["`+warning+`"]}`)
+			require.NoError(t, tc.run())
+			assert.Equal(t, "warning: "+warning+"\n", f.stderr.String())
+			assert.Equal(t, []any{warning}, decode(t, stdout)["warnings"])
+		})
+	}
+
+	f, stdout := setupFake(t, `{"data":{"id":"a1","path":"acme/"}}`)
+	require.NoError(t, runRead(nil, []string{"acme"}))
+	assert.Empty(t, f.stderr.String())
+	assert.NotContains(t, decode(t, stdout), "warnings")
 }
