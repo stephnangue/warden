@@ -294,7 +294,7 @@ func TestSkillRenderCache_FollowsWrites(t *testing.T) {
 	assert.Contains(t, string(first.markdown), "one")
 	assert.Same(t, first, get(), "an unchanged skill is served from the cache")
 
-	_, err := c.skillStore.Update(ctx, "x", &Skill{Body: "two"})
+	_, err := c.skillStore.Update(ctx, "x", func(s *Skill) { s.Body = "two" })
 	require.NoError(t, err)
 	second := get()
 	assert.NotSame(t, first, second)

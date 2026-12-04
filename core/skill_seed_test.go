@@ -293,7 +293,7 @@ func TestSkillStore_SeedFoundation_PreservesOperatorEdits(t *testing.T) {
 	if err := store.SeedFoundation(ctx); err != nil {
 		t.Fatalf("first SeedFoundation: %v", err)
 	}
-	if _, err := store.Update(ctx, "troubleshooting", &Skill{Description: "edited"}); err != nil {
+	if _, err := store.Update(ctx, "troubleshooting", func(s *Skill) { s.Description = "edited" }); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 
@@ -399,7 +399,7 @@ func TestSkillStore_SeedProviderSkill_PreservesOperatorEdits(t *testing.T) {
 	if err := store.SeedProviderSkill(ctx, "testprov", providerSkillMD); err != nil {
 		t.Fatalf("SeedProviderSkill: %v", err)
 	}
-	if _, err := store.Update(ctx, "testprov", &Skill{Description: "operator override"}); err != nil {
+	if _, err := store.Update(ctx, "testprov", func(s *Skill) { s.Description = "operator override" }); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 

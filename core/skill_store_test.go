@@ -4,12 +4,19 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"net/http"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 	"github.com/stephnangue/warden/logger"
+	"github.com/stephnangue/warden/logical"
 )
 
 // setupTestSkillStore creates a SkillStore backed by an unsealed in-memory
@@ -109,8 +116,7 @@ func TestSkillStore_UpdateMergesAndBumpsVersion(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	patch := &Skill{Description: "second"}
-	updated, err := store.Update(ctx, "evolves", patch)
+	updated, err := store.Update(ctx, "evolves", func(s *Skill) { s.Description = "second" })
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -137,23 +143,194 @@ func TestSkillStore_UpdatePreservesOrigin(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	// Operator tries to flip Origin to user — must be ignored.
-	patch := &Skill{Origin: SkillOriginUser, Description: "patched"}
-	updated, err := store.Update(ctx, "seedling", patch)
+	// An update that flips Origin to user, renames the skill or moves its
+	// creation time is ignored on those three.
+	updated, err := store.Update(ctx, "seedling", func(s *Skill) {
+		s.Origin = SkillOriginUser
+		s.Name = "renamed"
+		s.CreatedAt = time.Time{}
+		s.Description = "patched"
+	})
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if updated.Origin != SkillOriginSeed {
 		t.Errorf("Origin = %q, want %q (must be preserved)", updated.Origin, SkillOriginSeed)
 	}
+	if updated.Name != "seedling" {
+		t.Errorf("Name = %q, want seedling (must be preserved)", updated.Name)
+	}
+	if !updated.CreatedAt.Equal(seed.CreatedAt) {
+		t.Errorf("CreatedAt = %v, want %v (must be preserved)", updated.CreatedAt, seed.CreatedAt)
+	}
+	if updated.Description != "patched" {
+		t.Errorf("Description = %q, want patched", updated.Description)
+	}
 }
 
 func TestSkillStore_UpdateMissingReturnsNotFound(t *testing.T) {
 	store, ctx := setupTestSkillStore(t)
 
-	_, err := store.Update(ctx, "ghost", &Skill{Description: "x"})
+	_, err := store.Update(ctx, "ghost", func(s *Skill) { s.Description = "x" })
 	if !errors.Is(err, ErrSkillNotFound) {
 		t.Fatalf("expected ErrSkillNotFound, got %v", err)
+	}
+}
+
+// An update sets each field its apply changes, empty included: an optional
+// field is cleared, and a required one is refused with 400, the record left
+// as it was.
+func TestSkillStore_UpdateClearsOptionalRefusesRequired(t *testing.T) {
+	store, ctx := setupTestSkillStore(t)
+
+	skill := validSkill("clearable")
+	skill.Upstream = "github"
+	skill.Provider = "github"
+	if err := store.Create(ctx, skill); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	updated, err := store.Update(ctx, "clearable", func(s *Skill) {
+		s.Upstream = ""
+		s.Provider = ""
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if updated.Upstream != "" || updated.Provider != "" {
+		t.Errorf("upstream %q, provider %q: want both cleared", updated.Upstream, updated.Provider)
+	}
+
+	guide := validSkill("guide")
+	guide.Category = SkillCategoryProviderGuide
+	guide.Provider = "github"
+	if err := store.Create(ctx, guide); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for name, refused := range map[string]struct {
+		skill string
+		apply func(*Skill)
+	}{
+		"description":               {"clearable", func(s *Skill) { s.Description = "" }},
+		"category":                  {"clearable", func(s *Skill) { s.Category = "" }},
+		"body":                      {"clearable", func(s *Skill) { s.Body = "" }},
+		"provider-guide's provider": {"guide", func(s *Skill) { s.Provider = "" }},
+	} {
+		before, err := store.Get(ctx, refused.skill)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		_, err = store.Update(ctx, refused.skill, refused.apply)
+		if code := logical.GetErrorCode(err); code != http.StatusBadRequest {
+			t.Errorf("clearing the %s: got %v (code %d), want 400", name, err, code)
+		}
+		after, err := store.Get(ctx, refused.skill)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if !reflect.DeepEqual(after, before) {
+			t.Errorf("clearing the %s changed the record: %+v, was %+v", name, after, before)
+		}
+	}
+}
+
+// Concurrent updates each apply to the record the one before wrote, so none
+// is lost.
+func TestSkillStore_ConcurrentUpdatesAllLand(t *testing.T) {
+	store, ctx := setupTestSkillStore(t)
+	if err := store.Create(ctx, validSkill("busy")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	const n = 20
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			if _, err := store.Update(ctx, "busy", func(s *Skill) {
+				s.Requires = append(s.Requires, fmt.Sprintf("dep-%d", i))
+			}); err != nil {
+				t.Errorf("Update %d: %v", i, err)
+			}
+		})
+	}
+	wg.Wait()
+
+	got, err := store.Get(ctx, "busy")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if len(got.Requires) != n {
+		t.Errorf("requires has %d entries, want %d: an update was lost", len(got.Requires), n)
+	}
+	if got.Version != 1+n {
+		t.Errorf("Version = %d, want %d", got.Version, 1+n)
+	}
+}
+
+// Of concurrent creates of one name, exactly one succeeds; the others are
+// refused, not written over it.
+func TestSkillStore_ConcurrentCreatesOneWins(t *testing.T) {
+	store, ctx := setupTestSkillStore(t)
+
+	const n = 20
+	var wg sync.WaitGroup
+	var created, refused atomic.Int32
+	for i := range n {
+		wg.Go(func() {
+			skill := validSkill("contested")
+			skill.Description = fmt.Sprintf("writer %d", i)
+			switch err := store.Create(ctx, skill); {
+			case err == nil:
+				created.Add(1)
+			case errors.Is(err, ErrSkillAlreadyExists):
+				refused.Add(1)
+			default:
+				t.Errorf("Create %d: %v", i, err)
+			}
+		})
+	}
+	wg.Wait()
+
+	if created.Load() != 1 || refused.Load() != n-1 {
+		t.Errorf("created %d, refused %d; want 1 and %d", created.Load(), refused.Load(), n-1)
+	}
+}
+
+// A provider skill seeded while operators update skills completes, as do the
+// updates: they share the store's one write lock.
+func TestSkillStore_SeedRacingUpdate(t *testing.T) {
+	store, ctx := setupTestSkillStore(t)
+	if err := store.Create(ctx, validSkill("busy")); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for i := range 10 {
+			wg.Go(func() {
+				if _, err := store.Update(ctx, "busy", func(s *Skill) {
+					s.Description = fmt.Sprintf("update %d", i)
+				}); err != nil {
+					t.Errorf("Update %d: %v", i, err)
+				}
+			})
+		}
+		wg.Go(func() {
+			if err := store.SeedProviderSkill(ctx, "testprov", providerSkillMD); err != nil {
+				t.Errorf("SeedProviderSkill: %v", err)
+			}
+		})
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("seeding and updates did not complete")
+	}
+
+	if _, err := store.Get(ctx, "testprov"); err != nil {
+		t.Errorf("seeded skill: %v", err)
 	}
 }
 
@@ -325,7 +502,7 @@ func TestSkillStore_ClosedStoreReturnsError(t *testing.T) {
 	if err := store.Delete(ctx, "x"); !errors.Is(err, ErrSkillStoreClosed) {
 		t.Errorf("Delete after close: got %v, want ErrSkillStoreClosed", err)
 	}
-	if _, err := store.Update(ctx, "x", &Skill{}); !errors.Is(err, ErrSkillStoreClosed) {
+	if _, err := store.Update(ctx, "x", nil); !errors.Is(err, ErrSkillStoreClosed) {
 		t.Errorf("Update after close: got %v, want ErrSkillStoreClosed", err)
 	}
 }

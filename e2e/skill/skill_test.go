@@ -200,6 +200,50 @@ func TestSkillCRUD_RoundTrip(t *testing.T) {
 	}
 }
 
+// TestSkillUpdate_SentFieldsReplace verifies that each field an update sends
+// replaces the stored one, even empty: an upstream sent empty is cleared, a
+// field left out is kept, and an empty description is refused.
+func TestSkillUpdate_SentFieldsReplace(t *testing.T) {
+	port := h.GetLeaderPort(t)
+	const name = "e2e-clearable"
+
+	h.APIRequest(t, "DELETE", "sys/skills/"+name, port, "")
+	t.Cleanup(func() {
+		h.APIRequest(t, "DELETE", "sys/skills/"+name, port, "")
+	})
+
+	status, body := h.APIRequest(t, "POST", "sys/skills/"+name, port, mustJSON(t, map[string]interface{}{
+		"name":        name,
+		"description": "operator-owned runbook",
+		"category":    "custom",
+		"upstream":    "github",
+		"body":        "# runbook\nstep 1\n",
+	}))
+	if status != 201 {
+		t.Fatalf("create: expected 201, got %d, body %s", status, string(body))
+	}
+
+	status, body = h.APIRequest(t, "PUT", "sys/skills/"+name, port, `{"upstream":""}`)
+	if status != 200 {
+		t.Fatalf("update: expected 200, got %d, body %s", status, string(body))
+	}
+	var rd readResp
+	if err := json.Unmarshal(body, &rd); err != nil {
+		t.Fatalf("unmarshal update: %v", err)
+	}
+	if upstream, ok := rd.Data["upstream"]; ok {
+		t.Errorf("upstream sent empty: still %v", upstream)
+	}
+	if rd.Data["description"] != "operator-owned runbook" {
+		t.Errorf("description left out: got %v, want it kept", rd.Data["description"])
+	}
+
+	status, body = h.APIRequest(t, "PUT", "sys/skills/"+name, port, `{"description":""}`)
+	if status != 400 {
+		t.Errorf("empty description: expected 400, got %d, body %s", status, string(body))
+	}
+}
+
 // TestSkillCreate_DuplicateConflicts verifies a second create with the
 // same name returns 409.
 func TestSkillCreate_DuplicateConflicts(t *testing.T) {

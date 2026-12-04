@@ -192,6 +192,47 @@ func TestSystemBackend_HandleSkillUpdate_NotFound(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
+// Each field an update sends replaces the stored one, even empty or null: an
+// optional field is cleared, a required one refused with 400. A field left
+// out is kept.
+func TestSystemBackend_HandleSkillUpdate_SentFieldsReplace(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+	schema, _ := skillPathSchemas(backend)
+	createRaw := validSkillFields("clearable")
+	createRaw["upstream"] = "github"
+	createRaw["provider"] = "github"
+	createRaw["requires"] = []string{"troubleshooting"}
+	_, err := backend.handleSkillCreate(ctx, createTestRequest(logical.CreateOperation, "skills/clearable", createRaw),
+		createFieldData(schema, createRaw))
+	require.NoError(t, err)
+
+	update := func(raw map[string]any) *logical.Response {
+		raw["name"] = "clearable"
+		resp, err := backend.handleSkillUpdate(ctx, createTestRequest(logical.UpdateOperation, "skills/clearable", raw),
+			createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		return resp
+	}
+
+	resp := update(map[string]any{"upstream": "", "provider": nil, "requires": []string{}})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.NotContains(t, resp.Data, "upstream", "cleared by an empty value")
+	assert.NotContains(t, resp.Data, "provider", "cleared by null")
+	assert.NotContains(t, resp.Data, "requires", "cleared by an empty list")
+	assert.Equal(t, "a test skill", resp.Data["description"], "left out, kept")
+	assert.Equal(t, "# heading\nbody text\n", resp.Data["body"], "left out, kept")
+
+	for _, field := range []string{"description", "category", "body"} {
+		resp := update(map[string]any{field: ""})
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "an empty %s", field)
+	}
+	skill, err := backend.core.skillStore.Get(ctx, "clearable")
+	require.NoError(t, err)
+	assert.Equal(t, "a test skill", skill.Description, "the refused updates changed nothing")
+	assert.Equal(t, 2, skill.Version)
+}
+
 func TestSystemBackend_HandleSkillDelete_Success(t *testing.T) {
 	backend, ctx, _ := setupTestSystemBackend(t)
 	schema, _ := skillPathSchemas(backend)
