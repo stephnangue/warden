@@ -208,8 +208,10 @@ func (d *mockSourceDriver) MintCredential(ctx context.Context, spec *CredSpec) (
 	return d.mintFunc(ctx, spec)
 }
 
+// Revoke counts the call last, after revokeFunc has returned, so a test that
+// waits for the count sees everything the call recorded.
 func (d *mockSourceDriver) Revoke(ctx context.Context, leaseID string) error {
-	d.revokeCalls.Add(1)
+	defer d.revokeCalls.Add(1)
 	d.lastRevokeMu.Lock()
 	d.lastRevokeID = leaseID
 	d.lastRevokeMu.Unlock()
