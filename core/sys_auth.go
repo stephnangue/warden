@@ -216,6 +216,9 @@ func (b *SystemBackend) handleAuthCreate(ctx context.Context, req *logical.Reque
 	if err := ValidateMountPath(path); err != nil {
 		return logical.ErrorResponse(logical.ErrBadRequest(err.Error())), nil
 	}
+	if authType == "" {
+		return logical.ErrorResponse(logical.ErrBadRequest("type is required")), nil
+	}
 	if err := refuseTuneSegmentAuthPath(path); err != nil {
 		return logical.ErrorResponse(err), nil
 	}

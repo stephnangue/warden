@@ -154,6 +154,32 @@ func TestSystemBackend_HandleNamespaceDelete(t *testing.T) {
 	assert.Equal(t, "Namespace ghost does not exist; nothing to delete", resp.Data["message"])
 }
 
+// A namespace that still holds child namespaces is a conflict, not a server
+// error, and is left as it is.
+func TestSystemBackend_HandleNamespaceDelete_WithChildren(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	schema := backend.pathNamespaces()[0].Fields
+	for _, p := range []string{"parent", "parent/child"} {
+		raw := map[string]any{"path": p}
+		resp, err := backend.handleNamespaceCreate(ctx, createTestRequest(logical.CreateOperation, "namespaces/"+p, raw),
+			createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	}
+
+	raw := map[string]any{"path": "parent"}
+	resp, err := backend.handleNamespaceDelete(ctx, createTestRequest(logical.DeleteOperation, "namespaces/parent", raw),
+		createFieldData(schema, raw))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), "containing child namespaces")
+
+	got, err := core.namespaceStore.GetNamespaceByPath(ctx, "parent/")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.False(t, got.Tainted)
+}
+
 func TestSystemBackend_HandleNamespaceList(t *testing.T) {
 	backend, ctx, _ := setupTestSystemBackend(t)
 
