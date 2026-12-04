@@ -9,7 +9,9 @@
 package spiffe
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 
@@ -50,6 +52,13 @@ type TrustDomain struct {
 	EndpointSPIFFEID      string `json:"endpoint_spiffe_id,omitempty"`      // https_spiffe only
 	WebPKICAPEM           string `json:"web_pki_ca_pem,omitempty"`          // https_web, optional custom roots
 
+	// SHA-256 (lowercase hex) of BundlePEM, BundleJSON and WebPKICAPEM as the
+	// last write sent them, empty for a value not sent. Set by the write only:
+	// a refresh replaces the bundle but never these.
+	BundlePEMSHA256   string `json:"bundle_pem_sha256,omitempty"`
+	BundleJSONSHA256  string `json:"bundle_json_sha256,omitempty"`
+	WebPKICAPEMSHA256 string `json:"web_pki_ca_pem_sha256,omitempty"`
+
 	// Fetched federation state, managed by refresh.
 	Sequence        uint64 `json:"sequence,omitempty"`
 	LastRefreshUnix int64  `json:"last_refresh_unix,omitempty"`
@@ -59,6 +68,39 @@ type TrustDomain struct {
 // IsFederated reports whether the trust domain pulls its bundle from an endpoint.
 func (d *TrustDomain) IsFederated() bool {
 	return d.BundleEndpointProfile != ""
+}
+
+// writtenDigests returns the digests of the values the last write sent, keyed
+// by the read's field name; a value not sent has none. An entry stored before
+// digests were has its digests computed from the stored values while no
+// refresh has run: until then they are the values as written. After one, the
+// digests of an entry stored without them are unknown, and left out.
+func (d *TrustDomain) writtenDigests() map[string]string {
+	fields := [...]struct{ key, digest, value string }{
+		{"bundle_pem_sha256", d.BundlePEMSHA256, d.BundlePEM},
+		{"bundle_json_sha256", d.BundleJSONSHA256, d.BundleJSON},
+		{"web_pki_ca_pem_sha256", d.WebPKICAPEMSHA256, d.WebPKICAPEM},
+	}
+	out := make(map[string]string, len(fields))
+	for _, f := range fields {
+		digest := f.digest
+		if digest == "" && d.LastRefreshUnix == 0 {
+			digest = sha256Hex(f.value)
+		}
+		if digest != "" {
+			out[f.key] = digest
+		}
+	}
+	return out
+}
+
+// sha256Hex returns the lowercase hex SHA-256 of s, or "" for an empty s.
+func sha256Hex(s string) string {
+	if s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 // parseTrustDomainBundle parses the configured bundle into a SPIFFE bundle for

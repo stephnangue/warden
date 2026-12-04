@@ -334,6 +334,15 @@ func writeTrustDomain(t *testing.T, m *Manager, ctx context.Context, raw map[str
 	return resp
 }
 
+func readTrustDomain(t *testing.T, m *Manager, ctx context.Context, name string) *logical.Response {
+	t.Helper()
+	d := &framework.FieldData{Raw: map[string]any{"name": name}, Schema: m.pathTrustDomain().Fields}
+	resp, err := m.HandleTrustDomainRead(ctx, &logical.Request{}, d)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	return resp
+}
+
 func refreshTrustDomain(t *testing.T, m *Manager, ctx context.Context, name string) *logical.Response {
 	t.Helper()
 	d := &framework.FieldData{Raw: map[string]any{"name": name}, Schema: m.pathTrustDomainRefresh().Fields}
