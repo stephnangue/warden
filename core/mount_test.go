@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net/http"
 	"reflect"
 	"slices"
 	"sync"
@@ -465,6 +466,22 @@ func TestCore_Mount_ProtectedPath(t *testing.T) {
 			}
 			err := core.mount(ctx, entry)
 			require.Error(t, err)
+		})
+	}
+}
+
+// An auth method or provider of a type the server does not have is a bad
+// request, and nothing is mounted.
+func TestCore_Mount_UnknownType(t *testing.T) {
+	core := createTestCore(t)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	for _, class := range []string{mountClassAuth, mountClassProvider} {
+		t.Run(class, func(t *testing.T) {
+			err := core.mount(ctx, &MountEntry{Class: class, Type: "no-such-type", Path: "unknown-" + class + "/"})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "type not supported: no-such-type")
+			assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(err))
 		})
 	}
 }

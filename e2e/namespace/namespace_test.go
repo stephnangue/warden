@@ -266,10 +266,10 @@ func TestNamespaceDeletionOrder(t *testing.T) {
 	h.APIRequest(t, "POST", "sys/namespaces/e2e-ci-del-ns", port, "")
 	h.NSAPIRequest(t, "POST", "sys/namespaces/child", "e2e-ci-del-ns", port, "")
 
-	// Try to delete parent (should fail)
-	delParentStatus, _ := h.APIRequest(t, "DELETE", "sys/namespaces/e2e-ci-del-ns", port, "")
-	if delParentStatus == 200 {
-		t.Fatal("parent delete should have failed while children exist")
+	// Try to delete parent: a conflict while children exist
+	delParentStatus, delParentBody := h.APIRequest(t, "DELETE", "sys/namespaces/e2e-ci-del-ns", port, "")
+	if delParentStatus != 409 {
+		t.Fatalf("parent delete with children: expected 409, got %d: %s", delParentStatus, delParentBody)
 	}
 
 	time.Sleep(2 * time.Second)

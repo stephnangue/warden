@@ -123,7 +123,21 @@ func TestSystemBackend_HandleAuthCreate_UnsupportedType(t *testing.T) {
 	resp, err := backend.handleAuthCreate(ctx, req, fieldData)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	assert.NotEqual(t, http.StatusCreated, resp.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Contains(t, resp.Err.Error(), "auth method type not supported: unsupported")
+
+	// No type at all is refused before anything is looked up.
+	for _, typ := range []any{nil, ""} {
+		raw := map[string]any{"path": "test-auth"}
+		if typ != nil {
+			raw["type"] = typ
+		}
+		resp, err := backend.handleAuthCreate(ctx, createTestRequest(logical.CreateOperation, "auth/test-auth", raw),
+			createFieldData(schema, raw))
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.Equal(t, "type is required", resp.Err.Error())
+	}
 }
 
 func TestSystemBackend_HandleAuthRead(t *testing.T) {

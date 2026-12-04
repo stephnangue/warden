@@ -329,6 +329,7 @@ func TestNamespaceStore_ModifyNamespaceByPath_RootRefused(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refusing to modify root namespace")
+	assert.Equal(t, http.StatusBadRequest, wlogical.GetErrorCode(err))
 }
 
 // A namespace's own record is out of reach from inside it: an empty path there
@@ -350,6 +351,7 @@ func TestNamespaceStore_ModifyNamespaceByPath_SelfRefused(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refusing to modify a namespace from inside it")
+	assert.Equal(t, http.StatusBadRequest, wlogical.GetErrorCode(err))
 	assert.False(t, called, "the callback never runs")
 
 	// Its children are still its to write.
@@ -504,10 +506,43 @@ func TestNamespaceStore_DeleteNamespace_WithChildren(t *testing.T) {
 	err = core.namespaceStore.SetNamespace(parentCtx, childNs)
 	require.NoError(t, err)
 
-	// Try to delete parent (should fail or require force)
+	// A parent with children is refused as a conflict, and stays.
 	_, err = core.namespaceStore.DeleteNamespace(ctx, "parent-delete/")
-	// This may either fail or start deletion process depending on implementation
-	// The key is that children should be handled
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "containing child namespaces")
+	assert.Equal(t, http.StatusConflict, wlogical.GetErrorCode(err))
+	got, err := core.namespaceStore.GetNamespaceByPath(ctx, "parent-delete/")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.False(t, got.Tainted)
+}
+
+// Root is never deleted, and a namespace is deleted from its parent, never
+// from inside it: both are bad requests, and nothing is tainted.
+func TestNamespaceStore_DeleteNamespace_RootAndSelfRefused(t *testing.T) {
+	core := createTestCore(t)
+	rootCtx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	_, err := core.namespaceStore.DeleteNamespace(rootCtx, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to delete root namespace")
+	assert.Equal(t, http.StatusBadRequest, wlogical.GetErrorCode(err))
+
+	team := nsModify(t, core, rootCtx, "team", nil)
+	teamCtx := namespace.ContextWithNamespace(context.Background(), team)
+	_, err = core.namespaceStore.DeleteNamespace(teamCtx, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to delete a namespace from inside it")
+	assert.Equal(t, http.StatusBadRequest, wlogical.GetErrorCode(err))
+	got, err := core.namespaceStore.GetNamespaceByPath(rootCtx, "team/")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.False(t, got.Tainted, "a refused delete starts nothing")
+
+	// From its parent it is deleted.
+	status, err := core.namespaceStore.DeleteNamespace(rootCtx, "team")
+	require.NoError(t, err)
+	assert.NotEmpty(t, status)
 }
 
 // TestNamespaceStore_ChildNamespaceStorage tests that child namespaces are stored correctly
@@ -1474,8 +1509,24 @@ func TestNamespaceStore_CreateUnderBusyParent_Refused(t *testing.T) {
 			_, err := store.ModifyNamespaceByPath(ctx, "acme/dev", nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "being created or deleted")
-			assert.Equal(t, http.StatusBadRequest, wlogical.GetErrorCode(err))
+			assert.Equal(t, http.StatusConflict, wlogical.GetErrorCode(err))
 			assert.Empty(t, nsListView(t, core, acme), "nothing is written under the parent")
 		})
 	}
+}
+
+// A namespace at a mount's path is a conflict, and is not created.
+func TestNamespaceStore_CreateOverMount_Conflict(t *testing.T) {
+	core := createTestCore(t)
+	core.providers["mock"] = MockProviderFactory
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	require.NoError(t, core.mount(ctx, &MountEntry{Class: mountClassProvider, Type: "mock", Path: "billing/"}))
+
+	_, err := core.namespaceStore.CreateNamespaceByPath(ctx, "billing", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicts with existing mount")
+	assert.Equal(t, http.StatusConflict, wlogical.GetErrorCode(err))
+	got, err := core.namespaceStore.GetNamespaceByPath(ctx, "billing/")
+	require.NoError(t, err)
+	assert.Nil(t, got)
 }

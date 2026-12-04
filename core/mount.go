@@ -636,7 +636,7 @@ func (c *Core) newLogicalBackend(ctx context.Context, entry *MountEntry, view sd
 	case mountClassAuth:
 		factory := c.authMethods[entry.Type]
 		if factory == nil {
-			return nil, fmt.Errorf("auth method type not supported: %s", entry.Type)
+			return nil, logical.ErrBadRequestf("auth method type not supported: %s", entry.Type)
 		}
 		conf := &logical.BackendConfig{
 			StorageView:          view,
@@ -653,7 +653,7 @@ func (c *Core) newLogicalBackend(ctx context.Context, entry *MountEntry, view sd
 	case mountClassProvider:
 		factory := c.providers[entry.Type]
 		if factory == nil {
-			return nil, fmt.Errorf("provider type not supported: %s", entry.Type)
+			return nil, logical.ErrBadRequestf("provider type not supported: %s", entry.Type)
 		}
 		conf := &logical.BackendConfig{
 			StorageView:          view,

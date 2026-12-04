@@ -8,7 +8,6 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
-	"net/http"
 	"path"
 	"strings"
 	"sync"
@@ -430,7 +429,7 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 		// creation clears the parent's view, child record included, and a
 		// deletion stalls on the child.
 		if parent.Tainted || ns.creationDeletionMap[parent.UUID] {
-			return wlogical.ErrBadRequestf("parent namespace %q is being created or deleted", parent.Path)
+			return wlogical.ErrConflictf("parent namespace %q is being created or deleted", parent.Path)
 		}
 
 		// Before attempting to create it, ensure we don't have a mount table
@@ -446,7 +445,7 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 		conflict := ns.core.router.matchingPrefixInternal(parentCtx, path)
 		ns.core.router.mu.RUnlock()
 		if conflict != "" {
-			return fmt.Errorf("new namespace conflicts with existing mount: %v", conflict)
+			return wlogical.ErrConflictf("new namespace conflicts with existing mount: %v", conflict)
 		}
 	}
 
@@ -877,14 +876,14 @@ func (ns *NamespaceStore) modifyNamespaceByPath(ctx context.Context, path string
 
 	path = namespace.Canonicalize(parent.Path + path)
 	if path == "" {
-		return nil, logical.CodedError(http.StatusBadRequest, "refusing to modify root namespace")
+		return nil, wlogical.ErrBadRequest("refusing to modify root namespace")
 	}
 	// A namespace's record is written from its parent only, never from inside
 	// it: what the record holds (enable_builtin_roles) is the parent's to
 	// decide. An empty path from inside a namespace would otherwise name the
 	// namespace itself.
 	if path == parent.Path {
-		return nil, logical.CodedError(http.StatusBadRequest, "refusing to modify a namespace from inside it; write it from its parent")
+		return nil, wlogical.ErrBadRequest("refusing to modify a namespace from inside it; write it from its parent")
 	}
 
 	unlock, err := ns.lockWithInvalidation(ctx, true)
@@ -1029,13 +1028,18 @@ func (ns *NamespaceStore) DeleteNamespace(ctx context.Context, path string) (str
 		return "", nil
 	}
 
+	if namespaceToDelete.ID == namespace.RootNamespaceID {
+		return "", wlogical.ErrBadRequest("unable to delete root namespace")
+	}
+	// A namespace is deleted from its parent, as it is written: an empty path
+	// from inside a namespace would otherwise name the namespace itself.
+	if current, err := namespace.FromContext(ctx); err == nil && current.UUID == namespaceToDelete.UUID {
+		return "", wlogical.ErrBadRequest("refusing to delete a namespace from inside it; delete it from its parent")
+	}
+
 	isNamespaceDeleting := ns.creationDeletionMap[namespaceToDelete.UUID]
 	if namespaceToDelete.Tainted && isNamespaceDeleting {
 		return "in-progress", nil
-	}
-
-	if namespaceToDelete.ID == namespace.RootNamespaceID {
-		return "", errors.New("unable to delete root namespace")
 	}
 
 	// checking whether namespace has child namespaces
@@ -1045,7 +1049,7 @@ func (ns *NamespaceStore) DeleteNamespace(ctx context.Context, path string) (str
 	}
 
 	if len(childNS) > 0 {
-		return "", fmt.Errorf("cannot delete namespace (%q) containing child namespaces", namespaceToDelete.Path)
+		return "", wlogical.ErrConflictf("cannot delete namespace (%q) containing child namespaces", namespaceToDelete.Path)
 	}
 
 	parent, err := ns.parentOfLocked(namespaceToDelete)
