@@ -25,8 +25,8 @@ var (
 		Long: `
 Usage: warden skill update NAME [options]
 
-  Update an existing skill. Update is field-by-field merge: only the
-  fields you pass overwrite the stored record. CreatedAt, Origin, Name,
+  Update an existing skill. Each field you pass replaces the stored one,
+  even empty; a field you leave out is kept. CreatedAt, Origin, Name,
   and Version are managed by the server and cannot be patched.
 
   Mutations require a root namespace token; sub-namespace tokens get 403.
@@ -48,9 +48,10 @@ Usage: warden skill update NAME [options]
   To update the body, point -body-file at a markdown file on disk;
   the file's content is sent as the new body verbatim.
 
-  Empty values are treated as "don't change" — to clear an optional
-  field (e.g. requires, upstream) use -json with the explicit empty
-  value, e.g. -json '{"requires":[]}'.
+  To clear an optional field (requires, upstream, provider), pass it
+  empty: -upstream="" or -requires="", or -json '{"upstream": ""}'.
+  The description, category and body cannot be empty, and neither can
+  the provider of a provider-guide skill.
 `,
 		Args: cobra.ExactArgs(1),
 		RunE: runUpdate,
@@ -86,38 +87,41 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// A flag counts when it is given, even empty: an empty one clears the
+	// field.
+	set := cmd.Flags().Changed
 	var payload map[string]any
 	if jsonPayload != nil {
 		if err := helpers.RejectFlagsWithJSON(true, map[string]bool{
-			"-description": updateDescription != "",
-			"-category":    updateCategory != "",
-			"-requires":    len(updateRequires) > 0,
-			"-upstream":    updateUpstream != "",
-			"-provider":    updateProvider != "",
-			"-body-file":   updateBodyFile != "",
+			"-description": set("description"),
+			"-category":    set("category"),
+			"-requires":    set("requires"),
+			"-upstream":    set("upstream"),
+			"-provider":    set("provider"),
+			"-body-file":   set("body-file"),
 		}); err != nil {
 			return err
 		}
 		payload = jsonPayload
 	} else {
-		// Typed mode — build a patch out of whichever flags were set.
+		// Typed mode — build a patch out of whichever flags were given.
 		payload = map[string]any{}
-		if updateDescription != "" {
+		if set("description") {
 			payload["description"] = updateDescription
 		}
-		if updateCategory != "" {
+		if set("category") {
 			payload["category"] = updateCategory
 		}
-		if len(updateRequires) > 0 {
+		if set("requires") {
 			payload["requires"] = updateRequires
 		}
-		if updateUpstream != "" {
+		if set("upstream") {
 			payload["upstream"] = updateUpstream
 		}
-		if updateProvider != "" {
+		if set("provider") {
 			payload["provider"] = updateProvider
 		}
-		if updateBodyFile != "" {
+		if set("body-file") {
 			bodyBytes, err := os.ReadFile(updateBodyFile)
 			if err != nil {
 				return fmt.Errorf("-body-file %s: %w", updateBodyFile, err)

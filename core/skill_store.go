@@ -108,9 +108,12 @@ func (s *SkillStore) Close() error {
 // Mutates the input: CreatedAt, UpdatedAt, Version, and (if empty) Origin
 // are written back onto skill so callers can read them post-create. This
 // matches CredentialConfigStore.CreateSpec behaviour.
+//
+// Holds the write lock from the existence check to the write, so of two
+// creates of one name exactly one succeeds.
 func (s *SkillStore) Create(ctx context.Context, skill *Skill) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if s.closed {
 		return ErrSkillStoreClosed
@@ -170,12 +173,17 @@ func (s *SkillStore) Get(ctx context.Context, name string) (*Skill, error) {
 	return s.load(ctx, name)
 }
 
-// Update merges patch fields into the existing skill. Non-zero patch
-// fields overwrite. CreatedAt, Origin, and Name are preserved from the
-// existing record; Version is bumped.
-func (s *SkillStore) Update(ctx context.Context, name string, patch *Skill) (*Skill, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+// Update runs apply on a copy of the stored skill, then validates and
+// persists the result. apply sets each field the caller changes, to any
+// value, empty included; validation refuses a result that lacks a required
+// field. CreatedAt, Origin, and Name are kept from the stored record whatever
+// apply does; Version is bumped.
+//
+// Holds the write lock from the read to the write, so concurrent updates each
+// apply to the record the one before wrote.
+func (s *SkillStore) Update(ctx context.Context, name string, apply func(*Skill)) (*Skill, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if s.closed {
 		return nil, ErrSkillStoreClosed
@@ -190,26 +198,12 @@ func (s *SkillStore) Update(ctx context.Context, name string, patch *Skill) (*Sk
 	}
 
 	merged := *existing
-	if patch != nil {
-		if patch.Description != "" {
-			merged.Description = patch.Description
-		}
-		if patch.Category != "" {
-			merged.Category = patch.Category
-		}
-		if patch.Requires != nil {
-			merged.Requires = patch.Requires
-		}
-		if patch.Upstream != "" {
-			merged.Upstream = patch.Upstream
-		}
-		if patch.Body != "" {
-			merged.Body = patch.Body
-		}
-		if patch.Provider != "" {
-			merged.Provider = patch.Provider
-		}
+	if apply != nil {
+		apply(&merged)
 	}
+	merged.Name = existing.Name
+	merged.Origin = existing.Origin
+	merged.CreatedAt = existing.CreatedAt
 
 	if err := validateSkill(&merged); err != nil {
 		return nil, err
@@ -217,9 +211,6 @@ func (s *SkillStore) Update(ctx context.Context, name string, patch *Skill) (*Sk
 
 	merged.UpdatedAt = time.Now()
 	merged.Version = existing.Version + 1
-	merged.CreatedAt = existing.CreatedAt
-	merged.Origin = existing.Origin
-	merged.Name = existing.Name
 
 	if err := s.persist(ctx, &merged); err != nil {
 		return nil, err
@@ -234,8 +225,8 @@ func (s *SkillStore) Update(ctx context.Context, name string, patch *Skill) (*Sk
 
 // Delete removes a skill by name. Returns ErrSkillNotFound if absent.
 func (s *SkillStore) Delete(ctx context.Context, name string) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if s.closed {
 		return ErrSkillStoreClosed
@@ -296,7 +287,7 @@ func (s *SkillStore) List(ctx context.Context) ([]*Skill, error) {
 }
 
 // load reads one skill record from storage. Returns ErrSkillNotFound if the
-// key is absent. Caller must hold the read lock.
+// key is absent. Caller holds the lock, read or write.
 func (s *SkillStore) load(ctx context.Context, name string) (*Skill, error) {
 	entry, err := s.storage.Get(ctx, name)
 	if err != nil {
@@ -355,8 +346,8 @@ func (c *Core) teardownSkillStore() error {
 	return nil
 }
 
-// persist writes one skill record to storage. Caller must hold the read
-// lock and have validated the skill.
+// persist writes one skill record to storage. Caller holds the write lock
+// and has validated the skill.
 func (s *SkillStore) persist(ctx context.Context, skill *Skill) error {
 	stored := &storedSkill{
 		Version: 1,

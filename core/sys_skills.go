@@ -130,8 +130,8 @@ func skillToMap(s *Skill, omitBody bool) map[string]any {
 	return out
 }
 
-// skillFromFields builds a Skill record from incoming request fields.
-// Used by CREATE; UPDATE re-uses the same shape via merge semantics.
+// skillFromFields builds a Skill record from incoming request fields, for a
+// create.
 func skillFromFields(d *framework.FieldData) *Skill {
 	skill := &Skill{
 		Name:        d.Get("name").(string),
@@ -145,6 +145,29 @@ func skillFromFields(d *framework.FieldData) *Skill {
 		skill.Requires = req.([]string)
 	}
 	return skill
+}
+
+// mergeSkillFields writes onto skill every field present in the request, an
+// empty or null one included.
+func mergeSkillFields(skill *Skill, d *framework.FieldData) {
+	if v, ok := d.GetOk("description"); ok {
+		skill.Description = v.(string)
+	}
+	if v, ok := d.GetOk("category"); ok {
+		skill.Category = v.(string)
+	}
+	if v, ok := d.GetOk("requires"); ok {
+		skill.Requires = v.([]string)
+	}
+	if v, ok := d.GetOk("upstream"); ok {
+		skill.Upstream = v.(string)
+	}
+	if v, ok := d.GetOk("provider"); ok {
+		skill.Provider = v.(string)
+	}
+	if v, ok := d.GetOk("body"); ok {
+		skill.Body = v.(string)
+	}
 }
 
 // handleSkillCreate handles POST /sys/skills/{name}.
@@ -190,9 +213,10 @@ func (b *SystemBackend) handleSkillRead(ctx context.Context, req *logical.Reques
 	return b.respondSuccess(skillToMap(skill, false)), nil
 }
 
-// handleSkillUpdate handles PUT /sys/skills/{name}. Empty fields in the
-// payload are treated as "don't change"; non-empty values overwrite.
-// CreatedAt, Origin, Name, and Version are managed by the store.
+// handleSkillUpdate handles PUT /sys/skills/{name}. Each field the request
+// sends replaces the stored one, even empty or null: an optional field is
+// cleared, a required one refused. A field left out is kept. CreatedAt,
+// Origin, Name, and Version are managed by the store.
 func (b *SystemBackend) handleSkillUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	if err := requireRootNamespace(ctx); err != nil {
 		return logical.ErrorResponse(err), nil
@@ -202,10 +226,9 @@ func (b *SystemBackend) handleSkillUpdate(ctx context.Context, req *logical.Requ
 	}
 
 	name := d.Get("name").(string)
-	patch := skillFromFields(d)
-	patch.Name = "" // never patch the primary key
-
-	updated, err := b.core.skillStore.Update(ctx, name, patch)
+	updated, err := b.core.skillStore.Update(ctx, name, func(s *Skill) {
+		mergeSkillFields(s, d)
+	})
 	if err != nil {
 		if errors.Is(err, ErrSkillNotFound) {
 			return logical.ErrorResponse(logical.ErrNotFoundf("skill %q not found", name)), nil
