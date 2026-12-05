@@ -77,6 +77,24 @@ func TestBedrockRuntimeProcessor_RoutesRuntimeOperations(t *testing.T) {
 	}
 }
 
+// Under a role, set in the path or by X-Warden-Role (which core writes into
+// the URL), the URL carries the role segment while the logical path does not;
+// the ARN still goes out as the client escaped it.
+func TestBedrockRuntimeProcessor_ARNUnderRole(t *testing.T) {
+	proc := NewBedrockRuntimeProcessor(nil, nil)
+	const arn = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.amazon.nova-lite-v1%3A0/converse"
+	for _, prefix := range []string{"/v1/bedrock/role/r", "/v1/team/bedrock/role/r"} {
+		ctx := bedrockContext(t, "bedrock", "us-east-1", prefix, "/gateway"+arn)
+		result, err := proc.Process(ctx)
+		if err != nil {
+			t.Fatalf("%s: Process: %v", prefix, err)
+		}
+		if result.TransformedPath != arn || !result.TransformedPathIsEncoded {
+			t.Errorf("%s: path = %q (encoded %v), want %q (encoded)", prefix, result.TransformedPath, result.TransformedPathIsEncoded, arn)
+		}
+	}
+}
+
 // The control plane signs as "bedrock" too; its calls are left to the
 // generic processor.
 func TestBedrockRuntimeProcessor_LeavesControlPlane(t *testing.T) {

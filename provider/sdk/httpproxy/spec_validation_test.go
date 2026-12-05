@@ -58,6 +58,24 @@ func TestValidateSpec(t *testing.T) {
 		s.ModifyResponse = func(*http.Response, RewriteContext) error { return nil }
 		assert.NoError(t, ValidateSpec(&s))
 	})
+
+	// RewriteHeadersOnly describes what ModifyResponse does; set without both
+	// hooks, it declares a rewrite that never runs.
+	t.Run("RewriteHeadersOnly without the hooks", func(t *testing.T) {
+		s := *testSpec()
+		s.RewriteHeadersOnly = true
+		assert.Contains(t, ValidateSpec(&s).Error(), "RewriteHeadersOnly")
+
+		s.RewriteResponse = func(*http.Request, map[string]any) bool { return true }
+		assert.Contains(t, ValidateSpec(&s).Error(), "RewriteHeadersOnly", "RewriteResponse alone")
+
+		s.RewriteResponse = nil
+		s.ModifyResponse = func(*http.Response, RewriteContext) error { return nil }
+		assert.Contains(t, ValidateSpec(&s).Error(), "RewriteHeadersOnly", "ModifyResponse alone")
+
+		s.RewriteResponse = func(*http.Request, map[string]any) bool { return true }
+		assert.NoError(t, ValidateSpec(&s))
+	})
 }
 
 func TestNewFactory_InvalidSpec(t *testing.T) {

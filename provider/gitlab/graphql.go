@@ -1,0 +1,63 @@
+package gitlab
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/provider/sdk/httpproxy"
+)
+
+const graphQLPath = "/api/graphql"
+
+var (
+	errGraphQLPath   = errors.New("GraphQL is served at /api/graphql only")
+	errGraphQLMethod = errors.New("GraphQL requests are POST")
+	errGraphQLType   = errors.New("GraphQL requests are JSON")
+	errGraphQLQuery  = errors.New("a GraphQL request is a JSON object with a string query")
+	errGraphQLField  = errors.New("a GraphQL request carries query, variables, operationName, extensions and remove_deprecated only")
+)
+
+// graphQLFields are the request fields a GraphQL request may carry.
+var graphQLFields = map[string]struct{}{
+	"query":             {},
+	"variables":         {},
+	"operationName":     {},
+	"extensions":        {},
+	"remove_deprecated": {},
+}
+
+// refuseRequest gives requests to GitLab's GraphQL endpoint one shape: a POST
+// of a JSON object with a string query and known fields only. Which documents
+// a role may send is then a policy condition on request.data.query.
+//
+// It reads req.Data, which core filled from the URL and the body before
+// policy, and never the body itself; it allocates nothing. Every other path
+// passes.
+func refuseRequest(req *logical.Request, _ string, _ map[string]any) (int, error) {
+	api, ok := httpproxy.PathAfterGateway(req.HTTPRequest.URL.Path)
+	if !ok || !strings.HasPrefix(api, graphQLPath) {
+		return 0, nil
+	}
+	if api != graphQLPath {
+		return http.StatusBadRequest, errGraphQLPath
+	}
+	if req.HTTPRequest.Method != http.MethodPost {
+		return http.StatusMethodNotAllowed, errGraphQLMethod
+	}
+	if !logical.IsJSONMediaType(logical.BodyMediaType(req.HTTPRequest.Header.Get("Content-Type"))) {
+		return http.StatusUnsupportedMediaType, errGraphQLType
+	}
+	// A JSON array body (a batch) puts nothing in req.Data, so it has no query.
+	if _, ok := req.Data["query"].(string); !ok {
+		return http.StatusBadRequest, errGraphQLQuery
+	}
+	// A _json field is the other way to send a batch.
+	for k := range req.Data {
+		if _, ok := graphQLFields[k]; !ok {
+			return http.StatusBadRequest, errGraphQLField
+		}
+	}
+	return 0, nil
+}

@@ -159,7 +159,8 @@ func newSpec(overrideHosts []string) *httpproxy.ProviderSpec {
 		// Runs in the gateway after core has minted the request's credential: a
 		// refused request still costs a mint on a cache miss, but nothing reaches
 		// Google.
-		RefuseRequest: func(r *http.Request, providerURL string, state map[string]any) (int, error) {
+		RefuseRequest: func(req *logical.Request, providerURL string, state map[string]any) (int, error) {
+			r := req.HTTPRequest
 			api, _ := httpproxy.PathAfterGateway(r.URL.Path)
 			host, rest := splitHost(api)
 			if host == "" || rest == "" || rest == "/" {

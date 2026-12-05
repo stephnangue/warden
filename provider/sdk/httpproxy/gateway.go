@@ -58,7 +58,7 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 	// A request the provider will not forward is answered here, before any
 	// credential is extracted or the upstream is contacted.
 	if b.spec.RefuseRequest != nil {
-		if status, err := b.spec.RefuseRequest(req.HTTPRequest, providerURL, state); err != nil {
+		if status, err := b.spec.RefuseRequest(req, providerURL, state); err != nil {
 			if status < 400 || status > 599 {
 				status = http.StatusBadRequest
 			}
@@ -141,6 +141,16 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 		b.writeInternalFailure(req)
 		return
 	}
+	// The client's own escaping of the gateway path, for a provider that asks
+	// for it. Only a request whose path carried an escape has one, and only one
+	// that decodes to the authorized path is used; anything else keeps the URL
+	// built above. Not combined with dropped segments: no provider needs both.
+	if b.spec.PreserveEscapedPath != nil && dispatch.DropSegments == 0 &&
+		req.HTTPRequest.URL.RawPath != "" && b.spec.PreserveEscapedPath(state) {
+		if u, ok := escapedTargetURL(providerURL, req.HTTPRequest.URL); ok {
+			parsedURL = u
+		}
+	}
 
 	// Prepare request for proxying
 	r := req.HTTPRequest
@@ -184,10 +194,14 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 	// left exactly as it was, unless the spec asked to decide that case itself.
 	if b.spec.ModifyResponse != nil && b.spec.RewriteResponse != nil && b.spec.RewriteResponse(r, state) {
 		if prefix := b.rewritePrefix(ctx, req); prefix != "" {
-			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{Prefix: prefix, MaxBodySize: maxBody}))
-			r.Header.Del("Accept-Encoding")
+			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{Prefix: prefix, UpstreamBase: providerURL, State: state, MaxBodySize: maxBody}))
+			// A hook that rewrites headers only never reads the body, so the
+			// client keeps whatever compression it asked for.
+			if !b.spec.RewriteHeadersOnly {
+				r.Header.Del("Accept-Encoding")
+			}
 		} else if b.spec.RewriteWithoutPrefix {
-			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{MaxBodySize: maxBody}))
+			r = r.WithContext(withRewriteContext(r.Context(), RewriteContext{UpstreamBase: providerURL, State: state, MaxBodySize: maxBody}))
 		}
 	}
 
@@ -252,6 +266,27 @@ func buildTargetURL(providerURL, path, rawQuery string, dropSegments int) (*url.
 		apiPath = apiPath[1+next:]
 	}
 	return upstream.URL(providerURL, apiPath, rawQuery)
+}
+
+// escapedTargetURL is the upstream URL with the client's escaping of the path
+// after the gateway segment kept on the wire. ok is false when that escaping
+// does not line up with the decoded path the request was authorized on
+// (framework.EscapedTail); upstream.EscapedURL checks the same once more, so
+// nothing policy did not see is ever forwarded.
+func escapedTargetURL(providerURL string, u *url.URL) (*url.URL, bool) {
+	apiPath, ok := PathAfterGateway(u.Path)
+	if !ok {
+		return nil, false
+	}
+	escaped, ok := framework.EscapedTail(u, apiPath)
+	if !ok {
+		return nil, false
+	}
+	target, err := upstream.EscapedURL(providerURL, apiPath, escaped, u.RawQuery)
+	if err != nil {
+		return nil, false
+	}
+	return target, true
 }
 
 // PathAfterGateway returns the portion of path that follows the first

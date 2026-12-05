@@ -3,6 +3,7 @@ package gitlab
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
@@ -107,20 +108,70 @@ var Spec = &httpproxy.ProviderSpec{
 	ExtraHeadersToRemove: []string{"PRIVATE-TOKEN"},
 	ExtraConfigFields: map[string]*framework.FieldSchema{
 		"git_max_body_size": githttp.MaxBodySizeField(),
+		statePreserveEscapedPath: {
+			Type:        framework.TypeBool,
+			Description: "Forward the client's escaping of the API path, so a project, group, file, branch or tag path sent as group%2Fproject reaches GitLab as sent (default true for new mounts)",
+		},
+		stateRewriteLinks: {
+			Type:        framework.TypeBool,
+			Description: "Rewrite the GitLab REST URLs in Link and Location headers onto this gateway (default true)",
+		},
+		stateExternalURL: {
+			Type:        framework.TypeString,
+			Description: "The address GitLab writes in its Link headers, its external_url, when it differs from gitlab_address; links under either are rewritten (default: gitlab_address)",
+		},
 	},
 	OnConfigRead: func(state map[string]any) map[string]any {
 		return map[string]any{
-			"git_max_body_size": githttp.ReadMaxBodySize(state),
+			"git_max_body_size":      githttp.ReadMaxBodySize(state),
+			statePreserveEscapedPath: preserveEscapedPath(state),
+			stateRewriteLinks:        rewriteLinksEnabled(state),
+			stateExternalURL:         externalURL(state),
 		}
 	},
 	OnConfigWrite: func(d *framework.FieldData, state map[string]any) (map[string]any, error) {
 		if err := githttp.WriteMaxBodySize(d, state); err != nil {
 			return nil, err
 		}
+		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks} {
+			if v, ok := d.GetOk(key); ok {
+				if b, ok := v.(bool); ok {
+					state[key] = b
+				}
+			}
+		}
+		if v, ok := d.GetOk(stateExternalURL); ok {
+			ext, _ := v.(string)
+			ext = strings.TrimRight(ext, "/")
+			if ext != "" {
+				if err := checkExternalURL(ext); err != nil {
+					return nil, err
+				}
+			}
+			state[stateExternalURL] = ext
+		}
 		return state, nil
 	},
 	OnInitialize: func(config map[string]any, state map[string]any) map[string]any {
 		githttp.InitializeMaxBodySize(config, state)
+		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks} {
+			if b, ok := httpproxy.ConfigBool(config[key]); ok {
+				state[key] = b
+			}
+		}
+		if ext, ok := config[stateExternalURL].(string); ok {
+			state[stateExternalURL] = strings.TrimRight(ext, "/")
+		}
+		return state
+	},
+	// A mount created before preserve_escaped_path existed has no value for it
+	// and keeps forwarding the decoded path: turning it on gives every project
+	// a second name through the gateway (its path besides its numeric id), so
+	// an operator checks policies first. A new mount gets it on.
+	OnFirstConfig: func(state map[string]any) map[string]any {
+		if _, set := state[statePreserveEscapedPath]; !set {
+			state[statePreserveEscapedPath] = true
+		}
 		return state
 	},
 	ValidateExtraConfig: func(conf map[string]any) error {
@@ -128,11 +179,41 @@ var Spec = &httpproxy.ProviderSpec{
 		if !ok || addr == "" {
 			return fmt.Errorf("gitlab_address is required")
 		}
+		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks} {
+			if v, set := conf[key]; set {
+				if _, ok := httpproxy.ConfigBool(v); !ok {
+					return fmt.Errorf("invalid %s %v: must be a boolean", key, v)
+				}
+			}
+		}
+		if v, set := conf[stateExternalURL]; set {
+			ext, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("invalid %s %v: must be a string", stateExternalURL, v)
+			}
+			if ext = strings.TrimRight(ext, "/"); ext != "" {
+				return checkExternalURL(ext)
+			}
+		}
 		return nil
 	},
 	ResolveUpstream:          gitHooks.ResolveUpstream,
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
+	RefuseRequest:            refuseRequest,
+	PreserveEscapedPath:      preserveEscapedPath,
+	RewriteResponse:          rewriteRequested,
+	ModifyResponse:           rewriteLinks,
+	RewriteHeadersOnly:       true,
+}
+
+// statePreserveEscapedPath is the mount setting that forwards the client's
+// escaping of the API path (see ProviderSpec.PreserveEscapedPath).
+const statePreserveEscapedPath = "preserve_escaped_path"
+
+func preserveEscapedPath(state map[string]any) bool {
+	v, _ := state[statePreserveEscapedPath].(bool)
+	return v
 }
 
 // Factory creates a new GitLab provider backend.
@@ -241,6 +322,15 @@ carry the header automatically.
 Configuration:
 - gitlab_address: Base URL of the GitLab instance (required, e.g.,
     "https://gitlab.com")
+- preserve_escaped_path: Forward the client's escaping of the API path,
+    so team%2Fproject reaches GitLab as sent (default: true for new
+    mounts, false for mounts created before the setting)
+- rewrite_links: Rewrite the GitLab REST URLs in Link and Location
+    headers onto this gateway (default: true; needs the
+    protected-resource resource_url)
+- gitlab_external_url: The address GitLab writes in its Link headers,
+    its external_url, when it differs from gitlab_address (default:
+    gitlab_address)
 - git_max_body_size: Cap on Git request bodies in bytes
     (default: 2 GiB, range: 1 MiB to 10 GiB)
 - max_body_size: Cap on REST request bodies (default: 10MB, max: 100MB).

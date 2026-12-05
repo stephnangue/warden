@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -169,17 +170,19 @@ func buildGitLabEnv(upstreamURL string) h.ProviderEnv {
 // behaves like every other row's.
 func serveGitLabMint(t *testing.T) {
 	t.Helper()
-	upstream.SetHandler(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == gitlabMintPath {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":99,"token":"` + gitlabMintedToken + `"}`))
-			return
-		}
+	upstream.SetHandler(t, answerGitLabMint)
+}
+
+func answerGitLabMint(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == gitlabMintPath {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	})
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":99,"token":"` + gitlabMintedToken + `"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"ok":true}`))
 }
 
 // findGitLabMint returns the mint call the driver made, failing if it never
@@ -227,6 +230,123 @@ func TestGitLab_RESTLegInjectsMintedToken(t *testing.T) {
 
 	if got := findGitLabMint(t).Header.Get("PRIVATE-TOKEN"); got != gitlabInlinePAT {
 		t.Errorf("mint call authenticated with %q, want the source's inline token %q", got, gitlabInlinePAT)
+	}
+}
+
+// gitlabListingPath names a project by its path, as one escaped segment:
+// GitLab answers 404 when team%2Fproject arrives as team/project.
+const gitlabListingPath = "/api/v4/projects/team%2Fproject/merge_requests"
+
+// gitlabListingCalls returns the recorded calls to the listing, in order.
+func gitlabListingCalls() []h.UpstreamRequest {
+	var found []h.UpstreamRequest
+	for _, req := range upstream.Requests() {
+		if req.Method == http.MethodGet && req.Path == "/api/v4/projects/team/project/merge_requests" {
+			found = append(found, req)
+		}
+	}
+	return found
+}
+
+// gitlabChainOpts presents the REST row's two principals under the cert role,
+// for a request written out in full.
+func gitlabChainOpts(t *testing.T, env h.ProviderEnv, requestURI string, headers map[string]string) h.ChainOpts {
+	t.Helper()
+	return h.ChainOpts{
+		AgentCertPEM: agentCert(t),
+		Bearer:       h.FullChainUserJWT(t),
+		Role:         env.CertRole(),
+		RequestURI:   requestURI,
+		Headers:      headers,
+	}
+}
+
+// TestGitLab_EscapedPathReachesUpstream: the escaped slash in a project path
+// reaches GitLab as the client sent it, however the request names its mount
+// and role, and through a standby, which forwards the request to the leader.
+func TestGitLab_EscapedPathReachesUpstream(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv := setupGitLabEnv(t)
+	gateway := "/v1/" + gitlabEnv.Mount + "/gateway"
+
+	for _, tc := range []struct {
+		name    string
+		port    func(*testing.T) int
+		uri     string
+		headers map[string]string
+	}{
+		{"role header", currentLeaderPort, gateway + gitlabListingPath, nil},
+		{"role header over the role in the path", currentLeaderPort,
+			"/v1/" + gitlabEnv.Mount + "/role/another/gateway" + gitlabListingPath, nil},
+		{"provider header", currentLeaderPort, "/v1" + gitlabListingPath,
+			map[string]string{"X-Warden-Provider": gitlabEnv.Mount}},
+		{"through a standby", standbyPort, gateway + gitlabListingPath, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream.Reset()
+			status, body, _ := h.ChainRequest(t, tc.port(t), gitlabEnv, gitlabChainOpts(t, gitlabEnv, tc.uri, tc.headers))
+			if status != http.StatusOK {
+				t.Fatalf("status %d: %s", status, body)
+			}
+			calls := gitlabListingCalls()
+			if len(calls) != 1 {
+				t.Fatalf("upstream received %d calls to the listing, want 1", len(calls))
+			}
+			if calls[0].RequestURI != gitlabListingPath {
+				t.Errorf("upstream received %q, want %q", calls[0].RequestURI, gitlabListingPath)
+			}
+		})
+	}
+}
+
+// TestGitLab_PagedListingIsFollowedThroughTheGateway: GitLab's Link names
+// GitLab's own address. Warden rewrites it onto its external base, so a
+// client that follows rel="next" stays on the gateway, and the second page
+// keeps the escaped project path too.
+func TestGitLab_PagedListingIsFollowedThroughTheGateway(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv := setupGitLabEnv(t)
+	upstream.SetHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.RequestURI == gitlabListingPath {
+			w.Header().Set("Link", "<"+upstream.URL+gitlabListingPath+"?page=2>; rel=\"next\"")
+		}
+		answerGitLabMint(w, r)
+	})
+	// Links are rewritten onto Warden's external base, the protected-resource
+	// resource_url.
+	h.EnableProtectedResourceMetadata(t, leaderPort)
+	t.Cleanup(func() { h.DisableProtectedResourceMetadata(t, leaderPort) })
+
+	gateway := "/v1/" + gitlabEnv.Mount + "/gateway"
+	status, body, header := h.ChainRequest(t, leaderPort, gitlabEnv, gitlabChainOpts(t, gitlabEnv, gateway+gitlabListingPath, nil))
+	if status != http.StatusOK {
+		t.Fatalf("first page: status %d: %s", status, body)
+	}
+	next := h.UserLegResourceURL + gateway + gitlabListingPath + "?page=2"
+	if got, want := header.Get("Link"), "<"+next+">; rel=\"next\""; got != want {
+		t.Fatalf("Link = %q, want %q", got, want)
+	}
+
+	// Follow it where it points.
+	u, err := url.Parse(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream.Reset()
+	status, body, _ = h.ChainRequest(t, port, gitlabEnv, gitlabChainOpts(t, gitlabEnv, u.RequestURI(), nil))
+	if status != http.StatusOK {
+		t.Fatalf("next page: status %d: %s", status, body)
+	}
+	calls := gitlabListingCalls()
+	if len(calls) != 1 {
+		t.Fatalf("upstream received %d calls to the listing, want 1", len(calls))
+	}
+	if want := gitlabListingPath + "?page=2"; calls[0].RequestURI != want {
+		t.Errorf("upstream received %q, want %q", calls[0].RequestURI, want)
 	}
 }
 

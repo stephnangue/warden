@@ -916,6 +916,31 @@ func AfterGatewaySegment(path string) (string, bool) {
 	}
 }
 
+// EscapedTail returns the client's escaping of decodedTail, the decoded end of
+// u.Path. What precedes decodedTail in u.Path (the API prefix, namespace,
+// mount, role and gateway segment) must be spelled the same in
+// u.EscapedPath(), and what follows it there must decode to exactly
+// decodedTail. Otherwise ok is false and the caller keeps the decoded path.
+// Cutting at a fixed "/gateway/" instead would cut early on a namespace or
+// mount itself named gateway.
+//
+// A path with no escape in it has nothing to keep; callers that care skip the
+// call when u.RawPath is empty, and nothing is allocated.
+func EscapedTail(u *url.URL, decodedTail string) (string, bool) {
+	prefix, ok := strings.CutSuffix(u.Path, decodedTail)
+	if !ok {
+		return "", false
+	}
+	escaped, ok := strings.CutPrefix(u.EscapedPath(), prefix)
+	if !ok {
+		return "", false
+	}
+	if unescaped, err := url.PathUnescape(escaped); err != nil || unescaped != decodedTail {
+		return "", false
+	}
+	return escaped, true
+}
+
 // IsUnauthenticatedPath checks if the path matches an unauthenticated pattern.
 // Uses radix tree for O(log n) lookup with wildcard fallback. Subtypes may
 // override to inspect the request.

@@ -66,3 +66,16 @@ func TestURL_UpstreamReceivesWhatWasAuthorized(t *testing.T) {
 	assert.Equal(t, "/repos/org/public/%252e%252e/secret", gotRequestURI)
 	assert.Equal(t, authorized, gotPath)
 }
+
+// EscapedURL keeps the client's escaping only when it decodes to exactly the
+// authorized path, and keeps the base's own escaping in front of it.
+func TestEscapedURL(t *testing.T) {
+	u, err := EscapedURL("https://gitlab.example.com/a%20b", "/api/v4/projects/team/project", "/api/v4/projects/team%2Fproject", "page=2")
+	require.NoError(t, err)
+	assert.Equal(t, "https://gitlab.example.com/a%20b/api/v4/projects/team%2Fproject?page=2", u.String())
+
+	for _, escaped := range []string{"/api/v4/projects/other", "/api/v4/projects/team%252Fproject", "/api/v4/projects/team%zz"} {
+		_, err := EscapedURL("https://gitlab.example.com", "/api/v4/projects/team/project", escaped, "")
+		assert.Error(t, err, escaped)
+	}
+}

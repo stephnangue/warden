@@ -2,9 +2,11 @@ package framework
 
 import (
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsUnauthenticatedPath(t *testing.T) {
@@ -523,6 +525,47 @@ func TestAfterGatewaySegment(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(100, func() {
 		_, _ = AfterGatewaySegment("/v1/gateway-prod/role/r/gateway/v1/x")
 	}))
+}
+
+// The client's escaping of the tail is kept only when everything before the
+// tail is spelled the same escaped and decoded, and the escaped tail decodes
+// to exactly the tail; otherwise the caller keeps the decoded path.
+func TestEscapedTail(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rawURL  string
+		tail    string
+		escaped string
+		ok      bool
+	}{
+		{"an escaped slash in the tail",
+			"/v1/gitlab/role/r/gateway/api/v4/projects/team%2Fproject",
+			"/api/v4/projects/team/project", "/api/v4/projects/team%2Fproject", true},
+		{"a mount named gateway",
+			"/v1/gateway/role/r/gateway/api/v4/projects/a%2Fb",
+			"/api/v4/projects/a/b", "/api/v4/projects/a%2Fb", true},
+		{"a Bedrock ARN",
+			"/v1/aws/role/r/gateway/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.amazon.nova-lite-v1%3A0/converse",
+			"/model/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0/converse",
+			"/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.amazon.nova-lite-v1%3A0/converse", true},
+		{"no escape", "/v1/gitlab/gateway/api/v4/projects", "/api/v4/projects", "/api/v4/projects", true},
+		{"an empty tail", "/v1/gitlab/gateway", "", "", true},
+		{"an escape in the prefix",
+			"/v1/git%6Cab/role/r/gateway/api/v4/projects/team%2Fproject",
+			"/api/v4/projects/team/project", "", false},
+		{"a prefix that ends inside an escape",
+			"/v1/a/%25/x", "/x", "", false},
+		{"not the end of the path",
+			"/v1/gitlab/gateway/api/v4/projects/a%2Fb", "/api/v4/projects", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse(tc.rawURL)
+			require.NoError(t, err)
+			escaped, ok := EscapedTail(u, tc.tail)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.escaped, escaped)
+		})
+	}
 }
 
 func TestStreamingBackend_StreamBodyLimit(t *testing.T) {

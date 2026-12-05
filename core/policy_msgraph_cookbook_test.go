@@ -3,9 +3,11 @@ package core
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logical"
 )
 
 // msgraphCookbook is the policy cookbook the msgraph docs and skill publish. Each
@@ -173,4 +175,79 @@ path "msgraph/role/+/gateway/v1.0/me/sendMail" {
 }
 `)
 	require.Error(t, err)
+}
+
+// gitlabCookbook is the GraphQL allowlist the gitlab docs and skill publish:
+// a role may send listed documents, verbatim, with variables of a given value
+// or shape.
+var gitlabCookbook = map[string]string{
+	"one document, one project": gitlabOneDocument,
+	"a variable of a given shape": `
+path "gitlab/role/+/gateway/api/graphql" {
+  capabilities = ["create"]
+  condition    = <<-CEL
+    request.data.query in [
+      'query($path: ID!, $sha: String!) { project(fullPath: $path) { pipelines(sha: $sha) { nodes { status } } } }'
+    ] &&
+    request.data.variables.path in ['team/project'] &&
+    request.data.variables.sha.matches('^[0-9a-f]{40}$') &&
+    !has(request.data.operationName)
+  CEL
+}
+`,
+}
+
+const gitlabOneDocument = `
+path "gitlab/role/+/gateway/api/graphql" {
+  capabilities = ["create"]
+  condition    = <<-CEL
+    request.data.query in [
+      'query($path: ID!) { project(fullPath: $path) { id name } }'
+    ] &&
+    request.data.variables.path in ['team/project'] &&
+    !has(request.data.operationName)
+  CEL
+}
+`
+
+func TestGitLabCookbookPoliciesCompile(t *testing.T) {
+	for name, rules := range gitlabCookbook {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseCBPPolicy(namespace.RootNamespace, rules)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// The allowlist matches the document byte for byte, and a request without one
+// of the fields it reads is refused.
+func TestGitLabCookbook_OneDocument(t *testing.T) {
+	ctx := testContext()
+	cbp, err := NewCBP(ctx, []*Policy{testParsePolicy(t, gitlabOneDocument)})
+	require.NoError(t, err)
+
+	const doc = "query($path: ID!) { project(fullPath: $path) { id name } }"
+	vars := map[string]any{"path": "team/project"}
+	for _, tc := range []struct {
+		name  string
+		data  map[string]any
+		allow bool
+	}{
+		{"the listed document", map[string]any{"query": doc, "variables": vars}, true},
+		{"another project", map[string]any{"query": doc, "variables": map[string]any{"path": "team/other"}}, false},
+		{"the document with a trailing newline", map[string]any{"query": doc + "\n", "variables": vars}, false},
+		{"another document", map[string]any{"query": "query($path: ID!) { project(fullPath: $path) { id } }", "variables": vars}, false},
+		{"an operation name", map[string]any{"query": doc, "variables": vars, "operationName": "Q"}, false},
+		{"no variables", map[string]any{"query": doc}, false},
+		{"no query", map[string]any{"variables": vars}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := cbp.AllowOperation(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "gitlab/role/reviewer/gateway/api/graphql",
+				Data:      tc.data,
+			}, nil, false)
+			assert.Equal(t, tc.allow, res.Allowed)
+		})
+	}
 }

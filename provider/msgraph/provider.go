@@ -112,7 +112,8 @@ func newSpec(hosts []string) *httpproxy.ProviderSpec {
 		},
 		// Runs in the gateway, after core has minted the request's credential: a
 		// refused $batch still costs a mint on a cache miss, but never reaches Graph.
-		RefuseRequest: func(r *http.Request, providerURL string, _ map[string]any) (int, error) {
+		RefuseRequest: func(req *logical.Request, providerURL string, _ map[string]any) (int, error) {
+			r := req.HTTPRequest
 			if last := trusted.Load(); last == nil || *last != providerURL {
 				if checkURL(providerURL) != nil {
 					return http.StatusInternalServerError, errUpstreamNotTrusted

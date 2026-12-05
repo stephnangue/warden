@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -458,6 +459,34 @@ func TestApplyRoleHeader(t *testing.T) {
 	}
 }
 
+// TestSetRoutedPath: a routing header rewrites what comes before the gateway
+// segment and keeps the client's escaping of what follows it, so an upstream
+// that reads "%2F" inside an identifier still receives it. RawPath is always
+// a valid encoding of Path, or empty.
+func TestSetRoutedPath(t *testing.T) {
+	cases := []struct {
+		name, sent, routed, wantRaw string
+	}{
+		{"role header keeps %2F", "/v1/gitlab/role/a/gateway/api/v4/projects/team%2Fproject", "/v1/gitlab/role/b/gateway/api/v4/projects/team/project", "/v1/gitlab/role/b/gateway/api/v4/projects/team%2Fproject"},
+		{"lower-case escape kept as sent", "/v1/gitlab/role/a/gateway/api/v4/projects/team%2fproject", "/v1/gitlab/role/b/gateway/api/v4/projects/team/project", "/v1/gitlab/role/b/gateway/api/v4/projects/team%2fproject"},
+		{"provider header keeps %2F", "/v1/api/v4/projects/team%2Fproject", "/v1/gitlab/gateway/api/v4/projects/team/project", "/v1/gitlab/gateway/api/v4/projects/team%2Fproject"},
+		{"no escape leaves RawPath empty", "/v1/gitlab/role/a/gateway/api/v4/user", "/v1/gitlab/role/b/gateway/api/v4/user", ""},
+		{"a tail that does not line up is not kept", "/v1/gitlab/role/a/gateway/api/v4/projects/team%2Fproject", "/v1/gitlab/role/b/gateway/api/v4/other", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.ParseRequestURI(tc.sent)
+			require.NoError(t, err)
+			setRoutedPath(u, tc.routed)
+			assert.Equal(t, tc.routed, u.Path)
+			assert.Equal(t, tc.wantRaw, u.RawPath)
+			if tc.wantRaw != "" {
+				assert.Equal(t, tc.wantRaw, u.EscapedPath(), "RawPath must be a valid encoding of Path")
+			}
+		})
+	}
+}
+
 // TestHandleRequest_RoleHeaderMustBeARoleName: X-Warden-Role is spliced into
 // the path policies are matched against, after the HTTP layer checked that
 // path, so a value that adds or walks a segment is refused in both routing
@@ -516,6 +545,29 @@ func TestHandleRequest_RoleHeaderRewritesPath(t *testing.T) {
 		"req.Path should carry the header role after rewrite")
 	assert.Equal(t, "/v1/somemount/role/new-role/gateway/v1/secret/data/foo", req.HTTPRequest.URL.Path,
 		"HTTPRequest.URL.Path should be realigned with req.Path")
+}
+
+// A Bedrock inference profile ARN carries an escaped '/'. Under X-Warden-Role
+// the rewritten URL keeps the client's escaping of the API path, so the
+// provider still forwards the ARN as one segment.
+func TestHandleRequest_RoleHeaderKeepsEscapedARN(t *testing.T) {
+	core := createTestCore(t)
+
+	const arn = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.amazon.nova-lite-v1%3A0/converse"
+	httpReq := httptest.NewRequest(http.MethodPost, "/v1/somemount/role/old-role/gateway"+arn, nil)
+	httpReq.Header.Set("X-Warden-Role", "new-role")
+	req := &logical.Request{
+		Path:        strings.TrimPrefix(httpReq.URL.Path, "/v1/"),
+		Operation:   logical.UpdateOperation,
+		HTTPRequest: httpReq,
+	}
+
+	_, _ = core.HandleRequest(context.Background(), req)
+
+	const decoded = "/model/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0/converse"
+	assert.Equal(t, "somemount/role/new-role/gateway"+decoded, req.Path)
+	assert.Equal(t, "/v1/somemount/role/new-role/gateway"+decoded, req.HTTPRequest.URL.Path)
+	assert.Equal(t, "/v1/somemount/role/new-role/gateway"+arn, req.HTTPRequest.URL.EscapedPath())
 }
 
 // TestHandleRequest_RoleHeader_NoOpWhenPathHasNoRoleSegment confirms that
