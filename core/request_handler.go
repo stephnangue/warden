@@ -1212,7 +1212,7 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		// populated before policy evaluation. The body is restored after parsing
 		// so the streaming handler can still read it.
 		if parser, ok := matchingBackend.(logical.StreamBodyParser); ok && parser.ShouldParseStreamBody(req.HTTPRequest) {
-			if err := c.parseRequestBodyLimit(req, streamBodyParseLimit(matchingBackend, req.HTTPRequest)); err != nil {
+			if err := c.parseRequestBodyLimit(req, streamBodyParseLimit(matchingBackend, req.HTTPRequest), true); err != nil {
 				return logical.ErrorResponse(err), nil, nil
 			}
 		}
@@ -1657,7 +1657,7 @@ func (c *Core) isStreamingRequest(ctx context.Context, path string) bool {
 // parseRequestBody parses query params and JSON body into req.Data, buffering at
 // most maxRequestBodySize of the body.
 func (c *Core) parseRequestBody(req *logical.Request) error {
-	return c.parseRequestBodyLimit(req, maxRequestBodySize)
+	return c.parseRequestBodyLimit(req, maxRequestBodySize, false)
 }
 
 // streamBodyParseLimit returns how much of a streamed request body core may buffer
@@ -1673,7 +1673,10 @@ func streamBodyParseLimit(backend logical.Backend, r *http.Request) int64 {
 }
 
 // parseRequestBodyLimit is parseRequestBody with the body cap supplied.
-func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64) error {
+// forwarded marks a request whose body goes on to an upstream after policy has
+// read it: such a request may carry a field in its URL or in its body, not in
+// both.
+func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarded bool) error {
 	if req.HTTPRequest == nil {
 		return nil
 	}
@@ -1684,7 +1687,8 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64) error {
 	}
 
 	// Parse query params first
-	for k, v := range req.HTTPRequest.URL.Query() {
+	query := req.HTTPRequest.URL.Query()
+	for k, v := range query {
 		if len(v) == 1 {
 			req.Data[k] = v[0]
 		} else {
@@ -1702,24 +1706,47 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64) error {
 		return err
 	}
 
+	// On a forwarded request, the body may not repeat a field of the URL.
+	var urlFields url.Values
+	if forwarded && len(query) > 0 {
+		urlFields = query
+	}
+
 	// Parse body based on Content-Type (overwrites query params with same keys)
-	return c.parseBody(req, limit)
+	return c.parseBody(req, limit, urlFields)
 }
 
 // parseBody dispatches to the appropriate body parser based on Content-Type.
 // Supports JSON (see logical.IsJSONMediaType) and application/x-www-form-urlencoded.
-// Unknown content types are silently skipped (body left untouched).
-func (c *Core) parseBody(req *logical.Request, limit int64) error {
+// Unknown content types are silently skipped (body left untouched). A body
+// field also in urlFields refuses the request; nil checks nothing.
+func (c *Core) parseBody(req *logical.Request, limit int64, urlFields url.Values) error {
 	mediaType := logical.BodyMediaType(req.HTTPRequest.Header.Get("Content-Type"))
 
 	switch {
 	case logical.IsJSONMediaType(mediaType):
-		return c.parseJSONBody(req, limit)
+		return c.parseJSONBody(req, limit, urlFields)
 	case mediaType == "application/x-www-form-urlencoded":
-		return c.parseFormBody(req, limit)
+		return c.parseFormBody(req, limit, urlFields)
 	default:
 		return nil
 	}
+}
+
+// errFieldInURLAndBody answers a forwarded request that carries a field in
+// both its URL and its body.
+var errFieldInURLAndBody = logical.ErrBadRequest("request carries the same field in its URL and its body")
+
+// refuseURLField reports whether key is one of the URL's fields, logging it.
+func (c *Core) refuseURLField(req *logical.Request, urlFields url.Values, key string) bool {
+	if _, ok := urlFields[key]; !ok {
+		return false
+	}
+	c.logger.Debug("request carries a field in its URL and its body",
+		logger.String("key", logPrefix(key, 64)),
+		logger.String("path", req.Path),
+	)
+	return true
 }
 
 // readAndRestoreBody buffers the request body under the size cap and puts it back, so
@@ -1758,7 +1785,7 @@ func (c *Core) readAndRestoreBody(req *logical.Request, limit int64) ([]byte, er
 // keeps the query params alone, and the body reaches the upstream as the bytes
 // restored above. Decoding straight into req.Data would instead fail those requests
 // against the map's shape, before they were even authorised.
-func (c *Core) parseJSONBody(req *logical.Request, limit int64) error {
+func (c *Core) parseJSONBody(req *logical.Request, limit int64, urlFields url.Values) error {
 	if req.HTTPRequest.Body == nil {
 		return nil
 	}
@@ -1802,6 +1829,9 @@ func (c *Core) parseJSONBody(req *logical.Request, limit int64) error {
 		return nil
 	}
 	for k, v := range obj {
+		if c.refuseURLField(req, urlFields, k) {
+			return errFieldInURLAndBody
+		}
 		req.Data[k] = v
 	}
 
@@ -1810,7 +1840,7 @@ func (c *Core) parseJSONBody(req *logical.Request, limit int64) error {
 
 // parseFormBody parses application/x-www-form-urlencoded body into req.Data.
 // Like parseJSONBody, it reads the body with a size limit and restores it for re-reading.
-func (c *Core) parseFormBody(req *logical.Request, limit int64) error {
+func (c *Core) parseFormBody(req *logical.Request, limit int64, urlFields url.Values) error {
 	if req.HTTPRequest.Body == nil {
 		return nil
 	}
@@ -1834,6 +1864,9 @@ func (c *Core) parseFormBody(req *logical.Request, limit int64) error {
 	}
 
 	for k, v := range values {
+		if c.refuseURLField(req, urlFields, k) {
+			return errFieldInURLAndBody
+		}
 		if len(v) == 1 {
 			req.Data[k] = v[0]
 		} else {
