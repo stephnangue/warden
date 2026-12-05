@@ -6,11 +6,16 @@
 // sends "%252e%252e" is authorized on a literal "%2e%2e" segment and the
 // upstream receives "%2e%2e", which it may resolve as "..". Every gateway that
 // forwards a request path builds its URL here.
+//
+// The escaping on the wire may be the client's own (EscapedURL), when it
+// decodes to that same authorized path: an upstream that reads "%2F" inside an
+// identifier then receives it.
 package upstream
 
 import (
 	"fmt"
 	"net/url"
+	"strings"
 )
 
 // URL returns base with path appended and rawQuery as its query. base is the
@@ -40,18 +45,20 @@ func URL(base, path, rawQuery string) (*url.URL, error) {
 	return u, nil
 }
 
-// URLWithEscapedPath appends a separately validated wire path. RawPath is
-// retained only if it decodes to precisely the authorized decoded path.
-func URLWithEscapedPath(base, path, escapedPath, rawQuery string) (*url.URL, error) {
-	decoded, err := url.PathUnescape(escapedPath)
-	if err != nil || decoded != path {
-		return nil, fmt.Errorf("escaped path does not match authorized path")
+// EscapedURL is URL with escapedPath, the client's own escaping of path, kept
+// on the wire. It refuses an escapedPath that does not decode to exactly path,
+// the path the request was authorized on, so no caller can forward anything
+// policy did not see. Nothing is decoded twice.
+func EscapedURL(base, path, escapedPath, rawQuery string) (*url.URL, error) {
+	if decoded, err := url.PathUnescape(escapedPath); err != nil || decoded != path {
+		return nil, fmt.Errorf("escaped path does not decode to the authorized path")
 	}
 	u, err := URL(base, path, rawQuery)
 	if err != nil {
 		return nil, err
 	}
-	baseURL, _ := url.Parse(base)
-	u.RawPath = baseURL.EscapedPath() + escapedPath
+	// u.RawPath is base's escaping followed by path's canonical one; keep the
+	// base part and put the client's in place of the rest.
+	u.RawPath = strings.TrimSuffix(u.RawPath, (&url.URL{Path: path}).EscapedPath()) + escapedPath
 	return u, nil
 }

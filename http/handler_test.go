@@ -273,32 +273,29 @@ func TestWrapGenericHandler_ProviderHeader_RootPath(t *testing.T) {
 	assert.Equal(t, "/v1/", seenPath)
 }
 
-func TestWrapGenericHandler_ProviderHeader_ClearsRawPath(t *testing.T) {
-	// Regression guard: RawPath must be cleared after rewrite, matching
-	// the core synthesis at core/request_handler.go:367. Without the
-	// clear, r.URL.EscapedPath() would return the stale pre-rewrite
-	// encoded form instead of re-encoding canonically from the new Path.
-	var seenRawPath string
+func TestWrapGenericHandler_ProviderHeader_KeepsRawPathInStep(t *testing.T) {
+	// Regression guard: after the "/v1" rewrite, RawPath is never stale. It
+	// gets the same plain prefix as Path, so the client's escaping of the rest
+	// (a "%2F" inside an identifier) is kept, and r.URL.EscapedPath() returns
+	// it rather than re-encoding the decoded Path.
+	var seenPath, seenEscaped string
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenRawPath = r.URL.RawPath
+		seenPath, seenEscaped = r.URL.Path, r.URL.EscapedPath()
 		w.WriteHeader(http.StatusOK)
 	})
 
 	wrapped := wrapGenericHandler(nil, inner, nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/owner/repo.git/info/refs", nil)
-	req.Header.Set("X-Warden-Provider", "github")
-	// Force a non-empty RawPath so we can assert the middleware clears it.
-	// (httptest.NewRequest leaves RawPath empty when the encoded and
-	// decoded forms are identical, which is the common case.)
-	req.URL.RawPath = "/owner/repo.git/info/refs"
-	assert.NotEmpty(t, req.URL.RawPath, "test precondition: RawPath manually populated")
+	req := httptest.NewRequest(http.MethodGet, "/api/v4/projects/team%2Fproject", nil)
+	req.Header.Set("X-Warden-Provider", "gitlab")
+	assert.NotEmpty(t, req.URL.RawPath, "test precondition: the escaped slash sets RawPath")
 
 	w := httptest.NewRecorder()
 	wrapped.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Empty(t, seenRawPath, "RawPath must be cleared after rewrite")
+	assert.Equal(t, "/v1/api/v4/projects/team/project", seenPath)
+	assert.Equal(t, "/v1/api/v4/projects/team%2Fproject", seenEscaped, "RawPath must move with Path")
 }
 
 func TestWrapGenericHandler_ProviderHeader_README_GitCloneShape(t *testing.T) {

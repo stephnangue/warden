@@ -511,15 +511,13 @@ func (c *Core) HandleRequest(ctx context.Context, req *logical.Request) (*logica
 				return logical.ErrorResponse(logical.ErrBadRequest(err.Error())), nil
 			}
 			req.Path = synthesized
-			req.HTTPRequest.URL.Path = "/v1/" + synthesized
-			req.HTTPRequest.URL.RawPath = ""
+			setRoutedPath(req.HTTPRequest.URL, "/v1/"+synthesized)
 
 		case headerRole != "":
 			rewritten := applyRoleHeader(req.Path, headerRole)
 			if rewritten != req.Path {
 				req.Path = rewritten
-				req.HTTPRequest.URL.Path = "/v1/" + rewritten
-				req.HTTPRequest.URL.RawPath = ""
+				setRoutedPath(req.HTTPRequest.URL, "/v1/"+rewritten)
 			}
 		}
 	}
@@ -595,6 +593,27 @@ func applyRoleHeader(path, role string) string {
 		return path
 	}
 	return head + "/" + role + "/gateway" + rest
+}
+
+// setRoutedPath gives u the routed path a routing header produced, and keeps
+// the client's escaping of what follows the gateway segment, which neither
+// rewrite changes. RawPath is set only while it is a valid encoding of the new
+// Path, and cleared otherwise, as before; a request with no escape in its path
+// allocates nothing more.
+func setRoutedPath(u *url.URL, routed string) {
+	rawPath := ""
+	if u.RawPath != "" {
+		if tail, ok := framework.AfterGatewaySegment(routed); ok {
+			// Read off the path the client sent, before it is replaced.
+			if escaped, ok := framework.EscapedTail(u, tail); ok {
+				rawPath = routed[:len(routed)-len(tail)] + escaped
+			}
+		}
+	}
+	u.Path, u.RawPath = routed, rawPath
+	if rawPath != "" && u.EscapedPath() != rawPath {
+		u.RawPath = ""
+	}
 }
 
 // synthesizeGatewayPath builds the canonical gateway path from a provider

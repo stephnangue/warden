@@ -223,12 +223,6 @@ type Request struct {
 	// unchanged, ensuring consistent path logging between request and response audit entries.
 	AuditPath string `json:"-"`
 
-	// OriginalPath and OriginalEscapedPath are captured at HTTP ingress, before
-	// namespace and role routing can rewrite URL.Path. They are never supplied
-	// by an in-process caller and are used only by opt-in proxy providers.
-	OriginalPath        string `json:"-"`
-	OriginalEscapedPath string `json:"-"`
-
 	// UpstreamURL is the target URL for proxied streaming requests (for audit logging).
 	// Set by streaming handlers before forwarding the request to the upstream service.
 	UpstreamURL string `json:"-"`

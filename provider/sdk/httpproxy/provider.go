@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -185,12 +186,17 @@ type ProviderSpec struct {
 	// any credential is extracted, so nothing reaches the upstream for a refused
 	// request. It only ever narrows what policy allowed. The same rules as
 	// ResolveUpstream apply: cheap, side-effect free, state read and never mutated.
-	RefuseRequest func(r *http.Request, providerURL string, state map[string]any) (int, error)
+	// It gets the logical request so it can read what policy read (req.Data,
+	// for a provider that parses bodies); req.HTTPRequest is the HTTP request.
+	// Neither is written.
+	RefuseRequest func(req *logical.Request, providerURL string, state map[string]any) (int, error)
 
-	// PreserveEscapedPath opts a request into forwarding the validated escaped
-	// target captured at HTTP ingress. The provider must validate its operation
-	// in both decoded and escaped views in RefuseRequest.
-	PreserveEscapedPath func(r *http.Request, state map[string]any) bool
+	// PreserveEscapedPath opts a request into forwarding the client's own
+	// escaping of the path after the gateway segment (a "%2F" inside an
+	// identifier), when it decodes to exactly the path the request was
+	// authorized on; otherwise the decoded path is sent, escaped once, as
+	// without it. Nil means never. Read the state as for ResolveUpstream.
+	PreserveEscapedPath func(state map[string]any) bool
 
 	// RewriteResponse and ModifyResponse optionally let a provider rewrite an
 	// upstream response — Graph's absolute paging links, say, back onto the
@@ -208,9 +214,6 @@ type ProviderSpec struct {
 	// an MCP list filter handles, so it is no enforcement point for MCP lists.
 	RewriteResponse func(r *http.Request, state map[string]any) bool
 	ModifyResponse  func(resp *http.Response, rc RewriteContext) error
-	// ResponseWithoutPrefix allows a provider to reject unsafe responses even
-	// when no external base URL is configured for link rewriting.
-	ResponseWithoutPrefix bool
 
 	// RewriteWithoutPrefix has ModifyResponse run even when Warden's external
 	// address cannot be determined, with an empty RewriteContext.Prefix, so the
@@ -220,6 +223,12 @@ type ProviderSpec struct {
 	// prefix the body is not asked for uncompressed: only the status and headers
 	// can be relied on.
 	RewriteWithoutPrefix bool
+
+	// RewriteHeadersOnly says ModifyResponse rewrites headers only (paging
+	// Link headers, a Location), so the body is not asked for uncompressed and
+	// the client keeps its compression. The hook must then leave the body as
+	// it is: it may still be compressed.
+	RewriteHeadersOnly bool
 
 	// GetAuthRoleFromRequest optionally extracts the auth role from request
 	// context. The shared httpproxy backend wires this into the core's
@@ -350,6 +359,9 @@ func ValidateSpec(spec *ProviderSpec) error {
 	// refuse nothing.
 	if spec.RewriteWithoutPrefix && (spec.RewriteResponse == nil || spec.ModifyResponse == nil) {
 		return fmt.Errorf("provider spec RewriteWithoutPrefix needs RewriteResponse and ModifyResponse")
+	}
+	if spec.RewriteHeadersOnly && (spec.RewriteResponse == nil || spec.ModifyResponse == nil) {
+		return fmt.Errorf("provider spec RewriteHeadersOnly needs RewriteResponse and ModifyResponse")
 	}
 	return nil
 }
@@ -745,6 +757,20 @@ func ReadInt64Config(v any) (int64, bool) {
 		return size, size > 0
 	}
 	return 0, false
+}
+
+// ConfigBool reads a boolean mount setting, which arrives as a bool from stored
+// JSON and as a string from mount-time configuration. ok is false when v is
+// neither.
+func ConfigBool(v any) (b bool, ok bool) {
+	switch t := v.(type) {
+	case bool:
+		return t, true
+	case string:
+		b, err := strconv.ParseBool(t)
+		return b, err == nil
+	}
+	return false, false
 }
 
 // ShouldEnforceMCPPolicy implements logical.MCPPolicyEnforced by

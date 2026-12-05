@@ -2,10 +2,10 @@ package processor
 
 import (
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 
+	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -106,26 +106,13 @@ func awsPath(ctx *ProcessorContext) string {
 	return "/" + strings.TrimPrefix(path, "/")
 }
 
-// escapedAWSPath is the AWS path as the client escaped it, and whether it is.
-// The decoded AWS path ends the request's decoded URL path; whatever precedes
-// it there — the API prefix, namespace and mount — is plain text, so it
-// starts the escaped path too, and what follows it is the client's escaping
-// of the AWS path. Cutting at a fixed "/gateway/" instead would cut early on
-// a namespace or mount itself named gateway. When the two do not line up the
-// decoded path is returned, which is what the generic processor sends.
+// escapedAWSPath is the AWS path as the client escaped it, and whether it is
+// (see framework.EscapedTail). When the two do not line up the decoded path is
+// returned, which is what the generic processor sends.
 func escapedAWSPath(ctx *ProcessorContext) (string, bool) {
 	decoded := awsPath(ctx)
-	u := ctx.LogicalRequest.HTTPRequest.URL
-	prefix, ok := strings.CutSuffix(u.Path, decoded)
-	if !ok {
-		return decoded, false
+	if escaped, ok := framework.EscapedTail(ctx.LogicalRequest.HTTPRequest.URL, decoded); ok {
+		return escaped, true
 	}
-	escaped, ok := strings.CutPrefix(u.EscapedPath(), prefix)
-	if !ok {
-		return decoded, false
-	}
-	if unescaped, err := url.PathUnescape(escaped); err != nil || unescaped != decoded {
-		return decoded, false
-	}
-	return escaped, true
+	return decoded, false
 }

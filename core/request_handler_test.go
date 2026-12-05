@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -454,6 +455,34 @@ func TestApplyRoleHeader(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := applyRoleHeader(tc.path, tc.role)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestSetRoutedPath: a routing header rewrites what comes before the gateway
+// segment and keeps the client's escaping of what follows it, so an upstream
+// that reads "%2F" inside an identifier still receives it. RawPath is always
+// a valid encoding of Path, or empty.
+func TestSetRoutedPath(t *testing.T) {
+	cases := []struct {
+		name, sent, routed, wantRaw string
+	}{
+		{"role header keeps %2F", "/v1/gitlab/role/a/gateway/api/v4/projects/team%2Fproject", "/v1/gitlab/role/b/gateway/api/v4/projects/team/project", "/v1/gitlab/role/b/gateway/api/v4/projects/team%2Fproject"},
+		{"lower-case escape kept as sent", "/v1/gitlab/role/a/gateway/api/v4/projects/team%2fproject", "/v1/gitlab/role/b/gateway/api/v4/projects/team/project", "/v1/gitlab/role/b/gateway/api/v4/projects/team%2fproject"},
+		{"provider header keeps %2F", "/v1/api/v4/projects/team%2Fproject", "/v1/gitlab/gateway/api/v4/projects/team/project", "/v1/gitlab/gateway/api/v4/projects/team%2Fproject"},
+		{"no escape leaves RawPath empty", "/v1/gitlab/role/a/gateway/api/v4/user", "/v1/gitlab/role/b/gateway/api/v4/user", ""},
+		{"a tail that does not line up is not kept", "/v1/gitlab/role/a/gateway/api/v4/projects/team%2Fproject", "/v1/gitlab/role/b/gateway/api/v4/other", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.ParseRequestURI(tc.sent)
+			require.NoError(t, err)
+			setRoutedPath(u, tc.routed)
+			assert.Equal(t, tc.routed, u.Path)
+			assert.Equal(t, tc.wantRaw, u.RawPath)
+			if tc.wantRaw != "" {
+				assert.Equal(t, tc.wantRaw, u.EscapedPath(), "RawPath must be a valid encoding of Path")
+			}
 		})
 	}
 }
