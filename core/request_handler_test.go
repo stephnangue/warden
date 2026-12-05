@@ -547,6 +547,29 @@ func TestHandleRequest_RoleHeaderRewritesPath(t *testing.T) {
 		"HTTPRequest.URL.Path should be realigned with req.Path")
 }
 
+// A Bedrock inference profile ARN carries an escaped '/'. Under X-Warden-Role
+// the rewritten URL keeps the client's escaping of the API path, so the
+// provider still forwards the ARN as one segment.
+func TestHandleRequest_RoleHeaderKeepsEscapedARN(t *testing.T) {
+	core := createTestCore(t)
+
+	const arn = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.amazon.nova-lite-v1%3A0/converse"
+	httpReq := httptest.NewRequest(http.MethodPost, "/v1/somemount/role/old-role/gateway"+arn, nil)
+	httpReq.Header.Set("X-Warden-Role", "new-role")
+	req := &logical.Request{
+		Path:        strings.TrimPrefix(httpReq.URL.Path, "/v1/"),
+		Operation:   logical.UpdateOperation,
+		HTTPRequest: httpReq,
+	}
+
+	_, _ = core.HandleRequest(context.Background(), req)
+
+	const decoded = "/model/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0/converse"
+	assert.Equal(t, "somemount/role/new-role/gateway"+decoded, req.Path)
+	assert.Equal(t, "/v1/somemount/role/new-role/gateway"+decoded, req.HTTPRequest.URL.Path)
+	assert.Equal(t, "/v1/somemount/role/new-role/gateway"+arn, req.HTTPRequest.URL.EscapedPath())
+}
+
 // TestHandleRequest_RoleHeader_NoOpWhenPathHasNoRoleSegment confirms that
 // the rewrite is idempotent: when the URL has no role/<x>/gateway/ segment,
 // req.Path and URL.Path are left untouched and the header role flows
