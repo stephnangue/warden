@@ -701,6 +701,29 @@ func TestParseRequestBody(t *testing.T) {
 		assert.Equal(t, "from-body", req.Data["name"])
 	})
 
+	// A forwarded request is read by policy and by the upstream, which may not
+	// agree on which spelling of a field wins: there it may have only one.
+	t.Run("forwarded request refuses a field in its URL and its body", func(t *testing.T) {
+		for _, tc := range []struct{ contentType, body string }{
+			{"application/json", `{"query": "from-body"}`},
+			{"application/x-www-form-urlencoded", `query=from-body`},
+		} {
+			httpReq := httptest.NewRequest(http.MethodPost, "/v1/gitlab/gateway/api/graphql?query=from-url", strings.NewReader(tc.body))
+			httpReq.Header.Set("Content-Type", tc.contentType)
+			err := core.parseRequestBodyLimit(&logical.Request{HTTPRequest: httpReq}, maxRequestBodySize, true)
+			require.ErrorIs(t, err, errFieldInURLAndBody, tc.contentType)
+		}
+	})
+
+	t.Run("forwarded request keeps different fields from its URL and its body", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/gitlab/gateway/api/graphql?page=2", strings.NewReader(`{"query": "from-body"}`))
+		httpReq.Header.Set("Content-Type", "application/json")
+		req := &logical.Request{HTTPRequest: httpReq}
+		require.NoError(t, core.parseRequestBodyLimit(req, maxRequestBodySize, true))
+		assert.Equal(t, "2", req.Data["page"])
+		assert.Equal(t, "from-body", req.Data["query"])
+	})
+
 	t.Run("binary content type skips body parsing", func(t *testing.T) {
 		httpReq := httptest.NewRequest(http.MethodPost, "/v1/test", strings.NewReader("binary data"))
 		httpReq.Header.Set("Content-Type", "application/octet-stream")
@@ -763,7 +786,7 @@ func TestParseJSONBody(t *testing.T) {
 			HTTPRequest: httpReq,
 			Data:        make(map[string]any),
 		}
-		err := core.parseJSONBody(req, maxRequestBodySize)
+		err := core.parseJSONBody(req, maxRequestBodySize, nil)
 		require.NoError(t, err)
 	})
 
@@ -783,7 +806,7 @@ func TestParseJSONBody(t *testing.T) {
 			HTTPRequest: httpReq,
 			Data:        make(map[string]any),
 		}
-		err := core.parseJSONBody(req, maxRequestBodySize)
+		err := core.parseJSONBody(req, maxRequestBodySize, nil)
 		require.NoError(t, err)
 
 		// Scalar leaf values are unchanged
@@ -806,7 +829,7 @@ func TestParseJSONBody(t *testing.T) {
 			HTTPRequest: httpReq,
 			Data:        make(map[string]any),
 		}
-		err := core.parseJSONBody(req, maxRequestBodySize)
+		err := core.parseJSONBody(req, maxRequestBodySize, nil)
 		require.NoError(t, err)
 
 		nested := req.Data["a"].(map[string]interface{})
@@ -822,7 +845,7 @@ func TestParseJSONBody(t *testing.T) {
 			HTTPRequest: httpReq,
 			Data:        make(map[string]any),
 		}
-		err := core.parseJSONBody(req, maxRequestBodySize)
+		err := core.parseJSONBody(req, maxRequestBodySize, nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, "1h", req.Data["ttl"])
@@ -839,7 +862,7 @@ func TestParseJSONBody(t *testing.T) {
 			HTTPRequest: httpReq,
 			Data:        make(map[string]any),
 		}
-		err := core.parseJSONBody(req, maxRequestBodySize)
+		err := core.parseJSONBody(req, maxRequestBodySize, nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, map[string]interface{}{}, req.Data["a"])
@@ -855,7 +878,7 @@ func TestParseJSONBody(t *testing.T) {
 			HTTPRequest: httpReq,
 			Data:        make(map[string]any),
 		}
-		err := core.parseJSONBody(req, maxRequestBodySize)
+		err := core.parseJSONBody(req, maxRequestBodySize, nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, "test", req.Data["model"])
@@ -1127,13 +1150,13 @@ func TestParseRequestBodyLimit(t *testing.T) {
 
 	t.Run("under the cap is parsed", func(t *testing.T) {
 		req := jsonReq(`{"amount":50}`)
-		require.NoError(t, core.parseRequestBodyLimit(req, limit))
+		require.NoError(t, core.parseRequestBodyLimit(req, limit, true))
 		assert.Equal(t, float64(50), req.Data["amount"])
 	})
 
 	t.Run("over the cap is 413 and names the cap", func(t *testing.T) {
 		req := jsonReq(`{"amount":50,"memo":"` + strings.Repeat("x", limit) + `"}`)
-		err := core.parseRequestBodyLimit(req, limit)
+		err := core.parseRequestBodyLimit(req, limit, true)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusRequestEntityTooLarge, logical.GetErrorCode(err))
 		assert.Contains(t, err.Error(), "64 bytes")
@@ -1142,7 +1165,7 @@ func TestParseRequestBodyLimit(t *testing.T) {
 	t.Run("form bodies use the same cap", func(t *testing.T) {
 		httpReq := httptest.NewRequest(http.MethodPost, "/v1/test", strings.NewReader("memo="+strings.Repeat("x", limit)))
 		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		err := core.parseRequestBodyLimit(&logical.Request{HTTPRequest: httpReq}, limit)
+		err := core.parseRequestBodyLimit(&logical.Request{HTTPRequest: httpReq}, limit, true)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusRequestEntityTooLarge, logical.GetErrorCode(err))
 	})
