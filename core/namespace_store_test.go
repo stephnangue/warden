@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -50,6 +51,35 @@ func TestNamespaceStore_SetNamespace(t *testing.T) {
 	assert.NotEmpty(t, newNs.ID)
 	assert.NotEmpty(t, newNs.UUID)
 	assert.Equal(t, "test/", newNs.Path)
+}
+
+// beginTxCounter is storage that counts the write transactions begun on it.
+type beginTxCounter struct {
+	sdklogical.TransactionalStorage
+	begun int
+}
+
+func (s *beginTxCounter) BeginTx(ctx context.Context) (sdklogical.Transaction, error) {
+	s.begun++
+	return s.TransactionalStorage.BeginTx(ctx)
+}
+
+// A new namespace's mounts are persisted in the one transaction opened for
+// them, not each in its own beside it.
+func TestNamespaceStore_SetNamespace_MountsShareOneTransaction(t *testing.T) {
+	core := createTestCore(t)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	storage := &beginTxCounter{TransactionalStorage: core.namespaceStore.storage.(sdklogical.TransactionalStorage)}
+	core.namespaceStore.storage = storage
+
+	ns := &namespace.Namespace{Path: "one-txn/"}
+	require.NoError(t, core.namespaceStore.SetNamespace(ctx, ns))
+	assert.Equal(t, 1, storage.begun)
+
+	persisted, err := NamespaceView(core.barrier, ns).List(ctx, coreMountConfigPath+"/")
+	require.NoError(t, err)
+	assert.Len(t, persisted, 1, "the sys/ mount is committed")
 }
 
 // TestNamespaceStore_SetNamespace_InvalidPath tests creating namespace with invalid path
