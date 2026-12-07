@@ -65,6 +65,21 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # The storage tests run on a real database when one is named.
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: warden
+          POSTGRES_PASSWORD: wardenpassword
+          POSTGRES_DB: warden
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U warden"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -78,6 +93,8 @@ jobs:
             api/go.sum
 
       - name: Run tests
+        env:
+          WARDEN_TEST_POSTGRES_URL: postgres://warden:wardenpassword@localhost:5432/warden?sslmode=disable
         run: go test -race -coverprofile=coverage.out ./...
 
       # ./... stops at a nested module, so the api module runs on its own.

@@ -131,24 +131,7 @@ func (t *PostgreSQLBackendTransaction) List(ctx context.Context, prefix string) 
 		return nil, physical.ErrTransactionAlreadyCommitted
 	}
 
-	rows, err := t.tx.QueryContext(ctx, t.b.listQuery, "/"+prefix)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var keys []string
-	for rows.Next() {
-		var key string
-		err = rows.Scan(&key)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan rows: %w", err)
-		}
-
-		keys = append(keys, key)
-	}
-
-	return keys, nil
+	return t.b.list(ctx, t.tx, prefix)
 }
 
 func (t *PostgreSQLBackendTransaction) ListPage(ctx context.Context, prefix string, after string, limit int) ([]string, error) {
@@ -159,30 +142,7 @@ func (t *PostgreSQLBackendTransaction) ListPage(ctx context.Context, prefix stri
 		return nil, physical.ErrTransactionAlreadyCommitted
 	}
 
-	var rows *sql.Rows
-	var err error
-	if limit <= 0 {
-		rows, err = t.tx.QueryContext(ctx, t.b.listPageQuery, "/"+prefix, after)
-	} else {
-		rows, err = t.tx.QueryContext(ctx, t.b.listPageLimitedQuery, "/"+prefix, after, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var keys []string
-	for rows.Next() {
-		var key string
-		err = rows.Scan(&key)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan rows: %w", err)
-		}
-
-		keys = append(keys, key)
-	}
-
-	return keys, nil
+	return t.b.listPage(ctx, t.tx, prefix, after, limit)
 }
 
 func (t *PostgreSQLBackendTransaction) Commit(ctx context.Context) error {
