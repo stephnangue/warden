@@ -29,7 +29,7 @@ type Backend struct {
 
 // Backends are the storages with transactions.
 var Backends = []Backend{
-	{Name: "inmem", Open: openInmem},
+	{Name: "inmem", Open: func(t testing.TB) physical.Backend { return NewTxReference(t) }},
 	{Name: "pebbledb", Open: func(t testing.TB) physical.Backend { return openPebble(t, ":memory:") }},
 	{Name: "pebbledb-disk", Open: func(t testing.TB) physical.Backend { return openPebble(t, t.TempDir()) }, Slow: true},
 	{Name: "postgres", Open: func(t testing.TB) physical.Backend { return pgtest.NewBackend(t, nil) }, OwnRules: true},
@@ -42,9 +42,11 @@ func NewReference(t testing.TB) physical.Backend {
 	return newInmem(t, map[string]string{"disable_transactions": "true"})
 }
 
-func openInmem(t testing.TB) physical.Backend {
+// NewTxReference returns the storage whose transactions the others' are
+// compared to.
+func NewTxReference(t testing.TB) physical.TransactionalBackend {
 	t.Helper()
-	return newInmem(t, nil)
+	return newInmem(t, nil).(physical.TransactionalBackend)
 }
 
 func newInmem(t testing.TB, conf map[string]string) physical.Backend {
