@@ -13,6 +13,40 @@ import (
 	"github.com/stephnangue/warden/physical/postgresql/pgtest"
 )
 
+// A node that registered its lock writes while it holds it. Once it doesn't,
+// its writes and its transactions' commits are refused, and only a write
+// marked unfenced passes.
+func TestFence_RefusesWritesOnceTheLockIsLost(t *testing.T) {
+	ctx := context.Background()
+	backend := pgtest.NewBackend(t, map[string]string{"ha_enabled": "true"})
+	lock, err := backend.LockWith("core/lock", "node-1")
+	require.NoError(t, err)
+	lost, err := lock.Lock(nil)
+	require.NoError(t, err)
+	require.NotNil(t, lost)
+	require.NoError(t, backend.RegisterActiveNodeLock(lock))
+
+	entry := &physical.Entry{Key: "k", Value: []byte("held")}
+	require.NoError(t, backend.Put(ctx, entry))
+	txn, err := backend.BeginTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, txn.Put(ctx, &physical.Entry{Key: "k", Value: []byte("lost")}))
+
+	// Unlocking deletes the row, as another node taking it over would change it.
+	require.NoError(t, lock.Unlock())
+
+	refused := physical.ErrFencedWriteFailed
+	require.ErrorContains(t, txn.Commit(ctx), refused)
+	require.ErrorContains(t, backend.Put(ctx, &physical.Entry{Key: "k", Value: []byte("lost")}), refused)
+	require.ErrorContains(t, backend.Delete(ctx, "k"), refused)
+	got, err := backend.Get(ctx, "k")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "held", string(got.Value))
+
+	require.NoError(t, backend.Delete(physical.UnfencedWriteCtx(ctx), "k"))
+}
+
 // A list holds what is under its prefix only, when the prefix has characters
 // LIKE gives a meaning to, outside a transaction and in one.
 func TestList_PrefixIsLiteral(t *testing.T) {
