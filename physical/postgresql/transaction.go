@@ -6,6 +6,7 @@ package postgresql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -162,7 +163,13 @@ func (t *PostgreSQLBackendTransaction) Commit(ctx context.Context) error {
 		t.haveFinishedTx = true
 	}()
 
+	// A refused commit ends the transaction, so it is rolled back here: the
+	// caller's Rollback no longer reaches it, and it would keep its connection
+	// and its row locks.
 	if err := t.b.validateFence(ctx); err != nil {
+		if rollbackErr := t.tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			t.b.logger.Warn("failed to roll back a transaction whose commit was refused", "err", rollbackErr)
+		}
 		return err
 	}
 
