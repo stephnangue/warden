@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/physical"
-	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/logger"
+	phy "github.com/stephnangue/warden/physical"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,24 +138,15 @@ func waitForStandbyNode(t *testing.T, cores []*Core, timeout time.Duration) *Cor
 	}
 }
 
-// newInmemHABackends creates an inmem_ha backend and returns the physical
-// storage backend and HA backend separately. The physical backend is the
-// underlying TransactionalInmemBackend (needed for barrier transactions),
-// while the HA backend provides lock-based leader election.
+// newInmemHABackends creates the backend a server builds for inmem_ha, and
+// returns it twice, as the storage and as the HA backend, the way the server
+// passes it to the core.
 func newInmemHABackends(t *testing.T) (physical.Backend, physical.HABackend) {
 	t.Helper()
-	backend, err := inmem.NewInmemHA(nil, nil)
+	backend, err := phy.NewInmemHA(nil, nil)
 	require.NoError(t, err)
 
-	haBackend := backend.(physical.HABackend)
-
-	// InmemHABackend embeds physical.Backend (interface), which hides the
-	// TransactionalBackend methods (BeginTx, BeginReadOnlyTx) from the
-	// underlying TransactionalInmemBackend. Extract the embedded backend
-	// so the barrier can create transactions.
-	physBackend := backend.(*inmem.InmemHABackend).Backend
-
-	return physBackend, haBackend
+	return backend, backend.(physical.HABackend)
 }
 
 // setupTwoNodeHA is a helper that sets up a 2-node HA cluster and waits for

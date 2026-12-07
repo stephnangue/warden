@@ -256,7 +256,7 @@ Usage: warden server [options]
 	}
 
 	storageBackends = map[string]physical.Factory{
-		"inmem_ha": physInmem.NewInmemHA,
+		"inmem_ha": physical.NewInmemHA,
 		"inmem":    physInmem.NewInmem,
 		"postgres": physPostgresql.NewPostgreSQLBackend,
 	}
@@ -1005,6 +1005,12 @@ func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, 
 
 	if err != nil {
 		return nil, fmt.Errorf("error initializing storage of type %s: %w", config.Storage.Type, err)
+	}
+
+	// The core loads and persists its mount tables in transactions. Refused
+	// here, rather than at the first unseal.
+	if _, ok := storage.(phy.TransactionalBackend); !ok {
+		return nil, fmt.Errorf("storage of type %s does not support transactions", config.Storage.Type)
 	}
 
 	return storage, nil

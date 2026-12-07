@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/helper/certutil"
-	"github.com/openbao/openbao/sdk/v2/physical"
-	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/config"
@@ -29,12 +27,11 @@ func createClusterTestCore(t *testing.T, clusterAddr string) *Core {
 
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 
-	physBackend, _ := inmem.NewInmemHA(nil, nil)
-	haBackend := physBackend.(physical.HABackend)
+	physBackend, haBackend := newInmemHABackends(t)
 
 	conf := &CoreConfig{
 		RawConfig:    &config.Config{},
-		Physical:     physBackend.(*inmem.InmemHABackend).Backend,
+		Physical:     physBackend,
 		HAPhysical:   haBackend,
 		RedirectAddr: "https://127.0.0.1:8400",
 		ClusterAddr:  clusterAddr,

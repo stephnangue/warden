@@ -38,9 +38,9 @@ import (
 // connection, even when WARDEN_PG_CONNECTION_URL would override the field.
 func TestBuildStorage_ConnectionURLReference(t *testing.T) {
 	var got []map[string]string
-	storageBackends["capture"] = func(conf map[string]string, _ hclog.Logger) (phy.Backend, error) {
+	storageBackends["capture"] = func(conf map[string]string, logger hclog.Logger) (phy.Backend, error) {
 		got = append(got, conf)
-		return nil, nil
+		return storageBackends["inmem"](nil, logger)
 	}
 	t.Cleanup(func() { delete(storageBackends, "capture") })
 	logger := buildGatedLogger(&config.Config{})
@@ -64,6 +64,26 @@ func TestBuildStorage_ConnectionURLReference(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
 	assert.Len(t, got, 2, "the backend is not built")
+}
+
+// The core can't load its mounts without transactions, so a storage that has
+// none is refused when it is built. Both in-memory types have them.
+func TestBuildStorage_RequiresTransactions(t *testing.T) {
+	storageBackends["plain"] = func(_ map[string]string, logger hclog.Logger) (phy.Backend, error) {
+		return storageBackends["inmem"](map[string]string{"disable_transactions": "true"}, logger)
+	}
+	t.Cleanup(func() { delete(storageBackends, "plain") })
+	logger := buildGatedLogger(&config.Config{})
+
+	_, err := buildStorage(&config.Config{Storage: &config.StorageBlock{Type: "plain"}}, logger)
+	require.EqualError(t, err, "storage of type plain does not support transactions")
+
+	for _, storageType := range []string{"inmem", "inmem_ha"} {
+		storage, err := buildStorage(&config.Config{Storage: &config.StorageBlock{Type: storageType}}, logger)
+		require.NoError(t, err, storageType)
+		ha, ok := storage.(phy.HABackend)
+		assert.Equal(t, storageType == "inmem_ha", ok && ha.HAEnabled(), storageType)
+	}
 }
 
 // Every registered auth method describes itself, and nothing else does. Only
