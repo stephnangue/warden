@@ -60,6 +60,12 @@ release. Declare who may operate Warden in bootstrap.hcl instead: the
 cluster then initializes itself and no root token exists.
 {{- end }}
 
+{{- if eq (include "warden.storageType" .) "pebbledb" }}
+
+storage.type=pebbledb: one pod, no HA. Its data is on the
+PersistentVolumeClaim data-{{ include "warden.fullname" . }}-0, which helm uninstall keeps.
+{{- end }}
+
 {{- if eq .Values.seal.type "static" }}
 
 WARNING: seal.type=static — this profile is meant for development and

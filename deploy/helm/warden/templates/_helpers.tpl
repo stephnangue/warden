@@ -77,6 +77,14 @@ existingSecret reference.
 {{- end -}}
 
 {{/*
+warden.storageType is storage.type; values written before it existed have
+none, and mean postgres.
+*/}}
+{{- define "warden.storageType" -}}
+{{- .Values.storage.type | default "postgres" -}}
+{{- end -}}
+
+{{/*
 warden.bootstrapHCL is the bootstrap.hcl value, trimmed; null is empty.
 */}}
 {{- define "warden.bootstrapHCL" -}}
@@ -103,8 +111,35 @@ producing manifests that crash-loop at pod startup.
 {{- fail "tls.existingSecret is required (or set tls.certManager.enabled=true): create a kubernetes.io/tls Secret and pass --set tls.existingSecret=<name>" -}}
 {{- end -}}
 {{- end -}}
-{{- if not (or .Values.storage.existingSecret .Values.storage.connectionUrl) -}}
+{{- $storageType := include "warden.storageType" . -}}
+{{- $pgURL := or .Values.storage.existingSecret .Values.storage.connectionUrl -}}
+{{- if eq $storageType "postgres" -}}
+{{- if not $pgURL -}}
 {{- fail "Either storage.existingSecret or storage.connectionUrl must be set so the postgres connection URL can be sourced" -}}
+{{- end -}}
+{{- else if eq $storageType "pebbledb" -}}
+{{- if $pgURL -}}
+{{- fail "storage.existingSecret and storage.connectionUrl are for storage.type=postgres: unset them when storage.type=pebbledb" -}}
+{{- end -}}
+{{- /* Each replica would have a volume, and so a Warden, of its own. */ -}}
+{{- if gt (int .Values.replicaCount) 1 -}}
+{{- fail (printf "storage.type=pebbledb has no HA: set replicaCount=1, got %d" (int .Values.replicaCount)) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "storage.type must be 'postgres' or 'pebbledb', got %q" $storageType) -}}
+{{- end -}}
+{{- /*
+Kubernetes refuses the volume's change on an existing StatefulSet, but only
+once Helm has updated the ConfigMap: the next pod to restart would fail. So
+a change of type is refused here, before anything is applied. helm template
+finds no StatefulSet, and checks nothing.
+*/ -}}
+{{- $sts := lookup "apps/v1" "StatefulSet" .Release.Namespace (include "warden.fullname" .) -}}
+{{- if $sts -}}
+{{- $installed := ternary "pebbledb" "postgres" (not (empty (dig "spec" "volumeClaimTemplates" list $sts))) -}}
+{{- if ne $installed $storageType -}}
+{{- fail (printf "this release was installed with storage.type=%s, which can't change to %s: nothing moves the data. Install another release instead" $installed $storageType) -}}
+{{- end -}}
 {{- end -}}
 {{- if eq .Values.seal.type "transit" -}}
 {{- if not .Values.seal.transit.address -}}

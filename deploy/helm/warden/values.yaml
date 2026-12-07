@@ -15,8 +15,9 @@ image:
 
 imagePullSecrets: []
 
-# Replica count. Warden's HA election runs on PostgreSQL advisory locks;
-# any odd or even number works. Three is a common default.
+# Replica count. Warden elects its active node with a lock row in
+# PostgreSQL, so any odd or even number works. Three is a common default.
+# storage.type=pebbledb has no HA and takes one replica.
 replicaCount: 3
 
 serviceAccount:
@@ -106,10 +107,29 @@ tls:
     annotations: {}
 
 # Storage backend (PostgreSQL is the only supported backend for HA).
-# Provide either storage.existingSecret (recommended) or a literal
-# storage.connectionUrl. The chart never bundles PostgreSQL — bring
+# For postgres, provide either storage.existingSecret (recommended) or a
+# literal storage.connectionUrl. The chart never bundles PostgreSQL — bring
 # your own (Bitnami postgresql, CloudNativePG, RDS, …).
 storage:
+  # type: postgres | pebbledb
+  #
+  # pebbledb needs no database: one pod keeps its data on a persistent
+  # volume. Choose it at install time: nothing moves the data from one type
+  # to the other, and the chart refuses the change on an existing release.
+  # Warden is down while its pod restarts, on every upgrade and node drain.
+  type: postgres
+
+  # Used only when storage.type=pebbledb. The PersistentVolumeClaim is
+  # data-<fullname>-0. It outlives the release: uninstalling keeps the data.
+  pebbledb:
+    # The volume's size at install time. Kubernetes refuses a change here on
+    # an existing release: resize the claim itself.
+    size: 10Gi
+    # Empty: the cluster's default StorageClass. Use block storage. The
+    # directory's lock can't be relied on over NFS.
+    storageClass: ""
+
+  # The rest is used only when storage.type=postgres.
   table: warden_kv_store
   haEnabled: "true"
   haTable: warden_ha_locks
@@ -125,9 +145,9 @@ storage:
   # Avoid in production — values files are rarely encrypted.
   connectionUrl: ""
 
-# Seal configuration. Auto-unseal is strongly recommended for
-# production — pods restart frequently in Kubernetes and a static seal
-# requires manual unseal on each restart.
+# Seal configuration. A restarted pod unseals itself with either type.
+# transit is strongly recommended for production: a static seal keeps its
+# key in a Secret of this cluster.
 seal:
   # type: transit | static
   type: transit
