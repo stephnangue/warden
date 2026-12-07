@@ -8,8 +8,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// stack is a storage and what is on it.
+type stack struct {
+	Backend
+	Layers
+}
+
 // forEachStack runs test on each storage, under each way to layer it.
-func forEachStack(t *testing.T, test func(t *testing.T, b physical.TransactionalBackend, layers Layers)) {
+func forEachStack(t *testing.T, test func(t *testing.T, b physical.TransactionalBackend, s stack)) {
 	for _, backend := range Backends {
 		for _, layers := range AllLayers {
 			// What the disk changes is under the layers.
@@ -19,7 +25,7 @@ func forEachStack(t *testing.T, test func(t *testing.T, b physical.Transactional
 			t.Run(backend.Name+"/"+layers.Name, func(t *testing.T) {
 				b, ok := layers.Wrap(t, backend.Open(t)).(physical.TransactionalBackend)
 				require.True(t, ok, "the layers lost the storage's transactions")
-				test(t, b, layers)
+				test(t, b, stack{backend, layers})
 			})
 		}
 	}
@@ -31,7 +37,7 @@ func TestLayers_Conformance(t *testing.T) {
 		physical.ExerciseBackend(t, b)
 		physical.ExerciseBackend_ListPrefix(t, b)
 	}
-	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ Layers) {
+	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ stack) {
 		suites(t, b)
 		txn, err := b.BeginTx(t.Context())
 		require.NoError(t, err)
@@ -55,7 +61,7 @@ func TestRandomOps(t *testing.T) {
 		}
 	})
 
-	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ Layers) {
+	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ stack) {
 		reference, tested := FromPhysical(NewReference(t)), FromPhysical(b)
 		half := len(ops) / 2
 		Compare(t, reference, tested, ops[:half])
@@ -84,7 +90,7 @@ func TestReadOnlyTransaction(t *testing.T) {
 		}
 	}
 
-	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ Layers) {
+	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ stack) {
 		reference, tested := FromPhysical(NewReference(t)), FromPhysical(b)
 		Compare(t, reference, tested, writes[:len(writes)/2])
 
@@ -104,8 +110,8 @@ func TestReadOnlyTransaction(t *testing.T) {
 // The encoding layer refuses the keys it checks for, outside a transaction and
 // in one.
 func TestEncoding_RefusesKeys(t *testing.T) {
-	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, layers Layers) {
-		if !layers.Encoding {
+	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, s stack) {
+		if !s.Encoding {
 			t.Skip("no encoding layer")
 		}
 		txn, err := b.BeginTx(t.Context())
@@ -133,7 +139,7 @@ func TestLayers_Transactions(t *testing.T) {
 		assert.False(t, ok, layers.Name)
 	}
 
-	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ Layers) {
+	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ stack) {
 		ctx := t.Context()
 		get := func(s physical.Backend, key string) string {
 			value, found, err := FromPhysical(s).Get(ctx, key)
