@@ -21,6 +21,10 @@ type Backend struct {
 	Open func(t testing.TB) physical.Backend
 	// Slow marks a storage that syncs each write to a disk.
 	Slow bool
+	// OwnRules marks a storage that doesn't refuse the commits the others do.
+	// It waits for another transaction's write, can fail a write rather than
+	// the commit, and lets two transactions each change what the other read.
+	OwnRules bool
 }
 
 // Backends are the storages with transactions.
@@ -28,7 +32,7 @@ var Backends = []Backend{
 	{Name: "inmem", Open: openInmem},
 	{Name: "pebbledb", Open: func(t testing.TB) physical.Backend { return openPebble(t, ":memory:") }},
 	{Name: "pebbledb-disk", Open: func(t testing.TB) physical.Backend { return openPebble(t, t.TempDir()) }, Slow: true},
-	{Name: "postgres", Open: func(t testing.TB) physical.Backend { return pgtest.NewBackend(t, nil) }},
+	{Name: "postgres", Open: func(t testing.TB) physical.Backend { return pgtest.NewBackend(t, nil) }, OwnRules: true},
 }
 
 // NewReference returns the storage the others are compared to: the simplest,
