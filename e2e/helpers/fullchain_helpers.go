@@ -231,7 +231,10 @@ type UpstreamRequest struct {
 	Method   string
 	Path     string
 	RawQuery string
-	Header   http.Header
+	// RequestURI is the request target as it arrived, escapes included; Path
+	// is its decoded path, which cannot tell team%2Fproject from team/project.
+	RequestURI string
+	Header     http.Header
 	// Body is what the upstream was sent, byte for byte. Warden buffers and
 	// re-serves the request body on the way through, so this is the only place
 	// from which "the caller's body survived that round trip" can be checked.
@@ -288,11 +291,12 @@ func StartRecordingUpstream(t *testing.T) *RecordingUpstream {
 
 		u.mu.Lock()
 		u.reqs = append(u.reqs, UpstreamRequest{
-			Method:   r.Method,
-			Path:     r.URL.Path,
-			RawQuery: r.URL.RawQuery,
-			Header:   r.Header.Clone(),
-			Body:     body,
+			Method:     r.Method,
+			Path:       r.URL.Path,
+			RawQuery:   r.URL.RawQuery,
+			RequestURI: r.RequestURI,
+			Header:     r.Header.Clone(),
+			Body:       body,
 		})
 		custom := u.handler
 		u.mu.Unlock()
@@ -574,6 +578,11 @@ type ChainOpts struct {
 	// Path is appended after the gateway prefix. Defaults to "probe".
 	Path string
 
+	// RequestURI, when set, is the whole path and query sent, in place of the
+	// gateway prefix and Path, escapes as written: for a row that names a
+	// role in the path, routes by X-Warden-Provider or follows a link.
+	RequestURI string
+
 	// Method defaults to GET, or POST when Body is set.
 	Method string
 
@@ -632,6 +641,9 @@ func chainMethod(o ChainOpts) string {
 }
 
 func chainURL(port int, p ProviderEnv, o ChainOpts) string {
+	if o.RequestURI != "" {
+		return NodeURL(port) + o.RequestURI
+	}
 	path := o.Path
 	if path == "" {
 		path = "probe"

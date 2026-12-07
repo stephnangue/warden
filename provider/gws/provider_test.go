@@ -96,7 +96,7 @@ func refuse(t *testing.T, target, providerURL string, state map[string]any) (int
 	if state == nil {
 		state = defaultState()
 	}
-	return Spec.RefuseRequest(httptest.NewRequest("GET", target, nil), providerURL, state)
+	return Spec.RefuseRequest(&logical.Request{HTTPRequest: httptest.NewRequest("GET", target, nil)}, providerURL, state)
 }
 
 func TestRefuseRequest(t *testing.T) {
@@ -160,15 +160,15 @@ func TestRefuseRequest(t *testing.T) {
 
 // The common request allocates nothing to be let through either.
 func TestRefuseRequest_AllowedRequestAllocatesNothing(t *testing.T) {
-	r := httptest.NewRequest("GET", gw+"/gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&$fields=messages", nil)
+	r := &logical.Request{HTTPRequest: httptest.NewRequest("GET", gw+"/gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&$fields=messages", nil)}
 	state := defaultState()
 	allocs := testing.AllocsPerRun(100, func() {
 		_, _ = Spec.RefuseRequest(r, "https://gmail.googleapis.com", state)
 	})
 	assert.Zero(t, allocs)
 
-	w := httptest.NewRequest("POST", gw+"/gmail.googleapis.com/gmail/v1/users/me/labels", strings.NewReader(`{"name":"x"}`))
-	w.Header.Set("Content-Type", "application/json; charset=utf-8")
+	w := &logical.Request{HTTPRequest: httptest.NewRequest("POST", gw+"/gmail.googleapis.com/gmail/v1/users/me/labels", strings.NewReader(`{"name":"x"}`))}
+	w.HTTPRequest.Header.Set("Content-Type", "application/json; charset=utf-8")
 	allocs = testing.AllocsPerRun(100, func() {
 		_, _ = Spec.RefuseRequest(w, "https://gmail.googleapis.com", state)
 	})
@@ -247,7 +247,7 @@ func TestRefuseRequest_Body(t *testing.T) {
 			if tc.chunked {
 				r.ContentLength = -1
 			}
-			status, err := Spec.RefuseRequest(r, tc.providerURL, defaultState())
+			status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, tc.providerURL, defaultState())
 			if tc.status == 0 {
 				assert.NoError(t, err)
 				return
@@ -293,7 +293,7 @@ func TestBodyCheckFollowsBodyParsing(t *testing.T) {
 		r.Header.Set("Content-Type", "text/plain")
 		d, _ := resolveUpstream(r, "", defaultState())
 		require.NotEmpty(t, d.UpstreamURL, api)
-		_, err := Spec.RefuseRequest(r, d.UpstreamURL, defaultState())
+		_, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, d.UpstreamURL, defaultState())
 		assert.Equal(t, !d.BypassBodyParsing, errors.Is(err, errBodyNotJSON), api)
 	}
 }
@@ -375,7 +375,7 @@ func TestOverrideURL(t *testing.T) {
 	}
 
 	e2e := newSpec(allowed)
-	status, err := e2e.RefuseRequest(httptest.NewRequest("GET", gw+"/gmail.googleapis.com/gmail/v1/x", nil), "https://127.0.0.1:8443", defaultState())
+	status, err := e2e.RefuseRequest(&logical.Request{HTTPRequest: httptest.NewRequest("GET", gw+"/gmail.googleapis.com/gmail/v1/x", nil)}, "https://127.0.0.1:8443", defaultState())
 	assert.NoError(t, err, "status %d", status)
 }
 

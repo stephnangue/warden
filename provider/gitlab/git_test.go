@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/provider/sdk/githttp"
 	"github.com/stephnangue/warden/provider/sdk/httpproxy"
@@ -206,4 +207,83 @@ func TestSpec_WiringSanity(t *testing.T) {
 	assert.False(t, ok, "REST path must NOT trigger the git dispatch")
 
 	var _ *httpproxy.ProviderSpec = Spec
+}
+
+// TestSpec_Settings: preserve_escaped_path and rewrite_links read from a
+// mount-time string and from a stored bool; a new mount keeps escaped paths,
+// a stored config without the key does not; links are rewritten unless off.
+func TestSpec_Settings(t *testing.T) {
+	state := Spec.OnInitialize(map[string]any{"preserve_escaped_path": "true", "rewrite_links": "false"}, map[string]any{})
+	assert.True(t, preserveEscapedPath(state), "mount-time string")
+	assert.False(t, rewriteLinksEnabled(state), "mount-time string")
+
+	state = Spec.OnInitialize(map[string]any{"preserve_escaped_path": false}, map[string]any{})
+	assert.False(t, preserveEscapedPath(state), "stored bool")
+
+	assert.False(t, preserveEscapedPath(map[string]any{}), "a mount created before the setting keeps the decoded path")
+	assert.True(t, preserveEscapedPath(Spec.OnFirstConfig(map[string]any{})), "a new mount keeps escaped paths")
+	assert.False(t, preserveEscapedPath(Spec.OnFirstConfig(map[string]any{"preserve_escaped_path": false})), "mount-time config wins")
+	assert.True(t, rewriteLinksEnabled(map[string]any{}), "links are rewritten by default")
+
+	require.Error(t, Spec.ValidateExtraConfig(map[string]any{"gitlab_address": "https://gitlab.example.com", "rewrite_links": "maybe"}))
+
+	// gitlab_external_url: empty by default, a trailing slash dropped, checked
+	// at mount time and on a config write.
+	assert.Empty(t, externalURL(map[string]any{}))
+	state = Spec.OnInitialize(map[string]any{"gitlab_external_url": "https://gitlab.example.com/"}, map[string]any{})
+	assert.Equal(t, "https://gitlab.example.com", externalURL(state))
+	assert.Equal(t, "https://gitlab.example.com", Spec.OnConfigRead(state)["gitlab_external_url"])
+	addr := map[string]any{"gitlab_address": "http://10.0.0.5:8929"}
+	for value, valid := range map[any]bool{"https://gitlab.example.com": true, "": true, "gitlab.example.com": false, "https://gitlab.example.com?a=1": false, true: false} {
+		conf := map[string]any{"gitlab_external_url": value}
+		for k, v := range addr {
+			conf[k] = v
+		}
+		assert.Equal(t, valid, Spec.ValidateExtraConfig(conf) == nil, "%v", value)
+	}
+	write := func(raw map[string]any) (map[string]any, error) {
+		return Spec.OnConfigWrite(&framework.FieldData{Raw: raw, Schema: Spec.ExtraConfigFields}, map[string]any{})
+	}
+	state, err := write(map[string]any{"gitlab_external_url": "https://forge.example.com/gitlab/"})
+	require.NoError(t, err)
+	assert.Equal(t, "https://forge.example.com/gitlab", externalURL(state))
+	state, err = write(map[string]any{"gitlab_external_url": ""})
+	require.NoError(t, err)
+	assert.Empty(t, externalURL(state), "written empty, it clears")
+	_, err = write(map[string]any{"gitlab_external_url": "ftp://gitlab.example.com"})
+	assert.Error(t, err)
+}
+
+// TestRefuseRequest_GraphQLShape: GraphQL is one POST of a JSON object with a
+// string query and known fields only. Read from req.Data, as core parsed it.
+func TestRefuseRequest_GraphQLShape(t *testing.T) {
+	const gql = "/v1/gitlab/role/r/gateway/api/graphql"
+	query := map[string]any{"query": "query { currentUser { id } }"}
+	cases := []struct {
+		name, method, path, contentType string
+		data                            map[string]any
+		status                          int
+	}{
+		{"allowed", "POST", gql, "application/json", query, 0},
+		{"with variables and operationName", "POST", gql, "application/json; charset=utf-8", map[string]any{"query": "q", "variables": map[string]any{"a": "b"}, "operationName": "Q"}, 0},
+		{"REST is not checked", "GET", "/v1/gitlab/role/r/gateway/api/v4/user", "", nil, 0},
+		{"a longer path", "POST", gql + "/x", "application/json", query, 400},
+		{"GET", "GET", gql, "", query, 405},
+		{"form", "POST", gql, "application/x-www-form-urlencoded", query, 415},
+		{"an array body leaves no query", "POST", gql, "application/json", map[string]any{}, 400},
+		{"a query that is not a string", "POST", gql, "application/json", map[string]any{"query": []any{"q"}}, 400},
+		{"a _json batch", "POST", gql, "application/json", map[string]any{"query": "q", "_json": []any{}}, 400},
+		{"an unknown field from the URL", "POST", gql, "application/json", map[string]any{"query": "q", "private_token": "x"}, 400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r, Data: tc.data}, "https://gitlab.example.com", nil)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
+		})
+	}
 }

@@ -21,6 +21,17 @@ type RewriteContext struct {
 	// compressed; only the status and headers can be relied on.
 	Prefix string
 
+	// UpstreamBase is the base URL this request was sent to, as configured
+	// (or as ResolveUpstream chose it), before the gateway path was appended.
+	// A link that starts with it names this upstream and can be put onto
+	// Prefix in its place.
+	UpstreamBase string
+
+	// State is the mount's extra state, the snapshot RewriteResponse decided
+	// on. Read it, never write it: a config write swaps in a new map and never
+	// changes this one in place.
+	State map[string]any
+
 	// MaxBodySize bounds how much of a response the hook may buffer.
 	MaxBodySize int64
 }

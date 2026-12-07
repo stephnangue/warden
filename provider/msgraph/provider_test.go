@@ -69,7 +69,7 @@ func TestGraphURLAllowList_Config(t *testing.T) {
 
 func refuse(t *testing.T, spec *httpproxy.ProviderSpec, method, path, providerURL string) (int, error) {
 	t.Helper()
-	return spec.RefuseRequest(httptest.NewRequest(method, path, nil), providerURL, nil)
+	return spec.RefuseRequest(&logical.Request{HTTPRequest: httptest.NewRequest(method, path, nil)}, providerURL, nil)
 }
 
 func TestRefuseRequest(t *testing.T) {

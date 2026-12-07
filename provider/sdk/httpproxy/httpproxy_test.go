@@ -2019,9 +2019,9 @@ func TestHandleGateway_RefuseRequest(t *testing.T) {
 	refusal := fmt.Errorf("not through this gateway")
 	var gotURL string
 	spec := testSpec()
-	spec.RefuseRequest = func(r *http.Request, providerURL string, _ map[string]any) (int, error) {
+	spec.RefuseRequest = func(req *logical.Request, providerURL string, _ map[string]any) (int, error) {
 		gotURL = providerURL
-		if strings.HasSuffix(r.URL.Path, "/refused") {
+		if strings.HasSuffix(req.HTTPRequest.URL.Path, "/refused") {
 			return http.StatusBadRequest, refusal
 		}
 		return 0, nil
@@ -2128,6 +2128,7 @@ func TestHandleGateway_RewriteResponse(t *testing.T) {
 	pb.providerURL = upstream.URL
 	pb.StreamingBackend.InitProxy(upstream.Client().Transport)
 	pb.installMCPListFilter()
+	pb.extraState = map[string]any{"setting": "value"}
 	_, body := call(pb)
 	assert.JSONEq(t, `{"next":"upstream"}`, body, "no external base: untouched")
 	assert.Empty(t, seen, "and the hook is not called")
@@ -2137,6 +2138,8 @@ func TestHandleGateway_RewriteResponse(t *testing.T) {
 	assert.JSONEq(t, `{"next":"rewritten"}`, body)
 	require.Len(t, seen, 1)
 	assert.Equal(t, "https://warden.example.com/v1/test/role/r/gateway", seen[0].Prefix)
+	assert.Equal(t, upstream.URL, seen[0].UpstreamBase)
+	assert.Equal(t, "value", seen[0].State["setting"], "the mount's state, as RewriteResponse saw it")
 	assert.Positive(t, seen[0].MaxBodySize)
 	assert.Empty(t, acceptEncoding[0], "the body is read, so it arrives uncompressed")
 
@@ -2148,14 +2151,54 @@ func TestHandleGateway_RewriteResponse(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, status)
 	require.Len(t, seen, 2)
 	assert.Empty(t, seen[1].Prefix)
+	assert.Equal(t, "value", seen[1].State["setting"])
 	assert.Positive(t, seen[1].MaxBodySize)
 	assert.Equal(t, "identity", acceptEncoding[1], "nothing to rewrite onto, so the client's encoding is kept")
+}
+
+// A provider that asks for it gets the client's escaping of the gateway path
+// on the wire; without it, the decoded path is escaped once, as before.
+func TestHandleGateway_PreserveEscapedPath(t *testing.T) {
+	var target string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target = r.RequestURI
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	for _, on := range []bool{true, false} {
+		spec := testSpec()
+		spec.PreserveEscapedPath = func(map[string]any) bool { return on }
+		pb := setupBackend(t, spec).(*proxyBackend)
+		pb.providerURL = upstream.URL + "/root"
+		pb.StreamingBackend.InitProxy(upstream.Client().Transport)
+
+		for _, tc := range []struct{ sent, kept, decoded string }{
+			{"projects/team%2Fproject?page=2", "/root/api/v4/projects/team%2Fproject?page=2", "/root/api/v4/projects/team/project?page=2"},
+			{"projects/team%2fproject", "/root/api/v4/projects/team%2fproject", "/root/api/v4/projects/team/project"},
+			{"projects/12/repository/files/lib%2Fclass%2Erb/raw", "/root/api/v4/projects/12/repository/files/lib%2Fclass%2Erb/raw", "/root/api/v4/projects/12/repository/files/lib/class.rb/raw"},
+			{"user", "/root/api/v4/user", "/root/api/v4/user"},
+		} {
+			r := httptest.NewRequest(http.MethodGet, "/v1/test/role/r/gateway/api/v4/"+tc.sent, nil)
+			rec := httptest.NewRecorder()
+			pb.handleGateway(context.Background(), &logical.Request{
+				HTTPRequest: r, ResponseWriter: rec,
+				Credential: &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "test"}},
+			})
+			require.Equal(t, http.StatusNoContent, rec.Code, tc.sent)
+			want := tc.decoded
+			if on {
+				want = tc.kept
+			}
+			assert.Equal(t, want, target, "on=%v %s", on, tc.sent)
+		}
+	}
 }
 
 // With a renderer the refusal is answered in the provider's error shape.
 func TestHandleGateway_RefuseRequestRendered(t *testing.T) {
 	spec := testSpec()
-	spec.RefuseRequest = func(*http.Request, string, map[string]any) (int, error) {
+	spec.RefuseRequest = func(*logical.Request, string, map[string]any) (int, error) {
 		return http.StatusBadRequest, fmt.Errorf("no")
 	}
 	var got *logical.GatewayFailure

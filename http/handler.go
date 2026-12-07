@@ -460,12 +460,14 @@ func wrapGenericHandler(c *core.Core, handler http.Handler, log *logger.GatedLog
 				respondError(w, http.StatusBadRequest, "X-Warden-Provider is not honored on system backend paths")
 				return
 			}
-			// Rewrite. Clear RawPath: once Path is rewritten the
-			// cached encoded form is stale and net/url will re-encode
-			// on demand from the decoded Path. Same precaution as
-			// core/request_handler.go:367.
+			// Rewrite. RawPath moves with Path: the same plain "/v1"
+			// goes in front of both, so the client's escaping of the
+			// rest (a "%2F" inside an identifier) is kept and RawPath
+			// stays a valid encoding of Path.
 			r.URL.Path = "/v1" + r.URL.Path
-			r.URL.RawPath = ""
+			if r.URL.RawPath != "" {
+				r.URL.RawPath = "/v1" + r.URL.RawPath
+			}
 		}
 
 		// Validate request path
