@@ -282,6 +282,33 @@ jobs:
             --set 'bootstrap.files[0].secret=warden-smoke-client-ca' \
             | kubeconform -strict -summary -verbose
 
+      - name: kubeconform (pebbledb values)
+        run: |
+          helm template warden deploy/helm/warden \
+            --namespace warden \
+            -f deploy/helm/warden/ci/smoke-values.yaml \
+            -f deploy/helm/warden/ci/smoke-pebbledb-values.yaml \
+            | kubeconform -strict -summary -verbose
+
+      # Several replicas on pebbledb would each be a Warden of its own.
+      - name: pebbledb refusals
+        run: |
+          refused() {
+            want="$1"; shift
+            if out=$(helm template warden deploy/helm/warden \
+                -f deploy/helm/warden/ci/smoke-values.yaml \
+                -f deploy/helm/warden/ci/smoke-pebbledb-values.yaml "$@" 2>&1); then
+              echo "not refused: $*"; exit 1
+            fi
+            case "$out" in
+              *"$want"*) ;;
+              *) echo "refused for another reason: $out"; exit 1 ;;
+            esac
+          }
+          refused 'set replicaCount=1, got 3' --set replicaCount=3
+          refused 'unset them when storage.type=pebbledb' --set storage.existingSecret=warden-db
+          refused "must be 'postgres' or 'pebbledb'" --set storage.type=file
+
       # An empty bootstrap.hcl must render no block (the server then changes
       # nothing a block owns); only a body written on purpose, a comment
       # alone, renders the empty block that takes everything back.

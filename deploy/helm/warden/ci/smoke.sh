@@ -4,7 +4,9 @@
 # the pods start together and one initializes; sys/init is refused; a
 # client certificate the block trusts reads the block's status and the
 # chart-provisioned audit device; a helm upgrade adding a group applies
-# it. Same script the CI helm-smoke job runs.
+# it. Then one pod on pebbledb, in the namespace <namespace>-pebbledb,
+# keeps its data when it is replaced. Same script the CI helm-smoke job
+# runs.
 #
 # Prerequisites on the host:
 #   - docker (with buildx), kind, kubectl, helm, openssl, curl, jq
@@ -250,4 +252,58 @@ start_port_forward
 log "asserting the new block applied: four objects, under a new hash"
 NEW_HASH=$(wait_applied 4 "$HASH")
 
-log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s)"
+# --- 12. One pod on pebbledb keeps its data when it is replaced. ---
+# The functions above read NS, so they now act on this install.
+stop_port_forward
+NS="${NS}-pebbledb"
+log "installing one pod on pebbledb in namespace $NS, with no postgres"
+kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+bash "$CI_DIR/seal-key.sh" "$NS"
+bash "$CI_DIR/tls-cert.sh" "$NS" "$RELEASE" "$WORK"
+helm upgrade --install "$RELEASE" "$CHART_DIR" \
+  -n "$NS" \
+  -f "$CI_DIR/smoke-values.yaml" \
+  -f "$CI_DIR/smoke-pebbledb-values.yaml" \
+  --set-file bootstrap.hcl="$CI_DIR/smoke-bootstrap.hcl"
+kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=300s \
+  || fail "the pebbledb pod did not turn Ready within 300s"
+start_port_forward
+wait_applied 3 >/dev/null
+
+# The cert mount's accessor is random: a pod that lost its data would
+# initialize again, and give the mount another one.
+mount_accessor() {
+  wcurl "sys/auth?warden-list=true" | jq -r '[.. | objects | .["smoke/"]? // empty | .accessor] | first // empty'
+}
+ACCESSOR=$(mount_accessor)
+[ -n "$ACCESSOR" ] || fail "sys/auth shows no accessor for the smoke mount: $(wcurl "sys/auth?warden-list=true")"
+
+log "replacing the pod"
+stop_port_forward
+kubectl -n "$NS" delete pod "${RELEASE}-0" --timeout=120s
+ready=""
+for i in $(seq 1 30); do
+  # An error until the StatefulSet has created the new pod.
+  if kubectl -n "$NS" wait --for=condition=Ready "pod/${RELEASE}-0" --timeout=10s >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+[ -n "$ready" ] || fail "the new pod did not turn Ready"
+start_port_forward
+
+log "asserting the new pod has the data"
+NEW_ACCESSOR=$(mount_accessor)
+[ "$NEW_ACCESSOR" = "$ACCESSOR" ] \
+  || fail "the smoke mount's accessor was $ACCESSOR, and is '$NEW_ACCESSOR' once the pod is replaced"
+
+log "asserting the chart refuses to change the release's storage type"
+if helm upgrade "$RELEASE" "$CHART_DIR" -n "$NS" -f "$CI_DIR/smoke-values.yaml" \
+  --set-file bootstrap.hcl="$CI_DIR/smoke-bootstrap.hcl" >"$WORK/switch.log" 2>&1; then
+  fail "a helm upgrade changed the release from pebbledb to postgres"
+fi
+grep -q "can't change to postgres" "$WORK/switch.log" \
+  || fail "the change to postgres was refused for another reason: $(cat "$WORK/switch.log")"
+
+log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s); a pebbledb pod kept its data"

@@ -9,7 +9,7 @@ metadata:
 spec:
   serviceName: {{ include "warden.headlessName" . }}
   replicas: {{ .Values.replicaCount }}
-  # HA leader election uses PostgreSQL advisory locks, not ordered
+  # HA leader election uses a lock row in PostgreSQL, not ordered
   # startup, so pods can come up in parallel.
   podManagementPolicy: Parallel
   selector:
@@ -140,11 +140,18 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
-            # The postgres connection URL and the transit seal token, read
-            # through file:// references in the rendered config.
+            {{- if eq (include "warden.storageType" .) "pebbledb" }}
+            # The database is the data directory in it: a volume's root can
+            # hold a lost+found.
+            - name: data
+              mountPath: /var/lib/warden
+            {{- else }}
+            # The postgres connection URL, and below it the transit seal token,
+            # read through file:// references in the rendered config.
             - name: postgres-secret
               mountPath: /secrets/postgres
               readOnly: true
+            {{- end }}
             {{- if eq .Values.seal.type "transit" }}
             - name: seal-secret
               mountPath: /secrets/seal
@@ -178,6 +185,7 @@ spec:
         - name: tmp
           emptyDir: {}
         # Only the key the config reads is projected, not the whole Secret.
+        {{- if eq (include "warden.storageType" .) "postgres" }}
         - name: postgres-secret
           secret:
             secretName: {{ .Values.storage.existingSecret | default (include "warden.credentialsSecretName" .) }}
@@ -185,6 +193,7 @@ spec:
             items:
               - key: {{ .Values.storage.connectionUrlKey }}
                 path: {{ .Values.storage.connectionUrlKey }}
+        {{- end }}
         {{- if eq .Values.seal.type "transit" }}
         - name: seal-secret
           secret:
@@ -220,3 +229,21 @@ spec:
             defaultMode: 0440
           {{- end }}
         {{- end }}
+  {{- if eq (include "warden.storageType" .) "pebbledb" }}
+  # Kubernetes refuses any change here on an existing release, so the labels
+  # are the ones that stay the same from one chart version to the next.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "warden.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with .Values.storage.pebbledb.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.pebbledb.size | quote }}
+  {{- end }}

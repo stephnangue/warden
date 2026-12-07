@@ -1,0 +1,10 @@
+# On top of smoke-values.yaml: one pod, its data on a persistent volume
+# from the cluster's default StorageClass, and no PostgreSQL.
+
+replicaCount: 1
+
+storage:
+  type: pebbledb
+  existingSecret: ""
+  pebbledb:
+    size: 1Gi

@@ -23,12 +23,20 @@ data:
 
     ip_binding_policy = {{ .Values.ipBindingPolicy | quote }}
 
+    {{- if eq (include "warden.storageType" .) "pebbledb" }}
+
+    storage "pebbledb" {
+      path = "/var/lib/warden/data"
+    }
+    {{- else }}
+
     storage "postgres" {
       connection_url = "file:///secrets/postgres/{{ .Values.storage.connectionUrlKey }}"
       table          = {{ .Values.storage.table | quote }}
       ha_enabled     = {{ .Values.storage.haEnabled | quote }}
       ha_table       = {{ .Values.storage.haTable | quote }}
     }
+    {{- end }}
 
     listener "tcp" {
       address                 = "0.0.0.0:8400"
