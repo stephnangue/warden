@@ -146,6 +146,20 @@ func resolveSchemaNames(conf map[string]string) (names schemaNames, warning stri
 	}, warning
 }
 
+// parseHAEnabled reads ha_enabled, off when it isn't set. A value that isn't a
+// boolean is an error, not off: the nodes of a cluster would each start active.
+func parseHAEnabled(conf map[string]string) (bool, error) {
+	raw, ok := conf["ha_enabled"]
+	if !ok || raw == "" {
+		return false, nil
+	}
+	enabled, err := parseutil.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("failed to parse value for `ha_enabled`: %w", err)
+	}
+	return enabled, nil
+}
+
 // NewPostgreSQLBackend constructs a PostgreSQL backend using the given
 // API client, server address, credentials, and database.
 func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.Backend, error) {
@@ -158,9 +172,13 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 	}
 	quotedTable, quotedHaTable := names.table, names.haTable
 
+	haEnabled, err := parseHAEnabled(conf)
+	if err != nil {
+		return nil, err
+	}
+
 	maxParStr, ok := conf["max_parallel"]
 	var maxParInt int
-	var err error
 	if ok {
 		maxParInt, err = strconv.Atoi(maxParStr)
 		if err != nil {
@@ -247,18 +265,19 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 			" UPDATE SET (parent_path, path, key, value) = ($1, $2, $3, $4)",
 		getQuery:    "SELECT value FROM " + quotedTable + " WHERE path = $1 AND key = $2",
 		deleteQuery: "DELETE FROM " + quotedTable + " WHERE path = $1 AND key = $2",
+		// In the list queries, $1=path $2=likePrefix(path) $3=after $4=limit
 		listQuery: "SELECT key FROM " + quotedTable + " WHERE path = $1" +
 			" UNION ALL SELECT DISTINCT substring(substr(path, length($1)+1) from '^.*?/') FROM " + quotedTable +
-			" WHERE parent_path LIKE $1 || '%'" +
+			" WHERE parent_path LIKE $2" +
 			" ORDER BY key",
-		listPageQuery: "SELECT key FROM " + quotedTable + " WHERE path = $1 AND key > $2" +
+		listPageQuery: "SELECT key FROM " + quotedTable + " WHERE path = $1 AND key > $3" +
 			" UNION ALL SELECT DISTINCT substring(substr(path, length($1)+1) from '^.*?/') FROM " + quotedTable +
-			" WHERE parent_path LIKE $1 || '%' AND substring(substr(path, length($1)+1) from '^.*?/') > $2" +
+			" WHERE parent_path LIKE $2 AND substring(substr(path, length($1)+1) from '^.*?/') > $3" +
 			" ORDER BY key",
-		listPageLimitedQuery: "SELECT key FROM " + quotedTable + " WHERE path = $1 AND key > $2" +
+		listPageLimitedQuery: "SELECT key FROM " + quotedTable + " WHERE path = $1 AND key > $3" +
 			" UNION ALL SELECT DISTINCT substring(substr(path, length($1)+1) from '^.*?/') FROM " + quotedTable +
-			" WHERE parent_path LIKE $1 || '%' AND substring(substr(path, length($1)+1) from '^.*?/') > $2" +
-			" ORDER BY key LIMIT $3",
+			" WHERE parent_path LIKE $2 AND substring(substr(path, length($1)+1) from '^.*?/') > $3" +
+			" ORDER BY key LIMIT $4",
 		haTable:           quotedHaTable,
 		haTableConstraint: names.haTableConstraint,
 		haGetLockValueQuery:
@@ -289,7 +308,7 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 			" ha_identity=$1 AND ha_key=$2 AND ha_value=$3 AND valid_until > NOW()  ",
 		logger:        logger,
 		txnPermitPool: physical.NewPermitPool(txnMaxParInt),
-		haEnabled:     conf["ha_enabled"] == "true",
+		haEnabled:     haEnabled,
 
 		// No initial fence, but if a fence is here, we'll validate it inside
 		// write transactions.
@@ -520,24 +539,7 @@ func (m *PostgreSQLBackend) Delete(ctx context.Context, fullPath string) error {
 func (m *PostgreSQLBackend) List(ctx context.Context, prefix string) ([]string, error) {
 	defer metrics.MeasureSince([]string{"postgres", "list"}, time.Now())
 
-	rows, err := m.client.QueryContext(ctx, m.listQuery, "/"+prefix)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var keys []string
-	for rows.Next() {
-		var key string
-		err = rows.Scan(&key)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan rows: %w", err)
-		}
-
-		keys = append(keys, key)
-	}
-
-	return keys, nil
+	return m.list(ctx, m.client, prefix)
 }
 
 // ListPage is used to list all the keys under a given
@@ -545,27 +547,71 @@ func (m *PostgreSQLBackend) List(ctx context.Context, prefix string) ([]string, 
 func (m *PostgreSQLBackend) ListPage(ctx context.Context, prefix string, after string, limit int) ([]string, error) {
 	defer metrics.MeasureSince([]string{"postgres", "list-page"}, time.Now())
 
-	var rows *sql.Rows
-	var err error
+	return m.listPage(ctx, m.client, prefix, after, limit)
+}
+
+// Close closes the connections to the database.
+func (m *PostgreSQLBackend) Close() error {
+	return m.client.Close()
+}
+
+// querier runs a query on the database, or in a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (m *PostgreSQLBackend) list(ctx context.Context, q querier, prefix string) ([]string, error) {
+	path := "/" + prefix
+	return queryKeys(ctx, q, m.listQuery, path, likePrefix(path))
+}
+
+func (m *PostgreSQLBackend) listPage(ctx context.Context, q querier, prefix, after string, limit int) ([]string, error) {
+	path := "/" + prefix
 	if limit <= 0 {
-		rows, err = m.client.QueryContext(ctx, m.listPageQuery, "/"+prefix, after)
-	} else {
-		rows, err = m.client.QueryContext(ctx, m.listPageLimitedQuery, "/"+prefix, after, limit)
+		return queryKeys(ctx, q, m.listPageQuery, path, likePrefix(path), after)
 	}
+	return queryKeys(ctx, q, m.listPageLimitedQuery, path, likePrefix(path), after, limit)
+}
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// likePrefix is the LIKE pattern of the strings that start with prefix, each
+// of its characters taken literally.
+func likePrefix(prefix string) string {
+	return likeEscaper.Replace(prefix) + "%"
+}
+
+func queryKeys(ctx context.Context, q querier, query string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	return scanKeys(rows)
+}
+
+// keyRows is the part of sql.Rows scanKeys reads.
+type keyRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+}
+
+// scanKeys reads every key. Next also stops when the query fails partway, so
+// the keys are complete only when Err is nil.
+func scanKeys(rows keyRows) ([]string, error) {
 	var keys []string
 	for rows.Next() {
 		var key string
-		err = rows.Scan(&key)
-		if err != nil {
+		if err := rows.Scan(&key); err != nil {
 			return nil, fmt.Errorf("failed to scan rows: %w", err)
 		}
 
 		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read rows: %w", err)
 	}
 
 	return keys, nil
