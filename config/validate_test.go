@@ -600,11 +600,9 @@ func TestStorageBlock_Config(t *testing.T) {
 		assert.False(t, hasTable)
 	})
 
-	t.Run("file backend uses path", func(t *testing.T) {
-		s := &StorageBlock{Type: "file", Path: "/var/lib/warden/data"}
-		got := s.Config()
-		assert.Equal(t, "file", got["type"])
-		assert.Equal(t, "/var/lib/warden/data", got["path"])
+	t.Run("pebbledb uses path", func(t *testing.T) {
+		s := &StorageBlock{Type: "pebbledb", Path: "/var/lib/warden/data"}
+		assert.Equal(t, map[string]string{"type": "pebbledb", "path": "/var/lib/warden/data"}, s.Config())
 	})
 
 	t.Run("zero MaxIdleConnections omitted", func(t *testing.T) {

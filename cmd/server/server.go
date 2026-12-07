@@ -48,6 +48,7 @@ import (
 	log "github.com/stephnangue/warden/logger"
 	wardenlogical "github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/physical"
+	physPebble "github.com/stephnangue/warden/physical/pebbledb"
 	physPostgresql "github.com/stephnangue/warden/physical/postgresql"
 	"github.com/stephnangue/warden/provider/alicloud"
 	ansible_tower "github.com/stephnangue/warden/provider/ansible_tower"
@@ -258,6 +259,7 @@ Usage: warden server [options]
 	storageBackends = map[string]physical.Factory{
 		"inmem_ha": physical.NewInmemHA,
 		"inmem":    physInmem.NewInmem,
+		"pebbledb": physPebble.NewBackend,
 		"postgres": physPostgresql.NewPostgreSQLBackend,
 	}
 )
@@ -537,6 +539,9 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to construct the storage: %w", err)
 	}
+	// Deferred first, so it runs last, once the core and the seals are done
+	// with it, and however the server stops.
+	defer closeStorage(storage, cmd.OutOrStdout())
 
 	for _, seal := range seals {
 		// There is always one nil seal. We need to skip it so we don't start an empty Finalize-Seal-Shamir
@@ -1014,6 +1019,18 @@ func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, 
 	}
 
 	return storage, nil
+}
+
+// closeStorage closes a storage that can be: it holds a directory's lock, or
+// connections.
+func closeStorage(storage phy.Backend, out io.Writer) {
+	closer, ok := storage.(io.Closer)
+	if !ok {
+		return
+	}
+	if err := closer.Close(); err != nil {
+		fmt.Fprintf(out, "failed to close the storage: %v\n", err)
+	}
 }
 
 // initListeners builds the configured API listeners, serving apiHandler, and

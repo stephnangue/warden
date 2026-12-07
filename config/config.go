@@ -441,13 +441,10 @@ func (k *KMS) IsDisabled() bool {
 }
 
 type StorageBlock struct {
-	Type string `hcl:"type,label"` // "inmem", "file", or "postgres"
+	Type string `hcl:"type,label"` // "inmem", "inmem_ha", "pebbledb", or "postgres"
 
-	// In-memory storage specific config
-	// (no additional config needed, but you could add cache size limits)
-
-	// File storage specific config
-	Path string `hcl:"path,optional"` // File system path for file backend
+	// PebbleDB storage specific config
+	Path string `hcl:"path,optional"` // The database's directory, or ":memory:"
 
 	// PostgreSQL storage specific config
 	ConnectionUrl      string `hcl:"connection_url,optional"`
@@ -467,7 +464,7 @@ func (s *StorageBlock) Config() map[string]string {
 	// Add type (always present)
 	config["type"] = s.Type
 
-	// Add file storage config if present
+	// Add PebbleDB config if present
 	if s.Path != "" {
 		config["path"] = s.Path
 	}
