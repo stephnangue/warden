@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stephnangue/warden/credential"
@@ -500,43 +503,143 @@ func TestGitLabDriver_Revoke_GroupAccessToken(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestGitLabDriver_MintProjectAccessToken_EmptyToken(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"id":    1,
-			"token": "",
+// gitlabTransport answers the driver's requests in place of a server.
+type gitlabTransport func(*http.Request) (*http.Response, error)
+
+func (f gitlabTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func gitlabAnswer(status int, body string) (*http.Response, error) {
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// An answer that names a token without carrying it fails the mint, and the token
+// is deleted with the credentials that created it, even if the caller has gone.
+func TestGitLabDriver_UnusableTokenIsDeleted(t *testing.T) {
+	project := map[string]string{"mint_method": "project_access_token", "project_id": "team/app"}
+	group := map[string]string{"mint_method": "group_access_token", "group_id": "7"}
+
+	tests := []struct {
+		name        string
+		spec        map[string]string
+		chained     *gitlabChainedAuth
+		answer      string
+		deleteCode  int
+		wantErr     string
+		wantDeleted []string
+	}{
+		{"project, empty token", project, nil, `{"id":58,"token":""}`, 204, "empty token",
+			[]string{"/api/v4/projects/team%2Fapp/access_tokens/58 glpat-inline"}},
+		{"group, no token", group, nil, `{"id":58}`, 204, "empty token",
+			[]string{"/api/v4/groups/7/access_tokens/58 glpat-inline"}},
+		{"token of the wrong type", group, nil, `{"id":58,"token":1}`, 204, "failed to parse response",
+			[]string{"/api/v4/groups/7/access_tokens/58 glpat-inline"}},
+		{"chained source", project, &gitlabChainedAuth{secret: "glpat-chained"}, `{"id":58,"token":""}`, 204, "empty token",
+			[]string{"/api/v4/projects/team%2Fapp/access_tokens/58 glpat-chained"}},
+		{"delete refused", group, nil, `{"id":58,"token":""}`, 403, "empty token",
+			[]string{"/api/v4/groups/7/access_tokens/58 glpat-inline"}},
+		{"no id to delete", group, nil, `{"token":""}`, 204, "empty token", nil},
+		{"not JSON", group, nil, `<html>`, 204, "failed to parse response", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var deleted []string
+			driver := newTestGitLabDriver("glpat-inline")
+			driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost {
+					cancel()
+					return gitlabAnswer(http.StatusCreated, tc.answer)
+				}
+				assert.Equal(t, http.MethodDelete, r.Method)
+				assert.NoError(t, r.Context().Err(), "the delete outlives the caller")
+				_, bounded := r.Context().Deadline()
+				assert.True(t, bounded, "the delete has a deadline")
+				deleted = append(deleted, r.URL.EscapedPath()+" "+r.Header.Get("PRIVATE-TOKEN"))
+				return gitlabAnswer(tc.deleteCode, "")
+			})}
+
+			rawData, _, _, leaseID, err := driver.mint(ctx, &credential.CredSpec{Name: "s", Config: credential.NewConfig(tc.spec)}, tc.chained)
+			assert.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, rawData)
+			assert.Empty(t, leaseID)
+			assert.Equal(t, tc.wantDeleted, deleted)
 		})
-	}))
-	defer server.Close()
+	}
+}
 
-	driver := &GitLabDriver{
-		credSource: &credential.CredSource{
-			Type: credential.SourceTypeGitLab,
-			Config: credential.NewConfig(map[string]string{
-				"gitlab_address":        server.URL,
-				"auth_method":           "pat",
-				"personal_access_token": "test-pat",
-			}),
-		},
-		httpClient: server.Client(),
+// A create GitLab may have run is not sent again, and the error says so. One it
+// refused to run for now is.
+func TestGitLabDriver_CreateIsNotReplayed(t *testing.T) {
+	const mayHaveActed = "GitLab may still have acted on the request"
+	created := func() (*http.Response, error) {
+		return gitlabAnswer(http.StatusCreated, `{"id":58,"token":"glpat-new"}`)
 	}
 
-	spec := &credential.CredSpec{
-		Name: "test-spec",
-		Type: credential.TypeGitLabAccessToken,
-		Config: credential.NewConfig(map[string]string{
-			"mint_method":  "project_access_token",
-			"project_id":   "42",
-			"token_name":   "warden-test",
-			"scopes":       "api",
-			"access_level": "30",
-		}),
+	tests := []struct {
+		name        string
+		first       func() (*http.Response, error)
+		wantCreates int
+		wantUnknown bool
+	}{
+		{"connection lost", func() (*http.Response, error) { return nil, errors.New("connection reset") }, 1, true},
+		{"answer lost", func() (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{},
+				Body: io.NopCloser(iotest.ErrReader(errors.New("connection reset")))}, nil
+		}, 1, true},
+		{"server error", func() (*http.Response, error) { return gitlabAnswer(http.StatusBadGateway, "") }, 1, true},
+		{"refused", func() (*http.Response, error) { return gitlabAnswer(http.StatusForbidden, "") }, 1, false},
+		{"rate limited", func() (*http.Response, error) { return gitlabAnswer(http.StatusTooManyRequests, "") }, 2, false},
+	}
+	for _, tc := range tests {
+		for _, spec := range []map[string]string{
+			{"mint_method": "project_access_token", "project_id": "42"},
+			{"mint_method": "group_access_token", "group_id": "7"},
+		} {
+			t.Run(tc.name+"/"+spec["mint_method"], func(t *testing.T) {
+				t.Parallel()
+				creates := 0
+				driver := newTestGitLabDriver("glpat-inline")
+				driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+					assert.Equal(t, http.MethodPost, r.Method)
+					if creates++; creates == 1 {
+						return tc.first()
+					}
+					return created()
+				})}
+
+				rawData, _, _, _, err := driver.mint(t.Context(), &credential.CredSpec{Name: "s", Config: credential.NewConfig(spec)}, nil)
+				assert.Equal(t, tc.wantCreates, creates)
+				if tc.wantCreates > 1 {
+					require.NoError(t, err)
+					assert.Equal(t, "glpat-new", rawData["access_token"])
+					return
+				}
+				require.Error(t, err)
+				assert.Equal(t, tc.wantUnknown, strings.Contains(err.Error(), mayHaveActed), err.Error())
+			})
+		}
 	}
 
-	_, _, _, _, err := driver.MintCredential(context.Background(), spec)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "empty token")
+	t.Run("oauth2 grant failed, nothing was sent", func(t *testing.T) {
+		t.Parallel()
+		driver := newTestGitLabDriver("")
+		driver.credSource.Config = credential.NewConfig(map[string]string{
+			"gitlab_address":     "https://gitlab.example.com",
+			"auth_method":        "oauth2",
+			"application_id":     "app",
+			"application_secret": "secret",
+		})
+		driver.tokenCache = NewTokenCache()
+		driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+			assert.Equal(t, "/oauth/token", r.URL.Path)
+			return nil, errors.New("connection reset")
+		})}
+		_, _, _, _, err := driver.mint(t.Context(), projectTokenSpec(), nil)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), mayHaveActed)
+	})
 }
 
 func TestGitLabDriver_MintProjectAccessToken_APIError(t *testing.T) {
