@@ -357,6 +357,62 @@ func TestGitLabDriver_MintGroupAccessToken(t *testing.T) {
 	assert.Equal(t, "group_access_token:mygroup:77", leaseID)
 }
 
+// GitLab receives the number of the level the spec names, whichever of the two
+// accepted forms it uses, and nothing at all for a value that is neither.
+func TestGitLabDriver_AccessLevelSent(t *testing.T) {
+	var sent []any
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		sent = append(sent, body["access_level"])
+		json.NewEncoder(w).Encode(map[string]any{"id": 1, "token": "glpat-minted"})
+	}))
+	defer server.Close()
+
+	driver := &GitLabDriver{
+		credSource: &credential.CredSource{
+			Type: credential.SourceTypeGitLab,
+			Config: credential.NewConfig(map[string]string{
+				"gitlab_address":        server.URL,
+				"auth_method":           "pat",
+				"personal_access_token": "test-pat",
+			}),
+		},
+		httpClient: server.Client(),
+	}
+
+	for _, method := range []string{"project_access_token", "group_access_token"} {
+		for _, tc := range []struct {
+			level string // "" leaves the key out
+			want  []any
+		}{
+			{"guest", []any{10.0}},
+			{"reporter", []any{20.0}},
+			{"developer", []any{30.0}},
+			{"maintainer", []any{40.0}},
+			{"owner", []any{50.0}},
+			{"10", []any{10.0}},
+			{"50", []any{50.0}},
+			{"", []any{30.0}},
+			{"Guest", nil},
+			{"1e+01", nil},
+		} {
+			t.Run(method+"/"+tc.level, func(t *testing.T) {
+				sent = nil
+				config := map[string]string{"mint_method": method, "project_id": "42", "group_id": "7"}
+				if tc.level != "" {
+					config["access_level"] = tc.level
+				}
+				_, _, _, _, err := driver.MintCredential(context.Background(), &credential.CredSpec{
+					Name: "test-spec", Type: credential.TypeGitLabAccessToken, Config: credential.NewConfig(config),
+				})
+				assert.Equal(t, tc.want == nil, err != nil)
+				assert.Equal(t, tc.want, sent)
+			})
+		}
+	}
+}
+
 func TestGitLabDriver_Revoke_ProjectAccessToken(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodDelete, r.Method)
