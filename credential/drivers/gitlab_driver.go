@@ -26,6 +26,10 @@ const gitlabMaxResponseBodySize = 1 << 20 // 1MB
 // gitlabMaxRetryAttempts for retryable API operations
 const gitlabMaxRetryAttempts = 3
 
+// gitlabDiscardTimeout bounds the deletion of a token that was created but
+// cannot be used. The failed mint waits for it.
+const gitlabDiscardTimeout = 10 * time.Second
+
 // maxTokenLifetime bounds the expiry date a mint may ask for. The server rejects
 // anything beyond its configured maximum token lifetime, which defaults to 365
 // days; an administrator can change it, so this is the documented default rather
@@ -320,11 +324,11 @@ func (d *GitLabDriver) isChained() bool {
 
 // verifyAuth validates the source credentials by calling a simple GitLab API endpoint
 func (d *GitLabDriver) verifyAuth(ctx context.Context, chained *gitlabChainedAuth) error {
-	_, _, err := d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/personal_access_tokens/self", nil, chained)
+	_, _, err := d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/personal_access_tokens/self", nil, chained, httputil.RetryIdempotent)
 	if err != nil {
 		// For OAuth2 mode, try a different endpoint
 		if d.getAuthMethod() == "oauth2" {
-			_, _, err = d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/user", nil, chained)
+			_, _, err = d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/user", nil, chained, httputil.RetryIdempotent)
 		}
 	}
 	return err
@@ -549,6 +553,64 @@ func gitlabAccessLevel(config credential.Config) (int, error) {
 	return level, nil
 }
 
+// gitlabCreatedToken is GitLab's answer to a token create.
+type gitlabCreatedToken struct {
+	ID        int    `json:"id"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// createToken creates a token of the given kind by posting body to path, the
+// collection the new token is then deleted from.
+//
+// A create is sent again only when GitLab cannot have acted on it, since every
+// create GitLab runs leaves one more token. An answer that names a token but
+// does not carry it is an error, and that token is deleted: no lease will.
+func (d *GitLabDriver) createToken(ctx context.Context, kind, path string, body map[string]interface{}, chained *gitlabChainedAuth) (gitlabCreatedToken, error) {
+	bodyBytes, err := json.Marshal(body)
+	if err != nil {
+		return gitlabCreatedToken{}, fmt.Errorf("failed to marshal request body: %w", err)
+	}
+
+	respBody, status, err := d.doGitLabRequest(ctx, http.MethodPost, path, bodyBytes, chained, httputil.RetryCreate)
+	if err != nil {
+		return gitlabCreatedToken{}, mintError("failed to create "+kind, err, status, chained)
+	}
+
+	// A field of the wrong type fails the decode but leaves the others set, so the
+	// id may be known either way.
+	var created gitlabCreatedToken
+	err = json.Unmarshal(respBody, &created)
+	if err == nil && created.Token != "" {
+		return created, nil
+	}
+	if created.ID != 0 {
+		d.discardToken(ctx, kind, path, created.ID, chained)
+	}
+	if err != nil {
+		return gitlabCreatedToken{}, fmt.Errorf("failed to parse response: %w", err)
+	}
+	return gitlabCreatedToken{}, fmt.Errorf("GitLab API returned empty token")
+}
+
+// discardToken deletes a token that was created but cannot be used, with the
+// credentials that created it. Best effort: the mint has already failed, and the
+// token still ends at its own expires_at. It runs without ctx's cancellation,
+// so a caller that gave up does not keep the token alive.
+func (d *GitLabDriver) discardToken(ctx context.Context, kind, path string, id int, chained *gitlabChainedAuth) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitlabDiscardTimeout)
+	defer cancel()
+
+	tokenID := strconv.Itoa(id)
+	_, status, err := d.doGitLabRequest(ctx, http.MethodDelete, path+"/"+tokenID, nil, chained, httputil.RetryIdempotent)
+	if err != nil && !isGitLabTokenGone(status, err) && d.logger != nil {
+		d.logger.Warn("could not delete the unusable GitLab token just created; it stays until it expires",
+			logger.String("token_kind", kind),
+			logger.String("token_id", tokenID),
+			logger.Err(err))
+	}
+}
+
 // mintProjectAccessToken creates a project access token via the GitLab API.
 //
 // chained carries the source credentials fetched via credential chaining (nil for
@@ -571,28 +633,10 @@ func (d *GitLabDriver) mintProjectAccessToken(ctx context.Context, spec *credent
 		"expires_at":   expiresAt,
 	}
 
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		return nil, nil, 0, "", fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
 	path := fmt.Sprintf("/api/v4/projects/%s/access_tokens", url.PathEscape(projectID))
-	respBody, status, err := d.doGitLabRequest(ctx, http.MethodPost, path, bodyBytes, chained)
+	result, err := d.createToken(ctx, "project access token", path, body, chained)
 	if err != nil {
-		return nil, nil, 0, "", mintError("failed to create project access token", err, status, chained)
-	}
-
-	var result struct {
-		ID        int    `json:"id"`
-		Token     string `json:"token"`
-		ExpiresAt string `json:"expires_at"`
-	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, nil, 0, "", fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	if result.Token == "" {
-		return nil, nil, 0, "", fmt.Errorf("GitLab API returned empty token")
+		return nil, nil, 0, "", err
 	}
 
 	expiresAt, ttl = grantedExpiry(time.Now(), expiresAt, ttl, result.ExpiresAt)
@@ -640,28 +684,10 @@ func (d *GitLabDriver) mintGroupAccessToken(ctx context.Context, spec *credentia
 		"expires_at":   expiresAt,
 	}
 
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		return nil, nil, 0, "", fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
 	path := fmt.Sprintf("/api/v4/groups/%s/access_tokens", url.PathEscape(groupID))
-	respBody, status, err := d.doGitLabRequest(ctx, http.MethodPost, path, bodyBytes, chained)
+	result, err := d.createToken(ctx, "group access token", path, body, chained)
 	if err != nil {
-		return nil, nil, 0, "", mintError("failed to create group access token", err, status, chained)
-	}
-
-	var result struct {
-		ID        int    `json:"id"`
-		Token     string `json:"token"`
-		ExpiresAt string `json:"expires_at"`
-	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, nil, 0, "", fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	if result.Token == "" {
-		return nil, nil, 0, "", fmt.Errorf("GitLab API returned empty token")
+		return nil, nil, 0, "", err
 	}
 
 	expiresAt, ttl = grantedExpiry(time.Now(), expiresAt, ttl, result.ExpiresAt)
@@ -735,7 +761,7 @@ func (d *GitLabDriver) Revoke(ctx context.Context, leaseID string) error {
 		return fmt.Errorf("unknown token type in lease ID: %s", tokenType)
 	}
 
-	_, status, err := d.doGitLabRequest(ctx, http.MethodDelete, path, nil, nil)
+	_, status, err := d.doGitLabRequest(ctx, http.MethodDelete, path, nil, nil, httputil.RetryIdempotent)
 	if isGitLabTokenGone(status, err) {
 		return fmt.Errorf("%s %s: %w", tokenType, tokenID, credential.ErrLeaseGone)
 	}
@@ -800,7 +826,7 @@ func (d *GitLabDriver) PrepareRotation(ctx context.Context) (newConfig, cleanupC
 // immediately valid and the old one is already revoked.
 func (d *GitLabDriver) preparePATRotation(ctx context.Context) (map[string]string, map[string]string, time.Duration, error) {
 	// First, get the current token's ID
-	respBody, _, err := d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/personal_access_tokens/self", nil, nil)
+	respBody, _, err := d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/personal_access_tokens/self", nil, nil, httputil.RetryIdempotent)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to get current PAT info: %w", err)
 	}
@@ -814,7 +840,7 @@ func (d *GitLabDriver) preparePATRotation(ctx context.Context) (map[string]strin
 
 	// Rotate the PAT
 	path := fmt.Sprintf("/api/v4/personal_access_tokens/%d/rotate", tokenInfo.ID)
-	respBody, _, err = d.doGitLabRequest(ctx, http.MethodPost, path, nil, nil)
+	respBody, _, err = d.doGitLabRequest(ctx, http.MethodPost, path, nil, nil, httputil.RetryIdempotent)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to rotate PAT: %w", err)
 	}
@@ -869,7 +895,7 @@ func (d *GitLabDriver) prepareOAuth2Rotation(ctx context.Context) (map[string]st
 
 	// Rotate the application secret via admin API
 	path := fmt.Sprintf("/api/v4/applications/%s/renew-secret", url.PathEscape(applicationID))
-	respBody, _, err := d.doGitLabRequest(ctx, http.MethodPost, path, nil, nil)
+	respBody, _, err := d.doGitLabRequest(ctx, http.MethodPost, path, nil, nil, httputil.RetryIdempotent)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to rotate OAuth2 application secret: %w", err)
 	}
@@ -964,7 +990,9 @@ func (d *GitLabDriver) CleanupRotation(_ context.Context, cleanupConfig map[stri
 // The response status is returned alongside the body because the retry helper
 // reports failures as an opaque message; a caller that must distinguish an
 // authentication rejection from any other error has no other way to see it.
-func (d *GitLabDriver) doGitLabRequest(ctx context.Context, method, path string, body []byte, chained *gitlabChainedAuth) ([]byte, int, error) {
+//
+// policy says which failures the request may be sent again after. A 429 always is.
+func (d *GitLabDriver) doGitLabRequest(ctx context.Context, method, path string, body []byte, chained *gitlabChainedAuth, policy httputil.RetryPolicy) ([]byte, int, error) {
 	// One snapshot for the whole request. Reading the address, the auth method and
 	// the token separately would let a rotation landing mid-request pair values from
 	// two generations — harmless only for as long as rotation keeps touching exactly
@@ -998,8 +1026,9 @@ func (d *GitLabDriver) doGitLabRequest(ctx context.Context, method, path string,
 		bearerKey = key
 	}
 
-	// Configure retry behavior (only retry on rate limiting)
+	// The only status retried is rate limiting
 	retryConfig := httputil.HTTPRetryConfig{
+		Policy:            policy,
 		MaxAttempts:       gitlabMaxRetryAttempts,
 		MaxBodySize:       gitlabMaxResponseBodySize,
 		RetryableStatuses: []int{http.StatusTooManyRequests}, // 429 only
@@ -1023,6 +1052,12 @@ func (d *GitLabDriver) doGitLabRequest(ctx context.Context, method, path string,
 	// permission, which granting the same bearer again cannot change.
 	if bearerKey != "" && status == http.StatusUnauthorized {
 		d.tokenCache.Delete(bearerKey)
+	}
+
+	// Said here rather than by the caller, which cannot tell a create that was lost
+	// from an oauth2 grant that was, before the create was sent.
+	if policy == httputil.RetryCreate && httputil.OutcomeUnknown(err) {
+		err = fmt.Errorf("GitLab may still have acted on the request: %w", err)
 	}
 
 	if err != nil && d.logger != nil {

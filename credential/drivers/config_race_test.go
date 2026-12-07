@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/httputil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -356,7 +357,7 @@ func TestGitLabDriver_RequestUsesOneConfigGeneration(t *testing.T) {
 		go func() {
 			defer callers.Done()
 			for j := 0; j < 300; j++ {
-				_, _, _ = driver.doGitLabRequest(t.Context(), http.MethodGet, "/api/v4/x", nil, nil)
+				_, _, _ = driver.doGitLabRequest(t.Context(), http.MethodGet, "/api/v4/x", nil, nil, httputil.RetryIdempotent)
 			}
 		}()
 	}
