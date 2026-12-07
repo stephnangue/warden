@@ -25,7 +25,7 @@ func TestTransactions_Interleaved(t *testing.T) {
 		if s.OwnRules {
 			t.Skip("its commits have other rules")
 		}
-		reference := FromTransactional(openInmem(t).(physical.TransactionalBackend))
+		reference := FromTransactional(NewTxReference(t))
 		committed, refused = CompareSteps(t, reference, FromTransactional(b), steps)
 	})
 	t.Logf("%d commits, %d refused", committed, refused)
@@ -40,7 +40,7 @@ func TestTransactions_Interleaved(t *testing.T) {
 func TestTransactions_Serial(t *testing.T) {
 	steps := RandomSteps(t, NewRand(t), 1)
 	forEachStack(t, func(t *testing.T, b physical.TransactionalBackend, _ stack) {
-		reference := FromTransactional(openInmem(t).(physical.TransactionalBackend))
+		reference := FromTransactional(NewTxReference(t))
 		_, refused := CompareSteps(t, reference, FromTransactional(b), steps)
 		assert.Zero(t, refused)
 	})
