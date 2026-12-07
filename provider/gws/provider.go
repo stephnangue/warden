@@ -103,13 +103,10 @@ func newSpec(overrideHosts []string) *httpproxy.ProviderSpec {
 		UserAgent:          "warden-gws-proxy",
 		HelpText:           gwsBackendHelp,
 		ExtractCredentials: extractGoogleToken,
-		// A method override would have Google run a method other than the one
-		// policy authorized; the API key and billing project headers would have
-		// the caller's own credential or project ride on the user's token.
+		// The API key and billing project headers would have the caller's own
+		// credential or project ride on the user's token. Method overrides are
+		// stripped for every provider (logical.WardenRequestHeaders).
 		ExtraHeadersToRemove: []string{
-			"X-HTTP-Method-Override",
-			"X-HTTP-Method",
-			"X-Method-Override",
 			"X-Goog-Api-Key",
 			"X-Goog-User-Project",
 		},

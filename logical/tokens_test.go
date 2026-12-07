@@ -11,13 +11,15 @@ import (
 )
 
 // Every X-Warden-* header a client can send is on the list every gateway
-// strips, the reserved X-Warden-Agent included, and the list is fresh per
-// call so no gateway's append can change another's.
+// strips, the reserved X-Warden-Agent included, and so are the method
+// overrides. The list is fresh per call so no gateway's append can change
+// another's.
 func TestWardenRequestHeaders(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		"X-Warden-Token", "X-Warden-Agent-Token", "X-Warden-Role", "X-Warden-Provider", "X-Warden-Namespace",
 		"X-Warden-Auth-Namespace", "X-Warden-Subject-Token", "X-Warden-Actor-Token", "X-Warden-User-Token", "X-Warden-Agent",
 		"DPoP", "X-Warden-Forwarded-Cert-Handshake",
+		"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override",
 	}, WardenRequestHeaders())
 	a := WardenRequestHeaders()
 	a[0] = "changed"

@@ -3,6 +3,7 @@ package gitlab
 import (
 	"encoding/base64"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stephnangue/warden/credential"
@@ -377,4 +378,38 @@ func TestRefuseRequest_OwnCredentials(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = Spec.RefuseRequest(req, "", keep) }), api)
 		}
 	})
+}
+
+// TestRefuseRequest_MethodField: GitLab runs a form POST as the method its
+// _method field names, and reads a POST body with no Content-Type as a form.
+// Neither is forwarded.
+func TestRefuseRequest_MethodField(t *testing.T) {
+	const form = "application/x-www-form-urlencoded"
+	for _, tc := range []struct {
+		name, method, contentType, body string
+		data                            map[string]any
+		status                          int
+	}{
+		{"form", "POST", form, "x", map[string]any{"_method": "put"}, 400},
+		{"form, charset and case", "POST", "Application/X-WWW-Form-Urlencoded; charset=utf-8", "x", map[string]any{"_method": "put"}, 400},
+		{"form, repeated", "POST", form, "x", map[string]any{"_method": []string{"post", "put"}}, 400},
+		{"form, a space before the name", "POST", form, "x", map[string]any{" _method": "put"}, 400},
+		{"form, a name in brackets", "POST", form, "x", map[string]any{"[_method]": "put"}, 400},
+		{"another field", "POST", form, "x", map[string]any{"merge_method": "ff", "title": "_method"}, 0},
+		{"JSON", "POST", "application/json", "x", map[string]any{"_method": "put"}, 0},
+		{"PUT", "PUT", form, "x", map[string]any{"_method": "delete"}, 0},
+		{"no Content-Type", "POST", "", "x", nil, 415},
+		{"no Content-Type, no body", "POST", "", "", nil, 0},
+		{"no Content-Type, PUT", "PUT", "", "x", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, "/v1/gitlab/role/r/gateway/api/v4/projects/1/issues/3", strings.NewReader(tc.body))
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r, Data: tc.data}, "https://gitlab.example.com", nil)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
+		})
+	}
 }
