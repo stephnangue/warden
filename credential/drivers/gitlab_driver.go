@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,9 +38,18 @@ const gitlabDiscardTimeout = 10 * time.Second
 // a day of lifetime, where asking for more fails the mint outright.
 const maxTokenLifetime = 365 * 24 * time.Hour
 
+// gitlabRotatedLifetime is how long a rotated source token lasts, unless the
+// rotation period calls for more. The next rotation revokes it, so this counts
+// only when that rotation keeps failing, or when the period is lengthened.
+const gitlabRotatedLifetime = 90 * 24 * time.Hour
+
+// gitlabRotationSlack is the least time a rotated source token leaves to retry the
+// next rotation.
+const gitlabRotationSlack = 24 * time.Hour
+
 // Compile-time interface assertions
 var _ credential.SourceDriver = (*GitLabDriver)(nil)
-var _ credential.Rotatable = (*GitLabDriver)(nil)
+var _ credential.ExpiringRotatable = (*GitLabDriver)(nil)
 var _ credential.RotationManagedConfig = (*GitLabDriverFactory)(nil)
 var _ credential.ChainedSecretMinter = (*GitLabDriver)(nil)
 
@@ -810,9 +820,16 @@ func (d *GitLabDriver) SupportsRotation() bool {
 // GitLab's rotate endpoints immediately invalidate the old credentials, so we use
 // activateAfter=0 (fast path) to commit the new credentials inline without delay.
 func (d *GitLabDriver) PrepareRotation(ctx context.Context) (newConfig, cleanupConfig map[string]string, activateAfter time.Duration, err error) {
+	return d.PrepareRotationLasting(ctx, 0)
+}
+
+// PrepareRotationLasting is PrepareRotation for a source rotated again within
+// minLifetime. Only a personal access token expires; an application secret
+// does not.
+func (d *GitLabDriver) PrepareRotationLasting(ctx context.Context, minLifetime time.Duration) (newConfig, cleanupConfig map[string]string, activateAfter time.Duration, err error) {
 	switch d.getAuthMethod() {
 	case "pat":
-		return d.preparePATRotation(ctx)
+		return d.preparePATRotation(ctx, minLifetime)
 	case "oauth2":
 		return d.prepareOAuth2Rotation(ctx)
 	default:
@@ -824,8 +841,12 @@ func (d *GitLabDriver) PrepareRotation(ctx context.Context) (newConfig, cleanupC
 // POST /api/v4/personal_access_tokens/{id}/rotate atomically creates a new token
 // and revokes the old one. Returns activateAfter=0 since the new token is
 // immediately valid and the old one is already revoked.
-func (d *GitLabDriver) preparePATRotation(ctx context.Context) (map[string]string, map[string]string, time.Duration, error) {
-	// First, get the current token's ID
+//
+// The new token's expiry is always named: left out, GitLab picks one week. Where
+// GitLab allows less than asked, the latest date it allows is used.
+func (d *GitLabDriver) preparePATRotation(ctx context.Context, minLifetime time.Duration) (map[string]string, map[string]string, time.Duration, error) {
+	// First, get the current token's ID. This also ends a retry made with a token
+	// already rotated away: rotating with one makes GitLab revoke its replacement.
 	respBody, _, err := d.doGitLabRequest(ctx, http.MethodGet, "/api/v4/personal_access_tokens/self", nil, nil, httputil.RetryIdempotent)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to get current PAT info: %w", err)
@@ -839,8 +860,14 @@ func (d *GitLabDriver) preparePATRotation(ctx context.Context) (map[string]strin
 	}
 
 	// Rotate the PAT
-	path := fmt.Sprintf("/api/v4/personal_access_tokens/%d/rotate", tokenInfo.ID)
-	respBody, _, err = d.doGitLabRequest(ctx, http.MethodPost, path, nil, nil, httputil.RetryIdempotent)
+	now := time.Now()
+	needed := minLifetime + gitlabRotationSlack
+	expiresAt, lifetime := tokenExpiry(now, max(gitlabRotatedLifetime, 2*needed))
+	respBody, status, err := d.rotatePAT(ctx, tokenInfo.ID, expiresAt, lifetime, needed)
+	if limit := gitlabExpiryLimit(status, err, expiresAt); limit != "" {
+		expiresAt, lifetime = grantedExpiry(now, expiresAt, lifetime, limit)
+		respBody, _, err = d.rotatePAT(ctx, tokenInfo.ID, expiresAt, lifetime, needed)
+	}
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to rotate PAT: %w", err)
 	}
@@ -881,10 +908,47 @@ func (d *GitLabDriver) preparePATRotation(ctx context.Context) (map[string]strin
 		d.logger.Info("prepared PAT rotation",
 			logger.Int("old_token_id", tokenInfo.ID),
 			logger.Int("new_token_id", rotateResult.ID),
+			logger.String("expires_at", expiresAt),
 		)
 	}
 
 	return newConfig, cleanupConfig, 0, nil
+}
+
+// rotatePAT replaces the source token with one that ends on expiresAt, lifetime
+// from now. A lifetime under needed is refused before anything is sent, while
+// the current token still works.
+//
+// It is never replayed: the old token is revoked by the first run, and rotating
+// with it again makes GitLab revoke the new one.
+func (d *GitLabDriver) rotatePAT(ctx context.Context, tokenID int, expiresAt string, lifetime, needed time.Duration) ([]byte, int, error) {
+	if lifetime < needed {
+		return nil, 0, fmt.Errorf("GitLab allows a token to last until %s at most, which does not leave a day after the next rotation: "+
+			"set a shorter rotation_period", expiresAt)
+	}
+	body, err := json.Marshal(map[string]string{"expires_at": expiresAt})
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to marshal request body: %w", err)
+	}
+	path := fmt.Sprintf("/api/v4/personal_access_tokens/%d/rotate", tokenID)
+	return d.doGitLabRequest(ctx, http.MethodPost, path, body, nil, httputil.RetryCreate)
+}
+
+// gitlabDate matches a date as GitLab writes one.
+var gitlabDate = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
+
+// gitlabExpiryLimit returns the latest expiry date GitLab allows, when that is
+// why it refused requested, and "" otherwise. GitLab answers 400 "Expiration date
+// must be before <date>", in the token owner's language, and accepts that date
+// itself. A date that is not earlier than requested is not the reason.
+func gitlabExpiryLimit(status int, err error, requested string) string {
+	if status != http.StatusBadRequest || err == nil {
+		return ""
+	}
+	if limit := gitlabDate.FindString(err.Error()); limit < requested {
+		return limit
+	}
+	return ""
 }
 
 // prepareOAuth2Rotation rotates the OAuth2 application secret.

@@ -51,6 +51,10 @@ const (
 	// MaxRotationBackoff is the maximum backoff duration between retry attempts
 	MaxRotationBackoff = 5 * time.Minute
 
+	// rotationJitter is the most a scheduled rotation comes after its period, as a
+	// fraction of it.
+	rotationJitter = 0.05
+
 	// DefaultTickInterval is the default interval for the rotation tick loop.
 	// All rotation scheduling runs through this single loop — no per-entry timers.
 	DefaultTickInterval = 5 * time.Second
@@ -510,7 +514,7 @@ func (m *RotationManager) RegisterSource(ctx context.Context, sourceName, source
 		SourceType:     sourceType,
 		Namespace:      ns.UUID,
 		RotationPeriod: period,
-		NextAction:     time.Now().Add(jitterDuration(period, 0.05)),
+		NextAction:     time.Now().Add(jitterDuration(period, rotationJitter)),
 		State:          StateIdle,
 	}
 
@@ -530,7 +534,7 @@ func (m *RotationManager) RegisterSpec(ctx context.Context, specName, sourceName
 		SourceName:     sourceName,
 		Namespace:      ns.UUID,
 		RotationPeriod: period,
-		NextAction:     time.Now().Add(jitterDuration(period, 0.05)),
+		NextAction:     time.Now().Add(jitterDuration(period, rotationJitter)),
 		State:          StateIdle,
 	}
 
@@ -896,7 +900,7 @@ func (m *RotationManager) prepareSource(entry *RotationEntry) (staged *stagedRot
 	baseHash := source.Config.Hash()
 
 	// PREPARE: Generate new credentials (old still valid)
-	newConfig, cleanupConfig, delay, err := rotatable.PrepareRotation(ctx)
+	newConfig, cleanupConfig, delay, err := prepareSourceRotation(ctx, rotatable, entry)
 	if err != nil {
 		return nil, fmt.Errorf("prepare rotation failed for source %s: %w", entry.SourceName, err)
 	}
@@ -932,6 +936,20 @@ func (m *RotationManager) prepareSource(entry *RotationEntry) (staged *stagedRot
 		PreparedAt:      time.Now(),
 		BaseConfigHash:  baseHash,
 	}, nil
+}
+
+// prepareSourceRotation runs the driver's prepare. A driver whose new credential
+// expires by itself is told how long it has to last: until the next rotation, at
+// the latest the schedule allows.
+func prepareSourceRotation(ctx context.Context, rotatable credential.Rotatable, entry *RotationEntry) (newConfig, cleanupConfig map[string]string, delay time.Duration, err error) {
+	expiring, ok := rotatable.(credential.ExpiringRotatable)
+	if !ok {
+		return rotatable.PrepareRotation(ctx)
+	}
+	entry.mu.Lock()
+	period := entry.RotationPeriod
+	entry.mu.Unlock()
+	return expiring.PrepareRotationLasting(ctx, period+time.Duration(float64(period)*rotationJitter))
 }
 
 // logUndeclaredRotationKeys logs the keys of a source's config (kind "source")

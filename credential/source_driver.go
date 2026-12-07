@@ -216,6 +216,21 @@ type Rotatable interface {
 	CleanupRotation(ctx context.Context, cleanupConfig map[string]string) error
 }
 
+// ExpiringRotatable is implemented by a Rotatable driver whose rotated credential
+// expires by itself, and so must be made to outlast the wait for the next
+// rotation. The rotation manager calls PrepareRotationLasting in place of
+// PrepareRotation.
+type ExpiringRotatable interface {
+	Rotatable
+
+	// PrepareRotationLasting is PrepareRotation for a credential that lasts at
+	// least minLifetime, the longest the next rotation may be scheduled away. If
+	// the upstream does not allow that, it returns an error and leaves the current
+	// credential in place. A driver that wants time to retry a failed rotation
+	// adds it on top.
+	PrepareRotationLasting(ctx context.Context, minLifetime time.Duration) (newConfig map[string]string, cleanupConfig map[string]string, activateAfter time.Duration, err error)
+}
+
 // StagedRotationDiscarder is implemented by a Rotatable driver whose
 // PrepareRotation can stage (return activateAfter > 0). It turns the newConfig a
 // PrepareRotation returned into a cleanup config naming the credential that

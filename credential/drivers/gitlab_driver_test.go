@@ -759,6 +759,76 @@ func TestGitLabDriver_PrepareRotation_PAT_FastPath(t *testing.T) {
 		"driver config must be eagerly updated since old token is already revoked")
 }
 
+// A rotated source token is given an expiry that outlasts the next rotation, or
+// the rotation fails and the current token stays.
+func TestGitLabDriver_PATRotationExpiry(t *testing.T) {
+	const day = 24 * time.Hour
+	in := func(d time.Duration) string {
+		expiresAt, _ := tokenExpiry(time.Now(), d)
+		return expiresAt
+	}
+	limit := time.Now().UTC().AddDate(0, 0, 30).Format("2006-01-02")
+	limited := func(expiresAt string) (*http.Response, error) {
+		if expiresAt > limit {
+			return gitlabAnswer(http.StatusBadRequest, `{"message":"400 Bad request - Expiration date must be before `+limit+`"}`)
+		}
+		return gitlabAnswer(http.StatusOK, `{"id":11,"token":"glpat-new"}`)
+	}
+	unlimited := func(string) (*http.Response, error) {
+		return gitlabAnswer(http.StatusOK, `{"id":11,"token":"glpat-new"}`)
+	}
+
+	tests := []struct {
+		name        string
+		minLifetime time.Duration
+		self        int
+		rotate      func(expiresAt string) (*http.Response, error)
+		wantAsked   []string
+		wantErr     string
+	}{
+		{"no period given", 0, 200, unlimited, []string{in(90 * day)}, ""},
+		{"a week", 7 * day, 200, unlimited, []string{in(90 * day)}, ""},
+		{"a long period", 99 * day, 200, unlimited, []string{in(200 * day)}, ""},
+		{"longer than any token", 365 * day, 200, unlimited, nil, "set a shorter rotation_period"},
+		{"GitLab allows less, enough", 20 * day, 200, limited, []string{in(90 * day), limit}, ""},
+		{"GitLab allows less, not enough", 30 * day, 200, limited, []string{in(90 * day)}, "set a shorter rotation_period"},
+		{"refused for another reason", 7 * day, 200, func(string) (*http.Response, error) {
+			return gitlabAnswer(http.StatusBadRequest, `{"message":"400 Bad request - Token already revoked"}`)
+		}, []string{in(90 * day)}, "Token already revoked"},
+		{"answer lost", 7 * day, 200, func(string) (*http.Response, error) {
+			return nil, errors.New("connection reset")
+		}, []string{in(90 * day)}, "GitLab may still have acted on the request"},
+		{"token already rotated away", 7 * day, 401, unlimited, nil, "failed to get current PAT info"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			driver := newTestGitLabDriver("glpat-old")
+			driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					return gitlabAnswer(tc.self, `{"id":10}`)
+				}
+				assert.Equal(t, "/api/v4/personal_access_tokens/10/rotate", r.URL.Path)
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				var body map[string]string
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				asked = append(asked, body["expires_at"])
+				return tc.rotate(body["expires_at"])
+			})}
+
+			newConfig, _, _, err := driver.PrepareRotationLasting(t.Context(), tc.minLifetime)
+			assert.Equal(t, tc.wantAsked, asked)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, "glpat-old", driver.getPAT())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "glpat-new", newConfig["personal_access_token"])
+		})
+	}
+}
+
 func TestGitLabDriver_PrepareRotation_OAuth2_FastPath(t *testing.T) {
 	callCount := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

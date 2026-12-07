@@ -1138,6 +1138,40 @@ func TestRotationManager_UpdateRotationPeriodIsRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
+// expiringRotatableDriver records the lifetime each prepare was asked for.
+type expiringRotatableDriver struct {
+	mockRotatableDriver
+	minLifetimes chan time.Duration
+}
+
+func (d *expiringRotatableDriver) PrepareRotationLasting(ctx context.Context, minLifetime time.Duration) (map[string]string, map[string]string, time.Duration, error) {
+	select {
+	case d.minLifetimes <- minLifetime:
+	default:
+	}
+	return d.PrepareRotation(ctx)
+}
+
+// A driver whose rotated credential expires is told the longest the next rotation
+// may be away: the period and its jitter.
+func TestRotation_ExpiringCredentialOutlastsThePeriod(t *testing.T) {
+	driver := &expiringRotatableDriver{
+		mockRotatableDriver: mockRotatableDriver{supportsRotation: true},
+		minLifetimes:        make(chan time.Duration, 1),
+	}
+	rm, ctx, _, cleanup := createTestRotationManagerWithFactory(t, &mockDriverFactory{driver: driver})
+	defer cleanup()
+
+	require.NoError(t, rm.RegisterSource(ctx, "test-source", "mock", 100*time.Millisecond))
+
+	select {
+	case got := <-driver.minLifetimes:
+		assert.Equal(t, 105*time.Millisecond, got)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the source was not rotated")
+	}
+}
+
 // TestRotation_FailedPersistLeavesCachedSourceUntouched asserts that a rotation whose
 // persist fails does not change what the config store hands out.
 //
