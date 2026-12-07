@@ -648,7 +648,7 @@ func (ns *NamespaceStore) createMounts(ctx context.Context, storage logical.Stor
 	// Persist the mounts using the above storage entry.
 	return logical.WithTransaction(ctx, storage, func(txn logical.Storage) error {
 		for _, mount := range mounts.Entries {
-			if err := ns.core.persistMounts(ctx, storage, ns.core.mounts, mount.UUID); err != nil {
+			if err := ns.core.persistMounts(ctx, txn, ns.core.mounts, mount.UUID); err != nil {
 				return fmt.Errorf("failed to persist secret mount (path=%v): %w", mount.Path, err)
 			}
 		}
