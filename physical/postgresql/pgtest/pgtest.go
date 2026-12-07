@@ -29,7 +29,7 @@ func NewBackend(t testing.TB, conf map[string]string) *postgresql.PostgreSQLBack
 	t.Helper()
 
 	connURL := databaseURL(t)
-	table := tableName(t)
+	table := TableName(t)
 	config := map[string]string{
 		"connection_url": connURL,
 		"table":          table,
@@ -79,7 +79,9 @@ func databaseURL(t testing.TB) string {
 	return u.String()
 }
 
-func tableName(t testing.TB) string {
+// TableName returns a name no other test uses, to give several backends the
+// same tables.
+func TableName(t testing.TB) string {
 	t.Helper()
 
 	b := make([]byte, 8)

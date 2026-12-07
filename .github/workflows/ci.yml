@@ -80,6 +80,8 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+    env:
+      WARDEN_TEST_POSTGRES_URL: postgres://warden:wardenpassword@localhost:5432/warden?sslmode=disable
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -93,9 +95,12 @@ jobs:
             api/go.sum
 
       - name: Run tests
-        env:
-          WARDEN_TEST_POSTGRES_URL: postgres://warden:wardenpassword@localhost:5432/warden?sslmode=disable
         run: go test -race -coverprofile=coverage.out ./...
+
+      # The SDK's transaction suite is skipped above: it is too slow under the
+      # race detector.
+      - name: Run the storage conformance tests
+        run: go test -run TestBackend_Conformance ./physical/...
 
       # ./... stops at a nested module, so the api module runs on its own.
       - name: Run api module tests

@@ -13,6 +13,30 @@ import (
 	"github.com/stephnangue/warden/physical/postgresql/pgtest"
 )
 
+// The backend passes the SDK's suites, which every storage must.
+func TestBackend_Conformance(t *testing.T) {
+	t.Run("backend", func(t *testing.T) {
+		physical.ExerciseBackend(t, pgtest.NewBackend(t, nil))
+	})
+	t.Run("list prefix", func(t *testing.T) {
+		physical.ExerciseBackend_ListPrefix(t, pgtest.NewBackend(t, nil))
+	})
+	t.Run("transactions", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("slows the packages tested beside it under the race detector; CI runs it without")
+		}
+		// The suite runs 100 writers at once.
+		conf := map[string]string{"max_parallel": "48", "max_idle_connections": "48"}
+		physical.ExerciseTransactionalBackend(t, pgtest.NewBackend(t, conf))
+	})
+	t.Run("ha", func(t *testing.T) {
+		// Two nodes on the same tables.
+		table := pgtest.TableName(t)
+		conf := map[string]string{"table": table, "ha_table": table + "_ha", "ha_enabled": "true"}
+		physical.ExerciseHABackend(t, pgtest.NewBackend(t, conf), pgtest.NewBackend(t, conf))
+	})
+}
+
 // A node that registered its lock writes while it holds it. Once it doesn't,
 // its writes and its transactions' commits are refused, and only a write
 // marked unfenced passes.
