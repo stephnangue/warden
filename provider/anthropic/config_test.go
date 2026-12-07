@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
@@ -240,8 +239,8 @@ func largeBetaHeader() (string, int) {
 
 // The client controls this header, so the merge must stay linear in it. Dedup by
 // scanning alone took about fifteen seconds of CPU on this input — per request.
-// The bound is loose enough for a race build and a busy machine, and still an
-// order of magnitude under the quadratic time.
+// Time depends on the machine, so what is checked is that a set holding every
+// name has taken over from the scan well before a hundred of them.
 func TestBetas_MergeIsLinearInClientInput(t *testing.T) {
 	header, n := largeBetaHeader()
 	for name, p := range map[string]*betaPolicy{
@@ -249,13 +248,16 @@ func TestBetas_MergeIsLinearInClientInput(t *testing.T) {
 		"pass-through":      passThroughBetas,
 	} {
 		client := []string{header, "x"} // two lines, so pass-through leaves its fast path
-		start := time.Now()
 		got := p.merge(client)
-		elapsed := time.Since(start)
-
-		assert.Less(t, elapsed, 2*time.Second, "%s: %d names took %v", name, n, elapsed)
 		assert.Equal(t, n+1+len(p.required), strings.Count(got, ",")+1, name)
 	}
+
+	var names betaNames
+	for i := range 100 {
+		names.add(fmt.Sprintf("n%d", i))
+	}
+	assert.Len(t, names.out, 100)
+	assert.Len(t, names.seen, 100)
 }
 
 // Dedup must still hold once the scan has handed over to the set, including for
