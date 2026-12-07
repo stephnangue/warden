@@ -9,7 +9,12 @@ import (
 	"github.com/stephnangue/warden/provider/sdk/httpproxy"
 )
 
-const graphQLPath = "/api/graphql"
+const (
+	graphQLPath = "/api/graphql"
+	// glqlPath takes the same documents as graphQLPath, mutations included. It
+	// serves GitLab's own pages; through the gateway there is one endpoint.
+	glqlPath = "/api/glql"
+)
 
 var (
 	errGraphQLPath   = errors.New("GraphQL is served at /api/graphql only")
@@ -28,18 +33,31 @@ var graphQLFields = map[string]struct{}{
 	"remove_deprecated": {},
 }
 
-// refuseRequest gives requests to GitLab's GraphQL endpoint one shape: a POST
-// of a JSON object with a string query and known fields only. Which documents
-// a role may send is then a policy condition on request.data.query.
-//
-// It reads req.Data, which core filled from the URL and the body before
-// policy, and never the body itself; it allocates nothing. Every other path
-// passes.
-func refuseRequest(req *logical.Request, _ string, _ map[string]any) (int, error) {
+// refuseRequest refuses what the gateway does not forward: a GraphQL request
+// of another shape than refuseGraphQL's, and a request that manages the
+// credentials of the injected token's user (managesOwnCredentials).
+func refuseRequest(req *logical.Request, _ string, state map[string]any) (int, error) {
 	api, ok := httpproxy.PathAfterGateway(req.HTTPRequest.URL.Path)
-	if !ok || !strings.HasPrefix(api, graphQLPath) {
+	if !ok {
 		return 0, nil
 	}
+	if strings.HasPrefix(api, graphQLPath) || strings.HasPrefix(api, glqlPath) {
+		return refuseGraphQL(req, api)
+	}
+	if managesOwnCredentials(req, api, state) {
+		return http.StatusForbidden, errOwnCredentials
+	}
+	return 0, nil
+}
+
+// refuseGraphQL gives requests to GitLab's GraphQL endpoint one shape: a POST
+// of a JSON object with a string query and known fields only. Which documents
+// a role may send is then a policy condition on request.data.query, except
+// those that manage the injected token's user's credentials, which none may.
+//
+// It reads req.Data, which core filled from the URL and the body before
+// policy, and never the body itself; it allocates nothing.
+func refuseGraphQL(req *logical.Request, api string) (int, error) {
 	if api != graphQLPath {
 		return http.StatusBadRequest, errGraphQLPath
 	}
@@ -50,7 +68,8 @@ func refuseRequest(req *logical.Request, _ string, _ map[string]any) (int, error
 		return http.StatusUnsupportedMediaType, errGraphQLType
 	}
 	// A JSON array body (a batch) puts nothing in req.Data, so it has no query.
-	if _, ok := req.Data["query"].(string); !ok {
+	query, ok := req.Data["query"].(string)
+	if !ok {
 		return http.StatusBadRequest, errGraphQLQuery
 	}
 	// A _json field is the other way to send a batch.
@@ -58,6 +77,9 @@ func refuseRequest(req *logical.Request, _ string, _ map[string]any) (int, error
 		if _, ok := graphQLFields[k]; !ok {
 			return http.StatusBadRequest, errGraphQLField
 		}
+	}
+	if mutatesOwnCredentials(query) {
+		return http.StatusForbidden, errOwnCredentials
 	}
 	return 0, nil
 }
