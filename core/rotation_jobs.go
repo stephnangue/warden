@@ -72,7 +72,7 @@ func (j *prepareJob) Execute() error {
 		// Fast path: activation already done inline by prepareSource/prepareSpec
 		entry.State = StateIdle
 		entry.LastRotation = now
-		entry.NextAction = now.Add(jitterDuration(entry.RotationPeriod, 0.05))
+		entry.NextAction = now.Add(jitterDuration(entry.RotationPeriod, rotationJitter))
 		entry.Attempts = 0
 		entry.LastError = ""
 		entry.clearStagedFields()
@@ -259,7 +259,7 @@ func (j *activateJob) Execute() error {
 	entry.clearStagedFields()
 	entry.State = StateIdle
 	entry.LastRotation = now
-	entry.NextAction = now.Add(jitterDuration(entry.RotationPeriod, 0.05))
+	entry.NextAction = now.Add(jitterDuration(entry.RotationPeriod, rotationJitter))
 	entry.Attempts = 0
 	entry.LastError = ""
 
