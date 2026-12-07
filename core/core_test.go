@@ -19,6 +19,7 @@ import (
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core/seal"
 	"github.com/stephnangue/warden/logger"
+	"github.com/stephnangue/warden/physical/pebbledb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -103,6 +104,51 @@ func TestAutoInit_FirstBoot(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, e, "the storage it initialized, left as it is")
 	assert.Equal(t, "kept", string(e.Value))
+}
+
+// A core on a pebbledb directory finds what the one before it left there: it
+// unseals with the same key, and has its mounts, its namespaces and its data.
+func TestCore_RestartOnPebbleDB(t *testing.T) {
+	ctx := rootCtx()
+	dir := t.TempDir()
+	accessors := func(c *Core) (all []string) {
+		for _, entry := range c.mounts.Entries {
+			all = append(all, entry.Accessor)
+		}
+		return all
+	}
+	start := func() (*Core, func()) {
+		phys, err := pebbledb.NewBackend(map[string]string{"path": dir}, nil)
+		require.NoError(t, err)
+		c := createHACoreWith(t, phys, nil, "http://node1:8400", func(conf *CoreConfig) { conf.StorageType = "pebbledb" })
+		return c, func() {
+			require.NoError(t, c.Shutdown())
+			require.NoError(t, phys.(io.Closer).Close())
+		}
+	}
+
+	c, stop := start()
+	_, sealKey := initAndUnsealCore(t, c)
+	ns, err := c.namespaceStore.ModifyNamespaceByPath(ctx, "team", nil)
+	require.NoError(t, err)
+	mounts := accessors(c)
+	require.NotEmpty(t, mounts)
+	require.NoError(t, NamespaceView(c.barrier, ns).Put(ctx, &sdklogical.StorageEntry{Key: "test/marker", Value: []byte("kept")}))
+	stop()
+
+	c, stop = start()
+	defer stop()
+	require.True(t, c.Sealed())
+	unsealCore(t, c, sealKey)
+	assert.ElementsMatch(t, mounts, accessors(c))
+	found, err := c.namespaceStore.GetNamespaceByPath(ctx, "team")
+	require.NoError(t, err)
+	require.NotNil(t, found)
+	assert.Equal(t, ns.UUID, found.UUID)
+	entry, err := NamespaceView(c.barrier, found).Get(ctx, "test/marker")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, "kept", string(entry.Value))
 }
 
 // A seal that can't encrypt fails the init before anything is written: the
