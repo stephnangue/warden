@@ -86,6 +86,40 @@ func TestBuildStorage_RequiresTransactions(t *testing.T) {
 	}
 }
 
+// A pebbledb storage is built from its config, without HA, and what it doesn't
+// support stops the start. Closed, its directory can be opened again.
+func TestBuildStorage_PebbleDB(t *testing.T) {
+	logger := buildGatedLogger(&config.Config{})
+	dir := filepath.Join(t.TempDir(), "data")
+	build := func(block config.StorageBlock) (phy.Backend, error) {
+		block.Type = "pebbledb"
+		return buildStorage(&config.Config{Storage: &block}, logger)
+	}
+
+	for want, block := range map[string]config.StorageBlock{
+		"missing or empty parameter 'path'":                       {},
+		"pebbledb does not support high availability":             {Path: dir, HAEnabled: "true"},
+		`unknown parameter "connection_url" for pebbledb storage`: {Path: dir, ConnectionUrl: "postgres://db"},
+	} {
+		_, err := build(block)
+		require.ErrorContains(t, err, "error initializing storage of type pebbledb: "+want)
+	}
+
+	var out bytes.Buffer
+	storage, err := build(config.StorageBlock{Path: dir})
+	require.NoError(t, err)
+	_, ha := storage.(phy.HABackend)
+	assert.False(t, ha)
+	_, err = build(config.StorageBlock{Path: dir})
+	require.ErrorContains(t, err, "is another process using it?")
+
+	closeStorage(storage, &out)
+	storage, err = build(config.StorageBlock{Path: dir})
+	require.NoError(t, err)
+	closeStorage(storage, &out)
+	assert.Empty(t, out.String())
+}
+
 // Every registered auth method describes itself, and nothing else does. Only
 // oidc admits people only, and takes no raw credential. A credential proves
 // its holder's key only when it is a ticket bound to a key or a certificate
