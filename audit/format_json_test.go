@@ -1414,7 +1414,7 @@ func goldenEntries() []goldenEntry {
 				PrincipalID: "agent-7", AliasName: "alias-7", SponsoredBy: "group:sponsors",
 				Actors: []ActorRef{{Subject: "orchestrator", Issuer: "https://idp.example.com"}, {Subject: "gateway"}},
 				User: &UserAttribution{
-					Subject: "carol", TokenID: "tok-user", NamespaceID: "ns-1", NamespacePath: "team-a/",
+					Subject: "carol", MountAccessor: "auth_jwt_2", TokenID: "tok-user", NamespaceID: "ns-1", NamespacePath: "team-a/",
 					Actors: []ActorRef{{Subject: "portal"}},
 				},
 				Discovery: &DiscoveryAuth{

@@ -168,13 +168,13 @@ func (d *GitLabDriver) MintCredentialForUser(ctx context.Context, spec *credenti
 		return nil, nil, 0, "", err
 	}
 
-	userID := strconv.FormatInt(owner, 10)
+	userID := strconv.FormatInt(owner.ID, 10)
 	m := granularMint{
 		kind:   "impersonation token",
 		path:   gitlabImpersonationTokensPath(userID),
 		tokens: gitlabImpersonationTokensPath(userID),
 		ttl:    credential.GetDuration(spec.Config, "ttl", types.GitLabUserTokenDefaultTTL),
-		owner:  owner,
+		owner:  owner.ID,
 	}
 	if method == types.GitLabMintMethodUserPersonal {
 		m.kind = "personal access token of the user"
@@ -187,6 +187,10 @@ func (d *GitLabDriver) MintCredentialForUser(ctx context.Context, spec *credenti
 	}
 	metadata["delegated_user"] = user.Value
 	metadata["gitlab_user_id"] = userID
+	// For whoever reads the audit log. A username can change; the ID does not.
+	if owner.Username != "" {
+		metadata["gitlab_username"] = owner.Username
+	}
 
 	return rawData, metadata, min(m.ttl, granted), mintLeaseID(method, userID, rawData["token_id"].(string), nil), nil
 }
@@ -195,6 +199,7 @@ func (d *GitLabDriver) MintCredentialForUser(ctx context.Context, spec *credenti
 // out stays nil, which is not the same as false.
 type gitlabUser struct {
 	ID         int64             `json:"id"`
+	Username   string            `json:"username"`
 	State      *string           `json:"state"`
 	Locked     *bool             `json:"locked"`
 	Bot        *bool             `json:"bot"`
@@ -211,86 +216,86 @@ type gitlabIdentity struct {
 // does. The checks below would pass on what is missing.
 var errGitLabNotAdmin = errors.New("gitlab: the user lookup left out what only an administrator sees: the source's personal access token must be an administrator's, with the admin_mode scope where the instance uses admin mode")
 
-// lookUpUser returns the GitLab ID of the account user's claim names, if the spec
-// may act for it. A refusal wraps credential.ErrUserNotAllowed, and no error or log
-// line repeats the claim.
-func (d *GitLabDriver) lookUpUser(ctx context.Context, specCfg credential.Config, user *credential.ActingUser) (int64, error) {
+// lookUpUser returns the GitLab account user's claim names, if the spec may act for
+// it. A refusal wraps credential.ErrUserNotAllowed, and no error or log line repeats
+// the claim.
+func (d *GitLabDriver) lookUpUser(ctx context.Context, specCfg credential.Config, user *credential.ActingUser) (*gitlabUser, error) {
 	key := gitlabUserKey{
 		lookup:   specCfg.Get(types.GitLabUserLookupKey),
 		provider: specCfg.Get(types.GitLabIdentityProviderKey),
 		value:    user.Value,
 	}
 	if !key.wellFormed() {
-		return 0, fmt.Errorf("gitlab: the user's %q claim cannot name a GitLab account by %s=%s: %w",
+		return nil, fmt.Errorf("gitlab: the user's %q claim cannot name a GitLab account by %s=%s: %w",
 			user.Claim, types.GitLabUserLookupKey, key.lookup, credential.ErrUserNotAllowed)
 	}
 	if err := d.refusedUsers.get(key, time.Now()); err != nil {
-		return 0, err
+		return nil, err
 	}
-	id, err := d.findUser(ctx, key)
+	account, err := d.findUser(ctx, key)
 	if errors.Is(err, credential.ErrUserNotAllowed) {
 		d.refusedUsers.add(key, err, time.Now())
 	}
-	return id, err
+	return account, err
 }
 
 // findUser asks GitLab for the account key names and checks it.
-func (d *GitLabDriver) findUser(ctx context.Context, key gitlabUserKey) (int64, error) {
+func (d *GitLabDriver) findUser(ctx context.Context, key gitlabUserKey) (*gitlabUser, error) {
 	var found gitlabUser
 	if key.lookup == types.GitLabLookupID {
 		body, status, err := d.sendGitLabRequest(ctx, http.MethodGet, gitlabUsersPath+"/"+key.value, nil, nil, httputil.RetryIdempotent)
 		if status == http.StatusNotFound && err != nil && strings.Contains(strings.ToLower(err.Error()), "404 user not found") {
-			return 0, fmt.Errorf("gitlab: GitLab has no account for the user: %w", credential.ErrUserNotAllowed)
+			return nil, fmt.Errorf("gitlab: GitLab has no account for the user: %w", credential.ErrUserNotAllowed)
 		}
 		if err != nil {
-			return 0, d.lookupFailed(status, err)
+			return nil, d.lookupFailed(status, err)
 		}
 		if json.Unmarshal(body, &found) != nil {
-			return 0, errors.New("gitlab: failed to parse the user lookup")
+			return nil, errors.New("gitlab: failed to parse the user lookup")
 		}
 		if strconv.FormatInt(found.ID, 10) != key.value {
-			return 0, errors.New("gitlab: the user lookup answered with another user")
+			return nil, errors.New("gitlab: the user lookup answered with another user")
 		}
 	} else {
 		query := url.Values{"extern_uid": {key.value}, "provider": {key.provider}, "per_page": {"2"}}
 		body, status, err := d.sendGitLabRequest(ctx, http.MethodGet, gitlabUsersPath+"?"+query.Encode(), nil, nil, httputil.RetryIdempotent)
 		if err != nil {
-			return 0, d.lookupFailed(status, err)
+			return nil, d.lookupFailed(status, err)
 		}
 		var users []gitlabUser
 		if json.Unmarshal(body, &users) != nil {
-			return 0, errors.New("gitlab: failed to parse the user lookup")
+			return nil, errors.New("gitlab: failed to parse the user lookup")
 		}
 		switch len(users) {
 		case 0:
-			return 0, fmt.Errorf("gitlab: GitLab has no account for the user: %w", credential.ErrUserNotAllowed)
+			return nil, fmt.Errorf("gitlab: GitLab has no account for the user: %w", credential.ErrUserNotAllowed)
 		case 1:
 			found = users[0]
 		default:
-			return 0, fmt.Errorf("gitlab: more than one GitLab account matches the user: %w", credential.ErrUserNotAllowed)
+			return nil, fmt.Errorf("gitlab: more than one GitLab account matches the user: %w", credential.ErrUserNotAllowed)
 		}
 		// GitLab ignores letter case here, and a filter it does not apply would
 		// answer with anyone. What it stored has to be the claim itself.
 		if found.Identities == nil {
-			return 0, errGitLabNotAdmin
+			return nil, errGitLabNotAdmin
 		}
 		if !found.hasIdentity(key.provider, key.value) {
-			return 0, fmt.Errorf("gitlab: GitLab has no account for the user: %w", credential.ErrUserNotAllowed)
+			return nil, fmt.Errorf("gitlab: GitLab has no account for the user: %w", credential.ErrUserNotAllowed)
 		}
 	}
 
 	if found.ID <= 0 || found.State == nil || found.Locked == nil || found.Bot == nil || found.IsAdmin == nil {
-		return 0, errGitLabNotAdmin
+		return nil, errGitLabNotAdmin
 	}
 	switch {
 	case *found.State != "active" || *found.Locked:
-		return 0, fmt.Errorf("gitlab: the user's GitLab account is not active: %w", credential.ErrUserNotAllowed)
+		return nil, fmt.Errorf("gitlab: the user's GitLab account is not active: %w", credential.ErrUserNotAllowed)
 	case *found.Bot:
-		return 0, fmt.Errorf("gitlab: the user's GitLab account is not a person's: %w", credential.ErrUserNotAllowed)
+		return nil, fmt.Errorf("gitlab: the user's GitLab account is not a person's: %w", credential.ErrUserNotAllowed)
 	case *found.IsAdmin:
-		return 0, fmt.Errorf("gitlab: the user is a GitLab administrator, whom no token acts for: %w", credential.ErrUserNotAllowed)
+		return nil, fmt.Errorf("gitlab: the user is a GitLab administrator, whom no token acts for: %w", credential.ErrUserNotAllowed)
 	}
-	return found.ID, nil
+	return &found, nil
 }
 
 // hasIdentity reports whether the account is linked to exactly uid at provider.

@@ -27,7 +27,7 @@ func TestUserAttribution_JSONCompat(t *testing.T) {
 	b, err = json.Marshal(&Auth{
 		Actors: []ActorRef{{Subject: "orchestrator", Issuer: "https://idp.example.com"}},
 		User: &UserAttribution{
-			Subject: "alice", TokenID: "t1", NamespaceID: "ns-77c0d4",
+			Subject: "alice", MountAccessor: "auth_jwt_2", TokenID: "t1", NamespaceID: "ns-77c0d4",
 			NamespacePath: "team-payments/orders/",
 			Actors:        []ActorRef{{Subject: "broker-beta", Issuer: "https://idp.example.com"}},
 		},
@@ -36,7 +36,7 @@ func TestUserAttribution_JSONCompat(t *testing.T) {
 		t.Fatal(err)
 	}
 	want = `{"actors":[{"subject":"orchestrator","issuer":"https://idp.example.com"}],` +
-		`"user":{"subject":"alice","token_id":"t1","namespace_id":"ns-77c0d4",` +
+		`"user":{"subject":"alice","mount_accessor":"auth_jwt_2","token_id":"t1","namespace_id":"ns-77c0d4",` +
 		`"namespace_path":"team-payments/orders/",` +
 		`"actors":[{"subject":"broker-beta","issuer":"https://idp.example.com"}]}}`
 	if string(b) != want {

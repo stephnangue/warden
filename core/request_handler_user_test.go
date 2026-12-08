@@ -294,6 +294,8 @@ func TestStampUserAttribution(t *testing.T) {
 		// it matches the sub of a default-profile delegation assertion.
 		assert.Equal(t, userTE.PrincipalID, entry.Auth.User.Subject)
 		assert.NotContains(t, entry.Auth.User.Subject, "wid:", "user attribution must be the raw sub, not the wid composite")
+		require.NotEmpty(t, userMount.Accessor)
+		assert.Equal(t, userMount.Accessor, entry.Auth.User.MountAccessor)
 		assert.Equal(t, userTE.ID, entry.Auth.User.TokenID)
 		assert.Equal(t, userTE.NamespaceID, entry.Auth.User.NamespaceID)
 

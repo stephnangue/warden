@@ -885,7 +885,7 @@ func userTokenSpec(extra map[string]string) *credential.CredSpec {
 }
 
 const (
-	gitlabAlice        = `{"id":2,"state":"active","locked":false,"bot":false,"is_admin":false,"identities":[{"provider":"openid_connect","extern_uid":"Alice+Sub&1"}]}`
+	gitlabAlice        = `{"id":2,"username":"alice","state":"active","locked":false,"bot":false,"is_admin":false,"identities":[{"provider":"openid_connect","extern_uid":"Alice+Sub&1"}]}`
 	gitlabUserCreated  = `{"id":58,"token":"glpat-user","user_id":2,"granular_scopes":[{"access":"selected_memberships","permissions":["read_job"],"project_id":6}]}`
 	gitlabAliceLookup  = "GET /api/v4/users?extern_uid=Alice%2BSub%261&per_page=2&provider=openid_connect"
 	gitlabAliceImperso = "POST /api/v4/users/2/impersonation_tokens"
@@ -949,6 +949,7 @@ func TestGitLabDriver_MintCredentialForUser(t *testing.T) {
 			assert.Equal(t, spec.Config.Get("mint_method"), metadata["token_kind"])
 			assert.Equal(t, tc.claim, metadata["delegated_user"])
 			assert.Equal(t, "2", metadata["gitlab_user_id"])
+			assert.Equal(t, "alice", metadata["gitlab_username"])
 			assert.Equal(t, "6", metadata["project_ids"])
 		})
 	}

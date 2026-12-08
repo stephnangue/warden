@@ -371,9 +371,10 @@ func stampDiscovery(entry *audit.LogEntry, req *logical.Request) {
 
 // stampUserAttribution records the secondary (user) principal onto an audit
 // entry's Auth block for per-user attribution — so a mint performed for a user is
-// traceable to that user, with the namespace, role and verified act chain a
-// delegation assertion asserts for it. It is a no-op when the request carried no
-// user principal. Identity only: the raw user credential is never logged.
+// traceable to that user, with the auth mount that verified them, and the
+// namespace and verified act chain a delegation assertion asserts for them. It is
+// a no-op when the request carried no user principal. Identity only: the raw user
+// credential is never logged.
 func stampUserAttribution(entry *audit.LogEntry, req *logical.Request) {
 	if entry == nil || req == nil || req.User == nil || req.User.TokenEntry == nil {
 		return
@@ -384,6 +385,7 @@ func stampUserAttribution(entry *audit.LogEntry, req *logical.Request) {
 	ute := req.User.TokenEntry
 	entry.Auth.User = &audit.UserAttribution{
 		Subject:       ute.PrincipalID,
+		MountAccessor: ute.MountAccessor,
 		TokenID:       ute.ID,
 		NamespaceID:   ute.NamespaceID,
 		NamespacePath: ute.NamespacePath,
