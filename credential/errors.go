@@ -112,6 +112,11 @@ var (
 	// Wrapping errors never repeat the refused value.
 	ErrUserNotAllowed = errors.New("the verified user is not one this credential spec may act for")
 
+	// ErrUserClaimsChanged is returned (wrapped) to a request that joined a mint
+	// made for its user's former claims. GetErrorCode maps it to 503: the same
+	// request succeeds when sent again.
+	ErrUserClaimsChanged = errors.New("the user's claims changed while the credential was issued; try again")
+
 	// ErrChainedSecretRejected is returned (wrapped) by a chained-secret consuming
 	// driver when the downstream rejects the fetched secret — e.g. an OAuth
 	// invalid_client, or a 401 from a resource. It signals the manager that a

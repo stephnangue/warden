@@ -93,7 +93,7 @@ func GCPDelegatedAccessSpecError(specCfg, sourceCfg credential.Config) error {
 	if actor := specCfg.Get(credential.ConfigActorTokenSource); actor != "" && actor != credential.SourceNone {
 		return fmt.Errorf("'%s' does not apply to mint_method=%s", credential.ConfigActorTokenSource, types.GCPMintMethodDelegated)
 	}
-	claim := specCfg.Get(types.DelegatedUserClaimKey)
+	claim := specCfg.Get(credential.DelegatedUserClaimKey)
 	listed := false
 	for _, k := range credential.AssertionUserClaimKeys(specCfg) {
 		if k == claim {
@@ -103,7 +103,7 @@ func GCPDelegatedAccessSpecError(specCfg, sourceCfg credential.Config) error {
 	}
 	if !listed {
 		return fmt.Errorf("'%s' names %q, which must also be listed in %s so the verified user's value reaches the mint",
-			types.DelegatedUserClaimKey, claim, credential.ConfigAssertionUserClaims)
+			credential.DelegatedUserClaimKey, claim, credential.ConfigAssertionUserClaims)
 	}
 	// The pool lets only an assertion carrying the derived gcp-dwd: resource sign
 	// as the delegating account. A spec naming its own resource, or a profile that
@@ -130,7 +130,7 @@ func resolveDelegatedSubject(userClaims map[string]string, claim string, domains
 		// closed on an absent fact before the mint, so this is a spec the store
 		// should not have accepted rather than a user to refuse.
 		return "", fmt.Errorf("gcp: '%s' names %q, which is not among the user's projected claims; list it in %s",
-			types.DelegatedUserClaimKey, claim, credential.ConfigAssertionUserClaims)
+			credential.DelegatedUserClaimKey, claim, credential.ConfigAssertionUserClaims)
 	}
 	if len(raw) > gcpMaxDelegatedUserLen || !gcpDelegatedUserPattern.MatchString(raw) {
 		return "", fmt.Errorf("gcp: the user's %q claim is not an address a Workspace user can have: %w", claim, credential.ErrUserNotAllowed)
@@ -246,7 +246,7 @@ func (d *GCPDriver) mintDelegatedAccessToken(ctx context.Context, spec *credenti
 	if err != nil {
 		return nil, nil, 0, "", fmt.Errorf("gcp: %w", err)
 	}
-	user, err := resolveDelegatedSubject(inputs.UserClaims, spec.Config.Get(types.DelegatedUserClaimKey), domains)
+	user, err := resolveDelegatedSubject(inputs.UserClaims, spec.Config.Get(credential.DelegatedUserClaimKey), domains)
 	if err != nil {
 		return nil, nil, 0, "", err
 	}

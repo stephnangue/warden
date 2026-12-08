@@ -83,23 +83,19 @@ type Caller struct {
 	// needs exchange fails closed at mint time.
 	ResolveInputs func(ctx context.Context, specName string) (*ExchangeInputs, error)
 
-	// User is the secondary (user) principal for per-user credential chaining, or
-	// nil for an agent-only request. It is identity for scoping only — never an
-	// authorizer — and carries just the user token id, the one datum the manager
-	// (this package) needs and cannot reach across the import boundary. The user's
-	// identity and login-derived metadata are NOT duplicated here: core reads them
-	// from the request's user token entry at the point of use (the assertion's user
-	// level and the audit stamp). Built by core.
+	// User is the secondary (user) principal, or nil for an agent-only request. It
+	// scopes the cache for every spec, and is whom a spec that acts for a user acts
+	// for (ResolveActingUser). It never authorizes: whether this agent may act for
+	// this user is policy's decision, made before the mint. Built by core.
 	User *UserContext
 }
 
-// UserContext identifies the secondary (user) principal to the mint pipeline. It
-// deliberately carries only the token id and TTL, NOT a *logical.TokenEntry: the
-// logical package already imports credential (logical.Request.Credential is a
-// *credential.Credential), so a token entry on a credential type would form a
-// credential→logical→credential import cycle. Anything richer about the user
-// (identity subject, metadata) is read by core from the request's user token entry
-// where it is consumed (the assertion's user level), not projected here.
+// UserContext is the verified secondary (user) principal, as the mint pipeline
+// sees it. It is not a *logical.TokenEntry: the logical package already imports
+// credential (logical.Request.Credential is a *credential.Credential), so a token
+// entry on a credential type would form a credential→logical→credential import
+// cycle. An assertion's user level does not come from here: core builds it from
+// the request's user token entry.
 type UserContext struct {
 	// TokenID is the user token's ID — the per-user credential-cache dimension,
 	// mirroring the agent's Caller.TokenID (both principals keyed by token id, not
@@ -113,6 +109,24 @@ type UserContext struct {
 	// principal evicts the entry and stops new mints. Zero means "no bound from the
 	// user side".
 	TokenTTL time.Duration
+
+	// Subject is the user's principal, and MountAccessor the auth mount that
+	// verified it.
+	Subject       string
+	MountAccessor string
+
+	// Claims are the user's attributes as the auth mount maps them now. Requests
+	// share the map: it is read, never written.
+	Claims map[string]string
+}
+
+// Claim returns the named claim of the user, or "" when there is none. "sub" is
+// the principal, as it is in assertion_user_claims.
+func (u *UserContext) Claim(name string) string {
+	if name == "sub" {
+		return u.Subject
+	}
+	return u.Claims[name]
 }
 
 // chainDepthCtxKey carries the current secret_spec recursion depth on the context.

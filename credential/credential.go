@@ -107,6 +107,10 @@ type Credential struct {
 	// (e.g. "subject", "actor") that audit logs in clear. Never put secret material
 	// here — that belongs in Data, which audit HMAC-salts.
 	Metadata map[string]string
+
+	// ActingFor is the user this credential acts for, nil for a spec that acts for
+	// none. A cached credential is served to no one else.
+	ActingFor *ActingUser
 }
 
 // IsExpired reports whether the credential should no longer be served: its lease

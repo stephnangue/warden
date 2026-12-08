@@ -479,7 +479,8 @@ func (b *SystemBackend) checkSystemManagedSpecConfig(specType string, incoming, 
 	return nil
 }
 
-// maskSpecConfig masks sensitive config fields based on the credential type
+// maskSpecConfig masks sensitive config fields based on the credential type, and
+// shows the auth mount a spec pins its user to by path (showActingUserMount)
 func (b *SystemBackend) maskSpecConfig(specType string, config map[string]string) map[string]string {
 	if config == nil {
 		return nil
@@ -503,7 +504,9 @@ func (b *SystemBackend) maskSpecConfig(specType string, config map[string]string
 	// A secret the type says the spec holds is masked whether or not its list
 	// names it: the two are declared apart, and a list that misses one would
 	// hand the secret to every reader.
-	return maskFields(config, sensitiveFields, b.core.specStoredSecrets(specType, credential.NewConfig(config)))
+	masked := maskFields(config, sensitiveFields, b.core.specStoredSecrets(specType, credential.NewConfig(config)))
+	b.core.showActingUserMount(masked)
+	return masked
 }
 
 // Credential Source Handlers
@@ -867,6 +870,9 @@ func (b *SystemBackend) handleCredentialSpecCreate(ctx context.Context, req *log
 	if err := b.checkSystemManagedSpecConfig(specType, specConfig, nil); err != nil {
 		return logical.ErrorResponse(err), nil
 	}
+	if err := b.core.storeActingUserMount(ctx, specConfig); err != nil {
+		return logical.ErrorResponse(err), nil
+	}
 
 	b.logger.Info("creating credential spec",
 		logger.String("name", name),
@@ -919,6 +925,7 @@ func (b *SystemBackend) handleCredentialSpecCreate(ctx context.Context, req *log
 		"message":         fmt.Sprintf("Successfully created credential spec %s", name),
 	}
 	appendWarnings(data, b.core.assertionTTLWarnings(spec.Config)...)
+	appendWarnings(data, b.core.actingUserWarnings(ctx, spec.Config)...)
 	appendWarnings(data, keylessWarnings...)
 	b.core.logKeylessWarnings(keylessKindSpec, name, keylessWarnings)
 	return b.respondCreated(data), nil
@@ -1050,6 +1057,9 @@ func (b *SystemBackend) handleCredentialSpecUpdate(ctx context.Context, req *log
 		if err := refuseUnbackedMask(newConfig, spec.Config); err != nil {
 			return logical.ErrorResponse(err), nil
 		}
+		if err := b.core.storeActingUserMount(ctx, newConfig); err != nil {
+			return logical.ErrorResponse(err), nil
+		}
 		for k, v := range newConfig {
 			if v == maskValue {
 				continue
@@ -1135,6 +1145,7 @@ func (b *SystemBackend) handleCredentialSpecUpdate(ctx context.Context, req *log
 		"message": fmt.Sprintf("Successfully updated credential spec %s", name),
 	}
 	appendWarnings(data, b.core.assertionTTLWarnings(updatedSpec.Config)...)
+	appendWarnings(data, b.core.actingUserWarnings(ctx, updatedSpec.Config)...)
 	appendWarnings(data, keylessWarnings...)
 	b.core.logKeylessWarnings(keylessKindSpec, name, keylessWarnings)
 	return b.respondSuccess(data), nil

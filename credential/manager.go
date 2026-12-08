@@ -205,14 +205,21 @@ const secretCacheMaxEntries = 10_000
 // and maps it points to.
 var credentialStructBytes = int64(reflect.TypeFor[Credential]().Size())
 
+// actingUserBytes is the size of an ActingUser itself.
+var actingUserBytes = int64(reflect.TypeFor[ActingUser]().Size())
+
 // credentialCost is the credential cache cost of cred: its approximate size in
-// memory, the struct, its strings and its data and metadata maps, so the
-// cache's budget is bytes it really holds. It runs once per mint, before the
-// credential is shared, and allocates nothing.
+// memory, the struct, its strings, its data and metadata maps and the user it
+// acts for, so the cache's budget is bytes it really holds. It runs once per
+// mint, before the credential is shared, and allocates nothing.
 func credentialCost(cred *Credential) int64 {
-	return credentialStructBytes + int64(len(cred.CredentialID)+len(cred.Type)+len(cred.Category)+
+	cost := credentialStructBytes + int64(len(cred.CredentialID)+len(cred.Type)+len(cred.Category)+
 		len(cred.LeaseID)+len(cred.TokenID)+len(cred.SourceName)+len(cred.SourceType)+len(cred.SpecName)) +
 		cachesize.StringMapBytes(cred.Data) + cachesize.StringMapBytes(cred.Metadata)
+	if u := cred.ActingFor; u != nil {
+		cost += actingUserBytes + int64(len(u.Claim)+len(u.Value)+len(u.MountAccessor))
+	}
+	return cost
 }
 
 // ManagerOption tunes a Manager when it is created.
@@ -371,7 +378,8 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 	// its own, and non-revocable credentials (e.g. exchanged bearer tokens) are
 	// not tracked by the expiration manager, so IsExpired is the guard that keeps
 	// a stale token from being served past its lifetime.
-	if cred, found := m.cache.Get(cacheKey); found && !cred.IsExpired() {
+	// So is one that acts for another user than the caller's.
+	if cred, found := m.cache.Get(cacheKey); found && !cred.IsExpired() && cred.servesUser(caller.User) {
 		return cred, nil
 	}
 
@@ -379,9 +387,9 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 	// issueFlight runs it detached from the request that started it, bounded by the
 	// issuance timeout and ended when the manager stops, so the first caller giving
 	// up does not fail the others; each caller waits on its own ctx.
-	return m.issueFlight.Do(ctx, cacheKey, func(ctx context.Context) (*Credential, error) {
+	cred, err := m.issueFlight.Do(ctx, cacheKey, func(ctx context.Context) (*Credential, error) {
 		// Double-check cache in case another goroutine just added it
-		if cred, found := m.cache.Get(cacheKey); found && !cred.IsExpired() {
+		if cred, found := m.cache.Get(cacheKey); found && !cred.IsExpired() && cred.servesUser(caller.User) {
 			return cred, nil
 		}
 
@@ -469,6 +477,12 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 
 		return cred, nil
 	})
+	if err == nil && !cred.servesUser(caller.User) {
+		// The mint this caller joined was started for the same user token when its
+		// claims named someone else.
+		return nil, fmt.Errorf("spec %q: %w", specName, ErrUserClaimsChanged)
+	}
+	return cred, err
 }
 
 // issueCredential performs the actual credential issuance from the source. It runs
@@ -520,17 +534,21 @@ func (m *Manager) issueBound(ctx context.Context, caller Caller, bound boundSpec
 	// token, and retry once if the provider rejects it. Other specs use the
 	// simple mint path unchanged.
 	if needsRefreshTokenWriteBack(spec) {
-		return m.issueWithWriteBack(ctx, specName, driver, inputs)
+		return m.issueWithWriteBack(ctx, caller, specName, driver, inputs)
 	}
 
-	return m.mintAndParse(ctx, spec, driver, inputs)
+	return m.mintAndParse(ctx, caller, spec, driver, MintWith{Exchange: inputs}, nil)
 }
 
 // mintAndParse mints a credential and parses it, with orphaned-lease cleanup on
-// failure. This is the simple path for specs that do not rotate a refresh token.
-func (m *Manager) mintAndParse(ctx context.Context, spec *CredSpec, driver SourceDriver, inputs *ExchangeInputs) (*Credential, error) {
+// failure. Every mint for a request ends here. beforeParse, when set, sees the raw
+// data first, and may take keys out of it.
+func (m *Manager) mintAndParse(ctx context.Context, caller Caller, spec *CredSpec, driver SourceDriver, with MintWith, beforeParse func(rawData map[string]interface{})) (*Credential, error) {
 	var cred *Credential
-	err := m.mintingService.MintWithCleanup(ctx, driver, spec, inputs, func(rawData, metadata map[string]interface{}, leaseTTL time.Duration, leaseID string) error {
+	actingFor, err := m.mintingService.MintWithCleanup(ctx, driver, spec, caller.User, with, func(rawData, metadata map[string]interface{}, leaseTTL time.Duration, leaseID string) error {
+		if beforeParse != nil {
+			beforeParse(rawData)
+		}
 		var parseErr error
 		cred, parseErr = m.credentialParser.ParseAndValidate(ctx, spec, rawData, metadata, leaseTTL, leaseID, driver)
 		return parseErr
@@ -538,6 +556,7 @@ func (m *Manager) mintAndParse(ctx context.Context, spec *CredSpec, driver Sourc
 	if err != nil {
 		return nil, err
 	}
+	cred.ActingFor = actingFor
 	return cred, nil
 }
 
@@ -602,7 +621,7 @@ func (m *Manager) issueChained(ctx context.Context, caller Caller, bound boundSp
 			if err != nil {
 				return nil, err
 			}
-			return m.mintFromSecret(ctx, spec, driver, material)
+			return m.mintAndParse(ctx, caller, spec, driver, MintWith{Secret: &material}, nil)
 		})
 }
 
@@ -624,7 +643,7 @@ func (m *Manager) issueChainedExchange(ctx context.Context, caller Caller, bound
 			if err != nil {
 				return nil, err
 			}
-			return m.mintFromSecretWithExchange(ctx, spec, driver, inputs, material)
+			return m.mintAndParse(ctx, caller, spec, driver, MintWith{Exchange: inputs, Secret: &material}, nil)
 		})
 }
 
@@ -1257,44 +1276,12 @@ func (m *Manager) resolveSecretField(bound boundSpec, credB *Credential) string 
 	return ""
 }
 
-// mintFromSecret mints the consuming credential from fetched secret material, with
-// orphaned-lease cleanup on failure. Mirrors mintAndParse for the chaining path.
-func (m *Manager) mintFromSecret(ctx context.Context, spec *CredSpec, driver SourceDriver, material SecretMaterial) (*Credential, error) {
-	var cred *Credential
-	err := m.mintingService.MintFromSecretWithCleanup(ctx, driver, spec, material, func(rawData, metadata map[string]interface{}, leaseTTL time.Duration, leaseID string) error {
-		var parseErr error
-		cred, parseErr = m.credentialParser.ParseAndValidate(ctx, spec, rawData, metadata, leaseTTL, leaseID, driver)
-		return parseErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	return cred, nil
-}
-
-// mintFromSecretWithExchange mints the consuming credential via the exchange-aware
-// chained path — both the caller's exchange inputs and the fetched client-auth material
-// — with orphaned-lease cleanup on failure. Mirrors mintFromSecret for the
-// token-exchange chaining path.
-func (m *Manager) mintFromSecretWithExchange(ctx context.Context, spec *CredSpec, driver SourceDriver, inputs *ExchangeInputs, material SecretMaterial) (*Credential, error) {
-	var cred *Credential
-	err := m.mintingService.MintFromSecretWithExchangeCleanup(ctx, driver, spec, inputs, material, func(rawData, metadata map[string]interface{}, leaseTTL time.Duration, leaseID string) error {
-		var parseErr error
-		cred, parseErr = m.credentialParser.ParseAndValidate(ctx, spec, rawData, metadata, leaseTTL, leaseID, driver)
-		return parseErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	return cred, nil
-}
-
 // issueWithWriteBack mints a refresh-token-backed credential under the per-spec
 // lock. It persists a rotated refresh token surfaced by the driver, and on a
 // rejection (the sealed token was already used — typically a rotation on
 // another node) it reloads the spec straight from storage, bypassing this
 // node's cache, and retries exactly once.
-func (m *Manager) issueWithWriteBack(ctx context.Context, specName string, driver SourceDriver, inputs *ExchangeInputs) (*Credential, error) {
+func (m *Manager) issueWithWriteBack(ctx context.Context, caller Caller, specName string, driver SourceDriver, inputs *ExchangeInputs) (*Credential, error) {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get namespace from context: %w", err)
@@ -1318,13 +1305,10 @@ func (m *Manager) issueWithWriteBack(ctx context.Context, specName string, drive
 		if err != nil {
 			return err
 		}
-		cred = nil
-		return m.mintingService.MintWithCleanup(ctx, driver, spec, inputs, func(rawData, metadata map[string]interface{}, leaseTTL time.Duration, leaseID string) error {
+		cred, err = m.mintAndParse(ctx, caller, spec, driver, MintWith{Exchange: inputs}, func(rawData map[string]interface{}) {
 			m.consumeRotatedRefreshToken(ctx, spec, rawData)
-			var parseErr error
-			cred, parseErr = m.credentialParser.ParseAndValidate(ctx, spec, rawData, metadata, leaseTTL, leaseID, driver)
-			return parseErr
 		})
+		return err
 	}
 
 	err = attempt(false)

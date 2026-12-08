@@ -2729,14 +2729,14 @@ func (c *Core) mintSpecForRequest(ctx context.Context, req *logical.Request, te 
 		tokenTTL = 1 * time.Hour
 	}
 
-	// Identify the secondary (user) principal to the mint pipeline for per-user
-	// credential chaining (identity only). Only the user token id and TTL cross into
-	// the credential package — the token id is the ":u:" cache dimension, and the
-	// manager bounds the credential's cache duration by BOTH principals' TTLs so
-	// revoking or expiring EITHER stops new mints. The user TTL is computed exactly
-	// like the agent's above (1h default for a non-expiring token; expired is an
-	// error). The user's identity/metadata are read from req.User where they are
-	// consumed (the assertion's user level), not duplicated here.
+	// Identify the secondary (user) principal to the mint pipeline. The token id is
+	// the ":u:" cache dimension, and the manager bounds the credential's cache
+	// duration by BOTH principals' TTLs so revoking or expiring EITHER stops new
+	// mints. The user TTL is computed exactly like the agent's above (1h default for
+	// a non-expiring token; expired is an error). The identity is for a spec that
+	// acts for the user (credential.ResolveActingUser); its claims are the map
+	// userMetadata renders once and every request of that credential shares, which
+	// nothing writes. The assertion's user level reads req.User instead.
 	var userCtx *credential.UserContext
 	if req.User != nil && req.User.TokenEntry != nil {
 		ute := req.User.TokenEntry
@@ -2749,7 +2749,13 @@ func (c *Core) mintSpecForRequest(ctx context.Context, req *logical.Request, te 
 		} else {
 			userTTL = 1 * time.Hour
 		}
-		userCtx = &credential.UserContext{TokenID: ute.ID, TokenTTL: userTTL}
+		userCtx = &credential.UserContext{
+			TokenID:       ute.ID,
+			TokenTTL:      userTTL,
+			Subject:       ute.PrincipalID,
+			MountAccessor: ute.MountAccessor,
+			Claims:        ute.Metadata,
+		}
 	}
 
 	caller := c.callerFor(req, te, tokenTTL, userCtx)

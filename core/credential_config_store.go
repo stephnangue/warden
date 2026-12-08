@@ -1737,6 +1737,22 @@ func (s *CredentialConfigStore) validateSpecWithSource(ctx context.Context, spec
 		}
 	}
 
+	// A spec that acts for the user of the request names the auth mount they sign
+	// in through. The minting layer decides by that key alone, so here it has to
+	// agree with what the source's driver would do.
+	if err := s.actingUserSpecError(spec.Config, source); err != nil {
+		return logical.ErrBadRequestf("%s", err.Error())
+	}
+	actsForUser := credential.SpecDeclaresActingUser(spec.Config)
+	if actsForUser {
+		if spec.RotationPeriod > 0 {
+			return logical.ErrBadRequestf("rotation_period is not supported for a spec that acts for a user (credentials are minted per request, not rotated)")
+		}
+		if err := s.core.checkActingUserMount(ctx, spec.Config.Get(credential.DelegatedUserAuthMountKey)); err != nil {
+			return err
+		}
+	}
+
 	// The subject of an ID-JAG request is an identity assertion the IdP issued, of a
 	// type the request names; what a spec may say about it depends on the source's grant.
 	if source.Type == credential.SourceTypeTokenExchange {
@@ -1852,7 +1868,7 @@ func (s *CredentialConfigStore) validateSpecWithSource(ctx context.Context, spec
 	// ChainedSecretMinter) is checked in the test-mint block below as a create-time
 	// fail-fast; that block is skipped when verification is disabled or the source is
 	// local, so the authoritative eligibility guard is at mint time
-	// (MintFromSecretWithCleanup fails closed if the driver isn't a ChainedSecretMinter).
+	// (MintWithCleanup fails closed if the driver isn't a ChainedSecretMinter).
 	chainedRef := spec.Config.Get(credential.ConfigSecretSpec)
 	if chainedRef == "" {
 		chainedRef = source.Config.Get(credential.ConfigSecretSpec)
@@ -2037,6 +2053,15 @@ func (s *CredentialConfigStore) validateSpecWithSource(ctx context.Context, spec
 				// time, so it cannot be test-minted here — it mints only on a live
 				// request that carries the exchange inputs.
 				if credential.SpecRequestsExchange(spec.Config) {
+					runTestMint = false
+				}
+
+				// Nor is there a user for a spec that acts for one. Its driver must be
+				// able to mint for them: reject here rather than at first use.
+				if actsForUser {
+					if _, ok := driver.(credential.UserMinter); !ok {
+						return logical.ErrBadRequestf("source type %q does not mint credentials that act for a user", source.Type)
+					}
 					runTestMint = false
 				}
 
@@ -2346,6 +2371,11 @@ func (s *CredentialConfigStore) checkBoundSpecsStillCarriedLocked(source *creden
 				return logical.ErrBadRequestf("spec %q: %s; update the spec first", spec.Name, err.Error())
 			}
 		}
+		// A source whose secret moves behind a secret_spec strands a spec that acts
+		// for a user.
+		if err := s.actingUserSpecError(spec.Config, source); err != nil {
+			return logical.ErrBadRequestf("spec %q: %s; delete the spec first", spec.Name, err.Error())
+		}
 		// A source switched to grant=id_jag strands a spec whose subject cannot be the
 		// subject of an ID-JAG request.
 		if source.Type == credential.SourceTypeTokenExchange {
@@ -2391,6 +2421,17 @@ func (s *CredentialConfigStore) checkBoundSpecsStillCarriedLocked(source *creden
 	return nil
 }
 
+// actingUserSpecError is credential.ValidateActingUserSpec with the factory of the
+// spec's source. It reads the two configs only.
+func (s *CredentialConfigStore) actingUserSpecError(specConfig credential.Config, source *credential.CredSource) error {
+	var factory credential.SourceDriverFactory
+	if s.core.credentialDriverRegistry != nil {
+		// Unknown leaves factory nil, which refuses a spec that declares a user.
+		factory, _ = s.core.credentialDriverRegistry.GetFactory(source.Type)
+	}
+	return credential.ValidateActingUserSpec(factory, specConfig, source.Config)
+}
+
 // validateSecretSpecRef validates a credential-chaining reference when a consumer
 // is written: the named secret-spec must exist and satisfy secretSpecRefRules.
 //
@@ -2424,7 +2465,8 @@ func (s *CredentialConfigStore) validateSecretSpecRef(ctx context.Context, ref s
 //   - It must be minted as the session-pinned caller.
 //
 // An on_behalf_of spec needs no exception: it requires subject_token_source
-// user_identity, which the last rule refuses.
+// user_identity, which the last rule refuses. Nor does a spec that acts for a user,
+// which may set none.
 func secretSpecRefRules(ref string, refSpec *credential.CredSpec, refSource *credential.CredSource) error {
 	if refSpec.Config.Get(credential.ConfigSecretSpec) != "" {
 		return logical.ErrBadRequestf("secret_spec %q must not itself set secret_spec (chaining is limited to one hop)", ref)
