@@ -1862,6 +1862,14 @@ func (s *CredentialConfigStore) validateSpecWithSource(ctx context.Context, spec
 		}
 	}
 
+	// A fine-grained gitlab token needs a source that authenticates as a user, and
+	// one that can revoke it or a short lifetime.
+	if source.Type == credential.SourceTypeGitLab {
+		if err := drivers.GitLabGranularSpecError(spec.Config, source.Config); err != nil {
+			return logical.ErrBadRequestf("%s", err.Error())
+		}
+	}
+
 	// Credential chaining: when this spec (spec-level, wins) or its source
 	// (source-level) references another cred spec as its secret source, validate the
 	// referenced secret-spec. The consuming driver's eligibility (it must implement
@@ -2375,6 +2383,13 @@ func (s *CredentialConfigStore) checkBoundSpecsStillCarriedLocked(source *creden
 		// for a user.
 		if err := s.actingUserSpecError(spec.Config, source); err != nil {
 			return logical.ErrBadRequestf("spec %q: %s; delete the spec first", spec.Name, err.Error())
+		}
+		// A gitlab source switched to oauth2 strands a fine-grained token spec, and one
+		// whose token moves behind a secret_spec can no longer revoke a long-lived one.
+		if source.Type == credential.SourceTypeGitLab {
+			if err := drivers.GitLabGranularSpecError(spec.Config, source.Config); err != nil {
+				return logical.ErrBadRequestf("spec %q: %s; update or delete the spec first", spec.Name, err.Error())
+			}
 		}
 		// A source switched to grant=id_jag strands a spec whose subject cannot be the
 		// subject of an ID-JAG request.

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/credential/types"
 	"github.com/stephnangue/warden/helper/httputil"
 	"github.com/stephnangue/warden/logger"
 )
@@ -53,7 +54,8 @@ var _ credential.ExpiringRotatable = (*GitLabDriver)(nil)
 var _ credential.RotationManagedConfig = (*GitLabDriverFactory)(nil)
 var _ credential.ChainedSecretMinter = (*GitLabDriver)(nil)
 
-// GitLabDriver mints credentials from GitLab (project and group access tokens).
+// GitLabDriver mints credentials from GitLab (project, group and fine-grained
+// personal access tokens).
 //
 // The driver's source credentials authenticate API calls for token minting/revocation.
 // Two auth modes are supported:
@@ -411,9 +413,14 @@ func grantedExpiry(now time.Time, requested string, requestedTTL time.Duration, 
 	return granted, parsed.Sub(now.UTC())
 }
 
+// gitlabSpecTTL is the lifetime a spec asks for.
+func gitlabSpecTTL(specCfg credential.Config) time.Duration {
+	return credential.GetDuration(specCfg, "ttl", 24*time.Hour)
+}
+
 // resolveExpiry applies tokenExpiry to a spec's requested ttl.
 func (d *GitLabDriver) resolveExpiry(spec *credential.CredSpec) (string, time.Duration) {
-	return tokenExpiry(time.Now(), credential.GetDuration(spec.Config, "ttl", 24*time.Hour))
+	return tokenExpiry(time.Now(), gitlabSpecTTL(spec.Config))
 }
 
 // mintLeaseID builds the lease ID for a freshly minted token, or returns "" for a
@@ -533,8 +540,10 @@ func (d *GitLabDriver) mint(ctx context.Context, spec *credential.CredSpec, chai
 		return d.mintProjectAccessToken(ctx, spec, chained)
 	case "group_access_token":
 		return d.mintGroupAccessToken(ctx, spec, chained)
+	case types.GitLabMintMethodPersonal:
+		return d.mintPersonalAccessToken(ctx, spec, chained)
 	default:
-		return nil, nil, 0, "", fmt.Errorf("unsupported mint_method '%s' for GitLab driver; use 'project_access_token' or 'group_access_token'", mintMethod)
+		return nil, nil, 0, "", fmt.Errorf("unsupported mint_method '%s' for GitLab driver; use 'project_access_token', 'group_access_token' or '%s'", mintMethod, types.GitLabMintMethodPersonal)
 	}
 }
 
@@ -568,15 +577,20 @@ type gitlabCreatedToken struct {
 	ID        int    `json:"id"`
 	Token     string `json:"token"`
 	ExpiresAt string `json:"expires_at"`
+
+	// GranularScopes is what a fine-grained token was granted, left encoded so that
+	// no other kind of token depends on its shape.
+	GranularScopes json.RawMessage `json:"granular_scopes"`
 }
 
-// createToken creates a token of the given kind by posting body to path, the
-// collection the new token is then deleted from.
+// createToken creates a token of the given kind by posting body to path. The
+// new token is deleted from the collection at tokens, which for some kinds is
+// not the path it was created at.
 //
 // A create is sent again only when GitLab cannot have acted on it, since every
 // create GitLab runs leaves one more token. An answer that names a token but
 // does not carry it is an error, and that token is deleted: no lease will.
-func (d *GitLabDriver) createToken(ctx context.Context, kind, path string, body map[string]interface{}, chained *gitlabChainedAuth) (gitlabCreatedToken, error) {
+func (d *GitLabDriver) createToken(ctx context.Context, kind, path, tokens string, body map[string]interface{}, chained *gitlabChainedAuth) (gitlabCreatedToken, error) {
 	bodyBytes, err := json.Marshal(body)
 	if err != nil {
 		return gitlabCreatedToken{}, fmt.Errorf("failed to marshal request body: %w", err)
@@ -595,7 +609,7 @@ func (d *GitLabDriver) createToken(ctx context.Context, kind, path string, body 
 		return created, nil
 	}
 	if created.ID != 0 {
-		d.discardToken(ctx, kind, path, created.ID, chained)
+		d.discardToken(ctx, kind, tokens, created.ID, chained)
 	}
 	if err != nil {
 		return gitlabCreatedToken{}, fmt.Errorf("failed to parse response: %w", err)
@@ -607,13 +621,14 @@ func (d *GitLabDriver) createToken(ctx context.Context, kind, path string, body 
 // credentials that created it. Best effort: the mint has already failed, and the
 // token still ends at its own expires_at. It runs without ctx's cancellation,
 // so a caller that gave up does not keep the token alive.
-func (d *GitLabDriver) discardToken(ctx context.Context, kind, path string, id int, chained *gitlabChainedAuth) {
+func (d *GitLabDriver) discardToken(ctx context.Context, kind, tokens string, id int, chained *gitlabChainedAuth) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitlabDiscardTimeout)
 	defer cancel()
 
 	tokenID := strconv.Itoa(id)
-	_, status, err := d.doGitLabRequest(ctx, http.MethodDelete, path+"/"+tokenID, nil, chained, httputil.RetryIdempotent)
-	if err != nil && !isGitLabTokenGone(status, err) && d.logger != nil {
+	path := tokens + "/" + tokenID
+	_, status, err := d.doGitLabRequest(ctx, http.MethodDelete, path, nil, chained, httputil.RetryIdempotent)
+	if err != nil && !isGitLabTokenGone(path, status, err) && d.logger != nil {
 		d.logger.Warn("could not delete the unusable GitLab token just created; it stays until it expires",
 			logger.String("token_kind", kind),
 			logger.String("token_id", tokenID),
@@ -644,7 +659,7 @@ func (d *GitLabDriver) mintProjectAccessToken(ctx context.Context, spec *credent
 	}
 
 	path := fmt.Sprintf("/api/v4/projects/%s/access_tokens", url.PathEscape(projectID))
-	result, err := d.createToken(ctx, "project access token", path, body, chained)
+	result, err := d.createToken(ctx, "project access token", path, path, body, chained)
 	if err != nil {
 		return nil, nil, 0, "", err
 	}
@@ -695,7 +710,7 @@ func (d *GitLabDriver) mintGroupAccessToken(ctx context.Context, spec *credentia
 	}
 
 	path := fmt.Sprintf("/api/v4/groups/%s/access_tokens", url.PathEscape(groupID))
-	result, err := d.createToken(ctx, "group access token", path, body, chained)
+	result, err := d.createToken(ctx, "group access token", path, path, body, chained)
 	if err != nil {
 		return nil, nil, 0, "", err
 	}
@@ -723,15 +738,25 @@ func (d *GitLabDriver) mintGroupAccessToken(ctx context.Context, spec *credentia
 	return rawData, nil, ttl, leaseID, nil
 }
 
-// isGitLabTokenGone reports whether a revoke failed because the access token no
-// longer exists. GitLab answers 404 for that, naming the access token in its
+// isGitLabTokenGone reports whether a revoke sent to path failed because the access
+// token no longer exists. GitLab answers 404 for that, naming the access token in its
 // message ("404 project Access Token Not Found"; older releases "Could not find
 // project access token with token_id: …"). It also answers 404 for a project or
 // group the source cannot see ("404 Project Not Found"), which says nothing about
 // the token — a live token behind it must stay an error, not count as revoked.
-func isGitLabTokenGone(status int, err error) bool {
-	return status == http.StatusNotFound && err != nil &&
-		strings.Contains(strings.ToLower(err.Error()), "access token")
+//
+// A personal access token is under no project or group, and for one that does not
+// exist GitLab answers {"message":"404 Not found"}. A path it does not serve, such
+// as one a wrong address leads to, answers with "error" in place of "message".
+func isGitLabTokenGone(path string, status int, err error) bool {
+	if status != http.StatusNotFound || err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	if strings.HasPrefix(path, gitlabPersonalTokensPath+"/") {
+		return strings.Contains(text, `"message":"404 not found"`)
+	}
+	return strings.Contains(text, "access token")
 }
 
 // Revoke revokes a previously minted access token.
@@ -751,7 +776,8 @@ func (d *GitLabDriver) Revoke(ctx context.Context, leaseID string) error {
 		return nil
 	}
 
-	// Parse leaseID format: "project_access_token:{pid}:{tid}" or "group_access_token:{gid}:{tid}"
+	// Parse leaseID format: "project_access_token:{pid}:{tid}", "group_access_token:{gid}:{tid}"
+	// or "personal_access_token:self:{tid}"
 	parts := strings.SplitN(leaseID, ":", 3)
 	if len(parts) != 3 {
 		return fmt.Errorf("invalid lease ID format: %s", leaseID)
@@ -767,12 +793,18 @@ func (d *GitLabDriver) Revoke(ctx context.Context, leaseID string) error {
 		path = fmt.Sprintf("/api/v4/projects/%s/access_tokens/%s", url.PathEscape(resourceID), url.PathEscape(tokenID))
 	case "group_access_token":
 		path = fmt.Sprintf("/api/v4/groups/%s/access_tokens/%s", url.PathEscape(resourceID), url.PathEscape(tokenID))
+	case types.GitLabMintMethodPersonal:
+		// A number only: "self" here is the source's own token.
+		if id, err := strconv.ParseUint(tokenID, 10, 64); err != nil || id == 0 {
+			return fmt.Errorf("invalid token ID in lease ID: %s", leaseID)
+		}
+		path = gitlabPersonalTokensPath + "/" + tokenID
 	default:
 		return fmt.Errorf("unknown token type in lease ID: %s", tokenType)
 	}
 
 	_, status, err := d.doGitLabRequest(ctx, http.MethodDelete, path, nil, nil, httputil.RetryIdempotent)
-	if isGitLabTokenGone(status, err) {
+	if isGitLabTokenGone(path, status, err) {
 		return fmt.Errorf("%s %s: %w", tokenType, tokenID, credential.ErrLeaseGone)
 	}
 	if err != nil {
