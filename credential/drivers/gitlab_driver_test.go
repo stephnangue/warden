@@ -1,12 +1,15 @@
 package drivers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -866,6 +869,461 @@ func TestGitLabDriver_Revoke_PersonalAccessToken(t *testing.T) {
 
 	require.NoError(t, driver.Revoke(t.Context(), "personal_access_token:self:58"))
 	assert.Equal(t, []string{"DELETE /api/v4/personal_access_tokens/58"}, sent)
+}
+
+// userTokenSpec is a spec that acts for a user, with extra config on top.
+func userTokenSpec(extra map[string]string) *credential.CredSpec {
+	spec := personalTokenSpec(map[string]string{
+		"mint_method":               "impersonation_token",
+		"delegated_user_auth_mount": "auth_jwt_users",
+		"delegated_user_claim":      "sub",
+		"gitlab_user_lookup":        "identity",
+		"gitlab_identity_provider":  "openid_connect",
+	})
+	spec.Config = spec.Config.WithAll(extra)
+	return spec
+}
+
+const (
+	gitlabAlice        = `{"id":2,"state":"active","locked":false,"bot":false,"is_admin":false,"identities":[{"provider":"openid_connect","extern_uid":"Alice+Sub&1"}]}`
+	gitlabUserCreated  = `{"id":58,"token":"glpat-user","user_id":2,"granular_scopes":[{"access":"selected_memberships","permissions":["read_job"],"project_id":6}]}`
+	gitlabAliceLookup  = "GET /api/v4/users?extern_uid=Alice%2BSub%261&per_page=2&provider=openid_connect"
+	gitlabAliceImperso = "POST /api/v4/users/2/impersonation_tokens"
+)
+
+// newUserTokenDriver builds a driver that may mint for users. answer is asked for
+// each request, named as its method and URL, and the requests are recorded.
+func newUserTokenDriver(answer func(request string) (*http.Response, error)) (*GitLabDriver, *[]string) {
+	var mu sync.Mutex
+	sent := &[]string{}
+	driver := newTestGitLabDriver("glpat-admin")
+	driver.credSource.Config = driver.credSource.Config.With("user_tokens_enabled", "true")
+	driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+		request := r.Method + " " + r.URL.RequestURI()
+		mu.Lock()
+		*sent = append(*sent, request)
+		mu.Unlock()
+		return answer(request)
+	})}
+	return driver, sent
+}
+
+// A token that acts for a user: the claim is looked up, the token is created for
+// that account and leased for the ttl, whatever date GitLab ends it on.
+func TestGitLabDriver_MintCredentialForUser(t *testing.T) {
+	byID := map[string]string{"gitlab_user_lookup": "id", "gitlab_identity_provider": ""}
+	for _, tc := range []struct {
+		name      string
+		spec      map[string]string
+		claim     string
+		wantSent  []string
+		wantLease string
+		wantTTL   time.Duration
+	}{
+		{"impersonation token, by identity", nil, "Alice+Sub&1", []string{gitlabAliceLookup, gitlabAliceImperso}, "impersonation_token:2:58", time.Hour},
+		{"impersonation token, by id", byID, "2", []string{"GET /api/v4/users/2", gitlabAliceImperso}, "impersonation_token:2:58", time.Hour},
+		{"personal access token, shorter", map[string]string{"mint_method": "user_personal_access_token", "ttl": "5m"}, "Alice+Sub&1",
+			[]string{gitlabAliceLookup, "POST /api/v4/users/2/personal_access_tokens"}, "user_personal_access_token:2:58", 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver, sent := newUserTokenDriver(func(request string) (*http.Response, error) {
+				switch {
+				case strings.HasPrefix(request, "POST "):
+					return gitlabAnswer(http.StatusCreated, gitlabUserCreated)
+				case strings.Contains(request, "?"):
+					return gitlabAnswer(http.StatusOK, "["+gitlabAlice+"]")
+				}
+				return gitlabAnswer(http.StatusOK, gitlabAlice)
+			})
+			spec := userTokenSpec(tc.spec)
+			rawData, metadata, ttl, leaseID, err := driver.MintCredentialForUser(t.Context(), spec, &credential.ActingUser{Claim: "sub", Value: tc.claim})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSent, *sent)
+			assert.Equal(t, "glpat-user", rawData["access_token"])
+			assert.Equal(t, "58", rawData["token_id"])
+			assert.Equal(t, tc.wantLease, leaseID)
+			// GitLab ends the token at a midnight, which may come before the ttl when
+			// the test runs right before one: never by more than a moment.
+			assert.InDelta(t, tc.wantTTL.Seconds(), ttl.Seconds(), 60)
+			assert.LessOrEqual(t, ttl, tc.wantTTL)
+			assert.Equal(t, spec.Config.Get("mint_method"), metadata["token_kind"])
+			assert.Equal(t, tc.claim, metadata["delegated_user"])
+			assert.Equal(t, "2", metadata["gitlab_user_id"])
+			assert.Equal(t, "6", metadata["project_ids"])
+		})
+	}
+}
+
+// Who is refused, before any token is created. ErrUserNotAllowed is for the user;
+// the rest is for the operator. Neither the error nor the log says who the user is.
+func TestGitLabDriver_MintCredentialForUser_Refused(t *testing.T) {
+	const claim = "Alice+Sub&1"
+	byID := map[string]string{"gitlab_user_lookup": "id", "gitlab_identity_provider": ""}
+	alice := func(old, replacement string) string {
+		changed := strings.Replace(gitlabAlice, old, replacement, 1)
+		require.NotEqual(t, gitlabAlice, changed)
+		return changed
+	}
+	list := func(users ...string) string { return "[" + strings.Join(users, ",") + "]" }
+
+	for _, tc := range []struct {
+		name       string
+		spec       map[string]string
+		claim      string
+		status     int
+		answer     string
+		wantErr    string
+		notAllowed bool
+	}{
+		{"unknown", nil, claim, 200, `[]`, "has no account for the user", true},
+		{"two accounts", nil, claim, 200, list(gitlabAlice, gitlabAlice), "more than one", true},
+		{"another letter case", nil, claim, 200, list(alice("Alice+Sub", "alice+sub")), "has no account", true},
+		{"another provider", nil, claim, 200, list(alice("openid_connect", "saml")), "has no account", true},
+		{"a filter that was not applied", nil, claim, 200, list(alice("Alice+Sub&1", "bob")), "has no account", true},
+		{"no identities", nil, claim, 200, list(alice(`,"identities":[{"provider":"openid_connect","extern_uid":"Alice+Sub&1"}]`, "")), "must be an administrator's", false},
+		{"blocked", nil, claim, 200, list(alice("active", "blocked")), "not active", true},
+		{"locked", nil, claim, 200, list(alice(`"locked":false`, `"locked":true`)), "not active", true},
+		{"a bot", nil, claim, 200, list(alice(`"bot":false`, `"bot":true`)), "not a person's", true},
+		{"an administrator", nil, claim, 200, list(alice(`"is_admin":false`, `"is_admin":true`)), "is a GitLab administrator", true},
+		{"state left out", nil, claim, 200, list(alice(`"state":"active",`, "")), "must be an administrator's", false},
+		{"locked left out", nil, claim, 200, list(alice(`"locked":false,`, "")), "must be an administrator's", false},
+		{"bot left out", nil, claim, 200, list(alice(`"bot":false,`, "")), "must be an administrator's", false},
+		{"is_admin left out", nil, claim, 200, list(alice(`"is_admin":false,`, "")), "must be an administrator's", false},
+		{"no id", nil, claim, 200, list(alice(`"id":2,`, "")), "must be an administrator's", false},
+		{"another shape", nil, claim, 200, `{}`, "failed to parse", false},
+		{"source not an administrator's", nil, claim, 403, `{"message":"403 Forbidden, Alice+Sub&1"}`, "GitLab answered 403", false},
+		{"no answer", nil, claim, 0, "", "no usable answer", false},
+
+		{"by id, unknown", byID, "4242", 404, `{"message":"404 User Not Found"}`, "has no account", true},
+		{"by id, not GitLab", byID, "4242", 404, `<html>/api/v4/users/4242 not found</html>`, "GitLab answered 404", false},
+		{"by id, another user", byID, "4242", 200, gitlabAlice, "another user", false},
+		{"by id, an administrator", byID, "4242", 200, strings.NewReplacer(`"id":2`, `"id":4242`, `"is_admin":false`, `"is_admin":true`).Replace(gitlabAlice), "is a GitLab administrator", true},
+		{"by id, no answer", byID, "4242", 0, "", "no usable answer", false},
+	} {
+		// Built here: making a logger is not safe in parallel.
+		logs := &bytes.Buffer{}
+		log, _ := logger.NewGatedLogger(&logger.Config{Level: logger.TraceLevel, Outputs: []io.Writer{logs}},
+			logger.GatedWriterConfig{Underlying: logs, InitialState: logger.GateOpen})
+
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			driver, sent := newUserTokenDriver(func(string) (*http.Response, error) {
+				if tc.status == 0 {
+					return nil, errors.New("connection refused")
+				}
+				return gitlabAnswer(tc.status, tc.answer)
+			})
+			driver.logger = log
+
+			user := &credential.ActingUser{Claim: "sub", Value: tc.claim}
+			_, _, _, leaseID, err := driver.MintCredentialForUser(t.Context(), userTokenSpec(tc.spec), user)
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Empty(t, leaseID)
+			assert.Equal(t, tc.notAllowed, errors.Is(err, credential.ErrUserNotAllowed))
+			for _, request := range *sent {
+				assert.True(t, strings.HasPrefix(request, "GET "), "no token is created")
+			}
+			for _, text := range []string{err.Error(), logs.String()} {
+				for _, name := range []string{tc.claim, url.QueryEscape(tc.claim)} {
+					assert.NotContains(t, text, name)
+				}
+			}
+			failed := tc.status != http.StatusOK && !tc.notAllowed
+			assert.Equal(t, failed, strings.Contains(logs.String(), "GitLab user lookup failed"))
+			if tc.status == 0 {
+				assert.Contains(t, logs.String(), "connection refused")
+				return // a second mint would wait out the retries again
+			}
+
+			// A refused user is remembered. An error of another kind is not.
+			_, _, _, _, again := driver.MintCredentialForUser(t.Context(), userTokenSpec(tc.spec), user)
+			if tc.notAllowed {
+				assert.Equal(t, err, again)
+				assert.Len(t, *sent, 1)
+			} else {
+				assert.Len(t, *sent, 2)
+			}
+		})
+	}
+}
+
+// A claim that cannot name an account costs no request.
+func TestGitLabDriver_MintCredentialForUser_MalformedClaim(t *testing.T) {
+	driver, sent := newUserTokenDriver(func(string) (*http.Response, error) {
+		return nil, errors.New("unexpected request")
+	})
+	for lookup, claims := range map[string][]string{
+		"id":       {"", "0", "02", "+2", "-2", " 2", "2 ", "2,3", "2/block", "2.json", "12345678901", "alice", "project_path:team/app:ref_type:branch:ref:main", "２"},
+		"identity": {"", "alice,bob", "alice\n", "ali\x00ce", "\xff", strings.Repeat("a", 513)},
+		"other":    {"2"},
+	} {
+		for _, claim := range claims {
+			spec := userTokenSpec(map[string]string{"gitlab_user_lookup": lookup})
+			_, _, _, _, err := driver.MintCredentialForUser(t.Context(), spec, &credential.ActingUser{Claim: "sub", Value: claim})
+			assert.ErrorIs(t, err, credential.ErrUserNotAllowed, "%s %q", lookup, claim)
+		}
+	}
+	assert.Empty(t, *sent)
+}
+
+// A token that comes back for someone else, or reaches too much, is deleted. A
+// create that fails says why without its path, which names the user.
+func TestGitLabDriver_MintCredentialForUser_Create(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		method     string
+		status     int
+		answer     string
+		wantErr    string
+		wantDelete string
+	}{
+		{"another user's", "impersonation_token", 201, strings.Replace(gitlabUserCreated, `"user_id":2`, `"user_id":1`, 1), "for another user", "DELETE /api/v4/users/2/impersonation_tokens/58"},
+		{"no user", "user_personal_access_token", 201, strings.Replace(gitlabUserCreated, `"user_id":2,`, "", 1), "for another user", "DELETE /api/v4/personal_access_tokens/58"},
+		{"another project", "impersonation_token", 201, strings.Replace(gitlabUserCreated, `"project_id":6`, `"project_id":7`, 1), "does not ask for", "DELETE /api/v4/users/2/impersonation_tokens/58"},
+		{"refused", "impersonation_token", 403, `{"message":"/api/v4/users/2/ 403 Forbidden"}`, "GitLab answered 403", ""},
+		{"source holds less", "impersonation_token", 403, `{"message":"A granular token can only create tokens with equal or lesser permissions."}`, "GitLab answered 403 (a fine-grained source token", ""},
+		{"no answer", "impersonation_token", 0, "", "no usable answer", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver, sent := newUserTokenDriver(func(request string) (*http.Response, error) {
+				switch {
+				case strings.HasPrefix(request, "GET "):
+					return gitlabAnswer(http.StatusOK, "["+gitlabAlice+"]")
+				case strings.HasPrefix(request, "DELETE "):
+					return gitlabAnswer(http.StatusNoContent, "")
+				case tc.status == 0:
+					return nil, errors.New("connection reset")
+				}
+				return gitlabAnswer(tc.status, tc.answer)
+			})
+			spec := userTokenSpec(map[string]string{"mint_method": tc.method})
+			_, _, _, leaseID, err := driver.MintCredentialForUser(t.Context(), spec, &credential.ActingUser{Claim: "sub", Value: "Alice+Sub&1"})
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.NotContains(t, err.Error(), "/users/2")
+			assert.NotErrorIs(t, err, credential.ErrUserNotAllowed)
+			assert.Empty(t, leaseID)
+			if tc.wantDelete == "" {
+				assert.Len(t, *sent, 2)
+				return
+			}
+			require.Len(t, *sent, 3)
+			assert.Equal(t, tc.wantDelete, (*sent)[2])
+		})
+	}
+}
+
+// The two user methods mint only through MintCredentialForUser, only from a source
+// that opted in, and no other method mints through it.
+func TestGitLabDriver_UserMethodsNeedAUser(t *testing.T) {
+	user := &credential.ActingUser{Claim: "sub", Value: "2"}
+	refuse := func(string) (*http.Response, error) { return nil, errors.New("unexpected request") }
+	for _, method := range []string{"user_personal_access_token", "impersonation_token"} {
+		spec := userTokenSpec(map[string]string{"mint_method": method})
+		assert.True(t, (&GitLabDriverFactory{}).ActsForUser(spec.Config))
+
+		driver, sent := newUserTokenDriver(refuse)
+		_, _, _, _, err := driver.MintCredential(t.Context(), spec)
+		assert.ErrorContains(t, err, "only for the verified user")
+
+		driver.credSource.Config = driver.credSource.Config.With("secret_spec", "pat")
+		_, _, _, _, err = driver.MintFromSecret(t.Context(), spec, credential.SecretMaterial{Data: map[string]string{"pat": "glpat"}})
+		assert.ErrorContains(t, err, "only for the verified user")
+		_, _, _, _, err = driver.MintCredentialForUser(t.Context(), spec, user)
+		assert.ErrorContains(t, err, "a chained source cannot revoke")
+
+		driver.credSource.Config = newTestGitLabDriver("glpat").credSource.Config
+		_, _, _, _, err = driver.MintCredentialForUser(t.Context(), spec, user)
+		assert.ErrorContains(t, err, "user_tokens_enabled=true")
+		assert.Empty(t, *sent)
+	}
+	for _, method := range []string{"project_access_token", "group_access_token", "personal_access_token", ""} {
+		driver, sent := newUserTokenDriver(refuse)
+		spec := userTokenSpec(map[string]string{"mint_method": method})
+		assert.False(t, (&GitLabDriverFactory{}).ActsForUser(spec.Config))
+		_, _, _, _, err := driver.MintCredentialForUser(t.Context(), spec, user)
+		assert.ErrorContains(t, err, "does not act for a user")
+		assert.Empty(t, *sent)
+	}
+}
+
+func TestGitLabRefusals(t *testing.T) {
+	var r gitlabRefusals
+	now := time.Now()
+	key := func(i int) gitlabUserKey { return gitlabUserKey{lookup: "id", value: strconv.Itoa(i)} }
+	for i := range gitlabMaxRefusals + 1 {
+		r.add(key(i), credential.ErrUserNotAllowed, now)
+	}
+	assert.Len(t, r.users, gitlabMaxRefusals)
+	assert.Error(t, r.get(key(0), now.Add(gitlabRefusalTTL-1)))
+	assert.NoError(t, r.get(key(gitlabMaxRefusals), now), "full: not remembered")
+	assert.NoError(t, r.get(gitlabUserKey{lookup: "identity", value: "0"}, now))
+
+	later := now.Add(gitlabRefusalTTL)
+	assert.NoError(t, r.get(key(0), later), "expired")
+	r.add(key(0), credential.ErrUserNotAllowed, later)
+	assert.Len(t, r.users, 1, "the expired ones made room")
+}
+
+func TestGitLabDriver_Revoke_UserTokens(t *testing.T) {
+	status, body := http.StatusNoContent, ""
+	driver, sent := newUserTokenDriver(func(string) (*http.Response, error) { return gitlabAnswer(status, body) })
+	for _, id := range []string{
+		"impersonation_token:self:58", "impersonation_token::58", "impersonation_token:2/block:58", "impersonation_token:2:self",
+		"impersonation_token:2:0", "user_personal_access_token:2:self",
+	} {
+		assert.ErrorContains(t, driver.Revoke(t.Context(), id), "in lease ID", id)
+	}
+	assert.Empty(t, *sent)
+
+	require.NoError(t, driver.Revoke(t.Context(), "impersonation_token:2:58"))
+	require.NoError(t, driver.Revoke(t.Context(), "user_personal_access_token:2:58"))
+	assert.Equal(t, []string{"DELETE /api/v4/users/2/impersonation_tokens/58", "DELETE /api/v4/personal_access_tokens/58"}, *sent)
+
+	status = http.StatusNotFound
+	for answer, gone := range map[string]bool{
+		`{"message":"404 Impersonation Token Not Found"}`: true,
+		`{"message":"404 User Not Found"}`:                true,
+		`{"message":"404 Not Found"}`:                     false,
+		`{"error":"404 Not Found"}`:                       false,
+	} {
+		body = answer
+		assert.Equal(t, gone, errors.Is(driver.Revoke(t.Context(), "impersonation_token:2:58"), credential.ErrLeaseGone), answer)
+	}
+}
+
+// A request refused because the source's token was rotated meanwhile is sent once
+// more with the new token. A rotation itself never is.
+func TestGitLabDriver_RequestDuringRotation(t *testing.T) {
+	var used []string
+	driver := newTestGitLabDriver("glpat-old")
+	driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+		used = append(used, r.Method+" "+r.Header.Get("PRIVATE-TOKEN"))
+		if r.Header.Get("PRIVATE-TOKEN") == "glpat-new" {
+			return gitlabAnswer(http.StatusCreated, `{"id":58,"token":"glpat-minted"}`)
+		}
+		driver.configMu.Lock()
+		driver.credSource.Config = driver.credSource.Config.With("personal_access_token", "glpat-new")
+		driver.configMu.Unlock()
+		return gitlabAnswer(http.StatusUnauthorized, `{"message":"401 Unauthorized"}`)
+	})}
+	reset := func(token string) {
+		used = nil
+		driver.credSource.Config = driver.credSource.Config.With("personal_access_token", token)
+	}
+
+	rawData, _, _, _, err := driver.MintCredential(t.Context(), projectTokenSpec())
+	require.NoError(t, err)
+	assert.Equal(t, "glpat-minted", rawData["access_token"])
+	assert.Equal(t, []string{"POST glpat-old", "POST glpat-new"}, used)
+
+	reset("glpat-old")
+	_, status, err := driver.rotatePAT(t.Context(), 10, "2027-01-01", 48*time.Hour, time.Hour)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusUnauthorized, status)
+	assert.Equal(t, []string{"POST glpat-old"}, used)
+
+	// A chained mint has no newer token to turn to.
+	reset("glpat-old")
+	_, _, _, _, err = driver.mint(t.Context(), projectTokenSpec(), &gitlabChainedAuth{secret: "glpat-chained"})
+	assert.ErrorIs(t, err, credential.ErrChainedSecretRejected)
+	assert.Equal(t, []string{"POST glpat-chained"}, used)
+}
+
+// Mints for several users race a rotation and each other.
+func TestGitLabDriver_MintCredentialForUser_Concurrent(t *testing.T) {
+	driver, _ := newUserTokenDriver(func(request string) (*http.Response, error) {
+		id := strings.Split(strings.TrimPrefix(request[strings.Index(request, "/"):], "/api/v4/users/"), "/")[0]
+		switch {
+		case strings.HasPrefix(request, "POST "):
+			return gitlabAnswer(http.StatusCreated, strings.Replace(gitlabUserCreated, `"user_id":2`, `"user_id":`+id, 1))
+		case id == "9":
+			return gitlabAnswer(http.StatusNotFound, `{"message":"404 User Not Found"}`)
+		}
+		return gitlabAnswer(http.StatusOK, strings.Replace(gitlabAlice, `"id":2`, `"id":`+id, 1))
+	})
+	spec := userTokenSpec(map[string]string{"gitlab_user_lookup": "id", "gitlab_identity_provider": ""})
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			id := strconv.Itoa(5 + i%5)
+			_, metadata, _, _, err := driver.MintCredentialForUser(t.Context(), spec, &credential.ActingUser{Claim: "sub", Value: id})
+			if id == "9" {
+				assert.ErrorIs(t, err, credential.ErrUserNotAllowed)
+				return
+			}
+			if assert.NoError(t, err) {
+				assert.Equal(t, id, metadata["gitlab_user_id"])
+			}
+		})
+		wg.Go(func() {
+			driver.configMu.Lock()
+			driver.credSource.Config = driver.credSource.Config.With("personal_access_token", strconv.Itoa(i))
+			driver.configMu.Unlock()
+		})
+	}
+	wg.Wait()
+}
+
+// gitlab_user_lookup=id is for users who sign in with the source's own GitLab.
+func TestGitLabUserLookupError(t *testing.T) {
+	byID := map[string]string{"gitlab_user_lookup": "id"}
+	for _, tc := range []struct {
+		name   string
+		spec   map[string]string
+		source map[string]string
+		issuer string
+		ok     bool
+	}{
+		{"same address", byID, nil, "https://gitlab.example.com", true},
+		{"case, port and slash", byID, nil, "https://GitLab.Example.com:443/", true},
+		{"no issuer", byID, nil, "", false},
+		{"another host", byID, nil, "https://idp.example.com", false},
+		{"another scheme", byID, nil, "http://gitlab.example.com", false},
+		{"another port", byID, nil, "https://gitlab.example.com:8443", false},
+		{"another application on the host", byID, nil, "https://gitlab.example.com/keycloak", false},
+		{"a query", byID, nil, "https://gitlab.example.com?x=1", false},
+		{"not a URL", byID, nil, "gitlab.example.com", false},
+		{"external URL", byID, map[string]string{"gitlab_external_url": "https://git.example.org/gitlab/"}, "https://git.example.org/gitlab", true},
+		{"address beside an external URL", byID, map[string]string{"gitlab_external_url": "https://git.example.org"}, "https://gitlab.example.com", false},
+		{"by identity, any issuer", nil, nil, "https://idp.example.com", true},
+		{"not for a user", map[string]string{"mint_method": "personal_access_token", "gitlab_user_lookup": "id"}, nil, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newTestGitLabDriver("glpat").credSource.Config.WithAll(tc.source)
+			err := GitLabUserLookupError(userTokenSpec(tc.spec).Config, source, tc.issuer)
+			if tc.ok {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, "requires users to sign in with GitLab itself")
+		})
+	}
+}
+
+func TestGitLabDriverFactory_ValidateConfig_UserTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+		want  string
+	}{
+		{"opted in", map[string]string{"user_tokens_enabled": "true", "gitlab_external_url": "https://git.example.org/gitlab"}, ""},
+		{"not a boolean", map[string]string{"user_tokens_enabled": "yes please"}, "user_tokens_enabled"},
+		{"chained", map[string]string{"user_tokens_enabled": "true", "personal_access_token": "", "secret_spec": "pat"}, "requires auth_method=pat with a stored personal_access_token"},
+		{"oauth2", map[string]string{"user_tokens_enabled": "true", "auth_method": "oauth2", "application_id": "a", "application_secret": "s"}, "requires auth_method=pat with a stored personal_access_token"},
+		{"chained, opted out", map[string]string{"user_tokens_enabled": "false", "personal_access_token": "", "secret_spec": "pat"}, ""},
+		{"external URL without a scheme", map[string]string{"gitlab_external_url": "git.example.org"}, "gitlab_external_url"},
+		{"external URL with a user", map[string]string{"gitlab_external_url": "https://u@git.example.org"}, "must not carry a user"},
+		{"external URL with a query", map[string]string{"gitlab_external_url": "https://git.example.org?"}, "must not carry a user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&GitLabDriverFactory{}).ValidateConfig(newTestGitLabDriver("glpat").credSource.Config.WithAll(tc.extra))
+			if tc.want == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 func TestGitLabTokenDescription(t *testing.T) {

@@ -2,7 +2,6 @@ package types
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -57,8 +56,9 @@ func (t *GitLabAccessTokenCredType) ConfigSchema() []*credential.FieldValidator 
 	return []*credential.FieldValidator{
 		credential.StringField("mint_method").
 			Required().
-			OneOf("project_access_token", "group_access_token", GitLabMintMethodPersonal).
-			Describe("Type of GitLab token to create. personal_access_token is a fine-grained token of the source's own user").
+			OneOf("project_access_token", "group_access_token", GitLabMintMethodPersonal, GitLabMintMethodUserPersonal, GitLabMintMethodImpersonation).
+			Describe("Type of GitLab token to create. personal_access_token is a fine-grained token of the source's own user; " +
+				"user_personal_access_token and impersonation_token are fine-grained tokens of the verified user of the request").
 			Example("project_access_token"),
 
 		// Project token fields (required when mint_method=project_access_token)
@@ -81,10 +81,10 @@ func (t *GitLabAccessTokenCredType) ConfigSchema() []*credential.FieldValidator 
 			Describe("Access level for the token, required for project and group tokens (numeric: 10=guest, 20=reporter, 30=developer, 40=maintainer, 50=owner)").
 			Example("30"),
 
-		// Fine-grained token fields (mint_method=personal_access_token). Their rules
-		// depend on each other: see ParseGitLabGranularScope.
+		// Fine-grained token fields (every other mint_method). Their rules depend on
+		// each other: see ParseGitLabGranularScope.
 		credential.StringField(gitlabPermissionsKey).
-			Describe("Comma-separated GitLab permissions of a fine-grained token (required for personal tokens). They apply to what project_ids, group_ids or access names").
+			Describe("Comma-separated GitLab permissions of a fine-grained token (required for one). They apply to what project_ids, group_ids or access names").
 			Example("read_job,read_pipeline"),
 
 		credential.StringField(gitlabProjectIDsKey).
@@ -103,13 +103,33 @@ func (t *GitLabAccessTokenCredType) ConfigSchema() []*credential.FieldValidator 
 			Describe("Comma-separated permissions on what belongs to the token's user, beside those on projects and groups. read_user is what GET /user needs").
 			Example("read_user"),
 
+		// Fields that name the user (mint_method=user_personal_access_token or
+		// impersonation_token)
+		credential.StringField(credential.DelegatedUserAuthMountKey).
+			Describe("Auth mount the user signs in through (required for tokens that act for a user)").
+			Example("auth/jwt-users/"),
+
+		credential.StringField(credential.DelegatedUserClaimKey).
+			Describe("The claim of the verified user that names their GitLab account (required for tokens that act for a user). " +
+				"Name a claim the user cannot change: whoever controls it is whoever the token acts as").
+			Example("sub"),
+
+		credential.StringField(GitLabUserLookupKey).
+			Describe("How the claim names the account: identity, the user's ID at gitlab_identity_provider; or id, the GitLab user ID, when GitLab itself signs the user in").
+			Example(GitLabLookupIdentity),
+
+		credential.StringField(GitLabIdentityProviderKey).
+			Describe("GitLab's name for the sign-in provider whose user ID the claim holds (required for gitlab_user_lookup=identity)").
+			Example("openid_connect"),
+
 		// Common fields
 		credential.StringField("token_name").
-			Describe("Name for the access token (required for project and group tokens; personal tokens default to warden-<spec name>)").
+			Describe("Name for the access token (required for project and group tokens; fine-grained tokens default to warden-<spec name>)").
 			Example("warden-backend-token"),
 
 		credential.DurationField("ttl").
-			Describe("Minimum token lifetime. Expiry is a date, so the token lives until the first UTC midnight at or after this").
+			Describe("Minimum token lifetime. Expiry is a date, so the token lives until the first UTC midnight at or after this. " +
+				"A token that acts for a user is revoked at the end of its ttl (default 1h, at most 24h)").
 			Example("24h"),
 	}
 }
@@ -149,6 +169,8 @@ func (t *GitLabAccessTokenCredType) ValidateConfig(config credential.Config, sou
 		return validateGitLabResourceToken(config, mintMethod)
 	case GitLabMintMethodPersonal:
 		return validateGitLabPersonalToken(config)
+	case GitLabMintMethodUserPersonal, GitLabMintMethodImpersonation:
+		return validateGitLabUserToken(config, mintMethod)
 	}
 
 	return nil
@@ -164,24 +186,20 @@ func validateGitLabResourceToken(config credential.Config, mintMethod string) er
 		}
 	}
 	if set := config.Present(gitlabGranularScopeKeys...); len(set) > 0 {
-		return fmt.Errorf("%s: only for fine-grained tokens (mint_method=%s); a %s takes 'scopes' and 'access_level'",
-			strings.Join(set, ", "), GitLabMintMethodPersonal, mintMethod)
+		return fmt.Errorf("%s: only for fine-grained tokens (mint_method=%s, %s or %s); a %s takes 'scopes' and 'access_level'",
+			strings.Join(set, ", "), GitLabMintMethodPersonal, GitLabMintMethodUserPersonal, GitLabMintMethodImpersonation, mintMethod)
+	}
+	if set := config.Present(gitlabUserKeys...); len(set) > 0 {
+		return fmt.Errorf("%s: only for tokens that act for a user (mint_method=%s or %s)",
+			strings.Join(set, ", "), GitLabMintMethodUserPersonal, GitLabMintMethodImpersonation)
 	}
 	return nil
 }
 
-// validateGitLabPersonalToken checks a fine-grained personal token spec. Any key it
-// does not know is refused, so a misspelled one cannot go unnoticed.
+// validateGitLabPersonalToken checks a fine-grained personal token spec.
 func validateGitLabPersonalToken(config credential.Config) error {
-	var unknown []string
-	for key, value := range config.All() {
-		if value != "" && !slices.Contains(gitlabPersonalTokenKeys, key) {
-			unknown = append(unknown, key)
-		}
-	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		return fmt.Errorf("%s: not supported when mint_method is %s", strings.Join(unknown, ", "), GitLabMintMethodPersonal)
+	if err := refuseUnknownGitLabKeys(config, GitLabMintMethodPersonal, gitlabPersonalTokenKeys); err != nil {
+		return err
 	}
 	if ttl := credential.GetDuration(config, "ttl", time.Hour); ttl <= 0 {
 		return fmt.Errorf("'ttl' must be positive, got %s", ttl)

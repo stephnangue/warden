@@ -39,6 +39,13 @@ const GitLabChainedMaxTTL = 24 * time.Hour
 // spec is written, again when its source changes, and at mint. Pure: it reads the
 // configs only.
 func GitLabGranularSpecError(specCfg, sourceCfg credential.Config) error {
+	if types.GitLabActsForUser(specCfg) {
+		if !credential.GetBool(sourceCfg, gitlabUserTokensKey, false) {
+			return fmt.Errorf("mint_method=%s requires a gitlab source with %s=true, whose personal access token is an administrator's",
+				specCfg.Get("mint_method"), gitlabUserTokensKey)
+		}
+		return nil
+	}
 	if specCfg.Get("mint_method") != types.GitLabMintMethodPersonal {
 		return nil
 	}
@@ -133,21 +140,22 @@ func gitlabGrantedProjects(asked *types.GitLabGranularScope, raw json.RawMessage
 
 const gitlabNothingVisible = "the token's GitLab user can see none of the spec's project_ids and group_ids"
 
-// granularCreateError adds to a refused create what GitLab's own answer leaves out.
-func granularCreateError(err error) error {
+// granularCreateHint is what GitLab's own answer to a refused create leaves out, or
+// "".
+func granularCreateHint(err error) string {
 	var refused *httputil.StatusError
 	if !errors.As(err, &refused) {
-		return err
+		return ""
 	}
 	switch text := refused.Error(); {
 	case refused.Status == http.StatusInternalServerError:
-		return fmt.Errorf("%w (GitLab answers 500 to a permission it does not know: check the spec's permissions and user_permissions)", err)
+		return "GitLab answers 500 to a permission it does not know: check the spec's permissions and user_permissions"
 	case refused.Status == http.StatusForbidden && strings.Contains(text, "equal or lesser permissions"):
-		return fmt.Errorf("%w (a fine-grained source token can hand out only the permissions it holds, on the same projects and groups)", err)
+		return "a fine-grained source token can hand out only the permissions it holds, on the same projects and groups"
 	case refused.Status == http.StatusUnprocessableEntity && strings.Contains(text, "At least one granular scope"):
-		return fmt.Errorf("%w (%s)", err, gitlabNothingVisible)
+		return gitlabNothingVisible
 	}
-	return err
+	return ""
 }
 
 // mintPersonalAccessToken creates a fine-grained personal access token for the user
@@ -163,23 +171,56 @@ func (d *GitLabDriver) mintPersonalAccessToken(ctx context.Context, spec *creden
 	if err != nil {
 		return nil, nil, 0, "", err
 	}
+	rawData, metadata, ttl, err := d.mintGranularToken(ctx, spec, scope, granularMint{
+		kind:   "personal access token",
+		path:   gitlabSelfTokensPath,
+		tokens: gitlabPersonalTokensPath,
+		ttl:    gitlabSpecTTL(spec.Config),
+	}, chained)
+	if err != nil {
+		return nil, nil, 0, "", err
+	}
+	return rawData, metadata, ttl, mintLeaseID(types.GitLabMintMethodPersonal, "self", rawData["token_id"].(string), chained), nil
+}
 
-	const kind = "personal access token"
-	expiresAt, ttl := d.resolveExpiry(spec)
-	result, err := d.createToken(ctx, kind, gitlabSelfTokensPath, gitlabPersonalTokensPath, map[string]interface{}{
+// granularMint says which fine-grained token to create.
+type granularMint struct {
+	kind   string        // what errors and logs call it
+	path   string        // where it is created
+	tokens string        // the collection it is deleted from
+	ttl    time.Duration // how long it has to last at least
+	owner  int64         // the user it has to act as; 0 for the source's own
+}
+
+// mintGranularToken creates a fine-grained token and checks it against what was
+// asked for. A token that does not pass is deleted. The lifetime returned is
+// GitLab's, up to a day longer than m.ttl.
+func (d *GitLabDriver) mintGranularToken(ctx context.Context, spec *credential.CredSpec, scope *types.GitLabGranularScope, m granularMint, chained *gitlabChainedAuth) (map[string]interface{}, map[string]interface{}, time.Duration, error) {
+	expiresAt, ttl := tokenExpiry(time.Now(), m.ttl)
+	result, err := d.createToken(ctx, m.kind, m.path, m.tokens, map[string]interface{}{
 		"name":            credential.GetString(spec.Config, "token_name", "warden-"+spec.Name),
 		"description":     gitlabTokenDescription(spec),
 		"granular_scopes": gitlabGranularScopes(scope),
 		"expires_at":      expiresAt,
 	}, chained)
 	if err != nil {
-		return nil, nil, 0, "", granularCreateError(err)
+		hint := granularCreateHint(err)
+		if m.owner != 0 {
+			return nil, nil, 0, gitlabCallerError("failed to create the "+m.kind, hint, err)
+		}
+		if hint != "" {
+			err = fmt.Errorf("%w (%s)", err, hint)
+		}
+		return nil, nil, 0, err
 	}
 
 	projects, groups, err := gitlabGrantedProjects(scope, result.GranularScopes)
+	if err == nil && m.owner != 0 && result.UserID != m.owner {
+		err = errors.New("GitLab created it for another user")
+	}
 	if err != nil {
-		d.discardToken(ctx, kind, gitlabPersonalTokensPath, result.ID, chained)
-		return nil, nil, 0, "", fmt.Errorf("the new %s was not used: %w", kind, err)
+		d.discardToken(ctx, m.kind, m.tokens, result.ID, chained)
+		return nil, nil, 0, fmt.Errorf("the new %s was not used: %w", m.kind, err)
 	}
 
 	expiresAt, ttl = grantedExpiry(time.Now(), expiresAt, ttl, result.ExpiresAt)
@@ -192,7 +233,7 @@ func (d *GitLabDriver) mintPersonalAccessToken(ctx context.Context, spec *creden
 	}
 
 	metadata := map[string]interface{}{
-		"token_kind":  types.GitLabMintMethodPersonal,
+		"token_kind":  spec.Config.Get("mint_method"),
 		"token_id":    tokenID,
 		"expires_at":  expiresAt,
 		"access":      scope.Access,
@@ -216,13 +257,13 @@ func (d *GitLabDriver) mintPersonalAccessToken(ctx context.Context, spec *creden
 				logger.String("granted_group_ids", joinGitLabIDs(groups)),
 			)
 		}
-		d.logger.Debug("minted GitLab personal access token",
+		d.logger.Debug("minted GitLab "+m.kind,
 			logger.String("spec", spec.Name),
 			logger.String("token_id", tokenID),
 		)
 	}
 
-	return rawData, metadata, ttl, mintLeaseID(types.GitLabMintMethodPersonal, "self", tokenID, chained), nil
+	return rawData, metadata, ttl, nil
 }
 
 // gitlabTokenDescription says in GitLab where a token came from.
