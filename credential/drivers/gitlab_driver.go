@@ -524,6 +524,31 @@ func (d *GitLabDriver) mint(ctx context.Context, spec *credential.CredSpec, chai
 	}
 }
 
+// gitlabAccessLevels are the access levels a spec may name by word, as GitLab
+// numbers them.
+var gitlabAccessLevels = map[string]int{
+	"guest":      10,
+	"reporter":   20,
+	"developer":  30,
+	"maintainer": 40,
+	"owner":      50,
+}
+
+// gitlabAccessLevel returns the spec's access_level as GitLab's number, from
+// either form the credential type accepts. Unset means developer. Any other
+// value is an error: a level the spec did not name must never be sent.
+func gitlabAccessLevel(config credential.Config) (int, error) {
+	raw := credential.GetString(config, "access_level", "developer")
+	if level, ok := gitlabAccessLevels[raw]; ok {
+		return level, nil
+	}
+	level, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid access_level %q: use a number or one of guest, reporter, developer, maintainer, owner", raw)
+	}
+	return level, nil
+}
+
 // mintProjectAccessToken creates a project access token via the GitLab API.
 //
 // chained carries the source credentials fetched via credential chaining (nil for
@@ -532,7 +557,10 @@ func (d *GitLabDriver) mintProjectAccessToken(ctx context.Context, spec *credent
 	projectID := credential.GetString(spec.Config, "project_id", "")
 	tokenName := credential.GetString(spec.Config, "token_name", "warden-minted")
 	scopes := credential.GetString(spec.Config, "scopes", "api")
-	accessLevel := credential.GetInt(spec.Config, "access_level", 30) // 30 = developer
+	accessLevel, err := gitlabAccessLevel(spec.Config)
+	if err != nil {
+		return nil, nil, 0, "", err
+	}
 
 	expiresAt, ttl := d.resolveExpiry(spec)
 
@@ -598,7 +626,10 @@ func (d *GitLabDriver) mintGroupAccessToken(ctx context.Context, spec *credentia
 	groupID := credential.GetString(spec.Config, "group_id", "")
 	tokenName := credential.GetString(spec.Config, "token_name", "warden-minted")
 	scopes := credential.GetString(spec.Config, "scopes", "api")
-	accessLevel := credential.GetInt(spec.Config, "access_level", 30)
+	accessLevel, err := gitlabAccessLevel(spec.Config)
+	if err != nil {
+		return nil, nil, 0, "", err
+	}
 
 	expiresAt, ttl := d.resolveExpiry(spec)
 
