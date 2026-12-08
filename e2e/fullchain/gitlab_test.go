@@ -1241,8 +1241,8 @@ func (s *gitlabTokens) answer(w http.ResponseWriter, r *http.Request) {
 		if s.blocked {
 			state = "blocked"
 		}
-		_, _ = fmt.Fprintf(w, `[{"id":%d,"state":%q,"locked":false,"bot":false,"is_admin":false,
-			"identities":[{"provider":"openid_connect","extern_uid":%q}]}]`, id, state, subject)
+		_, _ = fmt.Fprintf(w, `[{"id":%d,"username":"user-%d","state":%q,"locked":false,"bot":false,"is_admin":false,
+			"identities":[{"provider":"openid_connect","extern_uid":%q}]}]`, id, id, state, subject)
 	case r.Method == http.MethodPost && (owner != 0 || r.URL.Path == gitlabSelfMintPath):
 		s.lastID++
 		w.WriteHeader(http.StatusCreated)
@@ -1514,20 +1514,32 @@ func TestGitLab_AuditNamesTheUserTheTokenActsFor(t *testing.T) {
 	port := currentLeaderPort(t)
 	h.AssertAuditUser(t, port, probe, h.FullChainUserSubject)
 
+	// The subject alone does not say who the user is: which mount verified it does.
+	status, resp := h.APIRequest(t, "GET", "sys/"+strings.TrimSuffix(h.FullChainUserAuthMount, "/"), leaderPort, "")
+	userMount := h.JSONString(t, resp, "data.accessor")
+	if status != http.StatusOK || userMount == "" {
+		t.Fatalf("read the user mount (status %d): %s", status, resp)
+	}
+
 	var metadata map[string]string
 	for _, e := range h.ReadAuditEntries(t, h.NodeNumberForPort(port), probe) {
+		if e.Auth != nil && e.Auth.User != nil && e.Auth.User.MountAccessor != userMount {
+			t.Errorf("the %s entry says mount %q verified the user, want %q", e.Type, e.Auth.User.MountAccessor, userMount)
+		}
 		if e.Response != nil && e.Response.Credential != nil {
 			metadata = e.Response.Credential.Metadata
 		}
 	}
+	userID := strconv.Itoa(gitlabUserIDs[h.FullChainUserSubject])
 	for key, want := range map[string]string{
-		"delegated_user": h.FullChainUserSubject,
-		"gitlab_user_id": strconv.Itoa(gitlabUserIDs[h.FullChainUserSubject]),
-		"token_kind":     "impersonation_token",
-		"token_id":       token[strings.LastIndex(token, "-")+1:],
-		"access":         "selected_memberships",
-		"permissions":    "read_job",
-		"project_ids":    gitlabProjectID,
+		"delegated_user":  h.FullChainUserSubject,
+		"gitlab_user_id":  userID,
+		"gitlab_username": "user-" + userID,
+		"token_kind":      "impersonation_token",
+		"token_id":        token[strings.LastIndex(token, "-")+1:],
+		"access":          "selected_memberships",
+		"permissions":     "read_job",
+		"project_ids":     gitlabProjectID,
 	} {
 		if metadata[key] != want {
 			t.Errorf("audited %s = %q, want %q", key, metadata[key], want)
