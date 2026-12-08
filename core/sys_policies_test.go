@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -513,6 +514,30 @@ func TestConvertToStringMap(t *testing.T) {
 		assert.Equal(t, "value", result["string"])
 		assert.Equal(t, "42", result["int"])
 	})
+}
+
+// A number sent in a JSON body is stored with the digits it was sent with, for
+// credential config and namespace metadata alike.
+func TestJSONNumbersKeepTheirDigits(t *testing.T) {
+	for sent, want := range map[string]string{
+		"42":               "42",
+		"999999":           "999999",
+		"1000000":          "1000000",
+		"58000123":         "58000123",
+		"-2000000":         "-2000000",
+		"123456789012":     "123456789012",
+		"9007199254740991": "9007199254740991",
+		"1.5":              "1.5",
+		"1234567.5":        "1234567.5",
+		"0.000001":         "0.000001",
+		// Too large to have been decoded exactly.
+		"9007199254740993": "9.007199254740992e+15",
+	} {
+		var body map[string]any
+		require.NoError(t, json.Unmarshal([]byte(`{"n":`+sent+`}`), &body))
+		assert.Equal(t, want, convertToStringMap(body)["n"], sent)
+		assert.Equal(t, want, convertMetadataToStringMap(body)["n"], sent)
+	}
 }
 
 // TestSystemBackend_PolicyNamesMustBeCanonical: the policy endpoints act on the
