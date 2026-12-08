@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
@@ -1167,5 +1168,412 @@ func TestGitLab_PerAgentOAuthClient(t *testing.T) {
 	want := []string{"Bearer " + clientA.minted, "Bearer " + clientB.minted}
 	if len(injected) != 2 || injected[0] != want[0] || injected[1] != want[1] {
 		t.Errorf("proxied requests carried %v, want %v", injected, want)
+	}
+}
+
+// --- fine-grained tokens ---
+
+const (
+	gitlabSelfMintPath = "/api/v4/user/personal_access_tokens"
+
+	gitlabFineSecretSpec = "fc-gl-fine-pat-from-vault"
+	gitlabFineSource     = "fc-gl-fine-src"
+	gitlabFineSpec       = "fc-gl-fine-cred"
+	gitlabFineAgentRole  = "fc-gl-fine-agent"
+
+	// The source that acts for users holds an administrator's token of its own.
+	gitlabAdminPAT   = "e2e-gl-admin-not-a-real-pat"
+	gitlabUserSource = "fc-gl-user-src"
+
+	// A second mount for people, with the first one's issuer.
+	gitlabOtherUserMount = "fc-gl-other-user-jwt"
+)
+
+// gitlabUserIDs are the stand-in's accounts, by the subject of the person they
+// belong to at the identity provider.
+var gitlabUserIDs = map[string]int{"e2e-pipeline": 11, "e2e-agent": 12}
+
+// gitlabUserSpecs are the specs that act for a user. Each has a role of the same
+// name, granted to the agent certificate.
+var gitlabUserSpecs = map[string]struct {
+	method string
+	maxTTL int // seconds; 0 leaves the token its ttl of an hour
+}{
+	"fc-gl-imp":       {method: "impersonation_token"},
+	"fc-gl-imp-short": {method: "impersonation_token", maxTTL: 5},
+	"fc-gl-pat-short": {method: "user_personal_access_token", maxTTL: 5},
+}
+
+// gitlabTokens is a stand-in for the part of GitLab that looks up users and creates
+// fine-grained tokens. Each token it creates is new, and names who it acts as.
+type gitlabTokens struct {
+	mu      sync.Mutex // the handler runs on the server's goroutines
+	lastID  int
+	blocked bool // every account
+}
+
+func serveGitLabTokens(t *testing.T) *gitlabTokens {
+	t.Helper()
+	s := &gitlabTokens{lastID: 500}
+	upstream.SetHandler(t, s.answer)
+	return s
+}
+
+func (s *gitlabTokens) answer(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+
+	owner := 0
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/api/v4/users/"); ok {
+		id, _, _ := strings.Cut(rest, "/")
+		owner, _ = strconv.Atoi(id)
+	}
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v4/users":
+		subject := r.URL.Query().Get("extern_uid")
+		id, ok := gitlabUserIDs[subject]
+		if !ok {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		state := "active"
+		if s.blocked {
+			state = "blocked"
+		}
+		_, _ = fmt.Fprintf(w, `[{"id":%d,"state":%q,"locked":false,"bot":false,"is_admin":false,
+			"identities":[{"provider":"openid_connect","extern_uid":%q}]}]`, id, state, subject)
+	case r.Method == http.MethodPost && (owner != 0 || r.URL.Path == gitlabSelfMintPath):
+		s.lastID++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"id":%d,"token":"glpat-e2e-user-%d-%d","user_id":%d,
+			"granular_scopes":[{"access":"selected_memberships","permissions":["read_job"],"project_id":%s}]}`,
+			s.lastID, owner, s.lastID, owner, gitlabProjectID)
+	case r.Method == http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}
+}
+
+func (s *gitlabTokens) blockEveryone() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blocked = true
+}
+
+// TestGitLab_KeylessChainMintsFineGrainedToken is the keyless row for a fine-grained
+// token: the token held in Vault creates another for its own user, limited to what
+// the spec names.
+func TestGitLab_KeylessChainMintsFineGrainedToken(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv := setupGitLabEnv(t)
+	useJWTAgentLeg(t, gitlabEnv)
+	serveGitLabTokens(t)
+
+	clear := func() {
+		h.RevokeRole(t, leaderPort, "auth/jwt/", gitlabFineAgentRole)
+		h.APIRequest(t, "DELETE", "sys/cred/specs/"+gitlabFineSpec, leaderPort, "")
+	}
+	clear()
+	setupGitLabChain(t, gitlabEnv, gitlabPATChain, gitlabFineSecretSpec, gitlabFineSource, "", nil)
+	t.Cleanup(clear)
+	if status, resp := h.APIRequest(t, "POST", "sys/cred/specs/"+gitlabFineSpec, leaderPort, `{
+		"type":"gitlab_access_token","source":"`+gitlabFineSource+`","config":{
+			"mint_method":"personal_access_token","project_ids":`+gitlabProjectID+`,
+			"permissions":"read_job","ttl":"1h"}}`); status != http.StatusCreated {
+		t.Fatalf("create the fine-grained spec (status %d): %s", status, resp)
+	}
+	h.GrantRole(t, leaderPort, "auth/jwt/", gitlabFineAgentRole,
+		h.Role{Policies: []string{gitlabEnv.Policy()}, CredSpec: gitlabFineSpec}, nil)
+	upstream.Reset()
+
+	status, body, _ := h.ChainRequest(t, leaderPort, gitlabEnv, h.ChainOpts{
+		AgentToken: h.GetDefaultJWT(t),
+		Role:       gitlabFineAgentRole,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %s", status, body)
+	}
+	mints := gitlabRequestsTo(gitlabSelfMintPath)
+	if len(mints) != 1 {
+		t.Fatalf("upstream received %d mints, want 1", len(mints))
+	}
+	if got := mints[0].Header.Get("PRIVATE-TOKEN"); got != gitlabChainedPAT {
+		t.Errorf("mint authenticated with %q, want the Vault-held token %q", got, gitlabChainedPAT)
+	}
+	if want := `"granular_scopes":[{"access":"selected_memberships","permissions":["read_job"],"project_ids":[` + gitlabProjectID + `]}]`; !strings.Contains(string(mints[0].Body), want) {
+		t.Errorf("mint asked for %s, want %s", mints[0].Body, want)
+	}
+	if got := upstream.Last(t).Header.Get("Authorization"); !strings.HasPrefix(got, "Bearer glpat-e2e-user-0-") {
+		t.Errorf("proxied request carried %q, want the minted token", got)
+	}
+}
+
+// setupGitLabUserTokens builds the source, specs and roles that act for the user of
+// a request, on top of the usual mount, whose user leg is the pinned one.
+func setupGitLabUserTokens(t *testing.T) (h.ProviderEnv, *gitlabTokens) {
+	t.Helper()
+	gitlabEnv := setupGitLabEnv(t)
+	stub := serveGitLabTokens(t)
+
+	mustCreate := func(path string, body string) {
+		t.Helper()
+		if status, resp := h.APIRequest(t, "POST", path, leaderPort, body); status != http.StatusCreated {
+			t.Fatalf("create %s (status %d): %s", path, status, resp)
+		}
+	}
+	clear := func() {
+		for name := range gitlabUserSpecs {
+			h.RevokeRole(t, leaderPort, "auth/cert/", name)
+			h.APIRequest(t, "DELETE", "sys/cred/specs/"+name, leaderPort, "")
+		}
+		h.APIRequest(t, "DELETE", "sys/cred/sources/"+gitlabUserSource, leaderPort, "")
+	}
+	clear()
+	t.Cleanup(clear)
+
+	mustCreate("sys/cred/sources/"+gitlabUserSource, fmt.Sprintf(`{"type":"gitlab","config":{
+		"gitlab_address":%q,"auth_method":"pat","personal_access_token":%q,"user_tokens_enabled":"true"}}`,
+		upstream.URL, gitlabAdminPAT))
+	for name, spec := range gitlabUserSpecs {
+		maxTTL := ""
+		if spec.maxTTL > 0 {
+			maxTTL = fmt.Sprintf(`"max_ttl":%d,`, spec.maxTTL)
+		}
+		mustCreate("sys/cred/specs/"+name, fmt.Sprintf(`{"type":"gitlab_access_token","source":%q,%s"config":{
+			"mint_method":%q,"project_ids":%q,"permissions":"read_job",
+			"delegated_user_auth_mount":%q,"delegated_user_claim":"sub",
+			"gitlab_user_lookup":"identity","gitlab_identity_provider":"openid_connect"}}`,
+			gitlabUserSource, maxTTL, spec.method, gitlabProjectID, h.FullChainUserAuthMount))
+		h.GrantRole(t, leaderPort, "auth/cert/", name,
+			h.Role{Policies: []string{gitlabEnv.Policy()}, CredSpec: name}, h.FullChainAgentRule)
+	}
+	upstream.Reset()
+	return gitlabEnv, stub
+}
+
+// TestGitLab_EachUserGetsTheirOwnToken: one agent works for two people at once,
+// through the leader and a standby. Every request reaches GitLab as the person who
+// made it, and each person's token is created once.
+func TestGitLab_EachUserGetsTheirOwnToken(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv, _ := setupGitLabUserTokens(t)
+	cert, ports := agentCert(t), []int{currentLeaderPort(t), standbyPort(t)}
+	users := []struct{ subject, jwt string }{
+		{"e2e-pipeline", h.GetJWT(t, "e2e-pipeline", "pipeline-secret")},
+		{"e2e-agent", h.GetJWT(t, "e2e-agent", "agent-secret")},
+	}
+
+	wantOwner := map[string]int{}
+	t.Run("requests", func(t *testing.T) { // returns once every parallel request has
+		for i := range 24 {
+			user, port := users[i%2], ports[i/2%2]
+			probe := h.ProbePath("gitlab-as-user")
+			wantOwner["/"+probe] = gitlabUserIDs[user.subject]
+			t.Run(fmt.Sprintf("%s-%d", user.subject, i), func(t *testing.T) {
+				t.Parallel()
+				status, body, _ := h.ChainRequest(t, port, gitlabEnv, h.ChainOpts{
+					AgentCertPEM: cert, Bearer: user.jwt, Role: "fc-gl-imp", Path: probe,
+				})
+				if status != http.StatusOK {
+					t.Errorf("status %d: %s", status, body)
+				}
+			})
+		}
+	})
+
+	tokens, proxied := map[string]bool{}, 0
+	for _, req := range upstream.Requests() {
+		owner, ok := wantOwner[req.Path]
+		if !ok {
+			continue
+		}
+		proxied++
+		got := req.Header.Get("Authorization")
+		tokens[got] = true
+		if !strings.HasPrefix(got, fmt.Sprintf("Bearer glpat-e2e-user-%d-", owner)) {
+			t.Errorf("%s carried %q, want a token of user %d", req.Path, got, owner)
+		}
+	}
+	if proxied != len(wantOwner) || len(tokens) != 2 {
+		t.Errorf("%d of %d requests arrived, with %d tokens; want all of them, with 2", proxied, len(wantOwner), len(tokens))
+	}
+	for _, id := range gitlabUserIDs {
+		mints := gitlabRequestsTo(fmt.Sprintf("/api/v4/users/%d/impersonation_tokens", id))
+		if len(mints) != 1 {
+			t.Errorf("user %d's token was created %d times, want once", id, len(mints))
+			continue
+		}
+		if got := mints[0].Header.Get("PRIVATE-TOKEN"); got != gitlabAdminPAT {
+			t.Errorf("mint authenticated with %q, want the source's token", got)
+		}
+	}
+}
+
+// TestGitLab_NoTokenForAnotherUser: without a user, with one whose account is
+// blocked, or with one who signed in through another mount, no token is created and
+// nothing is forwarded.
+func TestGitLab_NoTokenForAnotherUser(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv, stub := setupGitLabUserTokens(t)
+
+	refused := func(t *testing.T, jwt string, wantStatus int, wantText string) {
+		t.Helper()
+		upstream.Reset()
+		probe := h.ProbePath("gitlab-refused")
+		status, body, _ := h.ChainRequest(t, leaderPort, gitlabEnv, h.ChainOpts{
+			AgentCertPEM: agentCert(t), Bearer: jwt, Role: "fc-gl-imp", Path: probe,
+		})
+		if status != wantStatus || !strings.Contains(string(body), wantText) {
+			t.Errorf("status %d: %s; want %d and %q", status, body, wantStatus, wantText)
+		}
+		for _, req := range upstream.Requests() {
+			if req.Method == http.MethodPost || req.Path == "/"+probe {
+				t.Errorf("GitLab received %s %s", req.Method, req.Path)
+			}
+		}
+	}
+
+	t.Run("no user", func(t *testing.T) {
+		refused(t, "", http.StatusUnauthorized, "a user principal is required")
+	})
+	t.Run("another auth mount", func(t *testing.T) {
+		unmount := func() { h.APIRequest(t, "DELETE", "sys/auth/"+gitlabOtherUserMount, leaderPort, "") }
+		unmount()
+		t.Cleanup(unmount)
+		for _, write := range []struct{ method, path, body string }{
+			{"POST", "sys/auth/" + gitlabOtherUserMount, `{"type":"jwt"}`},
+			{"PUT", "auth/" + gitlabOtherUserMount + "/config", fmt.Sprintf(`{"mode":"oidc","oidc_discovery_url":%q,"bound_issuer":%q,
+				"bound_audiences":[%q],"user_claim":"sub","entity_kind":"human"}`, h.HydraIssuer, h.HydraIssuer, h.HydraAudience)},
+		} {
+			if status, resp := h.APIRequest(t, write.method, write.path, leaderPort, write.body); status >= 300 {
+				t.Fatalf("%s %s (status %d): %s", write.method, write.path, status, resp)
+			}
+		}
+		h.SetFullChainLegs(t, leaderPort, upstream.URL, gitlabEnv, h.CertAgentPath, "auth/"+gitlabOtherUserMount+"/")
+		t.Cleanup(func() { h.ResetFullChainLegs(t, leaderPort, upstream.URL, gitlabEnv) })
+		refused(t, h.FullChainUserJWT(t), http.StatusForbidden, "did not sign in through its delegated_user_auth_mount")
+	})
+	t.Run("blocked", func(t *testing.T) {
+		stub.blockEveryone()
+		refused(t, h.FullChainUserJWT(t), http.StatusForbidden, "account is not active")
+	})
+}
+
+// TestGitLab_TokenCannotManageItself: no request makes GitLab replace, extend or
+// revoke the token Warden injects, however it is written. None is forwarded.
+func TestGitLab_TokenCannotManageItself(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv, _ := setupGitLabUserTokens(t)
+	opts := h.ChainOpts{AgentCertPEM: agentCert(t), Bearer: h.FullChainUserJWT(t), Role: "fc-gl-imp"}
+
+	// The token is minted here, so that a call GitLab receives below is a leak.
+	if status, body, _ := h.ChainRequest(t, leaderPort, gitlabEnv, opts); status != http.StatusOK {
+		t.Fatalf("status %d: %s", status, body)
+	}
+	token := upstream.Last(t).Header.Get("Authorization")
+	ownID := token[strings.LastIndex(token, "-")+1:]
+
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/api/v4/personal_access_tokens/self/rotate", ""},
+		{"DELETE", "/api/v4/personal_access_tokens/self", ""},
+		{"POST", "/api/v4/personal_access_tokens/" + ownID + "/rotate", ""},
+		{"POST", "/api/v4/projects/" + gitlabProjectID + "/access_tokens/self/rotate", ""},
+		{"POST", "/api/v4/projects/team%2Fproject/access_tokens/self/rotate", ""},
+		{"POST", gitlabSelfMintPath, `{"name":"another"}`},
+		{"POST", "/api/graphql", `{"query":"mutation { mine: personalAccessTokenRotate(input: {id: \"gid://gitlab/PersonalAccessToken/` + ownID + `\"}) { errors } }"}`},
+	} {
+		upstream.Reset()
+		o := opts
+		o.Method, o.Body, o.RequestURI = tc.method, tc.body, "/v1/"+gitlabEnv.Mount+"/gateway"+tc.path
+		status, body, _ := h.ChainRequest(t, leaderPort, gitlabEnv, o)
+		if status != http.StatusForbidden {
+			t.Errorf("%s %s: status %d: %s; want 403", tc.method, tc.path, status, body)
+		}
+		if n := len(upstream.Requests()); n != 0 {
+			t.Errorf("%s %s: GitLab received %d requests, want none", tc.method, tc.path, n)
+		}
+	}
+}
+
+// TestGitLab_AuditNamesTheUserTheTokenActsFor: GitLab only sees the user, so
+// Warden's audit log is what ties the token to them and says what it may do.
+func TestGitLab_AuditNamesTheUserTheTokenActsFor(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv, _ := setupGitLabUserTokens(t)
+
+	probe := h.ProbePath("gitlab-audit")
+	status, body, _ := h.ChainRequest(t, leaderPort, gitlabEnv, h.ChainOpts{
+		AgentCertPEM: agentCert(t), Bearer: h.FullChainUserJWT(t), Role: "fc-gl-imp", Path: probe,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %s", status, body)
+	}
+	token := strings.TrimPrefix(upstream.Last(t).Header.Get("Authorization"), "Bearer ")
+	port := currentLeaderPort(t)
+	h.AssertAuditUser(t, port, probe, h.FullChainUserSubject)
+
+	var metadata map[string]string
+	for _, e := range h.ReadAuditEntries(t, h.NodeNumberForPort(port), probe) {
+		if e.Response != nil && e.Response.Credential != nil {
+			metadata = e.Response.Credential.Metadata
+		}
+	}
+	for key, want := range map[string]string{
+		"delegated_user": h.FullChainUserSubject,
+		"gitlab_user_id": strconv.Itoa(gitlabUserIDs[h.FullChainUserSubject]),
+		"token_kind":     "impersonation_token",
+		"token_id":       token[strings.LastIndex(token, "-")+1:],
+		"access":         "selected_memberships",
+		"permissions":    "read_job",
+		"project_ids":    gitlabProjectID,
+	} {
+		if metadata[key] != want {
+			t.Errorf("audited %s = %q, want %q", key, metadata[key], want)
+		}
+	}
+	if metadata["expires_at"] == "" {
+		t.Error("the token's expires_at was not audited")
+	}
+	for key, value := range metadata {
+		if strings.Contains(value, token) {
+			t.Errorf("audited %s holds the token", key)
+		}
+	}
+}
+
+// TestGitLab_UserTokenIsRevokedWhenItsLeaseEnds: GitLab keeps a token until the end
+// of a day, so Warden deletes it, each kind at its own address.
+func TestGitLab_UserTokenIsRevokedWhenItsLeaseEnds(t *testing.T) {
+	ensureEnv(t)
+	gitlabEnv, _ := setupGitLabUserTokens(t)
+
+	want := map[string]bool{}
+	for role, tokens := range map[string]string{
+		"fc-gl-imp-short": fmt.Sprintf("/api/v4/users/%d/impersonation_tokens/", gitlabUserIDs[h.FullChainUserSubject]),
+		"fc-gl-pat-short": "/api/v4/personal_access_tokens/",
+	} {
+		status, body, _ := h.ChainRequest(t, leaderPort, gitlabEnv, h.ChainOpts{
+			AgentCertPEM: agentCert(t), Bearer: h.FullChainUserJWT(t), Role: role,
+		})
+		if status != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", role, status, body)
+		}
+		token := upstream.Last(t).Header.Get("Authorization")
+		want[tokens+token[strings.LastIndex(token, "-")+1:]] = true
+	}
+
+	deadline := time.Now().Add(45 * time.Second)
+	for len(want) > 0 && time.Now().Before(deadline) {
+		for _, req := range upstream.Requests() {
+			if req.Method == http.MethodDelete {
+				delete(want, req.Path)
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	for path := range want {
+		t.Errorf("GitLab never received DELETE %s", path)
 	}
 }
