@@ -140,6 +140,8 @@ func TestGitLabAccessTokenCredType_ValidateConfig_FineGrained(t *testing.T) {
 	project := map[string]string{"mint_method": "project_access_token", "project_id": "42", "token_name": "t", "scopes": "api", "access_level": "30"}
 	group := map[string]string{"mint_method": "group_access_token", "group_id": "7", "token_name": "t", "scopes": "api", "access_level": "30"}
 	personal := map[string]string{"mint_method": "personal_access_token", "project_ids": "6", "permissions": "read_job"}
+	user := map[string]string{"mint_method": "impersonation_token", "project_ids": "6", "permissions": "read_job",
+		"delegated_user_auth_mount": "auth_jwt_users", "delegated_user_claim": "oid", "gitlab_user_lookup": "identity", "gitlab_identity_provider": "openid_connect"}
 
 	for _, tc := range []struct {
 		name  string
@@ -165,6 +167,26 @@ func TestGitLabAccessTokenCredType_ValidateConfig_FineGrained(t *testing.T) {
 		{"project with permissions", project, map[string]string{"permissions": "read_job"}, "permissions: only for fine-grained tokens"},
 		{"group with ids", group, map[string]string{"group_ids": "5", "project_ids": "6"}, "project_ids, group_ids: only for fine-grained tokens"},
 		{"group with access", group, map[string]string{"access": "all_memberships", "user_permissions": "read_user"}, "access, user_permissions: only for fine-grained tokens"},
+		{"project with a user", project, map[string]string{"delegated_user_claim": "sub", "gitlab_user_lookup": "id"}, "delegated_user_claim, gitlab_user_lookup: only for tokens that act for a user"},
+
+		{"user, by identity", user, nil, ""},
+		{"user, all its keys", user, map[string]string{"group_ids": "5", "user_permissions": "read_user,read_personal_access_token", "token_name": "t", "ttl": "24h"}, ""},
+		{"user, every membership", user, map[string]string{"project_ids": "", "access": "all_memberships"}, ""},
+		{"user, a visible token", user, map[string]string{"mint_method": "user_personal_access_token"}, ""},
+		{"user, by id", user, map[string]string{"gitlab_user_lookup": "id", "gitlab_identity_provider": "", "delegated_user_claim": "sub"}, ""},
+		{"user, by id of another claim", user, map[string]string{"gitlab_user_lookup": "id", "gitlab_identity_provider": "", "delegated_user_claim": "user_id"}, "requires delegated_user_claim=sub"},
+		{"user, by id with a provider", user, map[string]string{"gitlab_user_lookup": "id", "delegated_user_claim": "sub"}, "applies to gitlab_user_lookup=identity only"},
+		{"user, no lookup", user, map[string]string{"gitlab_user_lookup": ""}, "must be id or identity"},
+		{"user, no provider", user, map[string]string{"gitlab_identity_provider": ""}, "requires 'gitlab_identity_provider'"},
+		{"user, provider with a space", user, map[string]string{"gitlab_identity_provider": "openid connect"}, "requires 'gitlab_identity_provider'"},
+		{"user, group SAML", user, map[string]string{"gitlab_identity_provider": "Group_SAML"}, "must not be group_saml"},
+		{"user, chained", user, map[string]string{"secret_spec": "s"}, "secret_spec: not supported when mint_method is impersonation_token"},
+		{"user, legacy scopes", user, map[string]string{"scopes": "api"}, "scopes: not supported"},
+		{"user, ttl too short", user, map[string]string{"ttl": "59s"}, "'ttl' must be between 1m0s and 24h0m0s"},
+		{"user, ttl too long", user, map[string]string{"ttl": "25h"}, "'ttl' must be between 1m0s and 24h0m0s"},
+		{"user, access to the user", user, map[string]string{"project_ids": "", "access": "user"}, "access=user is not supported"},
+		{"user, writes to the user", user, map[string]string{"user_permissions": "read_user,create_ssh_key"}, "got create_ssh_key"},
+		{"user, no permissions", user, map[string]string{"permissions": ""}, "'permissions' is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ct.ValidateConfig(credential.NewConfig(tc.base).WithAll(tc.extra), credential.SourceTypeGitLab)

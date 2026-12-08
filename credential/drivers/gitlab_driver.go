@@ -53,9 +53,11 @@ var _ credential.SourceDriver = (*GitLabDriver)(nil)
 var _ credential.ExpiringRotatable = (*GitLabDriver)(nil)
 var _ credential.RotationManagedConfig = (*GitLabDriverFactory)(nil)
 var _ credential.ChainedSecretMinter = (*GitLabDriver)(nil)
+var _ credential.UserMinter = (*GitLabDriver)(nil)
+var _ credential.ActingUserFactory = (*GitLabDriverFactory)(nil)
 
 // GitLabDriver mints credentials from GitLab (project, group and fine-grained
-// personal access tokens).
+// personal access tokens, the last also for the verified user of a request).
 //
 // The driver's source credentials authenticate API calls for token minting/revocation.
 // Two auth modes are supported:
@@ -70,6 +72,10 @@ type GitLabDriver struct {
 
 	// HTTP client for GitLab API calls
 	httpClient *http.Client
+
+	// refusedUsers remembers for a moment which users GitLab has no usable account
+	// for, so that their requests do not each cost a lookup.
+	refusedUsers gitlabRefusals
 
 	// configMu guards credSource.Config, which rotation replaces while mints are
 	// in flight. It is an RWMutex because the readers are on the mint path: every
@@ -167,12 +173,26 @@ func (f *GitLabDriverFactory) ValidateConfig(config credential.Config) error {
 			OneOf("pat", "oauth2").
 			Describe("Authentication method").
 			Example("pat"),
+
+		credential.BoolField(gitlabUserTokensKey).
+			Describe("Let specs on this source mint tokens that act for the verified user of a request. The source's personal access token must be an administrator's").
+			Example("true"),
+
+		credential.StringField(gitlabExternalURLKey).
+			Custom(checkGitLabExternalURL).
+			Describe("GitLab's own address, its external_url, when Warden reaches it at another gitlab_address. It is only compared with the issuer of an auth mount").
+			Example("https://gitlab.example.com"),
 	); err != nil {
 		return err
 	}
 
-	// Validate auth-method-specific fields
 	chained := credential.GetString(config, credential.ConfigSecretSpec, "") != ""
+	if credential.GetBool(config, gitlabUserTokensKey, false) && (chained || authMethod != "pat") {
+		return fmt.Errorf("%s requires auth_method=pat with a stored personal_access_token: a token that acts for a user has to be revocable after the request, when there is no caller to fetch the source's token as",
+			gitlabUserTokensKey)
+	}
+
+	// Validate auth-method-specific fields
 	switch authMethod {
 	case "pat":
 		// A chained source is handed its token per-request, so the inline one is not
@@ -247,6 +267,12 @@ func (f *GitLabDriverFactory) StoredSecrets(config credential.Config) []string {
 // InferCredentialType always returns gitlab_access_token for GitLab sources.
 func (f *GitLabDriverFactory) InferCredentialType(_ credential.Config) (string, error) {
 	return credential.TypeGitLabAccessToken, nil
+}
+
+// ActsForUser reports whether a spec mints a token for the verified user of the
+// request.
+func (f *GitLabDriverFactory) ActsForUser(specConfig credential.Config) bool {
+	return types.GitLabActsForUser(specConfig)
 }
 
 // Create instantiates a new GitLabDriver
@@ -542,8 +568,11 @@ func (d *GitLabDriver) mint(ctx context.Context, spec *credential.CredSpec, chai
 		return d.mintGroupAccessToken(ctx, spec, chained)
 	case types.GitLabMintMethodPersonal:
 		return d.mintPersonalAccessToken(ctx, spec, chained)
+	case types.GitLabMintMethodUserPersonal, types.GitLabMintMethodImpersonation:
+		// Arriving here means the minting layer found no user to act for.
+		return nil, nil, 0, "", fmt.Errorf("gitlab: mint_method=%s mints only for the verified user of a request", mintMethod)
 	default:
-		return nil, nil, 0, "", fmt.Errorf("unsupported mint_method '%s' for GitLab driver; use 'project_access_token', 'group_access_token' or '%s'", mintMethod, types.GitLabMintMethodPersonal)
+		return nil, nil, 0, "", fmt.Errorf("unsupported mint_method '%s' for GitLab driver", mintMethod)
 	}
 }
 
@@ -577,6 +606,7 @@ type gitlabCreatedToken struct {
 	ID        int    `json:"id"`
 	Token     string `json:"token"`
 	ExpiresAt string `json:"expires_at"`
+	UserID    int64  `json:"user_id"` // who the token acts as
 
 	// GranularScopes is what a fine-grained token was granted, left encoded so that
 	// no other kind of token depends on its shape.
@@ -748,13 +778,19 @@ func (d *GitLabDriver) mintGroupAccessToken(ctx context.Context, spec *credentia
 // A personal access token is under no project or group, and for one that does not
 // exist GitLab answers {"message":"404 Not found"}. A path it does not serve, such
 // as one a wrong address leads to, answers with "error" in place of "message".
+//
+// An impersonation token is under its user. "404 User Not Found" is a user that was
+// deleted, and their tokens with them: a source that may not see one gets a 403.
 func isGitLabTokenGone(path string, status int, err error) bool {
 	if status != http.StatusNotFound || err == nil {
 		return false
 	}
 	text := strings.ToLower(err.Error())
-	if strings.HasPrefix(path, gitlabPersonalTokensPath+"/") {
+	switch {
+	case strings.HasPrefix(path, gitlabPersonalTokensPath+"/"):
 		return strings.Contains(text, `"message":"404 not found"`)
+	case strings.HasPrefix(path, gitlabUsersPath+"/"):
+		return strings.Contains(text, "impersonation token not found") || strings.Contains(text, "404 user not found")
 	}
 	return strings.Contains(text, "access token")
 }
@@ -776,8 +812,9 @@ func (d *GitLabDriver) Revoke(ctx context.Context, leaseID string) error {
 		return nil
 	}
 
-	// Parse leaseID format: "project_access_token:{pid}:{tid}", "group_access_token:{gid}:{tid}"
-	// or "personal_access_token:self:{tid}"
+	// Parse leaseID format: "project_access_token:{pid}:{tid}", "group_access_token:{gid}:{tid}",
+	// "personal_access_token:self:{tid}", "user_personal_access_token:{uid}:{tid}" or
+	// "impersonation_token:{uid}:{tid}"
 	parts := strings.SplitN(leaseID, ":", 3)
 	if len(parts) != 3 {
 		return fmt.Errorf("invalid lease ID format: %s", leaseID)
@@ -793,12 +830,17 @@ func (d *GitLabDriver) Revoke(ctx context.Context, leaseID string) error {
 		path = fmt.Sprintf("/api/v4/projects/%s/access_tokens/%s", url.PathEscape(resourceID), url.PathEscape(tokenID))
 	case "group_access_token":
 		path = fmt.Sprintf("/api/v4/groups/%s/access_tokens/%s", url.PathEscape(resourceID), url.PathEscape(tokenID))
-	case types.GitLabMintMethodPersonal:
+	case types.GitLabMintMethodPersonal, types.GitLabMintMethodUserPersonal:
 		// A number only: "self" here is the source's own token.
-		if id, err := strconv.ParseUint(tokenID, 10, 64); err != nil || id == 0 {
+		if !isGitLabID(tokenID) {
 			return fmt.Errorf("invalid token ID in lease ID: %s", leaseID)
 		}
 		path = gitlabPersonalTokensPath + "/" + tokenID
+	case types.GitLabMintMethodImpersonation:
+		if !isGitLabID(resourceID) || !isGitLabID(tokenID) {
+			return fmt.Errorf("invalid user or token ID in lease ID: %s", leaseID)
+		}
+		path = gitlabImpersonationTokensPath(resourceID) + "/" + tokenID
 	default:
 		return fmt.Errorf("unknown token type in lease ID: %s", tokenType)
 	}
@@ -951,8 +993,9 @@ func (d *GitLabDriver) preparePATRotation(ctx context.Context, minLifetime time.
 // from now. A lifetime under needed is refused before anything is sent, while
 // the current token still works.
 //
-// It is never replayed: the old token is revoked by the first run, and rotating
-// with it again makes GitLab revoke the new one.
+// It is never replayed, not even with a newer token as sendGitLabRequest would:
+// the old token is revoked by the first run, and rotating it again makes GitLab
+// revoke the new one.
 func (d *GitLabDriver) rotatePAT(ctx context.Context, tokenID int, expiresAt string, lifetime, needed time.Duration) ([]byte, int, error) {
 	if lifetime < needed {
 		return nil, 0, fmt.Errorf("GitLab allows a token to last until %s at most, which does not leave a day after the next rotation: "+
@@ -963,7 +1006,7 @@ func (d *GitLabDriver) rotatePAT(ctx context.Context, tokenID int, expiresAt str
 		return nil, 0, fmt.Errorf("failed to marshal request body: %w", err)
 	}
 	path := fmt.Sprintf("/api/v4/personal_access_tokens/%d/rotate", tokenID)
-	return d.doGitLabRequest(ctx, http.MethodPost, path, body, nil, httputil.RetryCreate)
+	return d.sendGitLabRequestAs(ctx, d.sourceConfig(), http.MethodPost, path, body, nil, httputil.RetryCreate)
 }
 
 // gitlabDate matches a date as GitLab writes one.
@@ -1089,13 +1132,37 @@ func (d *GitLabDriver) CleanupRotation(_ context.Context, cleanupConfig map[stri
 //
 // policy says which failures the request may be sent again after. A 429 always is.
 func (d *GitLabDriver) doGitLabRequest(ctx context.Context, method, path string, body []byte, chained *gitlabChainedAuth, policy httputil.RetryPolicy) ([]byte, int, error) {
-	// One snapshot for the whole request. Reading the address, the auth method and
-	// the token separately would let a rotation landing mid-request pair values from
-	// two generations — harmless only for as long as rotation keeps touching exactly
-	// one key, which is not a property worth depending on. It is also the request
-	// path, so this is two fewer lock acquisitions per proxied call.
-	config := d.sourceConfig()
+	respBody, status, err := d.sendGitLabRequest(ctx, method, path, body, chained, policy)
+	if err != nil && d.logger != nil {
+		d.logger.Warn("GitLab API request failed", logger.String("error", err.Error()))
+	}
+	return respBody, status, err
+}
 
+// sendGitLabRequest is doGitLabRequest without the log line, for a request whose
+// path says who a person is: the error may quote the path.
+//
+// A rotation revokes the source's token a moment before the driver holds the new
+// one. A request refused in between is sent once more, with the new token. That
+// suits any request, since GitLab ran nothing for one it answers 401.
+func (d *GitLabDriver) sendGitLabRequest(ctx context.Context, method, path string, body []byte, chained *gitlabChainedAuth, policy httputil.RetryPolicy) ([]byte, int, error) {
+	config := d.sourceConfig()
+	respBody, status, err := d.sendGitLabRequestAs(ctx, config, method, path, body, chained, policy)
+	if status == http.StatusUnauthorized && chained == nil && gitlabAuthMethod(config) == "pat" {
+		if current := d.sourceConfig(); gitlabPAT(current) != gitlabPAT(config) {
+			return d.sendGitLabRequestAs(ctx, current, method, path, body, chained, policy)
+		}
+	}
+	return respBody, status, err
+}
+
+// sendGitLabRequestAs sends a request with the source as it is in config.
+//
+// config is one snapshot for the whole request. Reading the address, the auth
+// method and the token separately would let a rotation landing mid-request pair
+// values from two generations — harmless only for as long as rotation keeps
+// touching exactly one key, which is not a property worth depending on.
+func (d *GitLabDriver) sendGitLabRequestAs(ctx context.Context, config credential.Config, method, path string, body []byte, chained *gitlabChainedAuth, policy httputil.RetryPolicy) ([]byte, int, error) {
 	apiURL := gitlabAddress(config) + path
 
 	// Prepare headers
@@ -1154,10 +1221,6 @@ func (d *GitLabDriver) doGitLabRequest(ctx context.Context, method, path string,
 	// from an oauth2 grant that was, before the create was sent.
 	if policy == httputil.RetryCreate && httputil.OutcomeUnknown(err) {
 		err = fmt.Errorf("GitLab may still have acted on the request: %w", err)
-	}
-
-	if err != nil && d.logger != nil {
-		d.logger.Warn("GitLab API request failed", logger.String("error", err.Error()))
 	}
 	return respBody, status, err
 }

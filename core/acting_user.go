@@ -63,6 +63,18 @@ func (c *Core) checkActingUserMount(ctx context.Context, accessor string) error 
 	return nil
 }
 
+// authMountIssuer returns the issuer of the credentials an auth mount accepts, or ""
+// when there is no such mount or it names none.
+func (c *Core) authMountIssuer(accessor string) string {
+	_, backend := c.router.MatchingBackendByAccessor(accessor)
+	if provider, ok := backend.(logical.AuthorizationServerProvider); ok {
+		if issuer, ok := provider.AuthorizationServerURL(); ok {
+			return issuer
+		}
+	}
+	return ""
+}
+
 // actingUserWarnings warns about a spec that acts for a user while no provider
 // mount of the namespace takes users from the auth mount the spec pins: until one
 // does, the spec is never minted. A warning, since the provider may be configured

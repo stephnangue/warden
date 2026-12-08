@@ -29,6 +29,11 @@ Present your identity on every call: `Authorization: Bearer <jwt>`, or an mTLS
 client certificate. A `401` means the JWT expired (typical TTL 5–60 min) —
 refresh and retry.
 
+A role that acts for a user takes two identities on each call: **the user** as
+`Authorization: Bearer <user-token>`, and **the agent** as an mTLS client
+certificate or `X-Warden-Agent-Token: <jwt>`. GitLab then sees that user. For
+Git, the user's token is the password in the clone URL.
+
 ```bash
 URL pattern : $WARDEN_ADDR<gateway-url>api/v4/<gitlab-api-path>
 Auth header : Authorization: Bearer <jwt>
@@ -86,6 +91,10 @@ client appends it) and use `oauth_token=<jwt>` for auth.
   fronts. The same `gitlab_address` covers both REST and Git.
 - **Rate limits propagate from GitLab**. Warden does not retry; back
   off when you see `429 Too Many Requests`.
+- **A `403` from GitLab can mean the role's token lacks one permission**
+  (a token can be limited to named projects and actions). Retrying will
+  not help: ask the operator. Cloning needs the Code Download permission,
+  pushing Code Push.
 
 ## Git
 

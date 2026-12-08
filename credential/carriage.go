@@ -143,9 +143,11 @@ var reservedSpecConfigKeys = map[string]struct{}{
 	"json_key_map":    {},
 
 	// Which verified user the credential acts for.
-	DelegatedUserAuthMountKey: {},
-	DelegatedUserClaimKey:     {},
-	"delegated_user_domains":  {},
+	DelegatedUserAuthMountKey:  {},
+	DelegatedUserClaimKey:      {},
+	"delegated_user_domains":   {},
+	"gitlab_user_lookup":       {},
+	"gitlab_identity_provider": {},
 }
 
 // Deliberately absent: `project` and `target_service_account`, the other two keys a
