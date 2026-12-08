@@ -274,6 +274,12 @@ func TestRefuseRequest_GraphQLShape(t *testing.T) {
 		{"a query that is not a string", "POST", gql, "application/json", map[string]any{"query": []any{"q"}}, 400},
 		{"a _json batch", "POST", gql, "application/json", map[string]any{"query": "q", "_json": []any{}}, 400},
 		{"an unknown field from the URL", "POST", gql, "application/json", map[string]any{"query": "q", "private_token": "x"}, 400},
+		{"the GLQL endpoint", "POST", "/v1/gitlab/role/r/gateway/api/glql", "application/json", query, 400},
+		{"the GLQL endpoint, GET", "GET", "/v1/gitlab/role/r/gateway/api/glql", "", query, 400},
+		{"reading tokens", "POST", gql, "application/json", map[string]any{"query": "{ currentUser { personalAccessTokens { nodes { id } } } }"}, 0},
+		{"creating a token", "POST", gql, "application/json", map[string]any{"query": "mutation { personalAccessTokenCreate(input: {name: \"x\"}) { token } }"}, 403},
+		{"rotating one, under an alias", "POST", gql, "application/json", map[string]any{"query": "mutation{a:personalAccessTokenRotate(input:$i){token}}"}, 403},
+		{"revoking one, in a second operation", "POST", gql, "application/json", map[string]any{"query": "query A{currentUser{id}} mutation B{personalAccessTokenRevoke(input:$i){errors}}", "operationName": "B"}, 403},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -286,4 +292,89 @@ func TestRefuseRequest_GraphQLShape(t *testing.T) {
 			assert.Equal(t, tc.status != 0, err != nil)
 		})
 	}
+}
+
+// TestRefuseRequest_OwnCredentials: a request that creates, rotates or revokes
+// a credential of the injected token's user is refused, however it spells the
+// route; reads, other tokens and look-alike paths pass. The injected token's id
+// is 58.
+func TestRefuseRequest_OwnCredentials(t *testing.T) {
+	cred := &credential.Credential{Type: credential.TypeGitLabAccessToken, Data: map[string]string{"access_token": "glpat", "token_id": "58"}}
+	keep := map[string]any{"preserve_escaped_path": true}
+	refuse := func(method, api string, cred *credential.Credential, state map[string]any) int {
+		r := httptest.NewRequest(method, "/v1/gitlab/role/r/gateway/api/v4/"+api, nil)
+		status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r, Credential: cred}, "https://gitlab.example.com", state)
+		assert.Equal(t, status != 0, err != nil)
+		return status
+	}
+
+	for _, tc := range []struct {
+		method, api string
+		status      int
+	}{
+		{"POST", "personal_access_tokens/self/rotate", 403},
+		{"POST", "personal_access_tokens/self/rotate.json", 403},
+		{"POST", "personal_access_tokens/self/rotate/", 403},
+		{"POST", "personal_access_tokens/%73elf/rotate", 403},
+		{"DELETE", "personal_access_tokens/self", 403},
+		{"DELETE", "personal_access_tokens/self.json", 403},
+		{"POST", "personal_access_tokens/self", 403}, // X-HTTP-Method-Override
+		{"POST", "personal_access_tokens/58/rotate", 403},
+		{"DELETE", "personal_access_tokens/58", 403},
+		{"DELETE", "personal_access_tokens/58.json", 403},
+		{"DELETE", "personal_access_tokens/058", 403},
+		{"DELETE", "personal_access_tokens/+58", 403},
+		{"DELETE", "personal_access_tokens/%2058", 403},
+		{"DELETE", "personal_access_tokens/5_8", 403},
+		{"DELETE", "personal_access_tokens/59", 0},
+		{"POST", "personal_access_tokens/580/rotate", 0},
+		{"GET", "personal_access_tokens/self", 0},
+		{"HEAD", "personal_access_tokens/58", 0},
+
+		{"POST", "user/personal_access_tokens", 403},
+		{"POST", "user/personal_access_tokens/", 403},
+		{"POST", "user/personal_access_tokens.json", 403},
+		{"POST", "user/keys", 403},
+		{"POST", "user/keys.json", 403},
+		{"DELETE", "user/keys/3", 0},
+		{"GET", "user/keys", 0},
+		{"PUT", "user/status", 0},
+
+		{"POST", "projects/1/access_tokens/self/rotate", 403},
+		{"POST", "projects/team%2Fproject/access_tokens/self/rotate", 403},
+		{"POST", "projects/team%2Fsub%2Fproject/%61ccess_tokens/%73elf/rotate.json", 403},
+		{"POST", "groups/team/access_tokens/self/rotate", 403},
+		{"DELETE", "projects/team%2Fproject/access_tokens/58", 403},
+		{"DELETE", "groups/7/access_tokens/58", 403},
+		{"DELETE", "projects/1/access_tokens/59", 0},
+		{"POST", "projects/1/access_tokens", 0},
+		{"POST", "projects/1/access_tokens/", 0},
+		{"GET", "projects/1/access_tokens/self", 0},
+
+		// A file, a branch or a project may be named like the route.
+		{"PUT", "projects/1/repository/files/access_tokens%2Fself", 0},
+		{"POST", "projects/team%2Faccess_tokens/issues", 0},
+		{"POST", "projects/1/issues", 0},
+	} {
+		t.Run(tc.method+" "+tc.api, func(t *testing.T) {
+			assert.Equal(t, tc.status, refuse(tc.method, tc.api, cred, keep))
+		})
+	}
+
+	t.Run("escaping not kept", func(t *testing.T) {
+		assert.Equal(t, 403, refuse("POST", "projects/1%2Faccess_tokens/self/rotate", cred, nil), "forwarded as projects/1/access_tokens/self/rotate")
+		assert.Equal(t, 0, refuse("POST", "projects/1%2Faccess_tokens/self/rotate", cred, keep), "forwarded as one segment, which names no such route")
+	})
+	t.Run("no credential, or one without an id", func(t *testing.T) {
+		for _, cred := range []*credential.Credential{nil, {Data: map[string]string{"access_token": "glpat"}}} {
+			assert.Equal(t, 403, refuse("DELETE", "personal_access_tokens/self", cred, keep))
+			assert.Equal(t, 0, refuse("DELETE", "personal_access_tokens/58", cred, keep))
+		}
+	})
+	t.Run("allocates nothing", func(t *testing.T) {
+		for _, api := range []string{"projects/1/issues", "projects/1/access_tokens/59", "personal_access_tokens/59", "user/status"} {
+			req := &logical.Request{HTTPRequest: httptest.NewRequest("POST", "/v1/gitlab/role/r/gateway/api/v4/"+api, nil), Credential: cred}
+			assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = Spec.RefuseRequest(req, "", keep) }), api)
+		}
+	})
 }
