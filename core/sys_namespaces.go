@@ -19,11 +19,7 @@ func convertMetadataToStringMap(m map[string]any) map[string]string {
 	}
 	result := make(map[string]string, len(m))
 	for k, v := range m {
-		if s, ok := v.(string); ok {
-			result[k] = s
-		} else {
-			result[k] = fmt.Sprintf("%v", v)
-		}
+		result[k] = stringValue(v)
 	}
 	return result
 }

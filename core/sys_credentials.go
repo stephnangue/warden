@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -350,13 +352,28 @@ func convertToStringMap(m map[string]any) map[string]string {
 	}
 	result := make(map[string]string, len(m))
 	for k, v := range m {
-		if s, ok := v.(string); ok {
-			result[k] = s
-		} else {
-			result[k] = fmt.Sprintf("%v", v)
-		}
+		result[k] = stringValue(v)
 	}
 	return result
+}
+
+// maxExactFloat is the first integer from which a float64 no longer tells every
+// integer apart from the next.
+const maxExactFloat = 1 << 53
+
+// stringValue renders a value decoded from a JSON body as the string to store. A
+// number keeps its digits: 1000000, not 1e+06. One of maxExactFloat or more may
+// have lost some of its digits in decoding, so it is not written out as if exact.
+func stringValue(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case float64:
+		if math.Abs(t) < maxExactFloat {
+			return strconv.FormatFloat(t, 'f', -1, 64)
+		}
+	}
+	return fmt.Sprintf("%v", v)
 }
 
 // maskValue is the default mask used for sensitive fields
