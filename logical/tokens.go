@@ -31,12 +31,13 @@ const (
 	HeaderWardenAuthNamespace = "X-Warden-Auth-Namespace"
 )
 
-// WardenRequestHeaders returns every header a client sends to Warden for
-// Warden alone: the X-Warden-* credentials, routing selectors, and retired and
-// reserved names, and the DPoP proof of a bound ticket. None means anything to
-// an upstream and the credentials are secrets, so every gateway strips them
-// all before proxying. A new such header is added here, once. The slice is
-// fresh on each call.
+// WardenRequestHeaders returns every request header that stops at Warden: the
+// X-Warden-* credentials, routing selectors, and retired and reserved names,
+// the DPoP proof of a bound ticket, and the method overrides. The first mean
+// nothing to an upstream and the credentials are secrets; an override would
+// have the upstream run another method than the one policy read. So every
+// gateway strips them all before proxying. A new such header is added here,
+// once. The slice is fresh on each call.
 func WardenRequestHeaders() []string {
 	return []string{
 		HeaderWardenToken,
@@ -64,6 +65,11 @@ func WardenRequestHeaders() []string {
 		// Internal to the cluster, and already removed at every listener.
 		// Listed too, so that no gateway can pass it on whatever reaches it.
 		listener.ForwardedCertHandshakeHeader,
+		// Method overrides: the method a request is sent with is the one
+		// policy authorizes, and the one the upstream is to run.
+		"X-HTTP-Method-Override",
+		"X-HTTP-Method",
+		"X-Method-Override",
 	}
 }
 
