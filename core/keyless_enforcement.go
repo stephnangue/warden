@@ -132,7 +132,7 @@ func (b *SystemBackend) checkSpecKeyless(ctx context.Context, spec *credential.C
 	}
 	var warnings []string
 	if len(own) == 0 && len(sourceSecrets) > 0 {
-		warnings, err = b.core.checkKeylessSourceUse(spec.Name, sourceName, sourceSecrets)
+		warnings, err = b.core.checkKeylessSourceUse(spec, sourceName, sourceSecrets)
 	} else {
 		secrets := own
 		for _, s := range sourceSecrets {
@@ -147,13 +147,17 @@ func (b *SystemBackend) checkSpecKeyless(ctx context.Context, spec *credential.C
 }
 
 // checkKeylessSourceUse is checkKeyless for a spec whose only stored secret is its
-// source's: the message names the source and the source-level ways out.
-func (c *Core) checkKeylessSourceUse(specName, sourceName string, secrets []string) (warnings []string, err error) {
+// source's: the message names the source and the source-level ways out. A spec that
+// acts for a user has none.
+func (c *Core) checkKeylessSourceUse(spec *credential.CredSpec, sourceName string, secrets []string) (warnings []string, err error) {
 	if c.keylessEnforcement == KeylessEnforcementOff {
 		return nil, nil
 	}
-	held := strings.Join(secrets, ", ")
+	specName, held := spec.Name, strings.Join(secrets, ", ")
 	hint := "Make the source keyless: auth_method=oidc_federation (federation), or keep its credential outside Warden with secret_spec on the source (credential chaining; for an azure certificate source, a KMS-held key)."
+	if credential.SpecDeclaresActingUser(spec.Config) {
+		hint = "A spec that acts for a user has no keyless form: its source stores the secret that revokes the credential after the request. Give the source a rotation_period."
+	}
 	if c.keylessEnforcement == KeylessEnforcementEnforce {
 		return nil, logical.ErrBadRequestf("keyless_enforcement_level=enforce refuses %s %q: it would use the secret its source %q stores (%s). %s",
 			keylessKindSpec, specName, sourceName, held, hint)

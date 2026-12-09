@@ -1701,6 +1701,86 @@ func TestSystemBackend_CredentialSpec_ActingUserMount(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
+// A gitlab spec reads the user's claim as a GitLab user ID only when the users of
+// its auth mount sign in with that GitLab. Writing the spec checks it, and so does
+// moving the source to another GitLab, but not saving a rotated token.
+func TestSystemBackend_CredentialSpec_GitLabUserLookup(t *testing.T) {
+	c, _ := setupActingUser(t)
+	issuer := func(url string) {
+		t.Helper()
+		resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/auth/jwt-users/config", map[string]any{"bound_issuer": url})
+		require.Less(t, resp.StatusCode, 300, "%v", resp.Err)
+	}
+	gitlab := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":1,"active":true}`)) // the source's own token
+	}))
+	t.Cleanup(gitlab.Close)
+	sourceConfig := func(extra map[string]string) credential.Config {
+		return credential.NewConfig(map[string]string{
+			"gitlab_address": gitlab.URL, "tls_skip_verify": "true", "gitlab_external_url": "https://gitlab.example.com",
+			"personal_access_token": "glpat-admin", "user_tokens_enabled": "true",
+		}).WithAll(extra)
+	}
+	update := func(extra map[string]string) error {
+		return c.credConfigStore.UpdateSource(rootCtx(), &credential.CredSource{Name: "gl", Type: credential.SourceTypeGitLab, Config: sourceConfig(extra)})
+	}
+	require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "gl", Type: credential.SourceTypeGitLab, Config: sourceConfig(nil)}))
+	require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "gl-plain", Type: credential.SourceTypeGitLab,
+		Config: sourceConfig(map[string]string{"user_tokens_enabled": ""})}))
+
+	write := func(name, source string, overrides map[string]any) *logical.Response {
+		config := map[string]any{
+			"mint_method": "impersonation_token", "project_ids": "6", "permissions": "read_job",
+			"delegated_user_auth_mount": "auth/jwt-users/", "delegated_user_claim": "sub", "gitlab_user_lookup": "id",
+		}
+		maps.Copy(config, overrides)
+		return roleRequest(t, c, rootCtx(), logical.CreateOperation, "cred/specs/"+name,
+			map[string]any{"type": credential.TypeGitLabAccessToken, "source": source, "config": config})
+	}
+	refused := func(resp *logical.Response, want string) {
+		t.Helper()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.ErrorContains(t, resp.Err, want)
+	}
+
+	const signIn = "requires users to sign in with GitLab itself"
+	refused(write("by-id", "gl", nil), signIn+": the delegated_user_auth_mount names no issuer")
+	issuer("https://idp.example.com")
+	refused(write("by-id", "gl", nil), signIn+`: the issuer of the delegated_user_auth_mount is "https://idp.example.com"`)
+	issuer("https://gitlab.example.com/other-app")
+	refused(write("by-id", "gl", nil), signIn)
+	issuer("https://gitlab.example.com/")
+	refused(write("by-id", "gl-plain", nil), "requires a gitlab source with user_tokens_enabled=true")
+	refused(write("by-id", "gl", map[string]any{"delegated_user_auth_mount": ""}), "'delegated_user_auth_mount' is required")
+	refused(write("by-id", "gl", map[string]any{"delegated_user_auth_mount": "auth/jwt-agents/"}), "is not a human auth mount")
+
+	resp := write("by-id", "gl", nil)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	keyless := keylessWarnings(resp)
+	require.Len(t, keyless, 1)
+	assert.Contains(t, keyless[0], "has no keyless form")
+	assert.NotContains(t, keyless[0], "secret_spec")
+
+	err := update(map[string]string{"gitlab_external_url": "https://other.example.com"})
+	assert.ErrorContains(t, err, `spec "by-id"`)
+	assert.ErrorContains(t, err, signIn)
+	assert.ErrorContains(t, update(map[string]string{"user_tokens_enabled": "false"}), "requires a gitlab source with user_tokens_enabled=true")
+	assert.NoError(t, update(map[string]string{"gitlab_address": gitlab.URL + "/moved"}))
+
+	// The mount now trusts another issuer. The next edit of the spec says so; the
+	// source's new token is saved all the same.
+	issuer("https://idp.example.com")
+	assert.NoError(t, update(map[string]string{"gitlab_address": gitlab.URL + "/moved", "personal_access_token": "glpat-rotated"}))
+	refused(roleRequest(t, c, rootCtx(), logical.UpdateOperation, "cred/specs/by-id", map[string]any{"max_ttl": 1800}), signIn)
+
+	resp = write("by-identity", "gl", map[string]any{"gitlab_user_lookup": "identity", "gitlab_identity_provider": "openid_connect"})
+	assert.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+
+	// enforce refuses the spec: its source has to store a secret.
+	c.keylessEnforcement = KeylessEnforcementEnforce
+	refused(write("enforced", "gl", map[string]any{"gitlab_user_lookup": "identity", "gitlab_identity_provider": "openid_connect"}), "has no keyless form")
+}
+
 // What a spec that acts for a user may not be written as.
 func TestSystemBackend_CredentialSpec_ActingUserRefusals(t *testing.T) {
 	c, _ := setupActingUser(t)

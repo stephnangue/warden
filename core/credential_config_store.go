@@ -1242,6 +1242,19 @@ func (s *CredentialConfigStore) UpdateSource(ctx context.Context, source *creden
 		return err
 	}
 
+	// A gitlab source moved to another GitLab strands a spec that takes the user's
+	// GitLab ID from the first one. Asked only when the address changes: the answer
+	// also depends on the auth mount, and a mount edited since must not refuse the
+	// write that saves a rotated token.
+	if source.Type == credential.SourceTypeGitLab && drivers.GitLabOwnURL(source.Config) != drivers.GitLabOwnURL(existing.Config) {
+		for _, spec := range bound {
+			if err := s.gitlabUserLookupError(spec.Config, source.Config); err != nil {
+				s.mu.Unlock()
+				return logical.ErrBadRequestf("spec %q: %s; update or delete the spec first", spec.Name, err.Error())
+			}
+		}
+	}
+
 	// A source with a secret_spec breaks chaining's one hop for a spec on it that
 	// something references — itself included, which would chain the spec from
 	// itself. (Becoming a consumer is otherwise validated above, with the source;
@@ -1750,6 +1763,11 @@ func (s *CredentialConfigStore) validateSpecWithSource(ctx context.Context, spec
 		}
 		if err := s.core.checkActingUserMount(ctx, spec.Config.Get(credential.DelegatedUserAuthMountKey)); err != nil {
 			return err
+		}
+		if source.Type == credential.SourceTypeGitLab {
+			if err := s.gitlabUserLookupError(spec.Config, source.Config); err != nil {
+				return logical.ErrBadRequestf("%s", err.Error())
+			}
 		}
 	}
 
@@ -2445,6 +2463,13 @@ func (s *CredentialConfigStore) actingUserSpecError(specConfig credential.Config
 		factory, _ = s.core.credentialDriverRegistry.GetFactory(source.Type)
 	}
 	return credential.ValidateActingUserSpec(factory, specConfig, source.Config)
+}
+
+// gitlabUserLookupError applies drivers.GitLabUserLookupError with the issuer of the
+// auth mount the spec pins.
+func (s *CredentialConfigStore) gitlabUserLookupError(specConfig, sourceConfig credential.Config) error {
+	return drivers.GitLabUserLookupError(specConfig, sourceConfig,
+		s.core.authMountIssuer(specConfig.Get(credential.DelegatedUserAuthMountKey)))
 }
 
 // validateSecretSpecRef validates a credential-chaining reference when a consumer
