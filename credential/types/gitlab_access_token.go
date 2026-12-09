@@ -2,11 +2,14 @@ package types
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+	"time"
 
 	"github.com/stephnangue/warden/credential"
 )
 
-// GitLabAccessTokenCredType handles GitLab project and group access tokens
+// GitLabAccessTokenCredType handles GitLab project, group and personal access tokens
 type GitLabAccessTokenCredType struct {
 	*BaseTokenType
 }
@@ -54,8 +57,8 @@ func (t *GitLabAccessTokenCredType) ConfigSchema() []*credential.FieldValidator 
 	return []*credential.FieldValidator{
 		credential.StringField("mint_method").
 			Required().
-			OneOf("project_access_token", "group_access_token").
-			Describe("Type of GitLab token to create").
+			OneOf("project_access_token", "group_access_token", GitLabMintMethodPersonal).
+			Describe("Type of GitLab token to create. personal_access_token is a fine-grained token of the source's own user").
 			Example("project_access_token"),
 
 		// Project token fields (required when mint_method=project_access_token)
@@ -68,29 +71,55 @@ func (t *GitLabAccessTokenCredType) ConfigSchema() []*credential.FieldValidator 
 			Describe("GitLab group ID (required for group tokens)").
 			Example("67890"),
 
-		// Common required fields
-		credential.StringField("token_name").
-			Required().
-			Describe("Name for the access token").
-			Example("warden-backend-token"),
-
+		// Project and group token fields
 		credential.StringField("scopes").
-			Required().
-			Describe("Comma-separated list of token scopes").
+			Describe("Comma-separated list of token scopes (required for project and group tokens)").
 			Example("api,read_repository,write_repository"),
 
 		credential.StringField("access_level").
-			Required().
 			OneOf("10", "20", "30", "40", "50", "guest", "reporter", "developer", "maintainer", "owner").
-			Describe("Access level for the token (numeric: 10=guest, 20=reporter, 30=developer, 40=maintainer, 50=owner)").
+			Describe("Access level for the token, required for project and group tokens (numeric: 10=guest, 20=reporter, 30=developer, 40=maintainer, 50=owner)").
 			Example("30"),
 
-		// Optional fields
+		// Fine-grained token fields (mint_method=personal_access_token). Their rules
+		// depend on each other: see ParseGitLabGranularScope.
+		credential.StringField(gitlabPermissionsKey).
+			Describe("Comma-separated GitLab permissions of a fine-grained token (required for personal tokens). They apply to what project_ids, group_ids or access names").
+			Example("read_job,read_pipeline"),
+
+		credential.StringField(gitlabProjectIDsKey).
+			Describe("Comma-separated numeric IDs of the projects a fine-grained token reaches").
+			Example("6,42"),
+
+		credential.StringField(gitlabGroupIDsKey).
+			Describe("Comma-separated numeric IDs of the groups a fine-grained token reaches, with everything below them").
+			Example("5"),
+
+		credential.StringField(gitlabAccessKey).
+			Describe("What a fine-grained token reaches when no project_ids or group_ids are set: all_memberships, personal_projects or user").
+			Example(GitLabAccessAll),
+
+		credential.StringField(gitlabUserPermissionsKey).
+			Describe("Comma-separated permissions on what belongs to the token's user, beside those on projects and groups. read_user is what GET /user needs").
+			Example("read_user"),
+
+		// Common fields
+		credential.StringField("token_name").
+			Describe("Name for the access token (required for project and group tokens; personal tokens default to warden-<spec name>)").
+			Example("warden-backend-token"),
+
 		credential.DurationField("ttl").
 			Describe("Minimum token lifetime. Expiry is a date, so the token lives until the first UTC midnight at or after this").
 			Example("24h"),
 	}
 }
+
+// gitlabPersonalTokenKeys are the keys a personal_access_token spec may set. The
+// chaining keys are for the store, which can see the source, to rule on.
+var gitlabPersonalTokenKeys = append([]string{
+	"mint_method", "token_name", "ttl",
+	credential.ConfigSecretSpec, credential.ConfigSecretField, credential.ConfigSecretCacheTTL,
+}, gitlabGranularScopeKeys...)
 
 // ValidateConfig validates the Config for a GitLab access token credential spec
 func (t *GitLabAccessTokenCredType) ValidateConfig(config credential.Config, sourceType string) error {
@@ -112,13 +141,53 @@ func (t *GitLabAccessTokenCredType) ValidateConfig(config credential.Config, sou
 		if config.Get("project_id") == "" {
 			return fmt.Errorf("'project_id' is required when mint_method is project_access_token")
 		}
+		return validateGitLabResourceToken(config, mintMethod)
 	case "group_access_token":
 		if config.Get("group_id") == "" {
 			return fmt.Errorf("'group_id' is required when mint_method is group_access_token")
 		}
+		return validateGitLabResourceToken(config, mintMethod)
+	case GitLabMintMethodPersonal:
+		return validateGitLabPersonalToken(config)
 	}
 
 	return nil
+}
+
+// validateGitLabResourceToken checks a project or group token spec. A fine-grained
+// key on one would be stored and never sent, leaving a spec that reads narrower
+// than the token it mints.
+func validateGitLabResourceToken(config credential.Config, mintMethod string) error {
+	for _, key := range []string{"token_name", "scopes", "access_level"} {
+		if config.Get(key) == "" {
+			return fmt.Errorf("field '%s' is required when mint_method is %s", key, mintMethod)
+		}
+	}
+	if set := config.Present(gitlabGranularScopeKeys...); len(set) > 0 {
+		return fmt.Errorf("%s: only for fine-grained tokens (mint_method=%s); a %s takes 'scopes' and 'access_level'",
+			strings.Join(set, ", "), GitLabMintMethodPersonal, mintMethod)
+	}
+	return nil
+}
+
+// validateGitLabPersonalToken checks a fine-grained personal token spec. Any key it
+// does not know is refused, so a misspelled one cannot go unnoticed.
+func validateGitLabPersonalToken(config credential.Config) error {
+	var unknown []string
+	for key, value := range config.All() {
+		if value != "" && !slices.Contains(gitlabPersonalTokenKeys, key) {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return fmt.Errorf("%s: not supported when mint_method is %s", strings.Join(unknown, ", "), GitLabMintMethodPersonal)
+	}
+	if ttl := credential.GetDuration(config, "ttl", time.Hour); ttl <= 0 {
+		return fmt.Errorf("'ttl' must be positive, got %s", ttl)
+	}
+	_, err := ParseGitLabGranularScope(config)
+	return err
 }
 
 // RequiresSpecRotation returns false — GitLab access tokens are dynamic and

@@ -12,8 +12,11 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/credential/types"
+	"github.com/stephnangue/warden/helper/httputil"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -444,14 +447,20 @@ func TestGitLabDriver_Revoke_ProjectAccessToken(t *testing.T) {
 // that is ErrLeaseGone, which the manager counts as revoked. A 404 for the
 // project the source cannot see says nothing about the token, and stays an error.
 func TestGitLabDriver_Revoke_AlreadyGone(t *testing.T) {
+	const project, personal = "project_access_token:42:99", "personal_access_token:self:99"
 	for _, tc := range []struct {
 		name     string
+		leaseID  string
 		body     string
 		wantGone bool
 	}{
-		{"token not found", `{"message":"404 project Access Token Not Found"}`, true},
-		{"token not found, older releases", `{"message":"404 Could not find project access token with token_id: 99 Not Found"}`, true},
-		{"project not visible", `{"message":"404 Project Not Found"}`, false},
+		{"token not found", project, `{"message":"404 project Access Token Not Found"}`, true},
+		{"token not found, older releases", project, `{"message":"404 Could not find project access token with token_id: 99 Not Found"}`, true},
+		{"project not visible", project, `{"message":"404 Project Not Found"}`, false},
+		{"project token, nothing named", project, `{"message":"404 Not found"}`, false},
+		{"personal token not found", personal, `{"message":"404 Not found"}`, true},
+		{"personal token, path not served", personal, `{"error":"404 Not Found"}`, false},
+		{"personal token, not GitLab", personal, `<html>404 Not Found</html>`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -472,7 +481,7 @@ func TestGitLabDriver_Revoke_AlreadyGone(t *testing.T) {
 				httpClient: server.Client(),
 			}
 
-			err := driver.Revoke(context.Background(), "project_access_token:42:99")
+			err := driver.Revoke(context.Background(), tc.leaseID)
 			require.Error(t, err)
 			assert.Equal(t, tc.wantGone, errors.Is(err, credential.ErrLeaseGone))
 		})
@@ -517,6 +526,7 @@ func gitlabAnswer(status int, body string) (*http.Response, error) {
 func TestGitLabDriver_UnusableTokenIsDeleted(t *testing.T) {
 	project := map[string]string{"mint_method": "project_access_token", "project_id": "team/app"}
 	group := map[string]string{"mint_method": "group_access_token", "group_id": "7"}
+	personal := map[string]string{"mint_method": "personal_access_token", "project_ids": "6", "permissions": "read_job"}
 
 	tests := []struct {
 		name        string
@@ -535,6 +545,10 @@ func TestGitLabDriver_UnusableTokenIsDeleted(t *testing.T) {
 			[]string{"/api/v4/groups/7/access_tokens/58 glpat-inline"}},
 		{"chained source", project, &gitlabChainedAuth{secret: "glpat-chained"}, `{"id":58,"token":""}`, 204, "empty token",
 			[]string{"/api/v4/projects/team%2Fapp/access_tokens/58 glpat-chained"}},
+		{"personal, empty token", personal, nil, `{"id":58,"token":""}`, 204, "empty token",
+			[]string{"/api/v4/personal_access_tokens/58 glpat-inline"}},
+		{"personal, chained source", personal, &gitlabChainedAuth{secret: "glpat-chained"}, `{"id":58,"token":"t"}`, 204, "no granular_scopes",
+			[]string{"/api/v4/personal_access_tokens/58 glpat-chained"}},
 		{"delete refused", group, nil, `{"id":58,"token":""}`, 403, "empty token",
 			[]string{"/api/v4/groups/7/access_tokens/58 glpat-inline"}},
 		{"no id to delete", group, nil, `{"token":""}`, 204, "empty token", nil},
@@ -574,7 +588,7 @@ func TestGitLabDriver_UnusableTokenIsDeleted(t *testing.T) {
 func TestGitLabDriver_CreateIsNotReplayed(t *testing.T) {
 	const mayHaveActed = "GitLab may still have acted on the request"
 	created := func() (*http.Response, error) {
-		return gitlabAnswer(http.StatusCreated, `{"id":58,"token":"glpat-new"}`)
+		return gitlabAnswer(http.StatusCreated, `{"id":58,"token":"glpat-new","granular_scopes":[{"access":"selected_memberships","permissions":["read_job"],"project_id":6}]}`)
 	}
 
 	tests := []struct {
@@ -596,6 +610,7 @@ func TestGitLabDriver_CreateIsNotReplayed(t *testing.T) {
 		for _, spec := range []map[string]string{
 			{"mint_method": "project_access_token", "project_id": "42"},
 			{"mint_method": "group_access_token", "group_id": "7"},
+			{"mint_method": "personal_access_token", "project_ids": "6", "permissions": "read_job"},
 		} {
 			t.Run(tc.name+"/"+spec["mint_method"], func(t *testing.T) {
 				t.Parallel()
@@ -640,6 +655,223 @@ func TestGitLabDriver_CreateIsNotReplayed(t *testing.T) {
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), mayHaveActed)
 	})
+}
+
+// personalTokenSpec is a fine-grained token spec with extra config on top.
+func personalTokenSpec(extra map[string]string) *credential.CredSpec {
+	config := credential.NewConfig(map[string]string{
+		"mint_method": "personal_access_token",
+		"project_ids": "42,6",
+		"permissions": "read_pipeline,read_job,read_job",
+	})
+	return &credential.CredSpec{Name: "ci-read", Type: credential.TypeGitLabAccessToken, Source: "gitlab-bot", Config: config.WithAll(extra)}
+}
+
+// A fine-grained token is asked for exactly as the spec says, and the metadata
+// records what GitLab granted. An inline source gets a lease and a chained one
+// does not.
+func TestGitLabDriver_MintPersonalAccessToken(t *testing.T) {
+	var gotAuth string
+	var got map[string]interface{}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/v4/user/personal_access_tokens", r.URL.Path)
+		gotAuth, got = r.Header.Get("PRIVATE-TOKEN"), nil
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		w.WriteHeader(http.StatusCreated)
+		// Project 42 is one the user cannot see.
+		_, _ = w.Write([]byte(`{"id":58,"token":"glpat-fine","scopes":["granular"],"granular_scopes":[
+			{"access":"selected_memberships","permissions":["read_job","read_pipeline"],"project_id":6,"group_id":null},
+			{"access":"user","permissions":["read_user"],"project_id":null,"group_id":null}]}`))
+	}))
+	defer server.Close()
+
+	spec := personalTokenSpec(map[string]string{"user_permissions": "read_user"})
+	inline := newTestGitLabDriver("glpat-inline")
+	inline.credSource.Config = inline.credSource.Config.With("gitlab_address", server.URL)
+	inline.httpClient = server.Client()
+
+	rawData, metadata, ttl, leaseID, err := inline.MintCredential(t.Context(), spec)
+	require.NoError(t, err)
+	assert.Equal(t, "glpat-inline", gotAuth)
+	assert.Equal(t, "warden-ci-read", got["name"])
+	assert.Equal(t, "Minted by Warden from credential spec ci-read on source gitlab-bot", got["description"])
+	assert.Equal(t, []interface{}{
+		map[string]interface{}{"access": "selected_memberships", "permissions": []interface{}{"read_job", "read_pipeline"}, "project_ids": []interface{}{6.0, 42.0}},
+		map[string]interface{}{"access": "user", "permissions": []interface{}{"read_user"}},
+	}, got["granular_scopes"])
+	assert.NotContains(t, got, "scopes")
+	assert.Equal(t, "glpat-fine", rawData["access_token"])
+	assert.Equal(t, "58", rawData["token_id"], "the gateway refuses requests on this id")
+	assert.Equal(t, got["expires_at"], rawData["expires_at"])
+	assert.GreaterOrEqual(t, ttl, 24*time.Hour-time.Minute)
+	assert.Equal(t, "personal_access_token:self:58", leaseID)
+	assert.Equal(t, map[string]interface{}{
+		"token_kind":       "personal_access_token",
+		"token_id":         "58",
+		"expires_at":       got["expires_at"],
+		"access":           "selected_memberships",
+		"permissions":      "read_job,read_pipeline",
+		"project_ids":      "6",
+		"user_permissions": "read_user",
+	}, metadata)
+
+	chained := newChainedGitLabDriver(server)
+	spec = personalTokenSpec(map[string]string{"user_permissions": "read_user", "token_name": "ci bot"})
+	_, _, _, leaseID, err = chained.MintFromSecret(t.Context(), spec, credential.SecretMaterial{Data: map[string]string{"pat": "glpat-chained"}})
+	require.NoError(t, err)
+	assert.Equal(t, "glpat-chained", gotAuth)
+	assert.Equal(t, "ci bot", got["name"])
+	assert.Empty(t, leaseID)
+}
+
+// What GitLab granted is checked against what the spec asks for. Less is accepted
+// as long as a project or group is left.
+func TestGitLabGrantedProjects(t *testing.T) {
+	parse := func(config map[string]string) *types.GitLabGranularScope {
+		scope, err := types.ParseGitLabGranularScope(credential.NewConfig(config))
+		require.NoError(t, err)
+		return scope
+	}
+	selected := parse(map[string]string{"permissions": "read_job,read_pipeline", "project_ids": "6,42", "group_ids": "5", "user_permissions": "read_user"})
+	noUser := parse(map[string]string{"permissions": "read_job", "project_ids": "6"})
+	all := parse(map[string]string{"permissions": "read_job", "access": "all_memberships"})
+	user := parse(map[string]string{"permissions": "read_user", "access": "user"})
+
+	for _, tc := range []struct {
+		name         string
+		asked        *types.GitLabGranularScope
+		granted      string
+		wantProjects []int64
+		wantGroups   []int64
+		wantErr      string
+	}{
+		{"everything", selected, `[
+			{"access":"selected_memberships","permissions":["read_pipeline","read_job"],"project_id":42},
+			{"access":"selected_memberships","permissions":["read_job"],"project_id":6,"group_id":null},
+			{"access":"selected_memberships","permissions":["read_job"],"group_id":5},
+			{"access":"user","permissions":["read_user"]}]`, []int64{6, 42}, []int64{5}, ""},
+		{"one project left out", selected, `[{"access":"selected_memberships","permissions":["read_job"],"project_id":6}]`, []int64{6}, nil, ""},
+		{"all memberships", all, `[{"access":"all_memberships","permissions":["read_job"]}]`, nil, nil, ""},
+		{"user only", user, `[{"access":"user","permissions":["read_user"]}]`, nil, nil, ""},
+
+		{"only the user permissions left", selected, `[{"access":"user","permissions":["read_user"]}]`, nil, nil, "can see none"},
+		{"absent", selected, ``, nil, nil, "no granular_scopes"},
+		{"null", selected, `null`, nil, nil, "no granular_scopes"},
+		{"empty", selected, `[]`, nil, nil, "no granular_scopes"},
+		{"another shape", selected, `{}`, nil, nil, "failed to parse"},
+		{"another project", selected, `[{"access":"selected_memberships","permissions":["read_job"],"project_id":7}]`, nil, nil, "a project or group the spec does not ask for"},
+		{"a project's id as a group", selected, `[{"access":"selected_memberships","permissions":["read_job"],"group_id":6}]`, nil, nil, "a project or group the spec does not ask for"},
+		{"selected, but nothing named", selected, `[{"access":"selected_memberships","permissions":["read_job"]}]`, nil, nil, "a project or group the spec does not ask for"},
+		{"another permission", selected, `[{"access":"selected_memberships","permissions":["read_job","push_code"],"project_id":6}]`, nil, nil, `permission "push_code"`},
+		{"a user permission on a project", selected, `[{"access":"selected_memberships","permissions":["read_user"],"project_id":6}]`, nil, nil, `permission "read_user"`},
+		{"a project permission on the user", selected, `[{"access":"user","permissions":["read_job"]}]`, nil, nil, `permission "read_job"`},
+		{"wider access", selected, `[{"access":"all_memberships","permissions":["read_job"]}]`, nil, nil, `access "all_memberships"`},
+		{"user access not asked for", noUser, `[{"access":"user","permissions":["read_job"]}]`, nil, nil, `access "user"`},
+		{"instance", all, `[{"access":"instance","permissions":["read_job"]}]`, nil, nil, `access "instance"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			projects, groups, err := gitlabGrantedProjects(tc.asked, json.RawMessage(tc.granted))
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantProjects, projects)
+			assert.Equal(t, tc.wantGroups, groups)
+		})
+	}
+}
+
+// A refused create says what GitLab's answer leaves out, and keeps its status.
+func TestGitLabDriver_MintPersonalAccessToken_Refused(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		wantHint string
+	}{
+		{"unknown permission", 500, `{"message":"500 Internal Server Error"}`, "check the spec's permissions"},
+		{"source holds less", 403, `{"message":"A granular token can only create tokens with equal or lesser permissions."}`, "only the permissions it holds"},
+		{"nothing visible", 422, `{"message":"At least one granular scope must be provided"}`, "can see none"},
+		{"another refusal", 403, `{"error":"insufficient_granular_scope"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := newTestGitLabDriver("glpat-inline")
+			driver.httpClient = &http.Client{Transport: gitlabTransport(func(*http.Request) (*http.Response, error) {
+				return gitlabAnswer(tc.status, tc.body)
+			})}
+			_, _, _, _, err := driver.MintCredential(t.Context(), personalTokenSpec(nil))
+			require.ErrorContains(t, err, tc.body)
+			assert.ErrorContains(t, err, tc.wantHint)
+			assert.Equal(t, tc.wantHint == "", strings.HasSuffix(err.Error(), tc.body))
+			var refused *httputil.StatusError
+			require.ErrorAs(t, err, &refused)
+			assert.Equal(t, tc.status, refused.Status)
+		})
+	}
+}
+
+// A source that cannot serve a fine-grained token is refused before any request.
+func TestGitLabGranularSpecError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		spec    map[string]string
+		source  map[string]string
+		wantErr string
+	}{
+		{"inline", map[string]string{"ttl": "720h"}, nil, ""},
+		{"chained, default ttl", nil, map[string]string{"secret_spec": "pat"}, ""},
+		{"chained, at the ceiling", map[string]string{"ttl": "24h"}, map[string]string{"secret_spec": "pat"}, ""},
+		{"chained, over the ceiling", map[string]string{"ttl": "25h"}, map[string]string{"secret_spec": "pat"}, "exceeds the 24h0m0s ceiling"},
+		{"oauth2", nil, map[string]string{"auth_method": "oauth2"}, "requires a gitlab source with auth_method=pat"},
+		{"project token on oauth2", map[string]string{"mint_method": "project_access_token"}, map[string]string{"auth_method": "oauth2"}, ""},
+		{"project token, chained and long", map[string]string{"mint_method": "project_access_token", "ttl": "720h"}, map[string]string{"secret_spec": "pat"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := personalTokenSpec(tc.spec)
+			driver := newTestGitLabDriver("glpat-inline")
+			driver.credSource.Config = driver.credSource.Config.WithAll(tc.source)
+			err := GitLabGranularSpecError(spec.Config, driver.credSource.Config)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErr)
+
+			driver.httpClient = &http.Client{Transport: gitlabTransport(func(*http.Request) (*http.Response, error) {
+				t.Error("nothing is sent")
+				return nil, errors.New("unexpected request")
+			})}
+			_, _, _, _, err = driver.mint(t.Context(), spec, nil)
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// A personal token is revoked by its number alone: any other id could name the
+// source's own token.
+func TestGitLabDriver_Revoke_PersonalAccessToken(t *testing.T) {
+	var sent []string
+	driver := newTestGitLabDriver("glpat-inline")
+	driver.httpClient = &http.Client{Transport: gitlabTransport(func(r *http.Request) (*http.Response, error) {
+		sent = append(sent, r.Method+" "+r.URL.EscapedPath())
+		return gitlabAnswer(http.StatusNoContent, "")
+	})}
+
+	for _, id := range []string{"self", "", "0", "-58", "+58", "self.json", "58/rotate", "self:58"} {
+		assert.ErrorContains(t, driver.Revoke(t.Context(), "personal_access_token:self:"+id), "invalid token ID", id)
+	}
+	assert.Empty(t, sent)
+
+	require.NoError(t, driver.Revoke(t.Context(), "personal_access_token:self:58"))
+	assert.Equal(t, []string{"DELETE /api/v4/personal_access_tokens/58"}, sent)
+}
+
+func TestGitLabTokenDescription(t *testing.T) {
+	long := gitlabTokenDescription(&credential.CredSpec{Name: strings.Repeat("é", 200), Source: "gitlab-bot"})
+	assert.LessOrEqual(t, len(long), gitlabMaxDescription)
+	assert.True(t, utf8.ValidString(long))
 }
 
 func TestGitLabDriver_MintProjectAccessToken_APIError(t *testing.T) {

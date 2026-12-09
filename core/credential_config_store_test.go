@@ -2411,6 +2411,51 @@ func TestCredentialConfigStore_GitLabChaining(t *testing.T) {
 	assert.Contains(t, err.Error(), "set secret_spec on the source")
 }
 
+// A fine-grained gitlab token needs a source that authenticates as a user, and a
+// short ttl on one that cannot revoke it. Both the write of the spec and that of
+// its source can break the rule, so both are checked.
+func TestCredentialConfigStore_GitLabFineGrained(t *testing.T) {
+	store, ctx := setupTestCredentialConfigStore(t)
+	require.NoError(t, store.CreateSource(ctx, &credential.CredSource{Name: "src", Type: "local"}))
+	require.NoError(t, store.CreateSpec(ctx, &credential.CredSpec{
+		Name: "gl-pat", Type: "vault_token", Source: "src",
+		Config: credential.NewConfig(map[string]string{"subject_token_source": "warden_identity", "assertion_audience": "vault"}),
+	}))
+
+	source := func(name string, extra map[string]string) *credential.CredSource {
+		return &credential.CredSource{Name: name, Type: credential.SourceTypeGitLab,
+			Config: credential.NewConfig(map[string]string{"gitlab_address": "https://gitlab.example.com"}).WithAll(extra)}
+	}
+	inline := map[string]string{"auth_method": "pat", "personal_access_token": "glpat-x"}
+	chained := map[string]string{"auth_method": "pat", "secret_spec": "gl-pat"}
+	oauth2 := map[string]string{"auth_method": "oauth2", "application_id": "app", "application_secret": "s"}
+	require.NoError(t, store.CreateSource(ctx, source("gl-inline", inline)))
+	require.NoError(t, store.CreateSource(ctx, source("gl-chained", chained)))
+	require.NoError(t, store.CreateSource(ctx, source("gl-oauth2", oauth2)))
+
+	spec := func(name, source, ttl string) *credential.CredSpec {
+		return &credential.CredSpec{Name: name, Type: credential.TypeGitLabAccessToken, Source: source,
+			Config: credential.NewConfig(map[string]string{
+				"mint_method": "personal_access_token", "project_ids": "6", "permissions": "read_job", "ttl": ttl,
+			})}
+	}
+	require.NoError(t, store.CreateSpec(ctx, spec("long", "gl-inline", "720h")))
+	require.NoError(t, store.CreateSpec(ctx, spec("short", "gl-chained", "24h")))
+
+	const ceiling, needsPAT = "exceeds the 24h0m0s ceiling", "requires a gitlab source with auth_method=pat"
+	assert.ErrorContains(t, store.CreateSpec(ctx, spec("long-chained", "gl-chained", "25h")), ceiling)
+	assert.ErrorContains(t, store.CreateSpec(ctx, spec("on-oauth2", "gl-oauth2", "1h")), needsPAT)
+	assert.ErrorContains(t, store.UpdateSpec(ctx, spec("short", "gl-chained", "25h")), ceiling)
+
+	err := store.UpdateSource(ctx, source("gl-inline", chained))
+	assert.ErrorContains(t, err, ceiling)
+	assert.ErrorContains(t, err, `spec "long"`)
+	assert.ErrorContains(t, store.UpdateSource(ctx, source("gl-inline", oauth2)), needsPAT)
+
+	require.NoError(t, store.UpdateSpec(ctx, spec("long", "gl-inline", "1h")))
+	assert.NoError(t, store.UpdateSource(ctx, source("gl-inline", chained)))
+}
+
 // TestCredentialConfigStore_ScalewayChaining covers a source type where the two mint
 // methods chain different secrets at different levels: dynamic_keys chains the
 // management key on the SOURCE (it authenticates the source's IAM calls), while
