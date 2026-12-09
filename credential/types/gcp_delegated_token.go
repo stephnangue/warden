@@ -68,7 +68,7 @@ func (t *GCPDelegatedTokenCredType) ConfigSchema() []*credential.FieldValidator 
 			Describe("Comma- or space-separated OAuth2 scopes, each authorized for the service account in the Admin console. No default: the token acts as a person").
 			Example("https://www.googleapis.com/auth/gmail.readonly"),
 
-		credential.StringField(DelegatedUserClaimKey).
+		credential.StringField(credential.DelegatedUserClaimKey).
 			Required().
 			Describe("The projected user claim holding the user's primary Workspace email; it must also be listed in assertion_user_claims. " +
 				"Name a claim the user cannot change, from an identity provider that is the source of truth for the Workspace directory: whoever controls it is whoever the token acts as").
@@ -85,16 +85,13 @@ func (t *GCPDelegatedTokenCredType) ConfigSchema() []*credential.FieldValidator 
 	}
 }
 
-// Spec-config keys a domain-wide delegation spec names its user with. Both mean
-// nothing to any other spec, which refuses them.
-const (
-	DelegatedUserClaimKey   = "delegated_user_claim"
-	DelegatedUserDomainsKey = "delegated_user_domains"
-)
+// DelegatedUserDomainsKey is the spec-config key that bounds the users a
+// domain-wide delegation spec may act for. It means nothing to any other spec.
+const DelegatedUserDomainsKey = "delegated_user_domains"
 
-// gcpDelegatedUserFields are the delegated-user keys, refused by every other gcp
-// spec type.
-var gcpDelegatedUserFields = []string{DelegatedUserClaimKey, DelegatedUserDomainsKey}
+// gcpDelegatedUserFields are the keys a domain-wide delegation spec names its user
+// with, refused by every other gcp spec type.
+var gcpDelegatedUserFields = []string{credential.DelegatedUserClaimKey, DelegatedUserDomainsKey}
 
 // delegatedDomainPattern is a lowercase DNS name of two or more labels, with no
 // leading, trailing or doubled dot. A wildcard can never match it.
@@ -136,8 +133,8 @@ func (t *GCPDelegatedTokenCredType) ValidateConfig(config credential.Config, sou
 	if len(strings.FieldsFunc(config.Get("scopes"), isScopeSeparator)) == 0 {
 		return fmt.Errorf("'scopes' must name at least one scope")
 	}
-	if claim := config.Get(DelegatedUserClaimKey); strings.ContainsAny(claim, ", \t") {
-		return fmt.Errorf("'%s' names one claim, got %q", DelegatedUserClaimKey, claim)
+	if err := credential.ValidateDelegatedUserClaim(config); err != nil {
+		return err
 	}
 	// Google fixes a delegated token's life at one hour; max_ttl is what shortens
 	// the lease. A lifetime here would be accepted and never read.

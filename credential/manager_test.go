@@ -447,8 +447,12 @@ func TestCredentialCost(t *testing.T) {
 	bigger.Data = map[string]string{"access_key_id": "AKIA0000", "session_token": strings.Repeat("t", 1000)}
 	assert.Equal(t, credentialCost(cred)+995, credentialCost(&bigger), "a longer session token costs its bytes")
 
+	acting := *cred
+	acting.ActingFor = &ActingUser{Claim: "sub", Value: "alice", MountAccessor: "auth_jwt_users"}
+	assert.Equal(t, credentialCost(cred)+actingUserBytes+3+5+14, credentialCost(&acting), "so does the user it acts for")
+
 	// It runs once per mint, inside the coalesced issue: it allocates nothing.
-	assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = credentialCost(cred) }))
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = credentialCost(&acting) }))
 }
 
 // A full cache may reject or evict the credentials it is handed. Every mint
@@ -2214,4 +2218,193 @@ func TestManager_IssuanceResolvesEachSourceOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, configStore.sourceReadCount("src"),
 		"with the driver already built, an issuance resolves its source exactly once")
+}
+
+// ============================================================================
+// Specs that act for a user
+// ============================================================================
+
+// userDriverFactory hands every source of type "user_src" the one driver.
+type userDriverFactory struct {
+	*mockSourceDriverFactory
+	driver SourceDriver
+}
+
+func (f *userDriverFactory) Create(Config, *logger.GatedLogger) (SourceDriver, error) {
+	return f.driver, nil
+}
+
+// createUserTestManager builds a manager over driver, with actingSpec stored as
+// "as-user".
+func createUserTestManager(t testing.TB, driver SourceDriver) (*Manager, *mockConfigStore) {
+	t.Helper()
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	typeRegistry := NewTypeRegistry()
+	require.NoError(t, typeRegistry.Register(newMockCredentialType(TypeVaultToken, CategoryAPI)))
+	driverRegistry := NewDriverRegistry(nil)
+	require.NoError(t, driverRegistry.RegisterFactory(&userDriverFactory{newMockSourceDriverFactory("user_src"), driver}))
+	configStore := newMockConfigStore()
+	configStore.AddSource(&CredSource{Name: "src", Type: "user_src"})
+	configStore.AddSpec(actingSpec())
+	manager, err := NewManager(typeRegistry, driverRegistry, configStore, log)
+	require.NoError(t, err)
+	t.Cleanup(manager.Stop)
+	return manager, configStore
+}
+
+func callerFor(user *UserContext) Caller {
+	return Caller{TokenID: "agent-tok", TokenTTL: time.Hour, User: user}
+}
+
+// Many requests of a few users cost one mint per user, and each gets the
+// credential of its own.
+func TestManager_ActsForUser_ConcurrentUsers(t *testing.T) {
+	driver := &userMintDriver{}
+	manager, _ := createUserTestManager(t, driver)
+	ctx := createNamespaceContext()
+
+	const users, requests = 5, 50
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			subject := "user-" + strconv.Itoa(i%users)
+			cred, err := manager.IssueCredential(ctx, callerFor(userNamed(subject)), "as-user", nil)
+			if assert.NoError(t, err) {
+				assert.Equal(t, subject, cred.Data["username"])
+				assert.Equal(t, subject, cred.ActingFor.Value)
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int32(users), driver.userCalled.Load())
+}
+
+// Without a user, or with one the spec does not act for, nothing is minted.
+func TestManager_ActsForUser_Refusals(t *testing.T) {
+	driver := &userMintDriver{}
+	manager, _ := createUserTestManager(t, driver)
+	ctx := createNamespaceContext()
+
+	_, err := manager.IssueCredential(ctx, callerFor(nil), "as-user", nil)
+	assert.ErrorIs(t, err, ErrUserRequired)
+
+	elsewhere := userNamed("alice")
+	elsewhere.MountAccessor = "auth_jwt_other"
+	_, err = manager.IssueCredential(ctx, callerFor(elsewhere), "as-user", nil)
+	assert.ErrorIs(t, err, ErrUserNotAllowed)
+
+	_, err = manager.IssueCredential(ctx, callerFor(userNamed("")), "as-user", nil)
+	assert.ErrorIs(t, err, ErrUserNotAllowed)
+
+	assert.Zero(t, driver.userCalled.Load())
+	assert.False(t, driver.mintCalled)
+}
+
+// Every path to a driver decides whom it acts for: a spec that acts for a user is
+// never minted as anything else, whichever path its config leads to.
+func TestManager_ActsForUser_EveryPath(t *testing.T) {
+	alice := callerFor(userNamed("alice"))
+
+	t.Run("a driver that cannot", func(t *testing.T) {
+		driver := newMockSourceDriver("user_src")
+		manager, _ := createUserTestManager(t, driver)
+		_, err := manager.IssueCredential(createNamespaceContext(), alice, "as-user", nil)
+		assert.ErrorContains(t, err, "does not mint credentials that act for a user")
+		assert.Zero(t, driver.mintCalls.Load())
+	})
+
+	t.Run("exchange inputs", func(t *testing.T) {
+		driver := &userMintDriver{}
+		manager, _ := createUserTestManager(t, driver)
+		_, err := manager.IssueCredential(createNamespaceContext(), alice, "as-user", validExchangeInputs())
+		assert.ErrorContains(t, err, "neither token exchange nor secret_spec")
+		assert.False(t, driver.exchangeCalled)
+	})
+
+	t.Run("a fetched secret", func(t *testing.T) {
+		driver := &userMintDriver{}
+		manager, configStore := createUserTestManager(t, driver)
+		spec := actingSpec()
+		spec.Config = spec.Config.With(ConfigSecretSpec, "secret")
+		configStore.AddSpec(spec)
+		configStore.AddSpec(&CredSpec{Name: "secret", Type: TypeVaultToken, Source: "src",
+			Config: NewConfig(map[string]string{ConfigSubjectTokenSource: SourceWardenIdentity})})
+		caller := alice
+		caller.ResolveInputs = func(context.Context, string) (*ExchangeInputs, error) { return validExchangeInputs(), nil }
+		_, err := manager.IssueCredential(createNamespaceContext(), caller, "as-user", nil)
+		assert.ErrorContains(t, err, "neither token exchange nor secret_spec")
+		assert.True(t, driver.exchangeCalled, "the secret itself is fetched as usual")
+		assert.False(t, driver.mintCalled)
+		assert.Zero(t, driver.userCalled.Load())
+	})
+
+	// The write-back path reads the spec again under its lock, and mints from what
+	// it read.
+	t.Run("the spec the write-back path reads again", func(t *testing.T) {
+		driver := &userMintDriver{}
+		manager, configStore := createUserTestManager(t, driver)
+		spec := actingSpec()
+		spec.Config = spec.Config.With("refresh_token", "rt")
+		configStore.AddSpec(spec)
+
+		cred, err := manager.IssueCredential(createNamespaceContext(), alice, "as-user", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "alice", cred.ActingFor.Value)
+		assert.False(t, driver.mintCalled)
+
+		_, err = manager.IssueCredential(createNamespaceContext(), callerFor(nil), "as-user", nil)
+		assert.ErrorIs(t, err, ErrUserRequired)
+	})
+}
+
+// A user token keeps its id, and so its cache key, when the auth mount maps its
+// claims differently. What was minted for the former claim is not served for the
+// new one.
+func TestManager_ActsForUser_ClaimChange(t *testing.T) {
+	claimed := func(uid string) Caller {
+		user := userNamed("alice")
+		user.Claims = map[string]string{"uid": uid}
+		return callerFor(user)
+	}
+	byUID := func(configStore *mockConfigStore) {
+		spec := actingSpec()
+		spec.Config = spec.Config.With(DelegatedUserClaimKey, "uid")
+		configStore.AddSpec(spec)
+	}
+
+	t.Run("between requests", func(t *testing.T) {
+		driver := &userMintDriver{}
+		manager, configStore := createUserTestManager(t, driver)
+		byUID(configStore)
+		ctx := createNamespaceContext()
+		for _, uid := range []string{"1", "1", "2", "2"} {
+			cred, err := manager.IssueCredential(ctx, claimed(uid), "as-user", nil)
+			require.NoError(t, err)
+			assert.Equal(t, uid, cred.Data["username"])
+		}
+		assert.Equal(t, int32(2), driver.userCalled.Load())
+	})
+
+	// The caller's claim changes while the mint runs, so what comes back is for the
+	// former one, as it is for a caller that joined a mint started before the
+	// change. The caller waits for the mint, so the write does not race with its
+	// reads.
+	t.Run("during a mint", func(t *testing.T) {
+		driver := &userMintDriver{}
+		manager, configStore := createUserTestManager(t, driver)
+		byUID(configStore)
+		ctx, caller := createNamespaceContext(), claimed("1")
+		driver.onUserMint = func(*ActingUser) { caller.User.Claims["uid"] = "2" }
+
+		cred, err := manager.IssueCredential(ctx, caller, "as-user", nil)
+		assert.ErrorIs(t, err, ErrUserClaimsChanged)
+		assert.Nil(t, cred)
+
+		cred, err = manager.IssueCredential(ctx, caller, "as-user", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "2", cred.Data["username"], "the next request is served for the new claim")
+		assert.Equal(t, int32(2), driver.userCalled.Load())
+	})
 }

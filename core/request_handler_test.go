@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/profiles"
@@ -4902,6 +4903,112 @@ func TestMintSpecForRequest_ChainedWardenEntity(t *testing.T) {
 	}))
 	require.NoError(t, c.mintSpecForRequest(ctx, req, te, "consumer"))
 	assert.Equal(t, 3, fetched())
+}
+
+// A spec that acts for a user is minted for the verified user of the request. A
+// request without one is told to authenticate, and a user the spec does not act
+// for is refused: neither is a bad request, nor the upstream's failure.
+func TestMintSpecForRequest_ActsForUser(t *testing.T) {
+	c, driver := setupActingUser(t)
+	users := accessorOf(t, c, "jwt-users/")
+	resp := roleRequest(t, c, rootCtx(), logical.CreateOperation, "cred/specs/as-user",
+		actingUserBody(users, map[string]any{credential.DelegatedUserClaimKey: "uid"}))
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+
+	mint := func(user *logical.TokenEntry) (*logical.Request, error) {
+		req := requestWith("s.x", nil)
+		if user != nil {
+			req.User = &logical.UserPrincipal{TokenEntry: user}
+		}
+		return req, c.mintSpecForRequest(rootCtx(), req, &logical.TokenEntry{ID: "agent-tok", PrincipalID: "agent"}, "as-user")
+	}
+	user := func(id, principal, mount, uid string) *logical.TokenEntry {
+		return &logical.TokenEntry{ID: id, PrincipalID: principal, MountAccessor: mount, Metadata: map[string]string{"uid": uid}}
+	}
+
+	for _, uid := range []string{"42", "43"} {
+		req, err := mint(user("user-tok-"+uid, "ada", users, uid))
+		require.NoError(t, err)
+		assert.Equal(t, "for "+uid, req.Credential.Data["token"])
+	}
+
+	for _, tt := range []struct {
+		name string
+		user *logical.TokenEntry
+		want int
+	}{
+		{"no user", nil, http.StatusUnauthorized},
+		{"another mount", user("u1", "ada", accessorOf(t, c, "jwt-agents/"), "42"), http.StatusForbidden},
+		{"no claim", user("u2", "ada", users, ""), http.StatusForbidden},
+		{"an agent's subject", user("u3", credential.WardenSubjectPrefix+"x", users, "42"), http.StatusForbidden},
+	} {
+		req, err := mint(tt.user)
+		require.Error(t, err, tt.name)
+		assert.Equal(t, tt.want, logical.GetErrorCode(err), "%s: %v", tt.name, err)
+		assert.Nil(t, req.Credential, tt.name)
+	}
+
+	driver.userErr = fmt.Errorf("the upstream has no such user: %w", credential.ErrUserNotAllowed)
+	_, err := mint(user("u4", "ada", users, "44"))
+	assert.Equal(t, http.StatusForbidden, logical.GetErrorCode(err))
+	assert.Zero(t, driver.ownMints.Load())
+}
+
+// The same from the user's own JWT, admitted by a real auth mount, in the root
+// namespace and in a child one. The mount that admits it and the claims it maps
+// now decide who the credential acts for; the JWT stays the same throughout.
+func TestMintSpecForRequest_ActsForUser_UserLeg(t *testing.T) {
+	for _, nsPath := range []string{"", "team-a/"} {
+		t.Run("namespace "+nsPath, func(t *testing.T) {
+			e := newJWTEnv(t, nsPath)
+			c := e.c
+			c.authMethods["jwt"] = jwtmethod.Factory
+			configure := func(path string, config map[string]any) {
+				resp, err := c.router.MatchingBackend(e.ctx, path).HandleRequest(e.ctx,
+					&logical.Request{Operation: logical.UpdateOperation, Path: "config", Data: config})
+				require.NoError(t, err)
+				require.Less(t, resp.StatusCode, 300, "%v", resp.Err)
+			}
+			for _, path := range []string{"jwt-users/", "jwt-others/"} {
+				require.NoError(t, c.mount(e.ctx, &MountEntry{Class: mountClassAuth, Type: "jwt", Path: path}))
+				configure("auth/"+path, map[string]any{
+					"jwt_validation_pubkeys": []string{e.pubPEM}, "bound_audiences": "warden",
+					"entity_kind": logical.EntityKindHuman, "facts": map[string]any{"sub": "uid"},
+				})
+			}
+			driver := &actingUserDriver{}
+			require.NoError(t, c.credentialDriverRegistry.RegisterFactory(actingUserFactory{entityChainFactory{driver}}))
+			require.NoError(t, c.credentialTypeRegistry.Register(&testCredentialType{typeName: "acting_test"}))
+			require.NoError(t, c.credConfigStore.CreateSource(e.ctx, &credential.CredSource{Name: "acting", Type: driver.Type()}))
+			resp := roleRequest(t, c, e.ctx, logical.CreateOperation, "cred/specs/as-user",
+				actingUserBody("auth/jwt-users/", map[string]any{credential.DelegatedUserClaimKey: "uid"}))
+			require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+
+			jwt := e.token("ada", "")
+			mint := func(userAuthPath string) (*logical.Request, error) {
+				req := requestWith("s.x", nil)
+				req.MountPoint = nsPath + "upstream/"
+				require.NoError(t, c.captureUserContext(e.ctx, req, userAuthPath, nil, jwt))
+				return req, c.mintSpecForRequest(e.ctx, req, &logical.TokenEntry{ID: "agent-tok", PrincipalID: "agent"}, "as-user")
+			}
+
+			first, err := mint("auth/jwt-users/")
+			require.NoError(t, err)
+			assert.Equal(t, "for ada", first.Credential.Data["token"])
+			again, err := mint("auth/jwt-users/")
+			require.NoError(t, err)
+			assert.Same(t, first.Credential, again.Credential)
+
+			_, err = mint("auth/jwt-others/")
+			assert.Equal(t, http.StatusForbidden, logical.GetErrorCode(err), "another mount: %v", err)
+
+			configure("auth/jwt-users/", map[string]any{"facts": map[string]any{"aud": "uid"}})
+			remapped, err := mint("auth/jwt-users/")
+			require.NoError(t, err)
+			assert.Equal(t, first.User.TokenEntry.ID, remapped.User.TokenEntry.ID, "so the cache key is the same")
+			assert.Equal(t, "for warden", remapped.Credential.Data["token"])
+		})
+	}
 }
 
 // In the delegation shape the entity acts: the actor token Warden mints names the

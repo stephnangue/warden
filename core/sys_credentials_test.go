@@ -10,16 +10,21 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
+	oidcmethod "github.com/stephnangue/warden/auth/method/oidc"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
+	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1577,4 +1582,185 @@ func TestSystemBackend_CredentialTypes_PredictMasking(t *testing.T) {
 	// An empty value is never masked, whatever the rule says of its key.
 	masked := backend.maskSpecConfig(credential.TypeAPIKey, map[string]string{"api_key": "", "undeclared_probe": ""})
 	assert.Equal(t, map[string]string{"api_key": "", "undeclared_probe": ""}, masked)
+}
+
+// actingUserDriver mints for a user, or as itself when a spec has none. userErr,
+// when set, is what it answers for a user.
+type actingUserDriver struct {
+	testDriver
+	ownMints atomic.Int32
+	userErr  error
+}
+
+func (d *actingUserDriver) MintCredential(context.Context, *credential.CredSpec) (map[string]any, map[string]any, time.Duration, string, error) {
+	d.ownMints.Add(1)
+	return map[string]any{"token": "own"}, nil, 0, "", nil
+}
+
+func (d *actingUserDriver) MintCredentialForUser(_ context.Context, _ *credential.CredSpec, user *credential.ActingUser) (map[string]any, map[string]any, time.Duration, string, error) {
+	return map[string]any{"token": "for " + user.Value}, nil, 0, "", d.userErr
+}
+
+// actingUserFactory's specs act for a user when their mint_method says so.
+type actingUserFactory struct{ entityChainFactory }
+
+func (actingUserFactory) ActsForUser(specConfig credential.Config) bool {
+	return specConfig.Get("mint_method") == "as_user"
+}
+
+// setupActingUser returns a core with a source "acting" of actingUserDriver, a
+// human jwt mount auth/jwt-users/, an agent one auth/jwt-agents/, and an oidc one
+// auth/oidc/.
+func setupActingUser(t *testing.T) (*Core, *actingUserDriver) {
+	t.Helper()
+	e := newJWTEnv(t, "")
+	c := e.c
+	c.authMethods["jwt"] = jwtmethod.Factory
+	c.authMethods["oidc"] = oidcmethod.Factory
+	for path, typ := range map[string]string{"jwt-users/": "jwt", "jwt-agents/": "jwt", "oidc/": "oidc"} {
+		require.NoError(t, c.mount(rootCtx(), &MountEntry{Class: mountClassAuth, Type: typ, Path: path}))
+	}
+	for path, kind := range map[string]string{"jwt-users": logical.EntityKindHuman, "jwt-agents": logical.EntityKindAgent} {
+		resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/auth/"+path+"/config", map[string]any{
+			"jwt_validation_pubkeys": []string{e.pubPEM}, "bound_audiences": "warden", "entity_kind": kind,
+		})
+		require.Less(t, resp.StatusCode, 300, "%v", resp.Err)
+	}
+
+	driver := &actingUserDriver{}
+	require.NoError(t, c.credentialDriverRegistry.RegisterFactory(actingUserFactory{entityChainFactory{driver}}))
+	require.NoError(t, c.credentialTypeRegistry.Register(&testCredentialType{typeName: "acting_test"}))
+	require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "acting", Type: driver.Type()}))
+	return c, driver
+}
+
+// actingUserBody is the write of a spec that acts for a user of mount, with
+// config entries changed by overrides.
+func actingUserBody(mount string, overrides map[string]any) map[string]any {
+	config := map[string]any{
+		"mint_method":                        "as_user",
+		credential.DelegatedUserAuthMountKey: mount,
+		credential.DelegatedUserClaimKey:     "sub",
+	}
+	maps.Copy(config, overrides)
+	return map[string]any{"type": "acting_test", "source": "acting", "config": config}
+}
+
+// A spec that acts for a user names its auth mount by path, keeps the mount's
+// accessor, and shows the path again: what is read can be written back.
+func TestSystemBackend_CredentialSpec_ActingUserMount(t *testing.T) {
+	c, driver := setupActingUser(t)
+	c.credConfigStore.config.SkipSpecVerification = false
+	accessor := accessorOf(t, c, "jwt-users/")
+	pin := func(config any) string { return config.(map[string]string)[credential.DelegatedUserAuthMountKey] }
+	stored := func() *credential.CredSpec {
+		spec, err := c.credConfigStore.GetSpec(rootCtx(), "as-user")
+		require.NoError(t, err)
+		return spec
+	}
+
+	resp := roleRequest(t, c, rootCtx(), logical.CreateOperation, "cred/specs/as-user", actingUserBody("auth/jwt-users", nil))
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+	assert.Zero(t, driver.ownMints.Load(), "there is no user to mint for yet, and it is not minted as the source instead")
+	assert.Equal(t, accessor, stored().Config.Get(credential.DelegatedUserAuthMountKey))
+	assert.Equal(t, "auth/jwt-users/", pin(resp.Data["config"]))
+	require.Len(t, respWarnings(resp), 1)
+	assert.Contains(t, respWarnings(resp)[0], "no provider mount has user_auth_path auth/jwt-users/ yet")
+
+	read := roleRequest(t, c, rootCtx(), logical.ReadOperation, "cred/specs/as-user", nil)
+	assert.Equal(t, "auth/jwt-users/", pin(read.Data["config"]))
+	list := roleRequest(t, c, rootCtx(), logical.ListOperation, "cred/specs/", nil)
+	assert.Equal(t, "auth/jwt-users/", pin(list.Data["specs"].([]map[string]any)[0]["config"]))
+
+	// Written back as read, and by accessor: nothing changes.
+	before := stored().Config.Hash()
+	for _, mount := range []string{pin(read.Data["config"]), accessor} {
+		resp = roleRequest(t, c, rootCtx(), logical.UpdateOperation, "cred/specs/as-user",
+			map[string]any{"config": map[string]any{credential.DelegatedUserAuthMountKey: mount}})
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+		assert.Len(t, respWarnings(resp), 1)
+		assert.Equal(t, before, stored().Config.Hash())
+	}
+
+	// A provider mount takes its users from the pinned mount: no warning is left.
+	c.providers["user-leg"] = func(context.Context, *logical.BackendConfig) (logical.Backend, error) {
+		return &mockUnauthPathBackend{userAuthPath: "auth/jwt-users"}, nil
+	}
+	require.NoError(t, c.mount(rootCtx(), &MountEntry{Class: mountClassProvider, Type: "user-leg", Path: "upstream/"}))
+	resp = roleRequest(t, c, rootCtx(), logical.UpdateOperation, "cred/specs/as-user", map[string]any{"max_ttl": 3600})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Empty(t, respWarnings(resp))
+
+	// A mount enabled again at the same path is another mount: the spec shows the
+	// accessor it keeps, and an edit has to name a mount that is there.
+	require.NoError(t, c.unmount(rootCtx(), "jwt-users/", mountClassAuth))
+	require.NoError(t, c.mount(rootCtx(), &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "jwt-users/"}))
+	read = roleRequest(t, c, rootCtx(), logical.ReadOperation, "cred/specs/as-user", nil)
+	assert.Equal(t, accessor, pin(read.Data["config"]))
+	resp = roleRequest(t, c, rootCtx(), logical.UpdateOperation, "cred/specs/as-user", map[string]any{"max_ttl": 1800})
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+// What a spec that acts for a user may not be written as.
+func TestSystemBackend_CredentialSpec_ActingUserRefusals(t *testing.T) {
+	c, _ := setupActingUser(t)
+	users := accessorOf(t, c, "jwt-users/")
+	child := &namespace.Namespace{Path: "team-a/"}
+	require.NoError(t, c.namespaceStore.SetNamespace(rootCtx(), child))
+	childMount := &MountEntry{Class: mountClassAuth, Type: "jwt", Path: "jwt-team/"}
+	require.NoError(t, c.mount(namespace.ContextWithNamespace(context.Background(), child), childMount))
+
+	for _, tt := range []struct {
+		name      string
+		mount     string
+		overrides map[string]any
+		rotation  int
+		want      string
+	}{
+		{name: "no mount at the path", mount: "auth/nope/", want: `no auth mount at "auth/nope/"`},
+		{name: "a path without auth/", mount: "jwt-users/", want: "give its path, as in auth/jwt-users/"},
+		{name: "an unknown accessor", mount: "auth_jwt_00000000", want: "no auth mount"},
+		{name: "an accessor with more after it", mount: users + "0", want: "no auth mount"},
+		{name: "another namespace's mount", mount: childMount.Accessor, want: "no auth mount"},
+		{name: "a mount that takes no presented credential", mount: "auth/oidc/", want: "can't be a user_auth_path"},
+		{name: "an agent mount", mount: "auth/jwt-agents/", want: "is not a human auth mount"},
+		{name: "no mount", mount: "", want: "'delegated_user_auth_mount' is required"},
+		{name: "a method that acts for no one", mount: users, overrides: map[string]any{"mint_method": "own"}, want: "is not supported by this source type and mint_method"},
+		{name: "no claim", mount: users, overrides: map[string]any{credential.DelegatedUserClaimKey: ""}, want: "'delegated_user_claim' is required"},
+		{name: "a rotation period", mount: users, rotation: 86400, want: "rotation_period is not supported"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := actingUserBody(tt.mount, tt.overrides)
+			body["rotation_period"] = tt.rotation
+			resp := roleRequest(t, c, rootCtx(), logical.CreateOperation, "cred/specs/as-user", body)
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.ErrorContains(t, resp.Err, tt.want)
+		})
+	}
+
+	t.Run("a driver that cannot mint for a user", func(t *testing.T) {
+		c.credConfigStore.config.SkipSpecVerification = false
+		defer func() { c.credConfigStore.config.SkipSpecVerification = true }()
+		require.NoError(t, c.credentialDriverRegistry.RegisterFactory(actingUserFactory{entityChainFactory{entityConsumerDriver{}}}))
+		require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "cannot", Type: "entityconsumer"}))
+		body := actingUserBody(users, nil)
+		body["source"] = "cannot"
+		resp := roleRequest(t, c, rootCtx(), logical.CreateOperation, "cred/specs/as-user", body)
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.ErrorContains(t, resp.Err, "does not mint credentials that act for a user")
+	})
+
+	t.Run("a source that moves its secret behind a secret_spec", func(t *testing.T) {
+		resp := roleRequest(t, c, rootCtx(), logical.CreateOperation, "cred/specs/as-user", actingUserBody(users, nil))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", resp.Err)
+		require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "kv", Type: "local"}))
+		require.NoError(t, c.credConfigStore.CreateSpec(rootCtx(), &credential.CredSpec{
+			Name: "secret", Type: "acting_test", Source: "kv",
+			Config: credential.NewConfig(map[string]string{credential.ConfigSubjectTokenSource: credential.SourceAgentIdentity}),
+		}))
+		resp = roleRequest(t, c, rootCtx(), logical.UpdateOperation, "cred/sources/acting",
+			map[string]any{"config": map[string]any{credential.ConfigSecretSpec: "secret"}})
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.ErrorContains(t, resp.Err, `spec "as-user": 'delegated_user_auth_mount' does not combine with 'secret_spec'`)
+	})
 }

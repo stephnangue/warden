@@ -177,6 +177,9 @@ func GetErrorCode(err error) int {
 	// no upstream status, is the 403 it is rather than a 500.
 	case errors.Is(err, credential.ErrUserNotAllowed):
 		return http.StatusForbidden
+	// Over by the time the client reads it: a status clients retry.
+	case errors.Is(err, credential.ErrUserClaimsChanged):
+		return http.StatusServiceUnavailable
 	}
 	// A credential that could not be issued answers with the status its
 	// cause calls for: a refusal by the upstream is not the server error it
