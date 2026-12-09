@@ -371,6 +371,7 @@ func (e *jsonEncoder) auth(a *Auth) {
 		e.key(fieldNames[fAuthUser])
 		e.open()
 		e.strOmit("subject", u.Subject)
+		e.strOmit("mount_accessor", u.MountAccessor)
 		e.strOmit("token_id", u.TokenID)
 		e.strOmit("namespace_id", u.NamespaceID)
 		e.strOmit("namespace_path", u.NamespacePath)

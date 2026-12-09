@@ -220,6 +220,9 @@ type UserAttribution struct {
 	// JWT sub) — the same value a default-profile delegation assertion carries as
 	// its top-level sub.
 	Subject string `json:"subject,omitempty"`
+	// MountAccessor is the accessor of the auth mount that verified the user.
+	// Subject is only unique there: the same one at two mounts can be two people.
+	MountAccessor string `json:"mount_accessor,omitempty"`
 	// TokenID is the user token's hash-based ID (safe to log).
 	TokenID string `json:"token_id,omitempty"`
 	// NamespaceID is the user token's namespace.
