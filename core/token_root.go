@@ -1,70 +1,57 @@
 package core
 
 import (
+	"slices"
 	"sync"
-	"time"
 )
 
-// RootTokenManager handles the lifecycle of the root token.
-// It provides thread-safe storage and management of the current root token.
+// RootTokenManager knows the IDs of the root tokens storage holds: the one
+// GenerateRootToken minted, and every root entry the last load found. It
+// never holds a token value. Safe for concurrent use.
 type RootTokenManager struct {
-	mu           sync.RWMutex
-	currentToken string    // The actual token value (wds.*, or cws.* if issued before the wd prefixes)
-	tokenID      string    // Computed hash-based ID (wds_*, or wtkn_* if issued before the wd prefixes)
-	generated    time.Time // When the token was generated
+	mu  sync.RWMutex
+	ids []string // hash-based IDs (wds_*, or wtkn_* if issued before the wd prefixes)
 }
 
-// NewRootTokenManager creates a new root token manager.
+// NewRootTokenManager creates a root token manager that knows no root token.
 func NewRootTokenManager() *RootTokenManager {
 	return &RootTokenManager{}
 }
 
-// SetRootToken stores the root token and its ID.
-// This should be called after successfully generating a new root token.
-func (rtm *RootTokenManager) SetRootToken(tokenValue, tokenID string) {
+// Add records id as a root token. An ID already known is kept once.
+func (rtm *RootTokenManager) Add(id string) {
 	rtm.mu.Lock()
 	defer rtm.mu.Unlock()
-	rtm.currentToken = tokenValue
-	rtm.tokenID = tokenID
-	rtm.generated = time.Now()
+	if !slices.Contains(rtm.ids, id) {
+		rtm.ids = append(rtm.ids, id)
+	}
 }
 
-// GetCurrentRootToken returns the current root token value.
-// Returns empty string if no root token exists.
-func (rtm *RootTokenManager) GetCurrentRootToken() string {
+// IDs returns a copy of the known root token IDs, in the order they were
+// added.
+func (rtm *RootTokenManager) IDs() []string {
 	rtm.mu.RLock()
 	defer rtm.mu.RUnlock()
-	return rtm.currentToken
+	return slices.Clone(rtm.ids)
 }
 
-// GetCurrentRootTokenID returns the current root token ID (hash).
-// Returns empty string if no root token exists.
-func (rtm *RootTokenManager) GetCurrentRootTokenID() string {
-	rtm.mu.RLock()
-	defer rtm.mu.RUnlock()
-	return rtm.tokenID
-}
-
-// ClearRootToken removes the current root token from memory.
-// This is called during revocation.
-func (rtm *RootTokenManager) ClearRootToken() {
+// Remove forgets id.
+func (rtm *RootTokenManager) Remove(id string) {
 	rtm.mu.Lock()
 	defer rtm.mu.Unlock()
-	rtm.currentToken = ""
-	rtm.tokenID = ""
-	rtm.generated = time.Time{}
+	rtm.ids = slices.DeleteFunc(rtm.ids, func(known string) bool { return known == id })
 }
 
-// IsRootToken checks if the given token value is the current root token.
-func (rtm *RootTokenManager) IsRootToken(tokenValue string) bool {
-	rtm.mu.RLock()
-	defer rtm.mu.RUnlock()
-	return rtm.currentToken == tokenValue
+// Clear forgets every root token.
+func (rtm *RootTokenManager) Clear() {
+	rtm.mu.Lock()
+	defer rtm.mu.Unlock()
+	rtm.ids = nil
 }
 
-// HasRootToken returns true if a root token currently exists.
-func (rtm *RootTokenManager) HasRootToken() bool {
+// Has reports whether a root token is known.
+func (rtm *RootTokenManager) Has() bool {
 	rtm.mu.RLock()
 	defer rtm.mu.RUnlock()
-	return rtm.currentToken != ""
+	return len(rtm.ids) > 0
 }

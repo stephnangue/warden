@@ -292,7 +292,7 @@ func TestRunDevBootstrap(t *testing.T) {
 	require.NoError(t, c.RunDevBootstrap(ctx, []playground.Step{policy("pg-one"), policy("pg-two")}))
 	assert.True(t, exists("pg-one"))
 	assert.True(t, exists("pg-two"))
-	assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "no root token was needed")
+	assert.False(t, c.tokenStore.rootTokenManager.Has(), "no root token was needed")
 
 	entry := rec.requestFor(t, "sys/policies/cbp/pg-one")
 	require.NotNil(t, entry.Auth)

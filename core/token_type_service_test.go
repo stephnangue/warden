@@ -97,7 +97,7 @@ func TestServiceToken_FreshRoot(t *testing.T) {
 	assert.Equal(t, "service_token", entry.Type)
 	assert.Regexp(t, `^wds_[0-9a-f]{32}$`, entry.ID)
 	assert.Equal(t, []string{"root"}, entry.Policies)
-	assert.Equal(t, entry.ID, core.tokenStore.rootTokenManager.GetCurrentRootTokenID())
+	assert.Equal(t, []string{entry.ID}, core.tokenStore.rootTokenManager.IDs())
 }
 
 // A root token stored before the current prefixes (type warden_token, value
@@ -132,8 +132,7 @@ func TestServiceToken_LegacyRootAfterRestart(t *testing.T) {
 	defer ts.Close()
 	require.NoError(t, ts.LoadFromStorage(ctx))
 
-	assert.True(t, ts.rootTokenManager.IsRootToken(value), "recognised as the root token whatever its type name")
-	assert.Equal(t, stored.ID, ts.rootTokenManager.GetCurrentRootTokenID())
+	assert.Equal(t, []string{stored.ID}, ts.rootTokenManager.IDs(), "recognised as the root token whatever its type name")
 
 	entry, err := c.LookupToken(ctx, value)
 	require.NoError(t, err)
@@ -213,12 +212,12 @@ func TestTokenStore_LoadWarnsOnSecondRootToken(t *testing.T) {
 	mounted := persist("wds."+strings.Repeat("M", 64), "auth_jwt_1")
 	ts, logs := reload()
 	assert.NotContains(t, logs, "more than one root token", "a token a mount issued is no root candidate")
-	assert.Equal(t, first.ID, ts.rootTokenManager.GetCurrentRootTokenID())
+	assert.Equal(t, []string{first.ID}, ts.rootTokenManager.IDs())
 	_, found := ts.byID.Get(mounted.ID)
 	assert.True(t, found, "it is still loaded")
 
 	second := persist("wds."+strings.Repeat("B", 64), "")
 	ts, logs = reload()
 	assert.Contains(t, logs, "more than one root token")
-	assert.Contains(t, []string{first.ID, second.ID}, ts.rootTokenManager.GetCurrentRootTokenID())
+	assert.ElementsMatch(t, []string{first.ID, second.ID}, ts.rootTokenManager.IDs(), "both are known, so both are revoked")
 }
