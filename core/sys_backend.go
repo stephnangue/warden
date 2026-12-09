@@ -96,6 +96,8 @@ func NewSystemBackend(core *Core, log *logger.GatedLogger) *SystemBackend {
 				"identity/lookup",
 				"identity/config",
 				"step-down",
+				"root-token",
+				"root-token/revoke",
 			},
 		},
 		Paths: b.paths(),
@@ -169,6 +171,9 @@ func (b *SystemBackend) paths() []*framework.Path {
 
 	// HA leadership
 	paths = append(paths, b.pathStepDown()...)
+
+	// The root token a manual init minted
+	paths = append(paths, b.pathRootToken()...)
 
 	return paths
 }

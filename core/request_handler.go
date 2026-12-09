@@ -85,6 +85,8 @@ func init() {
 		"replication/recover",
 		"replication/reindex",
 		"replication/status",
+		"root-token",
+		"root-token/revoke",
 		"rotate",
 		"rotate/root",
 		"rotate/config",
