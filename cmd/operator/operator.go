@@ -18,12 +18,14 @@ operational tasks required to maintain and manage a Warden server.
 
 Available subcommands:
   - init: Initialize Warden and generate root token
+  - root-token: Check or revoke the root token
 
 Usage:
   $ warden operator <subcommand> [options]
 
 Examples:
   $ warden operator init
+  $ warden -role=warden-admin operator root-token revoke
 `,
 	}
 )
@@ -37,4 +39,5 @@ func Execute() {
 
 func init() {
 	OperatorCmd.AddCommand(initCmd)
+	OperatorCmd.AddCommand(rootTokenCmd)
 }

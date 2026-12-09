@@ -3,6 +3,7 @@ package operator
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -148,5 +149,141 @@ func TestInit_FieldsProjection(t *testing.T) {
 	}
 	if got["root_token"] != "hvs.proj" {
 		t.Errorf("root_token = %v; want hvs.proj", got["root_token"])
+	}
+}
+
+// setupRootTokenTest is setupInitTest for the root-token commands: the server
+// answers GET sys/root-token with exists and PUT sys/root-token/revoke with
+// revokeStatus and revokeBody, and counts the revocations it receives.
+func setupRootTokenTest(t *testing.T, exists bool, revokeStatus int, revokeBody string) (*bytes.Buffer, *bytes.Buffer, *int) {
+	t.Helper()
+	revokes := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sys/root-token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"exists": exists}})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/sys/root-token/revoke":
+			revokes++
+			w.WriteHeader(revokeStatus)
+			_, _ = w.Write([]byte(revokeBody))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	cfg := api.DefaultConfig()
+	cfg.Address = server.URL
+	client, err := api.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("api.NewClient: %v", err)
+	}
+	helpers.SetTestClient(client)
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	helpers.SetErrorWriter(stderr)
+	helpers.SetOutputFormat("json")
+	t.Setenv(api.EnvWardenToken, "")
+
+	t.Cleanup(func() {
+		server.Close()
+		helpers.SetTestClient(nil)
+		helpers.SetOutputFormat("")
+		helpers.SetFields("")
+		helpers.ResetWriters()
+		revokeRootTokenForce = false
+	})
+	return stdout, stderr, &revokes
+}
+
+func TestRootToken_Status(t *testing.T) {
+	for _, exists := range []bool{true, false} {
+		stdout, _, _ := setupRootTokenTest(t, exists, 0, "")
+		if err := runRootTokenStatus(nil, nil); err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("stdout is not valid JSON: %v\nstdout: %s", err, stdout.String())
+		}
+		if got["exists"] != exists {
+			t.Errorf("exists = %v; want %t", got["exists"], exists)
+		}
+	}
+}
+
+func TestRootToken_RevokeForce(t *testing.T) {
+	stdout, _, revokes := setupRootTokenTest(t, true, http.StatusOK, `{"data":{"revoked":1}}`)
+	revokeRootTokenForce = true
+	if err := runRootTokenRevoke(nil, nil); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if *revokes != 1 {
+		t.Errorf("revocations sent = %d; want 1", *revokes)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\nstdout: %s", err, stdout.String())
+	}
+	if got["revoked"] != float64(1) {
+		t.Errorf("revoked = %v; want 1", got["revoked"])
+	}
+}
+
+// Without -force, a revocation that can't be confirmed (stdin is no terminal
+// under go test) is a usage error, and nothing is sent.
+func TestRootToken_RevokeNeedsConfirmation(t *testing.T) {
+	_, _, revokes := setupRootTokenTest(t, true, http.StatusOK, `{"data":{"revoked":1}}`)
+	err := runRootTokenRevoke(nil, nil)
+	if !errors.Is(err, helpers.ErrUsage) {
+		t.Fatalf("err = %v; want a usage error", err)
+	}
+	if !strings.Contains(err.Error(), "-force") {
+		t.Errorf("err = %v; want it to name -force", err)
+	}
+	if *revokes != 0 {
+		t.Errorf("revocations sent = %d; want 0", *revokes)
+	}
+}
+
+// A 409 says how to call revoke with a role that may: sign in, and first
+// unset WARDEN_TOKEN when it is set.
+func TestRootToken_RevokeRefusedHint(t *testing.T) {
+	body := `{"errors":["revoke the root token signed in with warden-admin or warden-root, which proves another way in works"]}`
+	for _, tc := range []struct {
+		name, token string
+		unset       bool
+	}{
+		{"session", "", false},
+		{"WARDEN_TOKEN", "wds.root", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, stderr, _ := setupRootTokenTest(t, true, http.StatusConflict, body)
+			t.Setenv(api.EnvWardenToken, tc.token)
+			revokeRootTokenForce = true
+
+			err := runRootTokenRevoke(nil, nil)
+			if err == nil {
+				t.Fatal("revoke succeeded; want the 409")
+			}
+			if exit := helpers.RenderError(err); exit != helpers.ExitConflict {
+				t.Errorf("exit = %d; want %d", exit, helpers.ExitConflict)
+			}
+			var env struct {
+				Error helpers.WardenError `json:"error"`
+			}
+			if err := json.Unmarshal(stderr.Bytes(), &env); err != nil {
+				t.Fatalf("stderr is not a JSON error: %v\nstderr: %s", err, stderr.String())
+			}
+			if !strings.Contains(env.Error.Hint, "-role=warden-admin") {
+				t.Errorf("hint = %q; want it to name -role=warden-admin", env.Error.Hint)
+			}
+			if got := strings.Contains(env.Error.Hint, "unset WARDEN_TOKEN"); got != tc.unset {
+				t.Errorf("hint = %q; mentions unset WARDEN_TOKEN = %t, want %t", env.Error.Hint, got, tc.unset)
+			}
+		})
 	}
 }

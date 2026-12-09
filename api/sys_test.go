@@ -1,8 +1,11 @@
 package api
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -188,5 +191,75 @@ func TestSys_Health_UninitializedReturns501(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusNotImplemented {
 		t.Errorf("StatusCode = %d; want 501", resp.StatusCode)
+	}
+}
+
+// rootTokenServer answers GET sys/root-token with exists and PUT
+// sys/root-token/revoke with revokeStatus and revokeBody.
+func rootTokenServer(t *testing.T, exists bool, revokeStatus int, revokeBody string) *Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sys/root-token":
+			fmt.Fprintf(w, `{"data":{"exists":%t}}`, exists)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/sys/root-token/revoke":
+			w.WriteHeader(revokeStatus)
+			w.Write([]byte(revokeBody))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return client
+}
+
+func TestSys_RootTokenStatus(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		got, err := rootTokenServer(t, want, 0, "").Sys().RootTokenStatus()
+		if err != nil {
+			t.Fatalf("RootTokenStatus: %v", err)
+		}
+		if got != want {
+			t.Errorf("exists = %t; want %t", got, want)
+		}
+	}
+}
+
+func TestSys_RevokeRootToken(t *testing.T) {
+	n, err := rootTokenServer(t, false, http.StatusOK, `{"data":{"revoked":1}}`).Sys().RevokeRootToken()
+	if err != nil {
+		t.Fatalf("RevokeRootToken: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("revoked = %d; want 1", n)
+	}
+
+	n, err = rootTokenServer(t, false, http.StatusOK, `{"data":{"revoked":0,"message":"no root token exists"}}`).Sys().RevokeRootToken()
+	if err != nil || n != 0 {
+		t.Errorf("revoked = %d, err %v; want 0, nil", n, err)
+	}
+}
+
+func TestSys_RevokeRootToken_Refused(t *testing.T) {
+	_, err := rootTokenServer(t, true, http.StatusConflict,
+		`{"errors":["revoke the root token signed in with warden-admin or warden-root, which proves another way in works"]}`).
+		Sys().RevokeRootToken()
+	var respErr *ResponseError
+	if !errors.As(err, &respErr) {
+		t.Fatalf("err = %v; want a *ResponseError", err)
+	}
+	if respErr.StatusCode != http.StatusConflict {
+		t.Errorf("StatusCode = %d; want 409", respErr.StatusCode)
+	}
+	if !strings.Contains(err.Error(), "warden-admin or warden-root") {
+		t.Errorf("err = %v; want the server's message", err)
 	}
 }
