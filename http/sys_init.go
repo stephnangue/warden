@@ -64,7 +64,16 @@ type InitResponse struct {
 
 	// RootToken is the generated root token for system administration
 	RootToken string `json:"root_token"`
+
+	// Warnings are the warnings of a successful init: manual init is
+	// deprecated.
+	Warnings []string `json:"warnings,omitempty"`
 }
+
+// manualInitDeprecation is the warning a successful sys/init answers and
+// logs: manual init, and the root token it mints, are deprecated.
+const manualInitDeprecation = "manual init and the root token it mints are deprecated and go in the next release. " +
+	`Declare a bootstrap block in the server config, sign in through it, then revoke this token with "warden operator root-token revoke"`
 
 // InitStatusResponse represents the response from the init status check
 type InitStatusResponse struct {
@@ -219,10 +228,12 @@ func handleSysInitPut(c *core.Core, w http.ResponseWriter, r *http.Request, log 
 	}
 
 	log.Info("Warden initialized successfully")
+	log.Warn(manualInitDeprecation)
 
 	// Build response
 	resp := &InitResponse{
 		RootToken: result.RootToken,
+		Warnings:  []string{manualInitDeprecation},
 	}
 
 	// Convert secret shares to hex strings

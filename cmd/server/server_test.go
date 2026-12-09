@@ -771,6 +771,16 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, "the config is not valid: 1 errors, printed above", err.Error(), "the findings are printed once")
 	assert.Equal(t, 1, strings.Count(out.String(), "bootstrap: the seal in use is Shamir"))
+	assert.Equal(t, 1, strings.Count(out.String(), "warning: no seal block: the server uses the Shamir seal, which is deprecated"))
+
+	// Shamir with no bootstrap block: deprecated, still a valid config.
+	bootstrap := conf.Bootstrap
+	conf.Bootstrap = nil
+	out.Reset()
+	require.NoError(t, validateConfig(conf, &out))
+	assert.Contains(t, out.String(), "warning: no seal block: the server uses the Shamir seal, which is deprecated")
+	assert.Contains(t, out.String(), "the config is valid")
+	conf.Bootstrap = bootstrap
 
 	// The storage's connection_url reference: unresolved here, a warning;
 	// empty, an error.
@@ -830,6 +840,23 @@ func TestConfigSealShamir(t *testing.T) {
 	t.Setenv("WARDEN_SEAL_TYPE", "awskms")
 	assert.False(t, configSealShamir(&config.Config{}))
 	assert.True(t, configSealShamir(&config.Config{Seals: []config.KMS{disabled}}))
+}
+
+// Shamir is deprecated: a warning names it, and says so when no seal block
+// was written; an auto-unseal seal draws none.
+func TestShamirDeprecation(t *testing.T) {
+	assert.Empty(t, shamirDeprecation(nil, false), "no seal block, WARDEN_SEAL_TYPE names an auto-unseal seal")
+	assert.Empty(t, shamirDeprecation([]config.KMS{{Type: "static"}}, false))
+
+	noBlock := shamirDeprecation(nil, true)
+	assert.Equal(t, "no seal block: the server uses the Shamir seal, which is deprecated; "+
+		"the next release refuses to start without a seal block. Declare an auto-unseal seal", noBlock)
+
+	written := shamirDeprecation([]config.KMS{{Type: "shamir"}}, true)
+	assert.Equal(t, "the Shamir seal is deprecated and goes in the next release. Declare an auto-unseal seal", written)
+	// A migration to Shamir, and WARDEN_SEAL_TYPE=shamir over a written seal.
+	assert.Equal(t, written, shamirDeprecation([]config.KMS{{Type: "static", Disabled: "awskms"}}, true))
+	assert.Equal(t, written, shamirDeprecation([]config.KMS{{Type: "static"}}, true))
 }
 
 // Every finding is reported in one pass.

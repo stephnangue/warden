@@ -27,6 +27,9 @@ var (
 		Long: `
 Initialize a Warden server using Shamir secret sharing to split the root key.
 
+Deprecated: manual init and its root token go in the next release; declare a
+bootstrap block in the server config instead.
+
 The root token is used to perform system admin operations such as:
   - Mounting/unmounting auth methods
   - Mounting/unmounting providers
@@ -117,6 +120,12 @@ func run(cmd *cobra.Command, args []string) error {
 		"recovery_keys":        emptyIfNil(initResp.RecoveryKeys),
 		"recovery_keys_base64": emptyIfNil(initResp.RecoveryKeysBase64),
 		"root_token":           initResp.RootToken,
+	}
+	// The server's warnings (manual init is deprecated) go to stderr and stay
+	// in the structured output.
+	if len(initResp.Warnings) > 0 {
+		helpers.PrintWarnings(initResp.Warnings)
+		data["warnings"] = initResp.Warnings
 	}
 
 	tableFn := func() {

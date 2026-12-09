@@ -507,6 +507,9 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// The seal blocks as written: setSeal adds the Shamir seal a config with
+	// none implies.
+	writtenSeals := slices.Clone(conf.Seals)
 	barrierSeal, barrierWrapper, unwrapSeal, seals, sealConfigError, err := setSeal(conf, logger, &infoKeys, info)
 	// Check error here
 	if err != nil {
@@ -515,6 +518,9 @@ func run(cmd *cobra.Command, args []string) error {
 	// Before the bootstrap preflight, which reads the barrier seal's type.
 	if barrierSeal == nil {
 		return fmt.Errorf("could not create barrier seal! Most likely proper Seal configuration information was not set, but no error was generated")
+	}
+	if msg := shamirDeprecation(writtenSeals, barrierSeal.BarrierType() == wardenseal.WrapperTypeShamir); msg != "" {
+		logger.Warn(msg)
 	}
 
 	// The bootstrap block is checked against the seal just built, before
@@ -913,6 +919,22 @@ func configSealShamir(conf *config.Config) bool {
 	return barrier == wardenseal.WrapperTypeShamir.String()
 }
 
+// shamirDeprecation is the warning a start and -validate-config give when the
+// barrier seal is Shamir, which is deprecated, and "" otherwise. seals are the
+// config's seal blocks as written: with none, the warning says so, since the
+// release that removes Shamir refuses a config without one.
+func shamirDeprecation(seals []config.KMS, shamir bool) string {
+	switch {
+	case !shamir:
+		return ""
+	case len(seals) == 0:
+		return "no seal block: the server uses the Shamir seal, which is deprecated; " +
+			"the next release refuses to start without a seal block. Declare an auto-unseal seal"
+	default:
+		return "the Shamir seal is deprecated and goes in the next release. Declare an auto-unseal seal"
+	}
+}
+
 // withDefaultSeal returns seals with the Shamir seal a config implies added:
 // none, or only a disabled one, which is a migration to Shamir whose
 // destination wasn't written.
@@ -969,6 +991,9 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 	if conf.Signer != nil {
 		_, err := conf.Signer.ResolvedToken()
 		checkReference(err)
+	}
+	if msg := shamirDeprecation(conf.Seals, configSealShamir(conf)); msg != "" {
+		fmt.Fprintf(out, "warning: %s\n", msg)
 	}
 	if conf.Bootstrap != nil {
 		pf := preflightBootstrap(conf, configSealShamir(conf), true, false)

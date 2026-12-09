@@ -68,6 +68,33 @@ func TestSys_InitWithRequest(t *testing.T) {
 	if resp.RootToken != "s.custom" {
 		t.Errorf("expected s.custom, got %s", resp.RootToken)
 	}
+	if resp.Warnings != nil {
+		t.Errorf("Warnings = %q; want none from a server that gives none", resp.Warnings)
+	}
+}
+
+// The server answers sys/init with a raw body, its warnings in it.
+func TestSys_InitWarnings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"root_token":"s.root","keys":["k1"],"warnings":["manual init is deprecated"]}`))
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, _ := NewClient(config)
+
+	resp, err := client.Sys().InitWithRequest(&InitRequest{SecretShares: 1, SecretThreshold: 1})
+	if err != nil {
+		t.Fatalf("InitWithRequest failed: %v", err)
+	}
+	if resp.RootToken != "s.root" || len(resp.Keys) != 1 {
+		t.Errorf("RootToken = %q, Keys = %q", resp.RootToken, resp.Keys)
+	}
+	if len(resp.Warnings) != 1 || resp.Warnings[0] != "manual init is deprecated" {
+		t.Errorf("Warnings = %q; want the server's one", resp.Warnings)
+	}
 }
 
 func TestSys_Health_Active(t *testing.T) {
