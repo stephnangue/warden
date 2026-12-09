@@ -326,16 +326,30 @@ func (c *Sys) DeleteCredentialSource(name string) error {
 
 // DeleteCredentialSourceWithContext deletes a credential source with context
 func (c *Sys) DeleteCredentialSourceWithContext(ctx context.Context, name string) error {
+	_, err := c.DeleteCredentialSourceWithWarnings(ctx, name)
+	return err
+}
+
+// DeleteCredentialSourceWithWarnings is DeleteCredentialSourceWithContext that
+// also returns the server's non-fatal warnings (nil when there are none), such
+// as credentials of the source that could not be revoked.
+func (c *Sys) DeleteCredentialSourceWithWarnings(ctx context.Context, name string) ([]string, error) {
 	ctx, cancelFunc := c.c.withConfiguredTimeout(ctx)
 	defer cancelFunc()
 
 	r := c.c.NewRequest(http.MethodDelete, fmt.Sprintf("/v1/sys/cred/sources/%s", name))
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
-	if err != nil {
-		return err
+	if resp != nil {
+		defer resp.Body.Close()
 	}
-	defer resp.Body.Close()
-
-	return nil
+	if err != nil {
+		return nil, err
+	}
+	resource, perr := ParseResource(resp.Body)
+	if perr != nil || resource == nil {
+		// The source is deleted; a body that does not parse only loses warnings.
+		return nil, nil
+	}
+	return resource.Warnings, nil
 }

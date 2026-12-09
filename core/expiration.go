@@ -16,6 +16,7 @@ import (
 	"github.com/stephnangue/warden/internal/fairshare"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
+	"golang.org/x/sync/errgroup"
 )
 
 // ExpirationType identifies what kind of entry is expiring
@@ -49,6 +50,13 @@ const (
 
 	// RevocationTimeout is the context timeout for each revocation attempt
 	RevocationTimeout = 30 * time.Second
+
+	// SourceRevocationTimeout bounds RevokeSource, which runs inside the request that
+	// deletes the source.
+	SourceRevocationTimeout = 5 * time.Second
+
+	// sourceRevocationWorkers is how many credentials RevokeSource revokes at a time
+	sourceRevocationWorkers = 10
 
 	// MaxRevocationBackoff is the maximum backoff duration between retry attempts
 	MaxRevocationBackoff = 5 * time.Minute
@@ -84,8 +92,8 @@ type ExpirationEntry struct {
 // pendingInfo holds in-memory state for a pending expiration
 type pendingInfo struct {
 	entry          *ExpirationEntry
-	timer          *time.Timer
-	revokeAttempts int32 // atomic counter
+	timer          atomic.Pointer[time.Timer] // replaced by each retry
+	revokeAttempts int32                      // atomic counter
 }
 
 // IrrevocableCallback is called when an entry becomes irrevocable after exhausting retry attempts.
@@ -191,7 +199,7 @@ func (m *ExpirationManager) Stop() {
 	count := 0
 	m.pending.Range(func(key, value any) bool {
 		pi := value.(*pendingInfo)
-		pi.timer.Stop()
+		pi.timer.Load().Stop()
 		m.pending.Delete(key)
 		count++
 		return true
@@ -291,15 +299,15 @@ func (m *ExpirationManager) register(entry *ExpirationEntry, ttl time.Duration, 
 
 	// Create timer callback
 	pi := &pendingInfo{entry: entry}
-	pi.timer = time.AfterFunc(ttl, func() {
+	pi.timer.Store(time.AfterFunc(ttl, func() {
 		m.onExpire(key, pi)
-	})
+	}))
 
 	// Cancel existing timer if present (for tokens which may be re-registered with same ID)
 	// For credentials, each has a unique UUID so this rarely happens
 	if existing, loaded := m.pending.LoadAndDelete(key); loaded {
 		existingPI := existing.(*pendingInfo)
-		existingPI.timer.Stop()
+		existingPI.timer.Load().Stop()
 		atomic.AddInt64(&m.pendingCount, -1)
 		m.decrementPendingTypeCount(existingPI.entry.EntryType)
 
@@ -328,7 +336,7 @@ func (m *ExpirationManager) Unregister(entryType ExpirationType, id string) {
 	// Try pending first
 	if existing, loaded := m.pending.LoadAndDelete(key); loaded {
 		pi := existing.(*pendingInfo)
-		pi.timer.Stop()
+		pi.timer.Load().Stop()
 		atomic.AddInt64(&m.pendingCount, -1)
 		m.decrementPendingTypeCount(entryType)
 
@@ -358,6 +366,66 @@ func (m *ExpirationManager) Unregister(entryType ExpirationType, id string) {
 	}
 }
 
+// sourceCredentials lists the credentials of a source in ctx's namespace that are
+// still to be revoked, those whose revocation failed too often included.
+func (m *ExpirationManager) sourceCredentials(ctx context.Context, sourceName string) []*ExpirationEntry {
+	ns, err := namespace.FromContext(ctx)
+	if err != nil {
+		return nil
+	}
+	var entries []*ExpirationEntry
+	add := func(e *ExpirationEntry) bool {
+		if e.EntryType == ExpirationTypeCredential && e.SourceName == sourceName && e.Namespace == ns.ID {
+			entries = append(entries, e)
+		}
+		return true
+	}
+	m.pending.Range(func(_, value any) bool { return add(value.(*pendingInfo).entry) })
+	m.irrevocable.Range(func(_, value any) bool { return add(value.(*ExpirationEntry)) })
+	return entries
+}
+
+// RevokeSource revokes the credentials of a source about to be deleted, as many as
+// it can within SourceRevocationTimeout. The others stay tracked.
+func (m *ExpirationManager) RevokeSource(ctx context.Context, sourceName string) {
+	ctx, cancel := context.WithTimeout(ctx, SourceRevocationTimeout)
+	defer cancel()
+	var workers errgroup.Group
+	workers.SetLimit(sourceRevocationWorkers)
+	for _, entry := range m.sourceCredentials(ctx, sourceName) {
+		if ctx.Err() != nil {
+			break
+		}
+		workers.Go(func() error {
+			if m.core.revokeCredentialByExpiration(ctx, entry) == nil {
+				m.Unregister(entry.EntryType, entry.ID)
+			}
+			return nil
+		})
+	}
+	_ = workers.Wait()
+}
+
+// DropSource stops tracking the credentials of a deleted source, and returns how
+// many were left. Kept, they would be revoked through the next source given its
+// name, where the same lease ID can be another credential.
+func (m *ExpirationManager) DropSource(ctx context.Context, sourceName string) int {
+	entries := m.sourceCredentials(ctx, sourceName)
+	for _, entry := range entries {
+		m.Unregister(entry.EntryType, entry.ID)
+		m.logLeftUnrevoked(entry)
+	}
+	return len(entries)
+}
+
+func (m *ExpirationManager) logLeftUnrevoked(entry *ExpirationEntry) {
+	m.log.Warn("credential left to expire unrevoked: its source is deleted",
+		logger.String("id", entry.ID),
+		logger.String("lease_id", entry.LeaseID),
+		logger.String("source_name", entry.SourceName),
+		logger.String("namespace", entry.Namespace))
+}
+
 // UnregisterByNamespace removes all expiration entries for the given namespace.
 // namespaceID is the namespace accessor (ns.ID), matching the entry.Namespace field.
 // This is called during namespace deletion to stop all TTL enforcement for the namespace.
@@ -371,7 +439,7 @@ func (m *ExpirationManager) UnregisterByNamespace(namespaceID string) {
 			return true
 		}
 
-		pi.timer.Stop()
+		pi.timer.Load().Stop()
 		m.pending.Delete(key)
 		atomic.AddInt64(&m.pendingCount, -1)
 		m.decrementPendingTypeCount(pi.entry.EntryType)
@@ -515,7 +583,11 @@ func (m *ExpirationManager) revokeEntry(entry *ExpirationEntry) error {
 				return err
 			}
 		case ExpirationTypeCredential:
-			if err := m.core.revokeCredentialByExpiration(ctx, entry); err != nil {
+			err := m.core.revokeCredentialByExpiration(ctx, entry)
+			if errors.Is(err, ErrSourceNotFound) {
+				// Nothing else can revoke it, so there is nothing to retry.
+				m.logLeftUnrevoked(entry)
+			} else if err != nil {
 				return err
 			}
 		default:
@@ -524,11 +596,12 @@ func (m *ExpirationManager) revokeEntry(entry *ExpirationEntry) error {
 		}
 	}
 
-	// Success - clean up
-	key := buildKey(entry.EntryType, entry.ID)
-	m.pending.Delete(key)
-	atomic.AddInt64(&m.pendingCount, -1)
-	m.decrementPendingTypeCount(entry.EntryType)
+	// Success - clean up. An irrevocable entry is not pending, nor is one that was
+	// unregistered meanwhile.
+	if _, loaded := m.pending.LoadAndDelete(buildKey(entry.EntryType, entry.ID)); loaded {
+		atomic.AddInt64(&m.pendingCount, -1)
+		m.decrementPendingTypeCount(entry.EntryType)
+	}
 
 	// Delete from persistent storage
 	if m.storage != nil {
@@ -575,9 +648,9 @@ func (m *ExpirationManager) handleRevocationFailure(key string, entry *Expiratio
 	}
 
 	// Schedule retry
-	pi.timer = time.AfterFunc(backoff, func() {
+	pi.timer.Store(time.AfterFunc(backoff, func() {
 		m.onExpire(key, pi)
-	})
+	}))
 
 	m.log.Debug("scheduled retry",
 		logger.String("id", entry.ID),
@@ -848,9 +921,9 @@ func (m *ExpirationManager) restoreEntry(ctx context.Context, path string, isIrr
 
 		// Create pending entry with timer
 		pi := &pendingInfo{entry: &entry}
-		pi.timer = time.AfterFunc(remaining, func() {
+		pi.timer.Store(time.AfterFunc(remaining, func() {
 			m.onExpire(key, pi)
-		})
+		}))
 
 		m.pending.Store(key, pi)
 		atomic.AddInt64(&m.pendingCount, 1)
