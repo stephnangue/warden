@@ -246,6 +246,7 @@ func TestBootstrapCluster_ManualInit(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, "sys/init: %s", body)
 	root := h.JSONString(t, body, "root_token")
 	require.True(t, strings.HasPrefix(root, "wds."), "a root token: %.4s...", root)
+	assert.Contains(t, body, "manual init and the root token it mints are deprecated", "deprecated, and still mints the token")
 
 	c.WaitUnsealed()
 	leader := c.WaitActive()

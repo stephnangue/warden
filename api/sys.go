@@ -68,6 +68,10 @@ type InitResponse struct {
 
 	// RootToken is the generated root token for system administration
 	RootToken string `json:"root_token"`
+
+	// Warnings are the server's warnings about the init: manual init is
+	// deprecated. None from a server that gives none.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Init initializes the Warden server and generates a root token with default parameters.
@@ -114,7 +118,7 @@ func (c *Sys) InitWithRequestAndContext(ctx context.Context, initReq *InitReques
 		return nil, errors.New("data from server response is empty")
 	}
 
-	initResp := &InitResponse{}
+	initResp := &InitResponse{Warnings: resource.Warnings}
 
 	// Extract root token
 	if rootToken, ok := resource.Data["root_token"].(string); ok {
