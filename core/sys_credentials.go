@@ -773,6 +773,12 @@ func (b *SystemBackend) handleCredentialSourceDelete(ctx context.Context, req *l
 			name, len(references))), nil
 	}
 
+	// Revoke the credentials it issued while that is still possible.
+	expiration := b.core.expirationManager // a seal clears the field
+	if expiration != nil {
+		expiration.RevokeSource(ctx, name)
+	}
+
 	// Discard a staged rotation while the source, and the driver that can
 	// delete its staged credential, still exist.
 	if b.core.rotationManager != nil {
@@ -790,9 +796,16 @@ func (b *SystemBackend) handleCredentialSourceDelete(ctx context.Context, req *l
 		return logical.ErrorResponse(err), nil
 	}
 
-	return b.respondSuccess(map[string]any{
+	data := map[string]any{
 		"message": fmt.Sprintf("Successfully deleted credential source %s", name),
-	}), nil
+	}
+	if expiration != nil {
+		if left := expiration.DropSource(ctx, name); left > 0 {
+			appendWarnings(data, fmt.Sprintf(
+				"%d credential(s) issued by the source could not be revoked and stay valid until they expire; the server log has their lease IDs", left))
+		}
+	}
+	return b.respondSuccess(data), nil
 }
 
 // handleCredentialSourceList handles GET /sys/cred/sources

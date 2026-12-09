@@ -318,3 +318,22 @@ func TestSys_DeleteCredentialSource(t *testing.T) {
 		t.Fatalf("DeleteCredentialSource failed: %v", err)
 	}
 }
+
+func TestSys_DeleteCredentialSourceWithWarnings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"message":"deleted"},"warnings":["1 credential(s) could not be revoked"]}`))
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Address = server.URL
+	client, _ := NewClient(config)
+
+	warnings, err := client.Sys().DeleteCredentialSourceWithWarnings(t.Context(), "my-src")
+	if err != nil {
+		t.Fatalf("DeleteCredentialSourceWithWarnings failed: %v", err)
+	}
+	if len(warnings) != 1 || warnings[0] != "1 credential(s) could not be revoked" {
+		t.Errorf("warnings = %q, want the server's", warnings)
+	}
+}

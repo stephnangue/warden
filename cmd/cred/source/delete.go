@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -53,12 +54,17 @@ func runDelete(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	err = c.Sys().DeleteCredentialSource(name)
+	warnings, err := c.Sys().DeleteCredentialSourceWithWarnings(context.Background(), name)
 	if err != nil {
 		return fmt.Errorf("error deleting credential source: %w", err)
 	}
+	helpers.PrintWarnings(warnings)
 
-	return helpers.RenderMap(map[string]any{"name": name, "deleted": true}, func() {
+	data := map[string]any{"name": name, "deleted": true}
+	if len(warnings) > 0 {
+		data["warnings"] = warnings
+	}
+	return helpers.RenderMap(data, func() {
 		fmt.Printf("Success! Deleted credential source: %s\n", name)
 	})
 }

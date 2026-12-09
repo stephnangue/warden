@@ -10,21 +10,26 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
 	oidcmethod "github.com/stephnangue/warden/auth/method/oidc"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -468,6 +473,114 @@ func TestSystemBackend_HandleCredentialSourceDelete_WithReferences(t *testing.T)
 	require.NotNil(t, resp)
 	assert.NotNil(t, resp.Err)
 	assert.Contains(t, resp.Err.Error(), "still referenced")
+}
+
+// Deleting a source revokes the credentials it issued. One that cannot be revoked
+// is reported and no longer tracked. Other sources keep theirs.
+func TestSystemBackend_HandleCredentialSourceDelete_LiveCredentials(t *testing.T) {
+	_, ctx, c := setupTestSystemBackend(t)
+	storage := &sdklogical.InmemStorage{}
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	m := NewExpirationManager(c, log, storage)
+	t.Cleanup(m.Stop)
+	c.expirationManager = m
+
+	var mu sync.Mutex
+	var revoked []string
+	gitlab := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := path.Base(r.URL.Path)
+		switch {
+		case r.Method != http.MethodDelete:
+			_, _ = w.Write([]byte(`{"id":1,"active":true}`)) // the source's own token
+		case token == "58":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			mu.Lock()
+			defer mu.Unlock()
+			revoked = append(revoked, token)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(gitlab.Close)
+	for _, name := range []string{"gl", "other"} {
+		require.NoError(t, c.credConfigStore.CreateSource(ctx, &credential.CredSource{Name: name, Type: credential.SourceTypeGitLab,
+			Config: credential.NewConfig(map[string]string{
+				"gitlab_address": gitlab.URL, "tls_skip_verify": "true", "personal_access_token": "glpat-source",
+			})}))
+	}
+
+	issue := func(ctx context.Context, source, token string) {
+		t.Helper()
+		require.NoError(t, m.RegisterCredential(ctx, token, "key-"+token, time.Hour,
+			"project_access_token:6:"+token, source, credential.SourceTypeGitLab, "spec", true))
+	}
+	issue(ctx, "gl", "57")
+	issue(ctx, "gl", "58")
+	issue(ctx, "gl", "59")
+	issue(ctx, "other", "60")
+	issue(createTestNamespaceContext("ns-1"), "gl", "61")
+	// Revoking this one failed too often before.
+	key := buildKey(ExpirationTypeCredential, "59")
+	pi, _ := m.pending.Load(key)
+	m.markIrrevocable(key, pi.(*pendingInfo).entry, errors.New("gitlab was down"))
+
+	tracked := func() []string {
+		t.Helper()
+		keys, err := sdklogical.CollectKeys(ctx, storage)
+		require.NoError(t, err)
+		for i := range keys {
+			keys[i] = path.Base(keys[i])
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	require.Equal(t, []string{"57", "58", "59", "60", "61"}, tracked())
+
+	resp := roleRequest(t, c, ctx, logical.DeleteOperation, "cred/sources/gl", nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	require.Len(t, respWarnings(resp), 1)
+	assert.Contains(t, respWarnings(resp)[0], "1 credential(s) issued by the source could not be revoked")
+	assert.ElementsMatch(t, []string{"57", "59"}, revoked)
+	assert.Equal(t, []string{"60", "61"}, tracked())
+
+	resp = roleRequest(t, c, ctx, logical.DeleteOperation, "cred/sources/other", nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", resp.Err)
+	assert.Empty(t, respWarnings(resp))
+	assert.ElementsMatch(t, []string{"57", "59", "60"}, revoked)
+	assert.Equal(t, []string{"61"}, tracked())
+	assert.Equal(t, int64(1), m.GetPendingCredentialCount())
+	assert.Zero(t, m.GetIrrevocableCredentialCount())
+}
+
+// A credential whose source is gone is dropped when its time comes, and so is one
+// given up on before.
+func TestExpirationManager_CredentialOfDeletedSource(t *testing.T) {
+	_, ctx, c := setupTestSystemBackend(t)
+	storage := &sdklogical.InmemStorage{}
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	m := NewExpirationManager(c, log, storage)
+	t.Cleanup(m.Stop)
+
+	require.NoError(t, m.RegisterCredential(ctx, "due", "key", time.Millisecond, "lease", "gone", "gitlab", "spec", true))
+	require.NoError(t, m.RegisterCredential(ctx, "stuck", "key", time.Hour, "lease", "gone", "gitlab", "spec", true))
+	key := buildKey(ExpirationTypeCredential, "stuck")
+	pi, _ := m.pending.Load(key)
+	stuck := pi.(*pendingInfo).entry
+	stuck.ExpiresAt = time.Now().Add(-2 * IrrevocableMinAge)
+	m.markIrrevocable(key, stuck, errors.New("source not found"))
+
+	select {
+	case <-m.revocationDoneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the credential that expired is still tracked")
+	}
+	m.attemptIrrevocableRetry()
+
+	assert.Zero(t, m.GetPendingCredentialCount())
+	assert.Zero(t, m.GetIrrevocableCredentialCount())
+	keys, err := sdklogical.CollectKeys(ctx, storage)
+	require.NoError(t, err)
+	assert.Empty(t, keys)
 }
 
 func TestSystemBackend_HandleCredentialSourceList(t *testing.T) {
