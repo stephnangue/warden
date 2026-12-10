@@ -98,9 +98,10 @@ func (m *manager) RegisterDevice(name string, device Device) error {
 // outside the lock. Closing flushes it, which lasts as long as its file takes:
 // requests do not wait for that, and those that come after are not handed a
 // device that refuses their entries because it is closed. A request that had
-// already read the list may still be: it is refused if no other device takes
-// its entry. A device that fails to close is unregistered all the same, and
-// the failure is returned.
+// already read the list may still be: if no other device takes its entry, it
+// logs the entry again to the devices listed then (see logToDevices). A device
+// that fails to close is unregistered all the same, and the failure is
+// returned.
 func (m *manager) UnregisterDevice(name string) error {
 	m.mu.Lock()
 	device, exists := m.devices[name]
@@ -220,8 +221,27 @@ func (m *manager) LogResponse(ctx context.Context, entry *LogEntry) (bool, error
 //
 // It takes no lock and allocates nothing unless a device fails: the list it
 // reads is replaced whole when a device is registered or unregistered.
+//
+// The devices can change while an entry is on its way: a device unregistered
+// is closed under it, and refuses it. When no device took the entry and the
+// list has been replaced since it was read, the entry is logged once more to
+// the devices listed now, as that of a request that came after the change is.
+// A seal keeps its devices listed until they are closed, then lists none,
+// sealed: the entries it catches stay refused.
 func (m *manager) logToDevices(ctx context.Context, entry *LogEntry, isRequest bool) (bool, error) {
 	list := m.published.Load()
+	ok, err := m.logToList(ctx, list, entry, isRequest)
+	if ok {
+		return true, nil
+	}
+	if now := m.published.Load(); now != list {
+		return m.logToList(ctx, now, entry, isRequest)
+	}
+	return false, err
+}
+
+// logToList logs entry to the devices of list, as logToDevices describes.
+func (m *manager) logToList(ctx context.Context, list *deviceList, entry *LogEntry, isRequest bool) (bool, error) {
 	if list != nil && list.sealed {
 		return false, errSealed
 	}
