@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v3"
-	josejwt "github.com/go-jose/go-jose/v3/jwt"
+	jose "github.com/go-jose/go-jose/v4"
+	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	capjwt "github.com/hashicorp/cap/jwt"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stretchr/testify/assert"
@@ -39,7 +39,7 @@ func signES256(t testing.TB, key *ecdsa.PrivateKey, claims map[string]any) strin
 		(&jose.SignerOptions{}).WithType("JWT"),
 	)
 	require.NoError(t, err)
-	token, err := josejwt.Signed(signer).Claims(claims).CompactSerialize()
+	token, err := josejwt.Signed(signer).Claims(claims).Serialize()
 	require.NoError(t, err)
 	return token
 }

@@ -17,7 +17,8 @@ import (
 	"testing"
 	"time"
 
-	josejwt "github.com/go-jose/go-jose/v3/jwt"
+	jose "github.com/go-jose/go-jose/v4"
+	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
@@ -662,7 +663,7 @@ func TestTokenExchangeDriver_PrivateKeyJWT(t *testing.T) {
 
 	// The client assertion must verify against the public key with the expected claims.
 	require.NotEmpty(t, gotAssertion)
-	parsed, err := josejwt.ParseSigned(gotAssertion)
+	parsed, err := josejwt.ParseSigned(gotAssertion, []jose.SignatureAlgorithm{jose.RS256})
 	require.NoError(t, err)
 	var claims josejwt.Claims
 	require.NoError(t, parsed.Claims(&priv.PublicKey, &claims))
@@ -777,7 +778,7 @@ func TestTokenExchangeDriver_ChainedPrivateKeyJWT(t *testing.T) {
 
 	assert.Equal(t, "warden-gateway", gotClientID)
 	require.NotEmpty(t, gotAssertion)
-	parsed, err := josejwt.ParseSigned(gotAssertion)
+	parsed, err := josejwt.ParseSigned(gotAssertion, []jose.SignatureAlgorithm{jose.RS256})
 	require.NoError(t, err)
 	var claims josejwt.Claims
 	require.NoError(t, parsed.Claims(&priv.PublicKey, &claims), "assertion signed with the chained key")
@@ -879,7 +880,7 @@ func TestTokenExchangeDriver_ChainedPrivateKeyJWT_ConventionalKey(t *testing.T) 
 	require.NoError(t, err)
 
 	require.NotEmpty(t, gotAssertion)
-	parsed, err := josejwt.ParseSigned(gotAssertion)
+	parsed, err := josejwt.ParseSigned(gotAssertion, []jose.SignatureAlgorithm{jose.RS256})
 	require.NoError(t, err)
 	var claims josejwt.Claims
 	require.NoError(t, parsed.Claims(&priv.PublicKey, &claims))
@@ -1027,7 +1028,7 @@ func TestTokenExchangeDriver_ChainedPrivateKeyJWT_KidComesFromThePayload(t *test
 			require.NoError(t, err)
 
 			require.NotEmpty(t, gotAssertion)
-			parsed, err := josejwt.ParseSigned(gotAssertion)
+			parsed, err := josejwt.ParseSigned(gotAssertion, []jose.SignatureAlgorithm{jose.RS256})
 			require.NoError(t, err)
 			require.NoError(t, parsed.Claims(&priv.PublicKey, &josejwt.Claims{}), "signed with the chained key")
 			require.Len(t, parsed.Headers, 1)

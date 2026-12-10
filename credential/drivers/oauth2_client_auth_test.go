@@ -14,7 +14,8 @@ import (
 	"sync"
 	"testing"
 
-	josejwt "github.com/go-jose/go-jose/v3/jwt"
+	jose "github.com/go-jose/go-jose/v4"
+	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
@@ -83,7 +84,7 @@ func verifiedAssertion(t *testing.T, form url.Values, pub *rsa.PublicKey) (josej
 	t.Helper()
 	assert.Equal(t, clientAssertionType, form.Get("client_assertion_type"))
 	assert.Empty(t, form.Get("client_secret"), "a key-authenticated client sends no secret")
-	parsed, err := josejwt.ParseSigned(form.Get("client_assertion"))
+	parsed, err := josejwt.ParseSigned(form.Get("client_assertion"), []jose.SignatureAlgorithm{jose.RS256})
 	require.NoError(t, err)
 	var claims josejwt.Claims
 	require.NoError(t, parsed.Claims(pub, &claims), "the assertion must verify against the client's key")
