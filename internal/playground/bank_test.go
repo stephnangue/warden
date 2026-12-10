@@ -222,6 +222,13 @@ func TestBank_MCP(t *testing.T) {
 	out = toolResult(t, res)
 	assert.Equal(t, "insufficient funds", out.Error)
 	assert.NotEmpty(t, out.AccessToken)
+	// An agent that reads only the text sees the same answer.
+	require.Len(t, res.Content, 1)
+	text, ok := res.Content[0].(*mcp.TextContent)
+	require.True(t, ok, "%T", res.Content[0])
+	var fromText ToolResult
+	require.NoError(t, json.Unmarshal([]byte(text.Text), &fromText))
+	assert.Equal(t, out, fromText)
 
 	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "close_account"})
 	require.NoError(t, err)
