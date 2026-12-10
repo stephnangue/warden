@@ -128,11 +128,13 @@ func TestInitResponse_OmitEmpty(t *testing.T) {
 	_, hasKeysBase64 := decoded["keys_base64"]
 	_, hasRecoveryKeys := decoded["recovery_keys"]
 	_, hasRecoveryKeysBase64 := decoded["recovery_keys_base64"]
+	_, hasWarnings := decoded["warnings"]
 
 	assert.False(t, hasKeys)
 	assert.False(t, hasKeysBase64)
 	assert.False(t, hasRecoveryKeys)
 	assert.False(t, hasRecoveryKeysBase64)
+	assert.False(t, hasWarnings)
 	assert.Equal(t, "s.roottoken123", decoded["root_token"])
 }
 
@@ -671,6 +673,13 @@ func TestHandleSysInit_PutAlreadyInitialized(t *testing.T) {
 	handler.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
 
+	// Manual init is deprecated: it still mints the token, and warns once.
+	var resp InitResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.NotEmpty(t, resp.RootToken)
+	assert.Equal(t, []string{manualInitDeprecation}, resp.Warnings)
+	assert.Contains(t, manualInitDeprecation, `"warden operator root-token revoke"`)
+
 	// Try again
 	req2 := httptest.NewRequest(http.MethodPut, "/v1/sys/init", strings.NewReader(body))
 	w2 := httptest.NewRecorder()
@@ -678,6 +687,7 @@ func TestHandleSysInit_PutAlreadyInitialized(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, w2.Code)
 	assert.Contains(t, w2.Body.String(), "already initialized")
+	assert.NotContains(t, w2.Body.String(), "deprecated", "a refused init warns of nothing")
 }
 
 func TestHandleSysInit_GetAfterInit(t *testing.T) {

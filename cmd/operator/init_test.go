@@ -98,6 +98,34 @@ func TestInit_JSONOutput(t *testing.T) {
 	if strings.Contains(stdout.String(), "WARDEN INITIALIZATION COMPLETE") {
 		t.Errorf("JSON output contains banner text; got %q", stdout.String())
 	}
+	if _, ok := got["warnings"]; ok {
+		t.Errorf("JSON output has warnings the server didn't give: %v", got["warnings"])
+	}
+}
+
+// The server's warning (manual init is deprecated) goes to stderr and stays
+// in the JSON output; the token is still printed.
+func TestInit_Warnings(t *testing.T) {
+	body := `{"root_token":"hvs.root123","keys":["k1"],"warnings":["manual init is deprecated"]}`
+	stdout, stderr := setupInitTest(t, body)
+	helpers.SetOutputFormat("json")
+
+	if err := run(nil, nil); err != nil {
+		t.Fatalf("run() error: %v", err)
+	}
+	if got := stderr.String(); got != "warning: manual init is deprecated\n" {
+		t.Errorf("stderr = %q", got)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\nstdout: %s", err, stdout.String())
+	}
+	if got["root_token"] != "hvs.root123" {
+		t.Errorf("root_token = %v; want hvs.root123", got["root_token"])
+	}
+	if w, _ := got["warnings"].([]any); len(w) != 1 || w[0] != "manual init is deprecated" {
+		t.Errorf("warnings = %v; want the server's one", got["warnings"])
+	}
 }
 
 // Table-mode banner output is intentionally not asserted here: the existing
