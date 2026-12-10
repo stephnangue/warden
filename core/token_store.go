@@ -193,6 +193,10 @@ type TokenStore struct {
 
 	// Root token management
 	rootTokenManager *RootTokenManager
+	// rootMu orders a root entry's restore from storage against the root's
+	// revocation, so a lookup that read the entry before the revocation
+	// can't cache it after. Only root entries take it.
+	rootMu sync.Mutex
 
 	// Configuration
 	config  *TokenStoreConfig
@@ -289,7 +293,9 @@ func (s *TokenStore) LoadFromStorage(ctx context.Context) error {
 	return nil
 }
 
-// UnloadFromCache clears all tokens from the in-memory cache.
+// UnloadFromCache clears all tokens from the in-memory cache, and forgets the
+// root token IDs: another node may revoke the root before this one is active
+// again, and LoadFromStorage learns them anew.
 // This should be called during pre-seal to free memory when sealing the vault.
 // Tokens remain in persistent storage and will be reloaded on next unseal.
 func (s *TokenStore) UnloadFromCache() {
@@ -303,6 +309,7 @@ func (s *TokenStore) UnloadFromCache() {
 	// Clear both cache tiers
 	s.byID.Clear()
 	s.byAccessor.Clear()
+	s.rootTokenManager.Clear()
 
 	// Wait for cache operations to complete
 	s.byID.Wait()
@@ -858,7 +865,8 @@ func (s *TokenStore) ListTokenTypes() []string {
 	return s.registry.ListTypes()
 }
 
-// GenerateRootToken generates a new root token
+// GenerateRootToken generates a new root token, once every root token storage
+// holds is revoked: there is never more than one.
 func (s *TokenStore) GenerateRootToken() (string, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -867,14 +875,8 @@ func (s *TokenStore) GenerateRootToken() (string, error) {
 	}
 	s.mu.Unlock()
 
-	// Revoke existing root token if present
-	if s.rootTokenManager.HasRootToken() {
-		oldTokenID := s.rootTokenManager.GetCurrentRootTokenID()
-		s.byID.Del(oldTokenID)
-		s.rootTokenManager.ClearRootToken()
-
-		s.logger.Info("existing root token revoked before generating new one",
-			logger.String("old_token_id", oldTokenID))
+	if _, err := s.RevokeRootToken(); err != nil {
+		return "", fmt.Errorf("failed to revoke the existing root token: %w", err)
 	}
 
 	tokenType, err := s.registry.GetByName(TypeServiceToken)
@@ -903,7 +905,7 @@ func (s *TokenStore) GenerateRootToken() (string, error) {
 	}
 
 	tokenValue := entry.Data["token"]
-	s.rootTokenManager.SetRootToken(tokenValue, entry.ID)
+	s.rootTokenManager.Add(entry.ID)
 
 	s.logger.Info("root token generated",
 		logger.String("token_id", entry.ID),
@@ -912,52 +914,54 @@ func (s *TokenStore) GenerateRootToken() (string, error) {
 	return tokenValue, nil
 }
 
-// RevokeRootToken revokes the current root token
-func (s *TokenStore) RevokeRootToken() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrStoreClosed
+// RevokeRootToken revokes every root token the store knows: each is deleted
+// from storage first, then from both caches and the expiration manager, and
+// forgotten. It returns how many it deleted from storage; none is not an
+// error, so it is safe to run twice. A storage error stops it and is
+// returned: the root token it was revoking stays in storage, valid and known,
+// so a retry finds it.
+//
+// It holds rootMu throughout, as restoreTokenToCache does for a root entry:
+// a lookup that read a root entry from storage before the deletion either
+// caches it before this deletes it from the caches, or reads storage again
+// after, and finds nothing.
+func (s *TokenStore) RevokeRootToken() (int, error) {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return 0, ErrStoreClosed
 	}
-	s.mu.Unlock()
 
-	if !s.rootTokenManager.HasRootToken() {
-		return errors.New("no root token exists")
-	}
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
 
-	tokenID := s.rootTokenManager.GetCurrentRootTokenID()
-
-	// Get the full token entry first
-	entry, found := s.byID.Get(tokenID)
-	if !found {
-		// Try loading from storage
-		var err error
-		entry, err = s.loadToken(tokenID)
-		if err != nil {
-			s.logger.Warn("root token not found in cache or storage during revocation",
-				logger.String("token_id", tokenID))
-			s.rootTokenManager.ClearRootToken()
-			return nil
+	revoked := 0
+	for _, id := range s.rootTokenManager.IDs() {
+		entry, err := s.loadToken(id)
+		switch {
+		case errors.Is(err, ErrTokenNotFound):
+			// Not in storage: only the caches may still hold it.
+		case err != nil:
+			return revoked, fmt.Errorf("failed to read root token %s: %w", id, err)
+		default:
+			if err := s.deleteToken(entry); err != nil {
+				return revoked, fmt.Errorf("failed to delete root token %s: %w", id, err)
+			}
+			s.byAccessor.Del(entry.Accessor)
+			revoked++
 		}
+		if cached, found := s.byID.Get(id); found {
+			s.byAccessor.Del(cached.Accessor)
+		}
+		s.byID.Del(id)
+		if expMgr := s.core.GetExpirationManager(); expMgr != nil {
+			expMgr.Unregister(ExpirationTypeToken, id)
+		}
+		s.rootTokenManager.Remove(id)
+		s.logger.Info("root token revoked", logger.String("token_id", id))
 	}
-
-	// Delete from cache
-	s.byID.Del(tokenID)
-	s.byAccessor.Del(entry.Accessor)
-
-	// Delete from storage
-	if err := s.deleteToken(entry); err != nil {
-		s.logger.Error("failed to delete root token from storage",
-			logger.String("token_id", tokenID),
-			logger.String("error", err.Error()))
-	}
-
-	s.rootTokenManager.ClearRootToken()
-
-	s.logger.Info("root token revoked",
-		logger.String("token_id", tokenID))
-
-	return nil
+	return revoked, nil
 }
 
 // persistToken writes a token to persistent storage using two-tier indexing
@@ -1072,6 +1076,19 @@ func (s *TokenStore) loadToken(tokenID string) (*TokenEntry, error) {
 // restoreTokenToCache restores a loaded token to both cache tiers with appropriate TTL
 // Returns the entry if successfully restored, or an error if the token is expired
 func (s *TokenStore) restoreTokenToCache(ctx context.Context, entry *TokenEntry, caller string) error {
+	// A root entry is cached under rootMu, from storage read again: the
+	// caller read it before taking the lock, and RevokeRootToken may have
+	// deleted it since. Only a cache miss on a root entry gets here.
+	if s.isRootTokenEntry(entry) {
+		s.rootMu.Lock()
+		defer s.rootMu.Unlock()
+		fresh, err := s.loadToken(entry.ID)
+		if err != nil {
+			return err
+		}
+		entry = fresh
+	}
+
 	cost := entryCost(entry)
 
 	// Check if token is already expired
@@ -1192,18 +1209,19 @@ func (s *TokenStore) loadAllTokensFromStorage(ctx context.Context) (int, error) 
 		s.byID.SetWithTTL(entry.ID, entry, entryCost(entry), cacheTTL)
 		s.byAccessor.SetWithTTL(entry.Accessor, entry.ID, 1, cacheTTL)
 
-		// Register the root token with the root token manager so it can be
-		// revoked or replaced after a restart. Only one root should exist;
-		// if storage holds more, the last one loaded wins.
+		// Register every root token with the root token manager so it can
+		// be revoked or replaced after a restart. Only one root should
+		// exist; if storage holds more, each is known and revoked with the
+		// others.
 		if s.isRootTokenEntry(entry) {
-			if tokenValue, ok := entry.Data["token"]; ok {
+			if _, ok := entry.Data["token"]; ok {
 				if rootID != "" && rootID != entry.ID {
-					s.logger.Warn("more than one root token in storage: the last one loaded is the current root token, the others stay valid until revoked",
+					s.logger.Warn("more than one root token in storage: each stays valid until the root token is revoked, which revokes them all",
 						logger.String("previous_token_id", rootID),
 						logger.String("token_id", entry.ID))
 				}
 				rootID = entry.ID
-				s.rootTokenManager.SetRootToken(tokenValue, entry.ID)
+				s.rootTokenManager.Add(entry.ID)
 			}
 		}
 

@@ -6,10 +6,13 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/internal/cachesize"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -461,34 +464,46 @@ func TestTokenStore_GenerateRootToken_RevokesPrevious(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.NotEqual(t, rootToken1, rootToken2)
+
+	// The first is gone from storage, not only from the cache: it does not
+	// resolve after a restart either, and only the second is known.
+	simulateRestart(t, core.tokenStore)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	_, err = core.LookupToken(ctx, rootToken1)
+	assert.ErrorIs(t, err, ErrTokenNotFound)
+	_, err = core.LookupToken(ctx, rootToken2)
+	require.NoError(t, err)
+	assert.Len(t, core.tokenStore.rootTokenManager.IDs(), 1)
 }
 
-// TestTokenStore_RevokeRootToken tests root token revocation
+// TestTokenStore_RevokeRootToken tests root token revocation: it counts what
+// it deleted, and a second call deletes nothing and is no error.
 func TestTokenStore_RevokeRootToken(t *testing.T) {
 	core := createTestCore(t)
 	defer core.tokenStore.Close()
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 
-	// Generate root token
-	_, err := core.tokenStore.GenerateRootToken()
+	rootToken, err := core.tokenStore.GenerateRootToken()
 	require.NoError(t, err)
 
-	// Revoke root token
-	err = core.tokenStore.RevokeRootToken()
+	n, err := core.tokenStore.RevokeRootToken()
 	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.False(t, core.tokenStore.rootTokenManager.Has())
+	_, err = core.LookupToken(ctx, rootToken)
+	assert.ErrorIs(t, err, ErrTokenNotFound)
 
-	// Verify no root token exists
-	err = core.tokenStore.RevokeRootToken()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no root token exists")
+	n, err = core.tokenStore.RevokeRootToken()
+	require.NoError(t, err, "safe to run twice")
+	assert.Zero(t, n)
 }
 
 // simulateRestart drops everything the token store holds in memory, the root
-// token manager included, and reloads the persisted tokens, as a fresh
-// process does on unseal.
+// token IDs included, and reloads the persisted tokens, as a fresh process
+// does on unseal.
 func simulateRestart(t *testing.T, s *TokenStore) {
 	t.Helper()
 	s.UnloadFromCache()
-	s.rootTokenManager = NewRootTokenManager()
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 	require.NoError(t, s.LoadFromStorage(ctx))
 }
@@ -534,16 +549,17 @@ func TestTokenStore_RootTokenRecognisedAfterRestart(t *testing.T) {
 
 	rootToken, err := s.GenerateRootToken()
 	require.NoError(t, err)
-	rootID := s.rootTokenManager.GetCurrentRootTokenID()
+	rootIDs := s.rootTokenManager.IDs()
 
 	simulateRestart(t, s)
 
-	require.True(t, s.rootTokenManager.HasRootToken(), "the persisted root must be recognised after a reload")
-	assert.Equal(t, rootID, s.rootTokenManager.GetCurrentRootTokenID())
-	assert.True(t, s.rootTokenManager.IsRootToken(rootToken))
+	require.True(t, s.rootTokenManager.Has(), "the persisted root must be recognised after a reload")
+	assert.Equal(t, rootIDs, s.rootTokenManager.IDs())
 
-	require.NoError(t, s.RevokeRootToken())
-	assert.False(t, s.rootTokenManager.HasRootToken())
+	n, err := s.RevokeRootToken()
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.False(t, s.rootTokenManager.Has())
 
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 	_, err = s.ResolveToken(ctx, rootToken)
@@ -552,7 +568,7 @@ func TestTokenStore_RootTokenRecognisedAfterRestart(t *testing.T) {
 	// The revocation reached storage: the root does not come back on the
 	// next restart.
 	simulateRestart(t, s)
-	assert.False(t, s.rootTokenManager.HasRootToken())
+	assert.False(t, s.rootTokenManager.Has())
 	_, err = s.ResolveToken(ctx, rootToken)
 	require.Error(t, err)
 }
@@ -576,20 +592,20 @@ func TestTokenStore_MountIssuedTokenNotRootAfterRestart(t *testing.T) {
 
 	simulateRestart(t, s)
 
-	assert.False(t, s.rootTokenManager.HasRootToken())
+	assert.False(t, s.rootTokenManager.Has())
 }
 
 // When storage holds more than one root candidate, the load warns with both
-// token IDs and keeps the last one loaded.
+// token IDs and knows both, so one revocation revokes them both.
 func TestTokenStore_SecondRootCandidateWarns(t *testing.T) {
 	core := createTestCore(t)
 	defer core.tokenStore.Close()
 	s := core.tokenStore
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 
-	_, err := s.GenerateRootToken()
+	first, err := s.GenerateRootToken()
 	require.NoError(t, err)
-	firstID := s.rootTokenManager.GetCurrentRootTokenID()
+	firstID := s.rootTokenManager.IDs()[0]
 
 	second, err := s.GenerateToken(ctx, TypeServiceToken, &AuthData{
 		PrincipalID: namespace.RootNamespaceUUID,
@@ -608,9 +624,192 @@ func TestTokenStore_SecondRootCandidateWarns(t *testing.T) {
 	assert.Contains(t, out, firstID)
 	assert.Contains(t, out, second.ID)
 
-	kept := s.rootTokenManager.GetCurrentRootTokenID()
-	assert.Contains(t, []string{firstID, second.ID}, kept)
+	assert.ElementsMatch(t, []string{firstID, second.ID}, s.rootTokenManager.IDs())
 	assert.Equal(t, 1, strings.Count(out, "more than one root token in storage"))
+
+	n, err := s.RevokeRootToken()
+	require.NoError(t, err)
+	assert.Equal(t, 2, n)
+	for _, value := range []string{first, second.Data["token"]} {
+		_, err = core.LookupToken(ctx, value)
+		assert.ErrorIs(t, err, ErrTokenNotFound)
+	}
+	simulateRestart(t, s)
+	assert.False(t, s.rootTokenManager.Has(), "neither comes back")
+}
+
+// failingTokenStorage is a token store's storage whose Get or Delete of one
+// key fails; everything else reaches the storage it wraps. Wrapping hides
+// transactions, so a delete goes through Delete.
+type failingTokenStorage struct {
+	BarrierView
+	failGet, failDelete string
+}
+
+func (f *failingTokenStorage) Get(ctx context.Context, key string) (*sdklogical.StorageEntry, error) {
+	if key == f.failGet {
+		return nil, errors.New("storage unavailable")
+	}
+	return f.BarrierView.Get(ctx, key)
+}
+
+func (f *failingTokenStorage) Delete(ctx context.Context, key string) error {
+	if key == f.failDelete {
+		return errors.New("storage unavailable")
+	}
+	return f.BarrierView.Delete(ctx, key)
+}
+
+// A storage error stops the revocation and is returned: the root token stays
+// in storage, valid and known, so a retry revokes it.
+func TestTokenStore_RevokeRootTokenStorageError(t *testing.T) {
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	for _, tc := range []struct {
+		name string
+		fail func(f *failingTokenStorage, id string)
+	}{
+		{"read", func(f *failingTokenStorage, id string) { f.failGet = tokenIDPrefix + id }},
+		{"delete", func(f *failingTokenStorage, id string) { f.failDelete = tokenIDPrefix + id }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := createTestCore(t)
+			defer core.tokenStore.Close()
+			s := core.tokenStore
+
+			root, err := s.GenerateRootToken()
+			require.NoError(t, err)
+			id := s.rootTokenManager.IDs()[0]
+			healthy := s.storage
+			failing := &failingTokenStorage{BarrierView: healthy}
+			tc.fail(failing, id)
+			s.storage = failing
+
+			n, err := s.RevokeRootToken()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "storage unavailable")
+			assert.Zero(t, n)
+			assert.Equal(t, []string{id}, s.rootTokenManager.IDs(), "still known")
+			_, err = core.LookupToken(ctx, root)
+			require.NoError(t, err, "still valid")
+
+			s.storage = healthy
+			n, err = s.RevokeRootToken()
+			require.NoError(t, err)
+			assert.Equal(t, 1, n)
+			simulateRestart(t, s)
+			_, err = core.LookupToken(ctx, root)
+			assert.ErrorIs(t, err, ErrTokenNotFound)
+		})
+	}
+}
+
+// pausingTokenStorage holds the first Get of one key open, after the read,
+// until release is closed; read is closed once it has read.
+type pausingTokenStorage struct {
+	BarrierView
+	key           string
+	paused        atomic.Bool
+	read, release chan struct{}
+}
+
+func (p *pausingTokenStorage) Get(ctx context.Context, key string) (*sdklogical.StorageEntry, error) {
+	entry, err := p.BarrierView.Get(ctx, key)
+	if key == p.key && p.paused.CompareAndSwap(false, true) {
+		close(p.read)
+		<-p.release
+	}
+	return entry, err
+}
+
+// A lookup that misses the cache reads the root entry from storage, then
+// caches it. When the revocation runs between the two, the lookup fails and
+// caches nothing: the revoked root does not come back.
+func TestTokenStore_RevokeRootTokenRacesLookup(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	s := core.tokenStore
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	root, err := s.GenerateRootToken()
+	require.NoError(t, err)
+	id := s.rootTokenManager.IDs()[0]
+	s.byID.Wait()  // the generation's buffered write lands first
+	s.byID.Del(id) // the lookup misses the cache
+	paused := &pausingTokenStorage{BarrierView: s.storage, key: tokenIDPrefix + id,
+		read: make(chan struct{}), release: make(chan struct{})}
+	s.storage = paused
+
+	lookup := make(chan error, 1)
+	go func() {
+		_, err := core.LookupToken(ctx, root)
+		lookup <- err
+	}()
+	select { // the lookup holds the entry it read
+	case <-paused.read:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lookup never read storage")
+	}
+
+	n, err := s.RevokeRootToken()
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	close(paused.release)
+
+	assert.ErrorIs(t, <-lookup, ErrTokenNotFound, "the lookup read the root before the revocation")
+	_, found := s.byID.Get(id)
+	assert.False(t, found, "the revoked root is not cached")
+	_, err = core.LookupToken(ctx, root)
+	assert.ErrorIs(t, err, ErrTokenNotFound)
+}
+
+// A node that steps down forgets the root token IDs: if another node revokes
+// the root meanwhile, this one knows no root once it is active again.
+func TestTokenStore_RootTokenForgottenOnUnload(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	s := core.tokenStore
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+	_, err := s.GenerateRootToken()
+	require.NoError(t, err)
+	id := s.rootTokenManager.IDs()[0]
+
+	s.UnloadFromCache()
+	assert.False(t, s.rootTokenManager.Has())
+
+	// The other node's revocation reaches storage only.
+	entry, err := s.loadToken(id)
+	require.NoError(t, err)
+	require.NoError(t, s.deleteToken(entry))
+
+	require.NoError(t, s.LoadFromStorage(ctx))
+	assert.False(t, s.rootTokenManager.Has())
+	assert.False(t, core.operatorGranted(ctx))
+}
+
+// The revocation unregisters the non-expiring entry a lookup registered when
+// it restored the root from storage.
+func TestTokenStore_RevokeRootTokenUnregistersExpiration(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	s := core.tokenStore
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	core.expirationManager = NewExpirationManager(core, log, nil)
+	defer core.expirationManager.Stop()
+
+	root, err := s.GenerateRootToken()
+	require.NoError(t, err)
+	s.byID.Wait()
+	s.byID.Del(s.rootTokenManager.IDs()[0])
+	_, err = core.LookupToken(ctx, root)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), core.expirationManager.GetNonexpiringCount())
+
+	_, err = s.RevokeRootToken()
+	require.NoError(t, err)
+	assert.Zero(t, core.expirationManager.GetNonexpiringCount())
 }
 
 // TestTokenStore_GetMetrics tests metrics retrieval
@@ -1074,8 +1273,8 @@ func TestTokenStore_RevokeByExpiration_WithRootToken(t *testing.T) {
 	require.NotEmpty(t, rootToken)
 
 	// Get root token ID
-	rootTokenID := core.tokenStore.rootTokenManager.GetCurrentRootTokenID()
-	require.NotEmpty(t, rootTokenID)
+	require.Len(t, core.tokenStore.rootTokenManager.IDs(), 1)
+	rootTokenID := core.tokenStore.rootTokenManager.IDs()[0]
 
 	// Revoke by expiration
 	err = core.tokenStore.RevokeByExpiration(rootTokenID)

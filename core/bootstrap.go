@@ -485,7 +485,7 @@ func (r *bootstrapReport) hasFinal() bool {
 // warden-root and hasn't passed its valid_until. Whether its members exist is
 // not known; a group that grants the role is enough to stop the retries.
 func (c *Core) operatorGranted(ctx context.Context) bool {
-	if c.tokenStore != nil && c.tokenStore.rootTokenManager.HasRootToken() {
+	if c.tokenStore != nil && c.tokenStore.rootTokenManager.Has() {
 		return true
 	}
 	if c.identityStore == nil {

@@ -326,8 +326,8 @@ func (m *mockTokenStore) GenerateRootToken() (string, error) {
 	return "", nil
 }
 
-func (m *mockTokenStore) RevokeRootToken() error {
-	return nil
+func (m *mockTokenStore) RevokeRootToken() (int, error) {
+	return 0, nil
 }
 
 // mockAuthMethod implements logical.Backend for testing (used as auth method)

@@ -88,13 +88,13 @@ func TestAutoInit_FirstBoot(t *testing.T) {
 		RecoveryConfig: &SealConfig{}, SkipRootToken: true})
 	require.NoError(t, err)
 	assert.Empty(t, result.RootToken)
-	assert.False(t, c.tokenStore.rootTokenManager.HasRootToken())
+	assert.False(t, c.tokenStore.rootTokenManager.Has())
 
 	phys, _ = newInmemHABackends(t)
 	c, _ = autoSealCore(t, phys, nil, "http://node1:8400", nil)
 	require.NoError(t, c.NewAutoInit().Pass(ctx))
 	assert.False(t, c.Sealed())
-	assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "no root token")
+	assert.False(t, c.tokenStore.rootTokenManager.Has(), "no root token")
 	require.NoError(t, c.barrier.Put(ctx, &sdklogical.StorageEntry{Key: "test/marker", Value: []byte("kept")}))
 
 	require.NoError(t, c.Seal())
@@ -233,7 +233,7 @@ func TestAutoInit_ThreeNodesTogether(t *testing.T) {
 	wg.Wait()
 	for i, c := range cores {
 		assert.False(t, c.Sealed(), "node %d", i+1)
-		assert.False(t, c.tokenStore.rootTokenManager.HasRootToken(), "node %d", i+1)
+		assert.False(t, c.tokenStore.rootTokenManager.Has(), "node %d", i+1)
 	}
 	require.NotNil(t, waitForActiveNode(t, cores, 5*time.Second))
 	assert.Equal(t, 1, strings.Count(logs.String(), "initialized from the bootstrap block"), "one node initialized")
