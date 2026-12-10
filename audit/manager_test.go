@@ -1144,6 +1144,86 @@ func TestManagerUnregister_DropsADeviceThatFailsToClose(t *testing.T) {
 	}
 }
 
+// heldSink is a sink whose Write waits to be released, then refuses the entry
+// if the sink was closed meanwhile.
+type heldSink struct {
+	discardSink
+	writing chan struct{}
+	release chan struct{}
+	closed  *atomic.Bool
+}
+
+func (s heldSink) Write(context.Context, []byte) error {
+	close(s.writing)
+	<-s.release
+	if s.closed.Load() {
+		return errSinkClosed
+	}
+	return nil
+}
+
+func (s heldSink) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+// An entry on its way to a device that is unregistered meanwhile is refused by
+// the closed device. It goes to the devices listed then, as the entry of a
+// request that came after the unregister does: to a device registered since,
+// and with none left, through, as on a server that has none.
+func TestManagerUnregister_EntryOnItsWayGoesToTheDevicesListedThen(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		arrives bool
+	}{
+		{"no device left", false},
+		{"a device registered since", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+			mgr := NewAuditManager(log)
+			held := heldSink{writing: make(chan struct{}), release: make(chan struct{}), closed: &atomic.Bool{}}
+			if err := mgr.RegisterDevice("leaving/", NewDevice("leaving/", NewJSONFormat(), held, &DeviceConfig{Name: "leaving/", Enabled: true})); err != nil {
+				t.Fatal(err)
+			}
+
+			type result struct {
+				ok  bool
+				err error
+			}
+			logged := make(chan result, 1)
+			go func() {
+				ok, err := mgr.LogResponse(context.Background(), &LogEntry{Timestamp: time.Now(), Request: &Request{ID: "req-1"}})
+				logged <- result{ok, err}
+			}()
+			<-held.writing
+
+			writes := &writeLog{}
+			if tt.arrives {
+				if err := mgr.RegisterDevice("arriving/", recordingDevice("arriving/", writes)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mgr.UnregisterDevice("leaving/"); err != nil {
+				t.Fatal(err)
+			}
+			close(held.release)
+
+			r := <-logged
+			if !r.ok || r.err != nil {
+				t.Errorf("LogResponse across the unregister: ok=%v err=%v, want it logged", r.ok, r.err)
+			}
+			var want []string
+			if tt.arrives {
+				want = []string{"arriving/"}
+			}
+			if got := writes.written(); !slices.Equal(got, want) {
+				t.Errorf("written: %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // Choosing the devices to log to allocates nothing: what a request allocates
 // to be audited is what its devices allocate.
 func TestManagerDispatchAllocatesNothing(t *testing.T) {
