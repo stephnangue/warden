@@ -269,6 +269,9 @@ jobs:
   # resolves for github.com/stephnangue/warden/api@<tag>. It runs once the
   # release is published. A re-run finds the tag it made and leaves it; a tag
   # pointing anywhere else fails the job, since the Go proxy keeps the first.
+  # Only a 404 means the tag is missing: gh api prints the error body on
+  # stdout too, so any other failure stops the job rather than passing for
+  # an existing tag.
   api-tag:
     runs-on: ubuntu-latest
     needs: [release]
@@ -281,13 +284,15 @@ jobs:
           TAG: api/${{ github.ref_name }}
         run: |
           set -euo pipefail
-          existing=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha 2>/dev/null || true)
-          if [ -n "$existing" ]; then
-            if [ "$existing" != "$GITHUB_SHA" ]; then
-              echo "::error::${TAG} already points at ${existing}, not ${GITHUB_SHA}"
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha 2>&1); then
+            if [ "$out" != "$GITHUB_SHA" ]; then
+              echo "::error::${TAG} already points at ${out}, not ${GITHUB_SHA}"
               exit 1
             fi
             echo "${TAG} already points at ${GITHUB_SHA}"
             exit 0
+          elif [[ "$out" != *"(HTTP 404)"* ]]; then
+            echo "::error::cannot read ${TAG}: ${out}"
+            exit 1
           fi
           gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}"
