@@ -365,9 +365,26 @@ func (b *Bank) runTool(ctx context.Context, req *mcp.CallToolRequest, tool strin
 	res := ToolResult{Tool: tool, Result: &out, AccessToken: claims}
 	if err != nil {
 		res.Error = err.Error()
-		return &mcp.CallToolResult{IsError: true}, res, nil
+		return toolError(res)
 	}
 	return nil, res, nil
+}
+
+// toolError answers a call the bank refused with res, the error and the token
+// it received, as a tool error. The result is built here, structured content
+// and its JSON as text: the SDK fills a result from the typed output only when
+// it is not an error. res is returned as the output as well, which an SDK that
+// still fills an error result from it marshals to the same content.
+func toolError(res ToolResult) (*mcp.CallToolResult, ToolResult, error) {
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, ToolResult{}, fmt.Errorf("marshaling the tool error: %w", err)
+	}
+	return &mcp.CallToolResult{
+		IsError:           true,
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+		StructuredContent: json.RawMessage(raw),
+	}, res, nil
 }
 
 func (b *Bank) apiHandler() http.Handler {
