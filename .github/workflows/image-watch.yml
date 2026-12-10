@@ -1,0 +1,79 @@
+name: Image watch
+
+# Every hour, checks the image tags a release moves, latest and debug: each
+# must be the image of the newest release, and, from v0.23.0 on, carry that
+# release's signature. Only the release jobs can push an image; this says so
+# if something else did, by failing and opening an issue. It needs no secret
+# and writes nothing but the issue.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write   # report a moved tag
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Check latest and debug
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY}"
+          release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '[.tag_name, .published_at] | @tsv')"
+          tag="${release%%$'\t'*}"
+          published="${release#*$'\t'}"
+
+          # A release publishes its images, then signs them, over some minutes.
+          if (( $(date +%s) - $(date -d "$published" +%s) < 3600 )); then
+            echo "${tag} was published less than an hour ago: checked next time."
+            exit 0
+          fi
+
+          digest() {
+            docker buildx imagetools inspect "$1" --format '{{ .Manifest.Digest }}'
+          }
+          # Images are signed from v0.23.0 on.
+          signed() {
+            [ "$(printf '%s\n' v0.23.0 "$1" | sort -V | head -n 1)" = v0.23.0 ]
+          }
+
+          problems=()
+          for pair in "latest ${tag}" "debug ${tag}-debug"; do
+            read -r moving fixed <<< "$pair"
+            m="$(digest "${image}:${moving}")"
+            f="$(digest "${image}:${fixed}")"
+            if [ "$m" != "$f" ]; then
+              problems+=("\`${moving}\` is \`${m}\`, not the image of \`${fixed}\` (\`${f}\`).")
+            fi
+            if signed "$tag" && ! cosign verify "${image}@${m}" \
+                --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${tag}" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null; then
+              problems+=("\`${moving}\` (\`${m}\`) does not carry the signature of \`${tag}\`'s release.")
+            fi
+          done
+
+          if [ "${#problems[@]}" -eq 0 ]; then
+            echo "latest and debug are ${tag}'s images."
+            exit 0
+          fi
+
+          title="Image tags do not match the release"
+          body="$(printf -- '- %s\n' "${problems[@]}")"
+          printf '%s\n' "$body"
+          # One open issue at a time: a later run that finds the same adds
+          # nothing to it.
+          if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"${title}\"" --json number --jq '.[].number')" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --body "${body}"$'\n\n'"Found by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. Only the release jobs push images: find what pushed these, and pull by a verified digest meanwhile."
+          fi
+          exit 1
