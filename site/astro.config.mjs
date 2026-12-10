@@ -9,7 +9,7 @@ export default defineConfig({
     starlight({
       title: 'Warden',
       description:
-        'The secure gateway connecting AI agents to the enterprise systems they need to do real work.',
+        'The enforcement point for AI agents. Warden authorizes every request, governs every agent, and never hands them a credential.',
       logo: {
         light: './src/assets/logo-light.svg',
         dark: './src/assets/logo-dark.svg',

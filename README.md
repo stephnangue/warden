@@ -29,7 +29,7 @@
 
 # Warden
 
-**The secure gateway connecting AI agents to the enterprise systems they need to do real work.**
+**The enforcement point for AI agents. Warden authorizes every request, governs every agent, and never hands them a credential.**
 
 Agents discover what they're allowed to access. Warden brokers every connection. Operators get one control plane for identity, policy, and audit — across every MCP server, cloud, code-host, observability stack, database, and SaaS the agent reaches.
 
