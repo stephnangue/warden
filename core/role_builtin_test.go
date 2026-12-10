@@ -124,6 +124,10 @@ var builtinRoleCases = []builtinCase{
 	{"sys/oidc-issuer/config", logical.UpdateOperation, "system", false, false, roles("warden-admin", "warden-security-admin")},
 	{"sys/protected-resource/config", logical.ReadOperation, "system", false, false, roles("warden-admin", "warden-security-admin", "warden-viewer")},
 	{"sys/step-down", logical.UpdateOperation, "system", false, true, roles("warden-admin")},
+	// Whether a root token exists is read by the viewer too; only
+	// warden-admin revokes it.
+	{"sys/root-token", logical.ReadOperation, "system", false, true, roles("warden-admin", "warden-viewer")},
+	{"sys/root-token/revoke", logical.UpdateOperation, "system", false, true, roles("warden-admin")},
 	// The bootstrap's status is read by the viewer and the security admin;
 	// only warden-admin starts a run.
 	{"sys/bootstrap", logical.ReadOperation, "system", false, false, roles("warden-admin", "warden-security-admin", "warden-viewer")},
@@ -229,6 +233,8 @@ func TestBuiltinRoles_RootPaths(t *testing.T) {
 		"identity/lookup":   roles("warden-admin", "warden-security-admin", "warden-viewer"),
 		"identity/config":   roles("warden-admin", "warden-security-admin", "warden-viewer"),
 		"step-down":         roles("warden-admin"),
+		"root-token":        roles("warden-admin", "warden-viewer"),
+		"root-token/revoke": roles("warden-admin"),
 	}
 	root := c.systemBackend.SpecialPaths().Root
 	require.Len(t, root, len(reach), "every Root path is placed: %v", root)

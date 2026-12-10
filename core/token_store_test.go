@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -810,6 +812,98 @@ func TestTokenStore_RevokeRootTokenUnregistersExpiration(t *testing.T) {
 	_, err = s.RevokeRootToken()
 	require.NoError(t, err)
 	assert.Zero(t, core.expirationManager.GetNonexpiringCount())
+}
+
+// rootTokenRequest sends method on urlPath through the request path, with
+// token as presentCredential sends it, then headers.
+func rootTokenRequest(t *testing.T, c *Core, method, urlPath, token string, headers map[string]string) (*logical.Response, error) {
+	t.Helper()
+	op := logical.UpdateOperation
+	if method == http.MethodGet {
+		op = logical.ReadOperation
+	}
+	hr := httptest.NewRequest(method, urlPath, nil)
+	for k, v := range headers {
+		hr.Header.Set(k, v)
+	}
+	req := &logical.Request{Path: strings.TrimPrefix(urlPath, "/v1/"), Operation: op, HTTPRequest: hr}
+	presentCredential(req, hr, token)
+	return c.HandleRequest(context.Background(), req)
+}
+
+// sys/root-token/revoke revokes the root token for a caller granted
+// warden-admin, and for no one else: the root token itself, an in-process
+// root caller and a token with sudo there are refused with 409, and the root
+// token keeps working. It is a root path, root namespace only, and safe to
+// run twice. GET sys/root-token says whether a root token exists.
+func TestSysRootToken_Revoke(t *testing.T) {
+	e := newAuthNSEnv(t)
+	c := e.c
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	root, err := c.tokenStore.GenerateRootToken()
+	require.NoError(t, err)
+	admin := map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Role": "warden-admin"}
+	const revokePath = "/v1/sys/root-token/revoke"
+
+	exists := func() bool {
+		t.Helper()
+		resp, err := rootTokenRequest(t, c, http.MethodGet, "/v1/sys/root-token", asRoot, nil)
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		return resp.Data["exists"].(bool)
+	}
+	require.True(t, exists())
+
+	refused := map[string]string{
+		"the root token":            root,
+		"an in-process root caller": asRoot,
+		"a token with sudo there": serviceTokenWith(t, c, "root-token-sudo",
+			`path "sys/root-token/revoke" { capabilities = ["update", "create", "sudo"] }`),
+	}
+	for name, token := range refused {
+		t.Run("refused: "+name, func(t *testing.T) {
+			resp, _ := rootTokenRequest(t, c, http.MethodPost, revokePath, token, nil)
+			require.NotNil(t, resp)
+			require.Error(t, resp.Err)
+			assert.Equal(t, http.StatusConflict, status(resp))
+			assert.Contains(t, resp.Err.Error(), "warden-admin or warden-root")
+			assert.True(t, exists())
+			_, err := c.LookupToken(ctx, root)
+			require.NoError(t, err, "the root token keeps working")
+		})
+	}
+
+	t.Run("refused: without sudo", func(t *testing.T) {
+		token := serviceTokenWith(t, c, "root-token-nosudo", `path "sys/root-token/revoke" { capabilities = ["update", "create"] }`)
+		resp, err := rootTokenRequest(t, c, http.MethodPost, revokePath, token, nil)
+		assert.True(t, err != nil || status(resp) == http.StatusForbidden, "status %v, err %v", resp, err)
+		assert.True(t, exists())
+	})
+
+	t.Run("refused: in a namespace", func(t *testing.T) {
+		resp, _ := rootTokenRequest(t, c, http.MethodPost, "/v1/acme/sys/root-token/revoke", asRoot, nil)
+		require.NotNil(t, resp)
+		require.Error(t, resp.Err)
+		assert.Equal(t, http.StatusBadRequest, status(resp))
+		assert.Contains(t, resp.Err.Error(), "operation unavailable in namespaces")
+		assert.True(t, exists())
+	})
+
+	t.Run("warden-admin revokes it, twice", func(t *testing.T) {
+		resp, err := rootTokenRequest(t, c, http.MethodPost, revokePath, "", admin)
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		assert.Equal(t, 1, resp.Data["revoked"])
+		assert.False(t, exists())
+		_, err = c.LookupToken(ctx, root)
+		assert.ErrorIs(t, err, ErrTokenNotFound)
+
+		resp, err = rootTokenRequest(t, c, http.MethodPut, revokePath, "", admin)
+		require.NoError(t, err)
+		require.Nil(t, resp.Err)
+		assert.Equal(t, 0, resp.Data["revoked"])
+		assert.Equal(t, "no root token exists", resp.Data["message"])
+	})
 }
 
 // TestTokenStore_GetMetrics tests metrics retrieval

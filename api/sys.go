@@ -206,3 +206,59 @@ func (c *Sys) HealthWithContext(ctx context.Context) (*HealthResponse, error) {
 	}
 	return out, nil
 }
+
+// RootTokenStatus reports whether a root token exists (GET sys/root-token).
+func (c *Sys) RootTokenStatus() (bool, error) {
+	return c.RootTokenStatusWithContext(context.Background())
+}
+
+// RootTokenStatusWithContext reports whether a root token exists, with
+// context.
+func (c *Sys) RootTokenStatusWithContext(ctx context.Context) (bool, error) {
+	ctx, cancel := c.c.withConfiguredTimeout(ctx)
+	defer cancel()
+
+	var out struct {
+		Data struct {
+			Exists bool `json:"exists"`
+		} `json:"data"`
+	}
+	if err := c.rootTokenRequest(ctx, http.MethodGet, "/v1/sys/root-token", &out); err != nil {
+		return false, err
+	}
+	return out.Data.Exists, nil
+}
+
+// RevokeRootToken revokes the root token (PUT sys/root-token/revoke) and
+// returns how many root tokens were revoked: 0 when none existed. The caller
+// must hold warden-admin or warden-root; anyone else, the root token
+// included, is refused with 409.
+func (c *Sys) RevokeRootToken() (int, error) {
+	return c.RevokeRootTokenWithContext(context.Background())
+}
+
+// RevokeRootTokenWithContext revokes the root token, with context.
+func (c *Sys) RevokeRootTokenWithContext(ctx context.Context) (int, error) {
+	ctx, cancel := c.c.withConfiguredTimeout(ctx)
+	defer cancel()
+
+	var out struct {
+		Data struct {
+			Revoked int `json:"revoked"`
+		} `json:"data"`
+	}
+	if err := c.rootTokenRequest(ctx, http.MethodPut, "/v1/sys/root-token/revoke", &out); err != nil {
+		return 0, err
+	}
+	return out.Data.Revoked, nil
+}
+
+// rootTokenRequest sends method on path and decodes the response into out.
+func (c *Sys) rootTokenRequest(ctx context.Context, method, path string, out any) error {
+	resp, err := c.c.rawRequestWithContext(ctx, c.c.NewRequest(method, path))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return resp.DecodeJSON(out)
+}

@@ -142,7 +142,8 @@ request.path in [
   "sys/bootstrap",
   "sys/namespaces",
   "sys/oidc-issuer/config",
-  "sys/protected-resource/config"
+  "sys/protected-resource/config",
+  "sys/root-token"
 ] ||
 request.path.startsWith("sys/providers/") ||
 request.path.startsWith("sys/cred/") ||
