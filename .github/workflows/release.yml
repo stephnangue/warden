@@ -19,9 +19,13 @@ jobs:
   # images, and signs checksums.txt and the images. Once the GitHub release
   # exists a re-run of this job fails, so what follows publishing lives in the
   # provenance and chart jobs, which can be re-run on their own.
+  #
+  # A release waits for a reviewer's approval here: the release environment
+  # deploys from v* tags only, and the jobs after this one need it.
   release:
     runs-on: ubuntu-latest
     needs: [ci]
+    environment: release
     permissions:
       contents: write   # create the GitHub release
       packages: write   # push the images
