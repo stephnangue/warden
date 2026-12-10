@@ -18,7 +18,7 @@ by policy, rather than just asserting it.
 
 ## Warden in a nutshell
 
-Warden is a **secure gateway for AI agents**. Your agent talks to Warden; Warden authenticates
+Warden is the **enforcement point for AI agents**. Your agent talks to Warden; Warden authenticates
 the caller, **enforces policy on the request** (which roles, which upstreams, even which
 parameters are allowed), injects the *real* upstream credential (an LLM API key, an OAuth
 token, cloud creds) **server-side**, proxies the request, and audits it. The secret is never
