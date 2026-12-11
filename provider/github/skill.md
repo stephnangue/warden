@@ -181,7 +181,7 @@ headers carry through to follow-up operations automatically.
   never sent to the JWT validator when `X-SSL-Client-Cert` is present.
 - **Body size**: large pushes need `git_max_body_size` raised on the
   mount (default 2 GiB, max 10 GiB), and the mount `timeout` raised to
-  match. See the provider README for sizing guidance.
+  match. Only the operator can raise them.
 - **Not in scope**: LFS, partial clone, submodules with embedded
   credentials.
 

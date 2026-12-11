@@ -1,3 +1,10 @@
+# A local server for work on Warden, started from the repository's root:
+#
+#   ./scripts/generate-certs.sh          # its certificates, once a year
+#   openssl rand -out seal.key 32        # its seal key, once
+#   make deps-up
+#   ./warden server -config=./deploy/config/warden.local.hcl
+
 log_format  = "standard"
 log_level   = "trace"
 
@@ -17,6 +24,38 @@ seal "static" {
 storage "postgres" {
   connection_url = "postgres://warden:wardenpassword@localhost:5433/warden?sslmode=disable"
   ha_enabled     = "true"
+}
+
+# Or, with no database server and no HA:
+#
+# storage "pebbledb" {
+#   path = "./warden-data"
+# }
+
+# Who may operate this server: the client certificate generate-certs.sh issues,
+# CN local-admin, holds warden-admin. The server initializes itself and mints no
+# root token. From the repository's root:
+#
+#   export WARDEN_ADDR=https://127.0.0.1:8400 WARDEN_CACERT=$PWD/certs/ca.pem
+#   export WARDEN_CLIENT_CERT=$PWD/certs/admin/local-admin.pem
+#   export WARDEN_CLIENT_KEY=$PWD/certs/admin/local-admin.key
+#   export WARDEN_ROLE=warden-admin
+#   ./warden read sys/bootstrap
+#
+# Only for this machine: whoever holds certs/ca-key.pem can issue such a
+# certificate. Run generate-certs.sh so that the key is yours, and not the one
+# in the repository.
+bootstrap {
+  auto_auth_path = "auth/local-admin/"
+
+  auth "cert" "local-admin" {
+    config = { trusted_ca_pem = "file://{{ env "PWD" }}/certs/ca.pem" }
+  }
+
+  group "local-admins" {
+    roles = ["warden-admin"]
+    rules = [{ mount = ["auth/local-admin/"], cn = ["local-admin"] }]
+  }
 }
 
 listener "tcp" {

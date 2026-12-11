@@ -104,7 +104,7 @@ The `latest` and `debug` tags move with each release: verify them with
 whichever release published it.
 
 ```bash
-CHART=0.3.9
+CHART=0.4.0
 RELEASES='^https://github\.com/stephnangue/warden/\.github/workflows/release\.yml@refs/tags/v'
 cosign verify "ghcr.io/stephnangue/charts/warden:$CHART" \
   --certificate-identity-regexp "$RELEASES" --certificate-oidc-issuer "$ISSUER"
@@ -139,10 +139,10 @@ install script at `https://wardengateway.com/install.sh`. For example:
 
 Out of scope:
 
-- dev mode itself (`-dev`, `-dev-root-token`, `-dev-playground`), which is
-  insecure on purpose;
-- actions taken with operator privileges, such as the root token or the
-  `warden-admin` role, that behave as documented;
+- dev mode itself (`-dev`, `-dev-playground`), which is insecure on purpose:
+  anyone who reaches its listener can sign in;
+- actions taken with operator privileges, such as the `warden-root` or
+  `warden-admin` role or a root token, that behave as documented;
 - flaws in the upstream services Warden gives agents access to;
 - scanner output with no shown impact on Warden. A dependency CVE in code
   Warden never reaches can be filed as a normal issue.
