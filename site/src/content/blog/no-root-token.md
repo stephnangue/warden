@@ -1,7 +1,7 @@
 ---
 title: "Run Warden with no root token"
 description: "Warden v0.23.0 lets a cluster start with no root token: the server's configuration says who may operate it, people sign in as themselves with a ticket bound to a key, and emergency access ends by itself."
-publishDate: 2026-12-17
+publishDate: 2026-12-12
 tags: [release, operators, bootstrap]
 ---
 
