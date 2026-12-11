@@ -32,7 +32,10 @@ refresh and retry.
 A role that acts for a user takes two identities on each call: **the user** as
 `Authorization: Bearer <user-token>`, and **the agent** as an mTLS client
 certificate or `X-Warden-Agent-Token: <jwt>`. GitLab then sees that user. For
-Git, the user's token is the password in the clone URL.
+Git, the user's token is the password in the clone URL. A `401` means the
+user's token is missing or expired. A `403` before GitLab answers means you
+can't act for this user: their token doesn't name you, or they have no active
+GitLab account. Retrying won't help: ask the user or the operator.
 
 ```bash
 URL pattern : $WARDEN_ADDR<gateway-url>api/v4/<gitlab-api-path>
@@ -72,6 +75,12 @@ curl -X POST -H "Authorization: Bearer <jwt>" \
   "$WARDEN_ADDR/v1/gitlab/role/issue-writer/gateway/api/v4/projects/<id>/issues"
 ```
 
+Read a file, naming the project and the file by path (`/` written `%2F`):
+```bash
+curl -H "Authorization: Bearer <jwt>" \
+  "$WARDEN_ADDR/v1/gitlab/role/repo-reader/gateway/api/v4/projects/team%2Fapp/repository/files/lib%2Fclass.rb/raw?ref=main"
+```
+
 Query GraphQL (a JSON `POST` to `/api/graphql`, no `/api/v4`):
 ```bash
 curl -X POST -H "Authorization: Bearer <jwt>" \
@@ -80,9 +89,21 @@ curl -X POST -H "Authorization: Bearer <jwt>" \
   "$WARDEN_ADDR/v1/gitlab/role/repo-reader/gateway/api/graphql"
 ```
 
-For the python-gitlab client: configure `gitlab.Gitlab(url=...)` with
-`$WARDEN_ADDR<gateway-url>` (no `/api/v4` suffix — the
-client appends it) and use `oauth_token=<jwt>` for auth.
+Client libraries take `$WARDEN_ADDR<gateway-url>` as GitLab's address, with
+no `/api/v4`: they add it.
+
+| Client | Setup |
+|---|---|
+| python-gitlab | `gitlab.Gitlab(url="$WARDEN_ADDR<gateway-url>", oauth_token="<jwt>")` |
+| client-go | `gitlab.NewOAuthClient("<jwt>", gitlab.WithBaseURL("$WARDEN_ADDR<gateway-url>"))` |
+| glab | `GITLAB_HOST` is Warden's host, `GITLAB_SUBFOLDER` the path of `<gateway-url>`, `GLAB_API_PROTOCOL` the scheme, and `GITLAB_TOKEN` the JWT |
+
+client-go's `GraphQL.Do`, which most glab commands use too, drops the path
+and calls `/api/graphql` on the host. Point it at `$WARDEN_ADDR` and add the
+headers `X-Warden-Provider: <mount>` and `X-Warden-Role: <role>`, and
+`X-Warden-Namespace: <namespace>` outside the root namespace.
+python-gitlab reprints a GraphQL query before sending it, so a role that
+allows only certain queries may refuse it: send those with an HTTP client.
 
 ## Quirks
 
