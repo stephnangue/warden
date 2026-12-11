@@ -1,17 +1,17 @@
 ---
 name: gitlab
-description: "Call the GitLab REST API or clone/push Git repos through Warden — without holding a GitLab access token. Covers REST (read projects, manage issues, trigger pipelines) and Git smart-HTTP (clone, fetch, push)."
+description: "Call the GitLab REST and GraphQL APIs or clone/push Git repos through Warden — without holding a GitLab access token. Covers REST (read projects, manage issues, trigger pipelines), GraphQL and Git smart-HTTP (clone, fetch, push)."
 category: provider-guide
 provider: gitlab
 requires: []
-upstream: GitLab REST API (gitlab.com/api/v4 or self-hosted /api/v4) and Git smart-HTTP (same host)
+upstream: GitLab REST API (gitlab.com/api/v4 or self-hosted /api/v4), GraphQL API (/api/graphql) and Git smart-HTTP (same host)
 ---
 
 # GitLab through Warden
 
 ## What it does
 
-Warden proxies GitLab REST API requests. The agent calls a Warden
+Warden proxies GitLab REST and GraphQL requests. The agent calls a Warden
 URL; Warden authenticates the caller (JWT/cert), resolves the chosen
 role's GitLab credential — an access token it mints, or one fetched
 from a secret store or held by Warden — injects it as
@@ -72,6 +72,14 @@ curl -X POST -H "Authorization: Bearer <jwt>" \
   "$WARDEN_ADDR/v1/gitlab/role/issue-writer/gateway/api/v4/projects/<id>/issues"
 ```
 
+Query GraphQL (a JSON `POST` to `/api/graphql`, no `/api/v4`):
+```bash
+curl -X POST -H "Authorization: Bearer <jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"query($p: ID!) { project(fullPath: $p) { name } }","variables":{"p":"team/app"}}' \
+  "$WARDEN_ADDR/v1/gitlab/role/repo-reader/gateway/api/graphql"
+```
+
 For the python-gitlab client: configure `gitlab.Gitlab(url=...)` with
 `$WARDEN_ADDR<gateway-url>` (no `/api/v4` suffix — the
 client appends it) and use `oauth_token=<jwt>` for auth.
@@ -83,9 +91,29 @@ client appends it) and use `oauth_token=<jwt>` for auth.
   for the credential token (outgoing). GitLab accepts the same Bearer
   shape for OAuth2 tokens, personal access tokens, and project/group
   access tokens.
-- **`PRIVATE-TOKEN` header on incoming requests works too** — if your
-  client prefers GitLab's native auth header, send the JWT there
-  instead of `Authorization`. Warden strips it before proxying.
+- **Prefer `Authorization` to `PRIVATE-TOKEN`.** A client that only speaks
+  GitLab's native header can send the JWT there, and Warden strips it
+  before proxying. It always carries the agent, never the user a role
+  acts for.
+- **Name a project, group, file or branch by path with its slashes
+  encoded**: `projects/team%2Fapp/issues`. If GitLab answers `404` for a
+  project you can see, the mount may forward paths decoded: use the
+  numeric project ID.
+- **Paging**: follow the `Link` header's `next` as it is. It points back at
+  Warden. If it names the GitLab host instead, don't follow it: raise
+  `page` yourself, on the same `<gateway-url>`.
+- **GraphQL takes one shape**: a `POST` with `Content-Type: application/json`
+  whose body is one object with a string `query`, and only `variables`,
+  `operationName`, `extensions` or `remove_deprecated` beside it. Batches
+  and `/api/glql` are refused (`400`). A role may allow only certain
+  queries, word for word.
+- **Label every `POST` body** with its `Content-Type`, or it is refused
+  (`415`). Send the method you mean: a form's `_method` field is refused,
+  and method override headers are dropped.
+- **You can't manage the role's own token.** Rotating or revoking it,
+  adding a personal access token or an SSH key for its user, and the
+  GraphQL mutations that do the same are refused (`403`). Reading tokens
+  is allowed.
 - **Self-hosted instances** point Warden at the instance URL (e.g.
   `https://gitlab.example.com`); ask the operator which host the mount
   fronts. The same `gitlab_address` covers both REST and Git.
@@ -168,6 +196,6 @@ headers carry through to follow-up operations automatically.
   never sent to the JWT validator when `X-SSL-Client-Cert` is present.
 - **Body size**: large pushes need `git_max_body_size` raised on the
   mount (default 2 GiB, max 10 GiB), and the mount `timeout` raised to
-  match. See the provider README for sizing guidance.
+  match. Only the operator can raise them.
 - **Not in scope**: LFS, partial clone, submodules with embedded
   credentials.

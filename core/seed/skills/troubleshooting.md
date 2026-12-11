@@ -36,11 +36,15 @@ role's policy decides. Branch on the status:
 | Status | Meaning | Retry? |
 |---|---|---|
 | **400** *"no role selected"* | the request names no role | yes, with the role's `url` from `list_roles` — the role is its `role/<name>/` segment |
+| **400** *"request body repeats a key"* or *"carries the same field in its URL and its body"* | Warden can't tell which of the two values the upstream would use | yes, once each field is sent a single time, in one place |
+| **401** with `WWW-Authenticate: DPoP` | you presented a person's sign-in ticket (`wdt.…`), which works only with the key `warden login` keeps | no — present your own identity; if a person gave you the ticket on purpose, ask the operator for a mount that issues unbound ones |
 | **401** (or MCP *"unauthorized"*) | identity missing or **JWT expired** (typical TTL 5–60 min; agents that hold a token for hours WILL hit this) | yes, after refreshing the token / re-attaching |
 | **403** *"role … is not assumable"* or *"requires governed membership"* | no group grants you that role | only with a role `list_roles` lists for you; otherwise ask the operator |
+| **403** *"requires proof of key possession"* | the role is granted only to a credential that proves its key, which a bearer JWT can't do; `list_roles` doesn't list it for you | only with a client certificate presented to Warden directly, not through a proxy; otherwise pick a listed role or ask the operator |
 | **403** naming your *native identity* — *"is unclaimed"*, *"not governed"*, *"suspended"*, *"retired"* | the namespace requires every agent to be registered and sponsored, and you are not (or no longer) | no — ask the operator; no role works until they fix your registration |
 | **403** with `WWW-Authenticate: Bearer` and an `error_description` naming a tool/method | the role's policy doesn't allow that call | only after switching to a role whose description matches the operation; if none fits, ask the operator — don't escalate |
 | **404** | wrong gateway URL, mount, or namespace | no — re-read the role's `url` from `list_roles` (non-MCP) or the client config (MCP) before retrying |
+| **409** *"namespace … is being created or deleted"* | the namespace isn't ready, or is going away | a few times with backoff; if it lasts, ask the operator |
 | **5xx** | Warden or the upstream failed; the body often carries the upstream's text verbatim | bounded retry with backoff on transient upstream errors; a genuine Warden 500 is a bug to report |
 
 **Policy-filtered `tools/list`:** an MCP gateway lists only the tools the
