@@ -179,7 +179,10 @@ tells you when to look:
 | Message | Meaning |
 |---|---|
 | `audit device is failing` | The device started to refuse entries. Logged once, with the device's name and the cause, not for each request. |
-| `audit device recovered` | It takes entries again. `writes_refused` counts the ones it refused, and its file may miss as many. |
+| `audit buffer is full: entries are dropped until its sink recovers` | It holds all it can. From here on, its file misses entries. |
+| `periodic flush error` | It tried to write what it holds, and couldn't. Logged at each `flush_period`. |
+| `audit sink recovered: the entries dropped while it failed are not in the log` | Its file works again. `entries_dropped` counts the entries it misses. |
+| `audit device recovered` | It takes entries again. `writes_refused` counts the ones it refused: it kept some of them, and has written those. |
 | `failed to audit request` | No device recorded the request, so it was refused. Logged for each one. |
 
 A write that the disk cut short leaves one line that isn't valid JSON. The entry is written
