@@ -298,5 +298,4 @@ The built-in facts are `mount`, `kind`, `cn`, `serial`, `ou`, `org`, `dns_san`, 
 - [Authentication](/identity/authentication/): auth mounts, facts and native identities.
 - [Groups](/identity/groups/) and [Roles](/identity/roles/): how an admitted caller is granted what it may do.
 - [Entities](/identity/entities/): registering agents in the identity store.
-- [Agent Identity](/agent-identity/): how a workload or its sidecar presents this credential to Warden.
 - [Auth Methods](/auth-methods/): the other auth methods Warden ships.

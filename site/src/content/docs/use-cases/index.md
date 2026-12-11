@@ -35,5 +35,5 @@ where all of that is operated from one place; and
 - [Architecture](/architecture/) — the broker in the request path, at a glance.
 - [Agent Flow](/agent-flow/) — the path an agent takes once its identity is
   established.
-- [Agent Identity](/agent-identity/) — how an agent presents the
+- [Authentication](/identity/authentication/) — how an agent presents the
   identity Warden brokers from.

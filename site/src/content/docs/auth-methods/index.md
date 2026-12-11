@@ -41,6 +41,5 @@ Coming from v0.21.0, where roles were bound on the auth mount? See
 - [Authentication](/identity/authentication/): auth mounts, facts, native identities, and CLI behaviour.
 - [Groups](/identity/groups/) and [Roles](/identity/roles/): how an admitted caller is granted what it may do.
 - [Human operators](/identity/human-operators/): `warden login`, tickets, and roles for people.
-- [Agent Identity](/agent-identity/): how a workload or its sidecar presents its credential to Warden.
 - [`warden auth`](/cli/auth/): the CLI for enabling, listing, and disabling auth methods.
 - [Concepts](/concepts/): how Warden works, end to end.

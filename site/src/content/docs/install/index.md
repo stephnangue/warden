@@ -82,6 +82,5 @@ and **8401** for inter-node forwarding between cluster members.
 ## Next steps
 
 - [Getting started](/getting-started/) — tour the playground from the agent you already use
-- [Quickstarts](/quickstarts/workstation/) — put an agent behind Warden on your own machine
 - [Concepts](/concepts/) — roles, policies, credentials, delegation
 - [CLI reference](/cli/)

@@ -267,7 +267,6 @@ export default defineConfig({
           ],
         },
         { label: 'Auth methods', items: [{ autogenerate: { directory: 'auth-methods' } }] },
-        { label: 'Agent identity', items: [{ autogenerate: { directory: 'agent-identity' } }] },
         { label: 'CLI', items: [{ autogenerate: { directory: 'cli' } }] },
         {
           // Server HCL config reference, in reading order. The seal subgroup
@@ -305,7 +304,6 @@ export default defineConfig({
           ],
         },
         { label: 'Audit devices', items: [{ autogenerate: { directory: 'audit-devices' } }] },
-        { label: 'Quickstarts', items: [{ autogenerate: { directory: 'quickstarts' } }] },
         { label: 'Tutorials', items: [{ autogenerate: { directory: 'tutorials' } }] },
         { label: 'Upgrade', items: [{ autogenerate: { directory: 'upgrade' } }] },
       ],

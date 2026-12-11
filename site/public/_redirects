@@ -19,3 +19,10 @@
 # chain it through the apikey driver instead. (The honeycomb *provider* is
 # unaffected and keeps its own page.)
 /credential-drivers/honeycomb   /credential-drivers/apikey   301
+
+# Two sections removed in December 2026. The READMEs of older releases and search
+# results still link to them.
+/quickstarts        /getting-started/          301
+/quickstarts/*      /getting-started/          301
+/agent-identity     /identity/authentication/  301
+/agent-identity/*   /identity/authentication/  301
