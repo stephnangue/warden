@@ -38,7 +38,7 @@ may assume on that request.
 
 The figure labels virtual groups a *low-privilege ceiling*. That is advice, not
 something Warden enforces: a virtual group may grant any role that is not
-[`governed_only`](/identity/roles/#governed-only-roles). For agents, keep it
+[`governed_only`](/identity/roles/#governed_only-roles). For agents, keep it
 small: nobody reviews the agents a rule matches one at a time, so a broader
 grant belongs on a static group that lists a registered, sponsored agent. For
 people, virtual groups are the normal way to grant roles, operator roles
@@ -281,8 +281,8 @@ path "sys/identity/group/*" {
 }
 ```
 
-The condition gates reads too, and an unconditional stanza on the same path
-lifts it, so give the holder no other stanza there. Such a holder passes
+The condition gates reads too. Another stanza on the same path would still allow
+what it grants without this condition, so give the holder no other stanza there. Such a holder passes
 `-type virtual` to `read`, `list`, `update` and `delete`. See
 [Policies](/identity/policies/).
 

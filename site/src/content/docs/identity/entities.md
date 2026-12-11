@@ -1,5 +1,6 @@
 ---
 title: "Entities"
+updated: v0.23
 ---
 
 An **entity** is a registered agent: a record that says what the agent is, who
@@ -222,6 +223,11 @@ How a namespace treats a caller by its native identity is set in its
 - `exempt_mounts`: auth mounts `deny` never applies to, such as a CI mount
   whose callers are anonymous by design. Given by path.
 
+The same configuration holds the namespace's
+[`auto_auth_path`](/identity/authentication/#implicit-authentication), the mount
+that checks a JWT or a certificate on Warden's own API. A write changes only the
+fields you name. `reset` clears that one too.
+
 ```bash
 warden identity config read
 warden identity config write -json '{
@@ -241,8 +247,10 @@ What each caller gets:
 | Claimed, entity suspended or retired | Refused | Refused |
 
 People signed in with `warden login` are never judged by their native
-identity, and neither are tokens no auth mount issued, such as root. A
-refusal names what the caller presented, and nothing more:
+identity, and neither are service tokens. A person who uses a client certificate
+**is** judged, like any caller of a `cert` mount. If your operators come in that
+way, put their mount in `exempt_mounts` before you write `deny`. A refusal names
+what the caller presented, and nothing more:
 
 ```text
 native identity (auth/jwt/, repo:corp/scratch:ref:refs/heads/test) is unclaimed; unknown_aliases=deny
@@ -250,14 +258,19 @@ native identity (auth/jwt/, agent-1) belongs to entity "billing-agent", which is
 native identity (auth/jwt/, agent-1) belongs to entity "billing-agent", which is not governed; it holds no role until it is
 ```
 
-Two safeguards keep an operator from locking themselves out:
+Three safeguards keep an operator from locking themselves out:
 
 - A config that would refuse the writer's own requests is refused unless you
   pass `-force`. The same guard applies to writes an agent makes to its own
   entity or its own native identity.
-- Root is never judged, so it is always the way back. A stored config that
-  cannot be read runs as `deny` with nothing exempt, and `config read` warns,
-  until a write or a reset replaces it.
+- Claiming a native identity that a group of the server's
+  [`bootstrap` block](/configuration/bootstrap/) names is refused with 409 unless
+  you pass `-force`, because the claim takes the group's roles away from that
+  caller.
+- A person signed in with `warden login` is never judged, so they are always the
+  way back. A stored config that cannot be read runs as `deny` with nothing
+  exempt and no `auto_auth_path`, and `config read` warns, until a write or a
+  reset replaces it.
 
 ## Rolling out
 
@@ -305,3 +318,8 @@ The [audit log](/concepts/audit/) records, under `auth`, the admitting mount
 (`mount_accessor`), the native identity (`alias_name`), the entity that claims
 it (`entity_id`, `entity_name`, `governed_by`), `identity_status`, and
 `role_group_type` (`virtual` or `static`) for the group that granted the role.
+
+The entity can also be the agent's name **upstream**. A credential template reads
+its ID as `{{agent.entity_id}}`, and in a token exchange Warden can assert the
+entity itself, as `wfe:<namespace ID>:<entity ID>`. An agent is then one subject
+at the upstream, whichever of its native identities it presents.

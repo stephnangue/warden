@@ -127,7 +127,8 @@ A restore needs the same seal.
 
 **Upgrade every standby first, and the active node last.** `warden status` says which is
 which, in `is_leader`. When the active node stops, an upgraded standby takes over, in about a
-second if it stops cleanly. Finish the rollout before you use any new setting: a v0.22.0 node
+second if it stops cleanly. [Run a cluster](/operate/cluster/#restart-or-upgrade-the-nodes)
+has the steps. Finish the rollout before you use any new setting: a v0.22.0 node
 drops `mfa_options` and `key_proof_only` when it writes the mount or the role.
 
 **On Kubernetes**, the chart is 0.4.0, and it replaces the pods one at a time. It needs a

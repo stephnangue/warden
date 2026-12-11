@@ -46,7 +46,8 @@ A command presents one credential, chosen in this order:
    warning.
 
 When `WARDEN_TOKEN` or `WARDEN_CLIENT_CERT` is set, no session is sent at all,
-and a session's role is never sent with another credential.
+and a session's role is never sent with another credential. To see which
+credential is in use, run [`warden whoami`](/cli/whoami/).
 
 The role follows the same precedence: the `-r/--role` flag, then
 `WARDEN_ROLE`, then the session's role. Change the session's role with
@@ -90,6 +91,9 @@ optional; defaults apply when unset.
 | `WARDEN_TOKEN` | *(none)* | Warden token or JWT. When set, no `warden login` session is sent. |
 | `WARDEN_NAMESPACE` | *(none)* | Namespace scope (`X-Warden-Namespace` header). |
 | `WARDEN_ROLE` | *(none)* | Role to assume (`X-Warden-Role` header). |
+| `WARDEN_AUTH_NAMESPACE` | *(none)* | Namespace that admits a JWT or a certificate and grants its role, when it is above the one you work in. `/` is root. See [A credential from a namespace above](/identity/authentication/#a-credential-from-a-namespace-above). |
+| `WARDEN_SESSION_DIR` | `~/.warden/sessions` | Where [`warden login`](/cli/login/#the-session-on-your-machine) keeps sessions. |
+| `WARDEN_SESSION_KEYSTORE` | *(none)* | `file` keeps a session's key in its file instead of the operating system's keystore. |
 
 **TLS**
 
@@ -217,7 +221,8 @@ a `{"error":{"code":…,"message":…,"hint":…}}` envelope on stderr.
 | Command | Description |
 |---|---|
 | [`login`](/cli/login/) | Sign a person in through an `oidc` auth mount; also `logout` and `print token`. |
-| [`auth`](/cli/auth/) | Manage auth methods (enable, disable, list, read). |
+| [`whoami`](/cli/whoami/) | Show who Warden says you are, and whether you hold a role. |
+| [`auth`](/cli/auth/) | Manage auth methods (enable, disable, list, read, tune). |
 | [`audit`](/cli/audit/) | Manage audit devices (enable, disable, list, read). |
 | [`policy`](/cli/policy/) | Manage capability-based policies. |
 

@@ -160,6 +160,7 @@ export default defineConfig({
               label: 'Operate',
               collapsed: true,
               items: [
+                { slug: 'operate/cluster' },
                 { slug: 'operate/operator-access' },
                 {
                   label: 'Audit devices',

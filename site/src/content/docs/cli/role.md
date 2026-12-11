@@ -1,5 +1,6 @@
 ---
 title: "role"
+updated: v0.23
 ---
 
 Manage the [roles](/identity/roles/) of a namespace, see which ones you are
@@ -74,6 +75,7 @@ cat deploy-role.json | warden role create deploy -json -
 | `-provider-path` | `provider_path` | Mount path of the provider the role is used with, such as `aws/`. |
 | `-metadata` | `metadata` | Free-form label, `key=value`. Repeatable. |
 | `-governed-only` | `governed_only` | Grant the role only through static groups of governed entities. |
+| `-key-proof-only` | `key_proof_only` | Grant the role only to a credential that proves its key. |
 | `-j`, `-json` | | Full JSON payload: `<json>`, `@file.json`, or `-` for stdin. Mutually exclusive with the typed flags. |
 
 Combine with `-D/--dry-run` to check the payload without creating the role.
@@ -100,10 +102,30 @@ the flag on an existing role is never refused: the write warns, naming the
 virtual groups that list the role and stop granting it. Their callers are
 refused from their next request. `-governed-only=false` clears the flag.
 
+#### `key_proof_only`
+
+A `key_proof_only` role is granted only to a caller whose credential proves that
+it holds a key: a `warden login` session, or a client certificate presented to
+Warden directly. A JWT, or a certificate passed on by a proxy, is refused. See
+[key_proof_only roles](/identity/roles/#key_proof_only-roles).
+
+```bash
+warden role create release-prod -json '{
+  "description": "Releases to production",
+  "policies": ["release-prod"],
+  "key_proof_only": true
+}'
+
+warden role update release-prod -key-proof-only
+warden role update release-prod -key-proof-only=false
+```
+
+The change applies from the next request of every caller.
+
 ### `role read`
 
 Show one role: its policies, credential spec, discovery fields, metadata,
-`governed_only`, the groups that grant it (`granted_by`), and the `hash` a
+`governed_only`, `key_proof_only`, the groups that grant it (`granted_by`), and the `hash` a
 conditional update or delete passes back. Listing `granted_by` also needs
 `sudo` on `sys/identity/group`; without it the role is shown alone, with a
 warning.
@@ -218,7 +240,7 @@ warden role list -all -provider-path aws/
 | Output | Fields per role |
 |---|---|
 | default | `name`, `description`, and `provider_path` and `skill` when the role sets them |
-| `-all` | `name`, `description`, `granted_by`, `policies`, `cred_spec_name`, `provider_path`, `skill`, `governed_only`, `metadata`, `builtin` |
+| `-all` | `name`, `description`, `granted_by`, `policies`, `cred_spec_name`, `provider_path`, `skill`, `governed_only`, `key_proof_only`, `metadata`, `builtin` |
 
 ### `role use`
 
@@ -252,6 +274,6 @@ from scripts written for v0.21.0, see
 
 - [Roles](/identity/roles/) — how a request selects a role, and the refusals.
 - [Groups](/identity/groups/) — how groups grant roles.
-- [Built-in roles](/identity/built-in-roles/) — the four operator roles.
+- [Built-in roles](/identity/built-in-roles/) — the operator roles.
 - [`warden identity`](/cli/identity/) — groups and entities from the CLI.
 - [CLI overview](/cli/) — global flags, output formats, exit codes.

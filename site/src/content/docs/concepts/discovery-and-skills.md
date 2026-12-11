@@ -174,10 +174,11 @@ Who the caller is decides which groups apply:
 - **A registered agent**, one whose native identity an entity claims, holds what
   its entity's static groups grant, and only while the entity is governed and
   active. Its menu is empty otherwise.
-- **A person** signed in with `warden login` presents the ticket, on
-  `Authorization: Bearer` or `X-Warden-Token`, and sees the roles virtual groups
-  grant them in the namespace that issued it. See
-  [Human operators](/identity/human-operators/).
+- **A person** signed in with `warden login` sees the roles virtual groups grant
+  them in the namespace that issued the ticket, with `warden role list`. An MCP
+  client that presents a ticket itself, on `Authorization: Bearer`, needs one from
+  a [mount for tools that can't sign](/auth-methods/oidc/#a-mount-for-tools-that-cant-sign).
+  See [Human operators](/identity/human-operators/).
 
 Under `unknown_aliases=deny`, an agent Warden refuses on a mount that is not
 exempt — unclaimed, or claimed by an entity that is not governed — gets an empty

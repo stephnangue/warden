@@ -1,5 +1,6 @@
 ---
 title: "auth"
+updated: v0.23
 ---
 
 Manage [auth methods](/auth-methods/) — the backends that verify a caller's
@@ -26,6 +27,7 @@ subcommand — see the [CLI overview](/cli/#global-flags).
 | `enable TYPE` | Enable an auth method. |
 | `list` | List enabled auth methods. |
 | `read [PATH]` | Show one auth method's configuration. |
+| `tune [PATH]` | Change an auth method's description. |
 | `disable [PATH]` | Disable an auth method. |
 
 ### `auth enable`
@@ -63,8 +65,13 @@ cat auth-jwt.json | warden auth enable jwt --json -
 | `-j`, `--json` | *(none)* | Full JSON payload: `<json>`, `@file.json`, or `-` for stdin. Mutually exclusive with `--description`. |
 
 If the JSON payload carries a `type` field it must match `TYPE`. A config that
-sets a key Warden removed or reserves is refused with 400, naming each key.
+sets a key Warden removed or reserves is refused with 400, naming each key. A
+path that ends in `tune` is refused too.
 Combine with `-D/--dry-run` to validate without enabling.
+
+The output holds the mount's **accessor**, such as `auth_oidc_f4ec8513`. It names
+the mount in the [audit log](/concepts/audit/), and never changes while the mount
+exists. Mounts enabled before v0.23.0 keep their older form.
 
 ### `auth list`
 
@@ -95,6 +102,34 @@ holds settings from v0.21.0 that Warden no longer uses. A read of a mount's
 config (`warden read auth/jwt/config`) warns the same way about each stored key
 it ignores; any write to the config removes them. The warnings stay in the
 `json` output. See [Upgrading from v0.21.0](/upgrade/from-v0-21/).
+
+### `auth tune`
+
+Change the description of the auth method at `PATH`. The mount stays as it is: it
+keeps its accessor, the native identities claimed on it and its sessions. What the
+mount verifies is changed by writing to its `config` path instead.
+
+**Usage:** `warden auth tune [PATH] [options]`
+
+```bash
+warden auth tune oidc/ -description="Operators, through Entra ID"
+
+warden auth tune oidc/ -json '{
+  "description": "Operators, through Entra ID"
+}'
+
+# Clear it
+warden auth tune oidc/ -description=""
+```
+
+| Flag | Description |
+|---|---|
+| `--description` | The new description. Left out, the current one stays. |
+| `--path` | Mount path, in place of the positional `PATH`. |
+| `-j`, `--json` | Full JSON payload: `<json>`, `@file.json`, or `-` for stdin. Mutually exclusive with `--description`. |
+
+A mount that the server's [`bootstrap` block](/configuration/bootstrap/) declares
+is refused: change the server's configuration instead.
 
 ### `auth disable`
 

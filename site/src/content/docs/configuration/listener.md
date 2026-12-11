@@ -1,5 +1,6 @@
 ---
 title: "Listener"
+updated: v0.23
 ---
 
 > Server config stanza: `listener "<type>"`
@@ -70,6 +71,28 @@ IP a token's IP binding checks and the `request.client_ip` a
 `trusted_proxies` governed only the forwarded client certificate. See
 [Upgrading from v0.20.0](/upgrade/from-v0-20/).
 :::
+
+### When a role needs proof of a key
+
+Some roles are granted only to a caller that proves it holds a key:
+[`key_proof_only` roles](/identity/roles/#key_proof_only-roles), and
+[`warden-root`](/identity/built-in-roles/#warden-root). A client certificate is
+that proof only when Warden itself completes the TLS handshake with the client.
+
+| Between the client and Warden | The certificate proves a key |
+|---|---|
+| Nothing | yes |
+| A load balancer that passes TLS through | yes |
+| A load balancer that ends TLS, and sends the certificate in a header | no |
+| Anything that connects from an address in `trusted_proxies` | no, whatever it presents |
+
+The last line also covers a client that happens to share a range with your
+balancers, so list the balancers' addresses and not the whole network. In a
+cluster, a standby passes the proof on to the active node.
+
+Every other role works behind a balancer that ends TLS, `warden-admin` included.
+A `warden login` session proves its key through any balancer that keeps the
+request's path as it is.
 
 ## SPIFFE serving identity
 

@@ -1,5 +1,6 @@
 ---
 title: "Human operators"
+updated: v0.23
 ---
 
 People who run Warden sign in with their own identity provider, the one they
@@ -16,17 +17,27 @@ So who may do what is managed where it is already managed: add someone to the
 right group or app role at the identity provider, and the virtual group that
 matches it gives them the role.
 
+- **On a new server**, the [`bootstrap` block](/configuration/bootstrap/)
+  declares the mount and the first group, and there is no root token.
+  [Set up your first server](/deploy/) has the steps. This page explains the
+  model, and how to add mounts and groups afterwards.
+- **Without an identity provider**, people present a client certificate instead
+  of signing in. See [With a certificate](#with-a-certificate).
+
 ## How a sign-in works
 
-1. `warden login` asks the `oidc` auth mount to start a sign-in, and opens the
-   browser at the identity provider.
-2. The person signs in there. The identity provider sends the browser back to
-   a listener the CLI runs on `http://localhost:8251/oidc/callback`.
-3. The mount redeems the authorization code, using PKCE and its own client
-   authentication, and verifies the ID token.
-4. Warden issues a ticket and the CLI saves it as the session for the
-   commands that follow. It then lists the roles the person's groups grant and
-   asks which one to use.
+1. `warden login` makes a new key, and asks the `oidc` auth mount to start a
+   sign-in.
+2. It first asks the identity provider to sign the person in with no page. If
+   the provider needs one, the browser opens there.
+3. The person signs in. The identity provider sends the browser back to a
+   listener the CLI runs on `http://localhost:8251/oidc/callback`.
+4. The mount redeems the authorization code, using PKCE and its own client
+   authentication, and verifies the ID token. If the mount
+   [requires MFA](/auth-methods/oidc/#require-mfa), it checks that too.
+5. Warden issues a ticket bound to the key, and the CLI saves both as the
+   session for the commands that follow. It then lists the roles the person's
+   groups grant and asks which one to use.
 
 The mount stores nothing while a sign-in is in flight: the pending login is
 sealed into the OAuth `state`, so a sign-in survives a restart or a failover.
@@ -101,6 +112,15 @@ Signed in to namespace root; session valid until 18:30 (4h0m0s).
 Using role "warden-viewer" for warden commands. Switch with: warden role use
 ```
 
+And check who Warden says you are:
+
+```bash
+warden whoami
+```
+
+Before you grant a role that can change Warden, such as `warden-admin`,
+[require MFA](/auth-methods/oidc/#require-mfa) on the mount.
+
 ## The oidc mount
 
 | Setting | What it does |
@@ -118,6 +138,8 @@ Using role "warden-viewer" for warden commands. Switch with: warden role use
 | `facts` | Claim (or a JSON Pointer into nested claims) to fact name. `sub`, `iss` and `aud` are always published. A write replaces the whole map. |
 | `alias_name_source` | The fact a person's identity is taken from. Default `sub`. |
 | `session_ttl` | How long a ticket lasts. Default `1h`, at most `8h`. |
+| `dpop_enabled` | Bind each ticket to a key that stays on the person's machine. On by default. See [Tickets bound to a key](/auth-methods/oidc/#tickets-bound-to-a-key). |
+| `mfa_options` | What every sign-in must meet: facts such as `acr`, and how recent it is. See [Require MFA](/auth-methods/oidc/#require-mfa). |
 | `entity_kind` | Always `human`: this mount admits people only. |
 
 A stored configuration that no longer validates is kept and readable, but
@@ -133,7 +155,7 @@ refuses sign-ins until it is written again.
 | `-no-browser` | off | Print the sign-in URL instead of opening a browser. |
 | `-timeout` | `5m` | How long to wait for the sign-in to finish in the browser. |
 | `-force` | off | Sign in again even when the current session is still valid. |
-| `-no-store` | off | Print the ticket on stdout instead of saving a session. |
+| `-no-store` | off | Print the ticket on stdout instead of saving a session. Only for a mount with `dpop_enabled` off. |
 
 The global `-role` (or `WARDEN_ROLE`) and `-namespace` (or `WARDEN_NAMESPACE`)
 also apply.
@@ -160,6 +182,13 @@ it and only applies the role `-role` names. Use `-force` to sign in again.
 Sessions live in `~/.warden/sessions/` (mode `0700`), one `0600` file per
 Warden address and namespace.
 
+- **The key.** It is kept in the operating system's keystore: the macOS
+  Keychain, Windows Credential Manager, or Secret Service on Linux. When the
+  keystore can't be written, the CLI warns and keeps the key in the session
+  file. `WARDEN_SESSION_KEYSTORE=file` always keeps it there.
+- **One shell apart from the others.** `WARDEN_SESSION_DIR` keeps sessions in
+  a directory of your choice, with their keys in the files. Export it in a
+  shell, and that shell has sign-ins of its own.
 - **Precedence.** For the role: the flag, then the environment, then the
   session. The namespace comes only from `-namespace` or `WARDEN_NAMESPACE`,
   and it picks which session is used. For the credential: when `WARDEN_TOKEN` or
@@ -170,32 +199,31 @@ Warden address and namespace.
 - **Expiry.** An expired session is not sent; the command runs without it,
   after a notice.
 
-`warden logout` forgets the session in use. The ticket itself stays valid
-until it expires. `warden print token` prints it, for other tools:
+`warden logout` forgets the session in use, and its key. The ticket itself stays
+valid until it expires, but nobody can use it without the key.
 
-```bash
-curl -H "Authorization: Bearer $(warden print token)" \
-     -H "X-Warden-Role: warden-viewer" \
-     "$WARDEN_ADDR/v1/sys/roles?warden-list=true"
-```
+For a tool that isn't the `warden` CLI, `warden print token` is not enough: the
+ticket is refused without its key. Give such tools a
+[mount of their own](/auth-methods/oidc/#a-mount-for-tools-that-cant-sign).
 
 ## Tickets
 
 A ticket value starts with `wdt.`. It is self-contained and encrypted under
 Warden's own key: it holds the person's identity, the kind `human`, the claims
-the mount maps, the namespace and mount that issued it, and its issue,
-authentication and expiry times. It holds no role, no policy and none of the
-identity provider's tokens, and it is never stored server side.
+the mount maps, the namespace and mount that issued it, the key it is bound to,
+and its issue, authentication and expiry times. It holds no role, no policy and
+none of the identity provider's tokens, and it is never stored server side.
 See [Tokens](/identity/tokens/) for how it compares with the other kinds.
 
-On every request Warden checks that the ticket has not expired, that the mount
-that issued it still exists in its namespace, and that the request's
-namespace is that namespace or one below it.
+On every request Warden checks that the ticket has not expired, that the request
+is signed with its key, that the mount that issued it still exists and that the
+sign-in still meets the mount's `mfa_options`, and that the request's namespace
+is the ticket's or one below it.
 
 **A ticket cannot be revoked before it expires.** Keep `session_ttl` short. To
 end every session a mount issued at once, disable the mount; deleting the
 namespace does the same. Re-enabling a mount at the same path does not bring
-old tickets back.
+old tickets back. To stop one person, change the group that grants their role.
 
 **What changes apply.** Changes to groups and roles apply on the person's next
 request. The claims are fixed at sign-in: when someone is added to or removed
@@ -204,12 +232,16 @@ sign-in (`warden login -force`). Only the claims the mount maps at sign-in are
 kept in the ticket, so a claim mapped later reaches existing sessions only
 after a new sign-in too.
 
-**Presenting it.** A ticket is accepted on `X-Warden-Token` or as an
-`Authorization: Bearer` token, nowhere else. The role is asked for the way the
-path asks for one: `?role=` or `X-Warden-Role` on Warden's own API, and the
-provider's usual way, such as the `role/<role>/` segment, on a gateway. The
-discovery endpoints take no role: they list what the ticket's groups grant.
-A request that needs a role and names none is refused with `400`.
+**Presenting it.** A ticket bound to a key is accepted on `X-Warden-Token` only,
+with a signature in the `DPoP` header, which the CLI adds. One from a mount with
+`dpop_enabled` off is also accepted as an `Authorization: Bearer` token.
+
+The role is asked for the way the path asks for one: `?role=` or `X-Warden-Role`
+on Warden's own API, and the provider's usual way, such as the `role/<role>/`
+segment, on a gateway. A bound ticket names its role on a gateway with
+`X-Warden-Role`, because the signature covers that header. The discovery
+endpoints take no role: they list what the ticket's groups grant. A request that
+needs a role and names none is refused with `400`.
 
 ## Roles for people
 
@@ -227,8 +259,32 @@ mount publishes. A static group lists entities, and people are not entities.
   and never reach a data plane.
 
 The audit log records, for each request, the ticket's issuing mount, the
-person's authentication time and the group that granted the role. The ticket
-value itself never reaches it.
+person's authentication time when the ID token carries one, the key the ticket
+is bound to (`dpop_jkt`) and the group that granted the role. The ticket value
+itself never reaches it.
+
+## With a certificate
+
+People with no identity provider can present a client certificate, through a
+[`cert`](/auth-methods/cert/) mount that a group trusts by name. There is no
+`warden login` and no ticket: the certificate goes with each command.
+
+```bash
+export WARDEN_CLIENT_CERT=alice.pem WARDEN_CLIENT_KEY=alice-key.pem
+export WARDEN_ROLE=warden-admin
+
+warden whoami
+```
+
+[Set up your first server](/deploy/#with-a-certificate) makes the certificates
+and declares the mount. Three things differ from a sign-in:
+
+- **You manage who has one.** Nobody removes a certificate when someone leaves:
+  make them last days, not years, and take the name out of the group.
+- **There is no second factor**, unless the key is on a device that asks for one.
+- **The audit log shows the kind `agent`.** Warden admits only agents by a
+  credential that goes with each request. The name in the certificate says who
+  it was.
 
 ## Namespaces
 
@@ -257,7 +313,9 @@ beside it.
 ## See also
 
 - [OIDC auth method](/auth-methods/oidc/) — registering Warden at your identity provider.
-- [Built-in roles](/identity/built-in-roles/) — the four operator roles to grant people.
+- [Operator access](/operate/operator-access/) — dropping the root token, and getting back in when nobody can sign in.
+- [`warden whoami`](/cli/whoami/) — who Warden says you are.
+- [Built-in roles](/identity/built-in-roles/) — the operator roles to grant people.
 - [Groups](/identity/groups/) — virtual group rules and selectors.
 - [Tokens](/identity/tokens/) — tickets beside the other token kinds.
 - [Namespaces](/concepts/namespaces/) — the namespace hierarchy.
