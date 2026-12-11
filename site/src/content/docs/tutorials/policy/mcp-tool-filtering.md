@@ -78,19 +78,23 @@ This runs Ory Hydra with an in-memory database and one pre-created client, `my-a
 ### Step 2 — start Warden (dev mode)
 
 In a **separate terminal**, run the Warden server in the foreground (dev mode: in-memory,
-auto-unsealed, root token `root`):
+auto-unsealed):
 
 ```bash
-warden server --dev --dev-root-token=root
+warden server --dev
 ```
 
-Back in your first terminal, point the CLI at it:
+Back in your first terminal, point the CLI at it and sign in:
 
 ```bash
 export WARDEN_ADDR=http://127.0.0.1:8400
-export WARDEN_TOKEN=root
-warden status          # sealed: false
+export WARDEN_SESSION_DIR=$(mktemp -d)
+warden login
 ```
+
+No browser opens: dev mode signs you in as its administrator, for an hour. Run `warden login` again
+if the tutorial takes you longer. `WARDEN_SESSION_DIR` keeps the sign-in to this terminal, away from
+the agent, which gets a terminal of its own in Step 6.
 
 ### Step 3 — trust Hydra's JWTs
 
@@ -214,6 +218,10 @@ warden audit enable file -file-path=/tmp/warden-audit.log
 
 ### Step 6 — connect Claude and look at the tools
 
+**Open a third terminal for the agent**, in the same directory, and run this step there. Your first
+terminal is signed in as Warden's administrator, and an agent started in it could change the very
+policy you are about to write.
+
 **1. Get a JWT from Hydra.** This is the agent's *own* identity credential — unlike the GitHub PAT,
 it's meant for Claude to present, so exporting it is fine:
 
@@ -256,8 +264,8 @@ next.
 
 Claude fetches an MCP server's tool list once, when a session starts, and caches it for the whole
 session — so a running session won't notice a policy change. **Exit your `claude` session first**
-(`/exit`), *then* rewrite the **same MCP policy** as an allow-list, plus an explicit deny-list for
-good measure. Only the MCP policy changes; the capability policy granting the path stays as it is:
+(`/exit`), *then*, in your first terminal, rewrite the **same MCP policy** as an allow-list, plus an
+explicit deny-list for good measure. Only the MCP policy changes; the capability policy granting the path stays as it is:
 
 ```bash
 warden policy write -type mcp mcp-tools-calls - <<'EOF'
@@ -278,7 +286,7 @@ exempt.
 
 ### Step 8 — ask the same question again (the "after")
 
-**Start a fresh `claude` session** and ask exactly what you asked before:
+**Start a fresh `claude` session** in the agent's terminal and ask exactly what you asked before:
 
 > **list all the available tools on github mcp server**
 
@@ -351,5 +359,5 @@ claude mcp remove github
 # stop the `warden server --dev` process (Ctrl-C in its terminal)
 docker compose down -v
 rm -f /tmp/warden-audit.log
-unset WARDEN_ADDR WARDEN_TOKEN JWT
+unset WARDEN_ADDR WARDEN_SESSION_DIR JWT
 ```

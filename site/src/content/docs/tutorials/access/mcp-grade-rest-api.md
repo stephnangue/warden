@@ -129,19 +129,23 @@ This runs Ory Hydra with an in-memory database and one pre-created client, `my-a
 ### Step 2 — start Warden (dev mode)
 
 In a **separate terminal**, run the Warden server in the foreground (dev mode: in-memory,
-auto-unsealed, root token `root`):
+auto-unsealed):
 
 ```bash
-warden server --dev --dev-root-token=root
+warden server --dev
 ```
 
-Back in your first terminal, point the CLI at it:
+Back in your first terminal, point the CLI at it and sign in:
 
 ```bash
 export WARDEN_ADDR=http://127.0.0.1:8400
-export WARDEN_TOKEN=root
-warden status          # sealed: false
+export WARDEN_SESSION_DIR=$(mktemp -d)
+warden login
 ```
+
+No browser opens: dev mode signs you in as its administrator, for an hour. Run `warden login`
+again if the tutorial takes you longer. `WARDEN_SESSION_DIR` keeps the sign-in to this terminal,
+away from the agent, which gets a terminal of its own in Step 7.
 
 ### Step 3 — trust Hydra's JWTs
 
@@ -475,6 +479,10 @@ Unlike the [MCP role-assertion tutorial](/tutorials/access/mcp-role-assertion/),
 per-role gateways to attach as MCP servers.** The agent needs only Warden's discovery server —
 still MCP, but Warden's own — plus a shell that can run `gh api`.
 
+**Open a third terminal for the agent**, in the same directory, and run this step there. Your first
+terminal is signed in as Warden's administrator, and an agent started in it could change the very
+policies it is held to.
+
 **1. Get a JWT from Hydra.** This is the agent's *own* identity credential — meant for Claude to
 present, so exporting it is fine:
 
@@ -511,7 +519,7 @@ claude mcp list        # warden: ✓ Connected
 
 ### Step 8 — discover: what roles can I assume?
 
-Open a `claude` session and ask, in plain language:
+In the agent's terminal, open a `claude` session and ask, in plain language:
 
 > **use the warden mcp server to list the roles I can assume**
 
@@ -658,5 +666,5 @@ warden skill delete gh-label-curator
 # stop the `warden server --dev` process (Ctrl-C in its terminal)
 docker compose down -v
 rm -f /tmp/warden-audit.log gh-*.md
-unset WARDEN_ADDR WARDEN_TOKEN JWT GH_TOKEN
+unset WARDEN_ADDR WARDEN_SESSION_DIR JWT GH_TOKEN
 ```

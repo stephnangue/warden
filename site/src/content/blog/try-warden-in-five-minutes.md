@@ -2,6 +2,7 @@
 title: "Try Warden in five minutes"
 description: "Warden v0.21.0 ships a playground: one container with its own identity provider and a bank to protect, and a nine-scenario tour you take from the agent you already use."
 publishDate: 2026-10-05
+updatedDate: 2026-12-17
 tags: [release, playground, mcp, policy]
 ---
 
@@ -16,8 +17,11 @@ already in place:
 
 ```bash
 docker run --rm --name warden-playground -p 127.0.0.1:8400:8400 \
-  ghcr.io/stephnangue/warden:latest -dev-playground -dev-root-token=root
+  ghcr.io/stephnangue/warden:latest -dev-playground
 ```
+
+*Updated for v0.23.0: the command no longer sets a root token. `warden login` signs you
+in to the playground, with no browser.*
 
 Behind it run an identity provider that signs the agents' and users' tokens, and a
 small bank — an MCP server and an HTTP API, with balances, withdrawals, and a

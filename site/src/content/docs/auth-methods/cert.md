@@ -32,7 +32,7 @@ Coming from v0.21.0, where roles were bound on the auth mount? See [Upgrading fr
 
 Certificate auth needs TLS on the Warden listener, so the client can present its certificate during the handshake. Two ways to get there:
 
-- **Dev mode.** Use `-dev-tls` to enable TLS with generated certificates, or provide your own with `-dev-tls-cert-file`, `-dev-tls-key-file` and `-dev-tls-ca-cert-file`. See [Serving TLS](/concepts/dev-server/#serving-tls) and [Requiring client certificates](/concepts/dev-server/#requiring-client-certificates-mtls).
+- **Dev mode.** Give `-dev-tls-ca-cert-file` the CA that signs your workloads' certificates. The dev server then serves TLS with a generated certificate, or with your own from `-dev-tls-cert-file` and `-dev-tls-key-file`. See [Accepting client certificates](/concepts/dev-server/#accepting-client-certificates-mtls).
 - **Behind a load balancer.** Place Warden behind a proxy that terminates TLS and forwards the client certificate in the `X-Forwarded-Client-Cert` or `X-SSL-Client-Cert` header.
 
 Both paths end at the same certificate extractor; see [How the Certificate Reaches Warden](#how-the-certificate-reaches-warden) for the trust boundary.

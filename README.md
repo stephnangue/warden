@@ -39,7 +39,7 @@ The playground is Warden with everything it protects already in place: its own i
 
 ```bash
 docker run --rm --name warden-playground -p 127.0.0.1:8400:8400 \
-  ghcr.io/stephnangue/warden:latest -dev-playground -dev-root-token=root
+  ghcr.io/stephnangue/warden:latest -dev-playground
 ```
 
 Then open **[Getting started](https://wardengateway.com/getting-started/)** and pick your agent — Claude Code, Codex, Cursor, Gemini CLI, opencode, VS Code, or any MCP client. The tour is written out for each. In nine short scenarios your agent holds no secret while Warden brings the bank's credential, policy decides its tools and then its arguments, it acts for a person, a prompt-injected memo fails to move the money, every call is audited, the agent finds its own roles — and the last scenario puts your own GitHub behind Warden. There's no identity provider to set up and no API key to find.

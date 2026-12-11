@@ -51,10 +51,10 @@ an internal mirror — every release also attaches the chart tarball to its GitH
 Release page:
 
 ```bash
-VERSION=$(curl -fsSL https://api.github.com/repos/stephnangue/warden/releases/latest \
-  | grep '"tag_name"' | cut -d'"' -f4)                # e.g. v0.22.0
+VERSION=$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/stephnangue/warden/releases/latest)")      # e.g. v0.23.0
 CHART_VERSION=$(helm show chart oci://ghcr.io/stephnangue/charts/warden \
-  | awk '/^version:/{print $2}')                      # e.g. 0.3.8
+  | awk '/^version:/{print $2}')                      # e.g. 0.4.0
 
 curl -L -o warden-chart.tgz \
   "https://github.com/stephnangue/warden/releases/download/${VERSION}/warden-${CHART_VERSION}.tgz"
@@ -64,7 +64,8 @@ helm install warden ./warden-chart.tgz \
   -f your-values.yaml
 ```
 
-Run the two lookups from a connected machine and carry the tarball across.
+Run the two lookups from a connected machine and carry the tarball across. Check its
+signature there first: see [Verify the chart](#verify-the-chart).
 
 ### From the source repo (development)
 
@@ -87,6 +88,34 @@ or minikube — see the
 helm show values oci://ghcr.io/stephnangue/charts/warden > your-values.yaml
 ```
 
+### Verify the chart
+
+From 0.4.0, every chart is signed by Warden's release workflow. With
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3.1.6 or
+later:
+
+```bash
+CHART=0.4.0
+
+cosign verify "ghcr.io/stephnangue/charts/warden:$CHART" \
+  --certificate-identity-regexp '^https://github\.com/stephnangue/warden/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+For the tarball, download its signature from the same release, then check the file:
+
+```bash
+curl -fsSL -o warden-chart.tgz.sigstore.json \
+  "https://github.com/stephnangue/warden/releases/download/${VERSION}/warden-${CHART_VERSION}.tgz.sigstore.json"
+
+cosign verify-blob warden-chart.tgz --bundle warden-chart.tgz.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/stephnangue/warden/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The chart deploys the Warden image, which has a signature of its own: see
+[Verify the image](/install/docker/#verify-the-image).
+
 ---
 
 ## Chart version vs Warden version
@@ -100,10 +129,10 @@ of them.
 | `image.tag` | The **Warden binary** version | Defaults to `"v" + .Chart.AppVersion`. The release pipeline sets `appVersion` to the git tag with its `v` stripped. |
 
 :::note[`image.tag` needs the `v`; `--version` must not have it]
-The StatefulSet template prepends `v` to `appVersion`, so `appVersion: "0.22.0"`
-resolves to `ghcr.io/stephnangue/warden:v0.22.0`. If you set `image.tag`
-yourself, carry the `v` — `--set image.tag=v0.22.0`. Chart versions never take
-one: `--version 0.3.8`.
+The StatefulSet template prepends `v` to `appVersion`, so `appVersion: "0.23.0"`
+resolves to `ghcr.io/stephnangue/warden:v0.23.0`. If you set `image.tag`
+yourself, carry the `v` — `--set image.tag=v0.23.0`. Chart versions never take
+one: `--version 0.4.0`.
 :::
 
 The install commands on this page leave both numbers unpinned so they stay
@@ -123,8 +152,8 @@ automated:
 
 ```bash
 helm install warden oci://ghcr.io/stephnangue/charts/warden \
-  --version 0.3.8 \
-  --set image.tag=v0.22.0 \
+  --version 0.4.0 \
+  --set image.tag=v0.23.0 \
   -n warden --create-namespace -f your-values.yaml
 ```
 
@@ -212,7 +241,7 @@ To move the Warden binary without changing the chart:
 ```bash
 helm upgrade warden oci://ghcr.io/stephnangue/charts/warden \
   -n warden --reuse-values \
-  --set image.tag=v0.22.0
+  --set image.tag=v0.23.0
 ```
 
 Both trigger the same rolling restart. For what that restart does to a live

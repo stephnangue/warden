@@ -25,9 +25,9 @@ Prebuilt archives are published for **linux/amd64**, **linux/arm64**,
 :::note[How release assets are named]
 Archives are named `warden_<version>_<os>_<arch>.tar.gz` — the version in the
 filename has **no** leading `v`, while the release tag in the URL **does**. For
-`v0.22.0` on Apple Silicon that is
-`warden_0.22.0_darwin_arm64.tar.gz`, downloaded from
-`.../releases/download/v0.22.0/`. Windows archives are `.zip`, not `.tar.gz`.
+`v0.23.0` on Apple Silicon that is
+`warden_0.23.0_darwin_arm64.tar.gz`, downloaded from
+`.../releases/download/v0.23.0/`. Windows archives are `.zip`, not `.tar.gz`.
 
 The commands below resolve the version rather than hardcoding it, so they stay
 correct as releases land.
@@ -43,8 +43,9 @@ correct as releases land.
 curl -sL https://wardengateway.com/install.sh | bash
 ```
 
-The script detects your architecture and installs into the first of
-`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/bin` that exists, is
+The script detects your architecture, checks the download against the release's
+checksums (and their signature, when cosign v3 or later is installed), and
+installs into the first of `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/bin` that exists, is
 writable, and is already on your `PATH`, falling back to `~/.local/bin` when
 none qualifies. It does not consider any other directory, even one on your
 `PATH` — pick the destination yourself with `WARDEN_INSTALL_DIR`:
@@ -68,8 +69,8 @@ curl -sL https://wardengateway.com/install.sh | less
 Apple Silicon (arm64):
 
 ```bash
-VERSION=$(curl -fsSL https://api.github.com/repos/stephnangue/warden/releases/latest \
-  | grep '"tag_name"' | cut -d'"' -f4)          # e.g. v0.22.0
+VERSION=$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/stephnangue/warden/releases/latest)")          # e.g. v0.23.0
 
 curl -fsSLO "https://github.com/stephnangue/warden/releases/download/${VERSION}/warden_${VERSION#v}_darwin_arm64.tar.gz"
 tar -xzf "warden_${VERSION#v}_darwin_arm64.tar.gz" warden
@@ -79,8 +80,8 @@ sudo install -m 0755 warden /usr/local/bin/warden
 Intel (amd64):
 
 ```bash
-VERSION=$(curl -fsSL https://api.github.com/repos/stephnangue/warden/releases/latest \
-  | grep '"tag_name"' | cut -d'"' -f4)
+VERSION=$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/stephnangue/warden/releases/latest)")
 
 curl -fsSLO "https://github.com/stephnangue/warden/releases/download/${VERSION}/warden_${VERSION#v}_darwin_amd64.tar.gz"
 tar -xzf "warden_${VERSION#v}_darwin_amd64.tar.gz" warden
@@ -122,8 +123,8 @@ curl -sL https://wardengateway.com/install.sh | sudo WARDEN_INSTALL_DIR=/usr/loc
 amd64:
 
 ```bash
-VERSION=$(curl -fsSL https://api.github.com/repos/stephnangue/warden/releases/latest \
-  | grep '"tag_name"' | cut -d'"' -f4)          # e.g. v0.22.0
+VERSION=$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/stephnangue/warden/releases/latest)")          # e.g. v0.23.0
 
 curl -fsSLO "https://github.com/stephnangue/warden/releases/download/${VERSION}/warden_${VERSION#v}_linux_amd64.tar.gz"
 tar -xzf "warden_${VERSION#v}_linux_amd64.tar.gz" warden
@@ -133,8 +134,8 @@ sudo install -m 0755 warden /usr/local/bin/warden
 arm64:
 
 ```bash
-VERSION=$(curl -fsSL https://api.github.com/repos/stephnangue/warden/releases/latest \
-  | grep '"tag_name"' | cut -d'"' -f4)
+VERSION=$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/stephnangue/warden/releases/latest)")
 
 curl -fsSLO "https://github.com/stephnangue/warden/releases/download/${VERSION}/warden_${VERSION#v}_linux_arm64.tar.gz"
 tar -xzf "warden_${VERSION#v}_linux_arm64.tar.gz" warden
@@ -185,11 +186,16 @@ normally.
 
 ## Verify the download
 
+The install script does both checks below for you. After a manual download, run them
+in the directory that holds the archive.
+
+### Check the archive
+
 Every release publishes a single `checksums.txt` covering all archives.
 
 ```bash
-VERSION=$(curl -fsSL https://api.github.com/repos/stephnangue/warden/releases/latest \
-  | grep '"tag_name"' | cut -d'"' -f4)
+VERSION=$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/stephnangue/warden/releases/latest)")
 curl -fsSLO "https://github.com/stephnangue/warden/releases/download/${VERSION}/checksums.txt"
 ```
 
@@ -219,8 +225,40 @@ $Actual   = (Get-FileHash $Asset -Algorithm SHA256).Hash.ToLower()
 if ($Expected -ne $Actual) { throw "checksum mismatch" } else { "OK" }
 ```
 
-`checksums.txt` is not signed. It establishes that the archive you downloaded is
-the one attached to the GitHub Release — integrity, not provenance.
+This shows that the archive you downloaded is the one attached to the GitHub
+Release. The signature shows who made that release.
+
+### Check the signature
+
+From v0.23.0, `checksums.txt` is signed by Warden's release workflow. With
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3.1.6 or
+later, and the `VERSION` set above:
+
+```bash
+curl -fsSLO "https://github.com/stephnangue/warden/releases/download/${VERSION}/checksums.txt.sigstore.json"
+
+cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/stephnangue/warden/.github/workflows/release.yml@refs/tags/${VERSION}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+It prints `Verified OK`, and fails when the file was changed or signed by anyone
+else.
+
+### Check where it was built
+
+With the [GitHub CLI](https://cli.github.com/), check the archive's build
+provenance: which repository, workflow and tag it was built from. For Linux on
+amd64:
+
+```bash
+gh attestation verify "warden_${VERSION#v}_linux_amd64.tar.gz" -R stephnangue/warden \
+  --signer-workflow stephnangue/warden/.github/workflows/release.yml \
+  --source-ref "refs/tags/${VERSION}"
+```
+
+[SECURITY.md](https://github.com/stephnangue/warden/blob/main/SECURITY.md#verifying-a-release)
+covers the same checks for the container images and the Helm chart.
 
 ---
 
@@ -231,19 +269,18 @@ warden --version
 warden --help
 ```
 
-A quick end-to-end smoke test, which needs no configuration and writes nothing to
-disk:
+A quick end-to-end smoke test, which needs no configuration:
 
 ```bash
-warden server -dev -dev-root-token=root
+warden server -dev
 ```
 
-Leave it running and, in a second terminal:
+Leave it running and, in a second terminal, sign in. No browser opens:
 
 ```bash
 export WARDEN_ADDR='http://127.0.0.1:8400'
-export WARDEN_TOKEN='root'
-warden status
+warden login
+warden whoami
 ```
 
 Stop the server with `Ctrl-C`. See [Dev Server](/concepts/dev-server/) for what
@@ -273,7 +310,9 @@ policy syntax.
 macOS and Linux:
 
 ```bash
+warden logout                     # for each server you signed in to
 rm -f "$(command -v warden)"
+rm -rf ~/.warden
 ```
 
 If the install script added a directory to your `PATH` and you no longer want it,
@@ -283,7 +322,9 @@ it — from `~/.zshrc`, `~/.bashrc`, or `~/.profile`.
 Windows:
 
 ```powershell
+warden logout                     # for each server you signed in to
 Remove-Item -Recurse "$env:LOCALAPPDATA\Warden"
+Remove-Item -Recurse "$env:USERPROFILE\.warden"
 
 # Drop the PATH entry added during install.
 $Path = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -291,40 +332,31 @@ $Kept = ($Path -split ';' | Where-Object { $_ -ne "$env:LOCALAPPDATA\Warden" }) 
 [Environment]::SetEnvironmentVariable("Path", $Kept, "User")
 ```
 
-Warden writes no dotfiles, no configuration directory, and no token cache. The
-binary and that `PATH` entry are all there is to remove.
+`~/.warden` holds the sign-ins `warden login` saved, and exists only if you used
+it. Their keys are in your operating system's keystore, which is why `warden
+logout` comes first: it removes the key with the sign-in. The binary, that
+directory and the `PATH` entry are all there is to remove.
 
 ---
 
 ## Building from source
 
-Building requires Go 1.26.7 or newer.
+Building requires Go 1.27.3 or newer. Clone the release you want and build it:
 
 ```bash
-go install github.com/stephnangue/warden@latest
-```
-
-:::caution[A source build reports its version as `dev`]
-The version string is stamped at link time by the release pipeline
-(`-ldflags "-X main.version=..."`), not by the compiler. A binary produced by
-`go install` therefore reports:
-
-```
-warden version dev
-```
-
-That is cosmetic on a laptop and misleading anywhere you need to know which
-build you are running.
-
-`go install pkg@version` does not accept `-ldflags`, so to get a stamped build,
-clone and pass it yourself:
-
-```bash
-git clone --depth 1 --branch v0.22.0 https://github.com/stephnangue/warden
+git clone --depth 1 --branch v0.23.0 https://github.com/stephnangue/warden
 cd warden
-go build -ldflags "-s -w -X main.version=0.22.0" -o warden .
+go build -ldflags "-s -w -X main.version=0.23.0" -o warden .
 ```
+
+:::note[Set the version yourself]
+The release pipeline sets the version when it links the binary, with the same
+`-X main.version=...` flag. Without it the build works, but `warden --version`
+says `dev`, which is misleading anywhere you need to know what you are running.
 :::
+
+`go install github.com/stephnangue/warden@latest` doesn't work: Go refuses it for a
+module whose `go.mod` has `replace` directives, as Warden's does.
 
 ---
 

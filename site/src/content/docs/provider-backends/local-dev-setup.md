@@ -42,44 +42,40 @@ providers.
 
 ## 2. Download the latest Warden binary
 
+On macOS and Linux:
+
 ```bash
-# macOS (Apple Silicon)
-curl -L https://github.com/stephnangue/warden/releases/latest/download/warden_$(curl -s https://api.github.com/repos/stephnangue/warden/releases/latest | grep tag_name | cut -d '"' -f4 | tr -d v)_darwin_arm64.tar.gz | tar xz
-
-# macOS (Intel)
-curl -L https://github.com/stephnangue/warden/releases/latest/download/warden_$(curl -s https://api.github.com/repos/stephnangue/warden/releases/latest | grep tag_name | cut -d '"' -f4 | tr -d v)_darwin_amd64.tar.gz | tar xz
-
-# Linux (x86_64)
-curl -L https://github.com/stephnangue/warden/releases/latest/download/warden_$(curl -s https://api.github.com/repos/stephnangue/warden/releases/latest | grep tag_name | cut -d '"' -f4 | tr -d v)_linux_amd64.tar.gz | tar xz
-
-# Linux (ARM64)
-curl -L https://github.com/stephnangue/warden/releases/latest/download/warden_$(curl -s https://api.github.com/repos/stephnangue/warden/releases/latest | grep tag_name | cut -d '"' -f4 | tr -d v)_linux_arm64.tar.gz | tar xz
+curl -sL https://wardengateway.com/install.sh | bash
 ```
 
-## 3. Add the binary to your PATH
+For Windows, a manual download or another directory, see
+[Binary](/install/binary/).
+
+## 3. Start the Warden server in dev mode
 
 ```bash
-export PATH="$PWD:$PATH"
-```
-
-## 4. Start the Warden server in dev mode
-
-```bash
-warden server -dev -dev-root-token=root
+warden server -dev
 ```
 
 For TLS and mTLS dev-server options (needed for the certificate auth flow), see
 [Serving TLS](/concepts/dev-server/#serving-tls).
 
-## 5. Export the CLI environment variables
+## 4. Sign in
 
 In another terminal window:
 
 ```bash
-export PATH="$PWD:$PATH"
 export WARDEN_ADDR="http://127.0.0.1:8400"
-export WARDEN_TOKEN="root"
+export WARDEN_SESSION_DIR=$(mktemp -d)
+warden login
 ```
+
+No browser opens, and you are signed in as the administrator for an hour; run
+`warden login` again after that. `WARDEN_SESSION_DIR` keeps the sign-in to this
+terminal, so start the agents you test in another one.
+
+If the commands that follow answer `permission denied`, check that `WARDEN_TOKEN`
+isn't set in this terminal: the CLI would send it instead of your sign-in.
 
 You now have a Warden server and an identity provider running locally. Continue
 with **Step 1** of the provider guide you're following.
