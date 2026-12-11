@@ -16,7 +16,12 @@ Usage: warden dev <subcommand> [options]
 
   The playground runs an identity provider and a bank behind Warden, wired
   up and ready. These commands mint the identities to try it with, show the
-  scenarios, and read what Warden recorded. They need the root token.
+  scenarios, and read what Warden recorded. They need a warden-admin
+  session, which warden login gets against dev mode with no browser. Keep it
+  to this terminal tab, out of your agent's reach:
+
+      $ WARDEN_SESSION_DIR=$(mktemp -d) && export WARDEN_SESSION_DIR &&
+          warden login
 
   Start here:
 

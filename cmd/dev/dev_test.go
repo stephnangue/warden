@@ -199,14 +199,29 @@ func TestRenderTour_SetupSurvivesAWardenThatReadsStdin(t *testing.T) {
 			require.True(t, strings.HasPrefix(setup, "export WARDEN_ADDR="), "%s", setup)
 
 			cmd := exec.Command("sh")
-			cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
-			cmd.Stdin = strings.NewReader(`warden() { cat >/dev/null; echo "token-$4"; }` + "\n" +
-				setup + ` && echo "$AGENT $ALICE $BOB"` + "\n")
+			cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "TMPDIR="+t.TempDir(), "WARDEN_SESSION_DIR=")
+			// The login signs in, in a session directory the setup made for its
+			// own tab, before the identities are minted.
+			cmd.Stdin = strings.NewReader(`warden() { cat >/dev/null; if [ "$1" = login ]; then ` +
+				`echo "signed in" >"$WARDEN_SESSION_DIR/login"; return; fi; echo "token-$4"; }` + "\n" +
+				setup + ` && echo "$AGENT $ALICE $BOB" && cat "$WARDEN_SESSION_DIR/login"` + "\n")
 			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", out)
-			assert.Equal(t, "token-agent-1 token-alice token-bob\n", string(out))
+			assert.Equal(t, "token-agent-1 token-alice token-bob\nsigned in\n", string(out))
 		})
 	}
+}
+
+// A setup whose mktemp fails stops there: it never signs in with the user's
+// own sessions, which an empty WARDEN_SESSION_DIR would leave it.
+func TestRenderTour_SetupStopsWhenMktempFails(t *testing.T) {
+	setup := strings.SplitN(renderTourAs("claude", 0), "\n\n", 3)[1]
+	cmd := exec.Command("sh")
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "WARDEN_SESSION_DIR=")
+	cmd.Stdin = strings.NewReader(`mktemp() { return 1; }; warden() { echo "warden $1"; }` + "\n" + setup + "\n")
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err, "%s", out)
+	assert.Empty(t, string(out), "nothing ran after mktemp")
 }
 
 func TestClaudeAdd(t *testing.T) {
@@ -448,11 +463,20 @@ func TestRenderTour_AgentEnv(t *testing.T) {
 	}
 }
 
-// The tour never hands the agent the root token: it is set only in the
-// setup's shell, and nothing the tour writes for the agent names it.
-func TestRenderTour_AgentNeverGetsTheRootToken(t *testing.T) {
+// The tour never hands the agent the operator's session: the setup's tab
+// signs in with a session directory of its own, which nothing the tour
+// writes for the agent names, and no token is set anywhere.
+func TestRenderTour_AgentNeverGetsTheOperatorSession(t *testing.T) {
+	for _, s := range playground.Scenarios() {
+		assert.NotContains(t, s.Export, "WARDEN_SESSION_DIR", "scenario %d", s.Number)
+		assert.NotContains(t, s.Export, "WARDEN_TOKEN", "scenario %d", s.Number)
+	}
 	for _, name := range clientNames() {
-		assert.NotContains(t, renderTourAs(name, 0), "WARDEN_TOKEN", name)
+		all := renderTourAs(name, 0)
+		assert.NotContains(t, all, "WARDEN_TOKEN", name)
+		setup := strings.SplitN(all, "\n\n", 3)[1]
+		assert.Contains(t, setup, "WARDEN_SESSION_DIR=$(mktemp -d) &&\nexport WARDEN_SESSION_DIR &&\nwarden login &&", name)
+		assert.Equal(t, 2, strings.Count(all, "WARDEN_SESSION_DIR"), "%s: only the setup's tab names it", name)
 	}
 }
 
