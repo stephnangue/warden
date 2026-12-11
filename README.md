@@ -76,7 +76,9 @@ Agents don't need that access wired in ahead of time. They can ask Warden which 
 
 ## Agent identity and governance
 
-Register every agent, name the team that answers for it, and refuse the ones nobody claimed. A credential proves which workload is calling, not who is accountable for it, so Warden keeps each agent in its identity store: the identity it presents, and the team that sponsors it. A registered agent holds only the roles granted to it by name, and only while its team stands behind it; one whose sponsor steps away, or that is suspended, loses them on its next call. Start by watching: Warden records which callers it would refuse. When every agent you rely on is registered, turn refusal on, and an agent nobody claimed gets nothing. People sign in with their company login and hold the roles their identity provider's groups give them, including built-in roles for running Warden itself. See [Identity and access](https://wardengateway.com/identity/).
+Register every agent, name the team that answers for it, and refuse the ones nobody claimed. A credential proves which workload is calling, not who is accountable for it, so Warden keeps each agent in its identity store: the identity it presents, and the team that sponsors it. A registered agent holds only the roles granted to it by name, and only while its team stands behind it; one whose sponsor steps away, or that is suspended, loses them on its next call. Start by watching: Warden records which callers it would refuse. When every agent you rely on is registered, turn refusal on, and an agent nobody claimed gets nothing. People sign in with their company login and hold the roles their identity provider's groups give them, including built-in roles for running Warden itself. See [Identity and policy](https://wardengateway.com/identity/).
+
+Warden needs no root token. The server's configuration says who may operate it, so a new cluster starts with nothing all-powerful to store or lose, and the audit log names the person behind every change. A sign-in is bound to a key on the operator's machine, so a copied one is refused. For emergencies, a role that ends by itself within seven days replaces the root token. See [Set up your first server](https://wardengateway.com/deploy/).
 
 ## Use cases
 
@@ -138,7 +140,7 @@ docker pull ghcr.io/stephnangue/warden:latest
 curl -sL https://wardengateway.com/install.sh | bash
 ```
 
-Windows archives and the Helm chart are published on every release too; see [the install guide](https://wardengateway.com/install/) for those, and for the difference between a one-command dev server and a real deployment.
+Windows archives and the Helm chart are published on every release too; see [the install guide](https://wardengateway.com/install/) for those. To go from a one-command dev server to a real deployment, see [Set up your first server](https://wardengateway.com/deploy/).
 
 ## Architecture
 
@@ -146,7 +148,7 @@ See [the architecture overview](https://wardengateway.com/architecture/) for War
 
 ## Kubernetes
 
-A first-party Helm chart deploys Warden as a 3-replica HA cluster on any Kubernetes 1.27+ cluster — bring your own Postgres, your own TLS certificate, and either a Vault Transit endpoint for auto-unseal or a static seal key for development. The chart ships production-leaning defaults; a quickstart values file shrinks the install to a single replica for kind or minikube.
+A first-party Helm chart deploys Warden as a 3-replica HA cluster on any Kubernetes 1.27+ cluster — bring your own Postgres, your own TLS certificate, and either a Vault Transit endpoint for auto-unseal or a static seal key for development. The chart ships production-leaning defaults; a dev values file shrinks the install to a single replica for kind or minikube, and a single pod can keep its data on a volume, with no database.
 
 See [the chart reference](https://wardengateway.com/deploy/kubernetes/helm/) for the values it exposes, and [the Kubernetes guide](https://wardengateway.com/deploy/kubernetes/) for the full deployment walkthrough.
 
