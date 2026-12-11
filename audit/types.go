@@ -501,6 +501,8 @@ type Factory interface {
 		description string,
 		accessor string,
 		config map[string]any) (Device, error)
+	// Initialize gives the factory the logger its devices report to. Core
+	// calls it once, before any Create.
 	Initialize(logger *logger.GatedLogger) error
 }
 

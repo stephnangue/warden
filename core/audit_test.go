@@ -17,7 +17,9 @@ import (
 
 	"github.com/hashicorp/go-multierror"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/sdk/v2/physical/inmem"
 	"github.com/stephnangue/warden/audit"
+	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/locking"
 	"github.com/stephnangue/warden/internal/namespace"
@@ -1160,6 +1162,68 @@ func TestHandleRequest_OneAuditDeviceFailing(t *testing.T) {
 	})
 }
 
+// A file device reports to the server log what only it knows: that it drops
+// entries, and how many its file misses once it writes again. Core gives the
+// factory its logger: without one, a device says nothing. The core is built
+// as the server builds it, with a factory nothing else initialized.
+func TestNewCore_AuditDeviceReportsDroppedEntries(t *testing.T) {
+	var serverLog bytes.Buffer
+	cfg := logger.DefaultConfig()
+	cfg.Outputs = nil
+	log, _ := logger.NewGatedLogger(cfg, logger.GatedWriterConfig{Underlying: &serverLog, InitialState: logger.GateOpen})
+	phys, err := inmem.NewInmem(nil, nil)
+	require.NoError(t, err)
+	c, err := NewCore(&CoreConfig{
+		RawConfig:    &config.Config{},
+		Physical:     phys,
+		Logger:       log,
+		AuditDevices: map[string]audit.Factory{"file": &audit.FileDeviceFactory{}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(c.closeStores)
+
+	// Each write rotates the file, which fails while its directory is gone.
+	dir := filepath.Join(t.TempDir(), "logs")
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	device, err := c.newAuditBackend(ctx, &MountEntry{Class: mountClassAudit, Type: "file", Path: "siem/", Config: map[string]any{
+		"file_path": filepath.Join(dir, "audit.log"), "hmac_key": "k",
+		"rotate_size": 1, "buffer_size": 1, "flush_period": int64(time.Hour),
+	}})
+	require.NoError(t, err)
+	defer device.Close()
+	write := func() error {
+		return device.LogRequest(ctx, &audit.LogEntry{Timestamp: time.Now(), Request: &audit.Request{ID: "req"}})
+	}
+	require.NoError(t, write())
+
+	require.NoError(t, os.RemoveAll(dir))
+	// Two entries are kept, twice the buffer size; the next two are dropped.
+	for range 4 {
+		require.Error(t, write())
+	}
+	assert.Equal(t, 1, strings.Count(serverLog.String(), "audit buffer is full: entries are dropped until its sink recovers"),
+		"dropping entries is reported once: %s", serverLog.String())
+
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.Eventually(t, func() bool { return write() == nil }, 5*time.Second, 10*time.Millisecond, "the file can be written again")
+	assert.Equal(t, 1, strings.Count(serverLog.String(), "audit sink recovered: the entries dropped while it failed are not in the log"),
+		"the recovery is reported once: %s", serverLog.String())
+}
+
+// A factory that can't be initialized stops the start, with its type named.
+func TestNewCore_AuditFactoryNotInitialized(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	phys, err := inmem.NewInmem(nil, nil)
+	require.NoError(t, err)
+	_, err = NewCore(&CoreConfig{
+		RawConfig:    &config.Config{},
+		Physical:     phys,
+		Logger:       log,
+		AuditDevices: map[string]audit.Factory{"siem": &mockAuditFactory{initErr: errors.New("no logger")}},
+	})
+	require.ErrorContains(t, err, `failed to initialize audit device type "siem": no logger`)
+}
+
 // A device enabled with "enabled": false was the only device, refused every
 // request, the one that would remove it among them, and was registered again
 // at every unseal. Enabling one is refused; one stored that way loads enabled,
@@ -1342,9 +1406,7 @@ func newCoreForLoadAuditsTest(t *testing.T) *Core {
 	t.Helper()
 	core := createTestCore(t)
 	core.audit = NewMountTable()
-	fileFactory := &audit.FileDeviceFactory{}
-	_ = fileFactory.Initialize(core.logger)
-	core.auditDevices = map[string]audit.Factory{"file": fileFactory}
+	require.NoError(t, core.configureAuditDevices(map[string]audit.Factory{"file": &audit.FileDeviceFactory{}}))
 	return core
 }
 

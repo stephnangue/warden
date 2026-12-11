@@ -156,6 +156,7 @@ type mockAuditFactory struct {
 	createFunc func(ctx context.Context, mountPath, description, accessor string, config map[string]any) (audit.Device, error)
 	device     audit.Device
 	createErr  error
+	initErr    error
 }
 
 func (f *mockAuditFactory) Type() string {
@@ -180,7 +181,7 @@ func (f *mockAuditFactory) Create(ctx context.Context, mountPath, description, a
 }
 
 func (f *mockAuditFactory) Initialize(logger *logger.GatedLogger) error {
-	return nil
+	return f.initErr
 }
 
 // mockAuditManagerFull implements audit.AuditManager for testing with full functionality

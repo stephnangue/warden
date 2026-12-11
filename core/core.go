@@ -821,7 +821,9 @@ func NewCore(conf *CoreConfig) (*Core, error) {
 	c.configureAuthMethods(conf.AuthMethods)
 
 	// Audit backends
-	c.configureAuditDevices(conf.AuditDevices)
+	if err := c.configureAuditDevices(conf.AuditDevices); err != nil {
+		return nil, err
+	}
 	c.auditConfigDeclarations = conf.DeclarativeAuditDevices
 
 	c.bootstrap = newBootstrapper(c, conf.Bootstrap, conf.AuthMethodDescriptions)
@@ -856,10 +858,20 @@ func (c *Core) configureAuthMethods(backends map[string]logical.Factory) {
 	c.authMethods = auths
 }
 
-func (c *Core) configureAuditDevices(backends map[string]audit.Factory) {
+// configureAuditDevices takes the audit device factories and gives each its
+// logger, the one its devices report to: entries dropped while a file can't
+// be written are in no audit log, so the server log is where they show.
+func (c *Core) configureAuditDevices(backends map[string]audit.Factory) error {
+	log := c.logger.WithSystem("audit")
 	audits := make(map[string]audit.Factory, len(backends))
-	maps.Copy(audits, backends)
+	for deviceType, factory := range backends {
+		if err := factory.Initialize(log); err != nil {
+			return fmt.Errorf("failed to initialize audit device type %q: %w", deviceType, err)
+		}
+		audits[deviceType] = factory
+	}
 	c.auditDevices = audits
+	return nil
 }
 
 func (c *Core) CredentialTypeRegistry() *credential.TypeRegistry {
