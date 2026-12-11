@@ -44,9 +44,15 @@ case "$ARCH" in
 esac
 
 # --- resolve the latest version ---
-VER=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-        | grep '"tag_name"' | cut -d'"' -f4)
-[ -n "$VER" ] || err "could not resolve the latest version"
+# From where the releases/latest page redirects, .../releases/tag/<version>: the
+# API would answer too, but it limits how often an address may ask.
+LATEST=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest") \
+  || err "could not resolve the latest version from https://github.com/${REPO}/releases/latest"
+VER="${LATEST##*/}"
+case "$VER" in
+  v[0-9]*) ;;
+  *) err "could not resolve the latest version: ${LATEST} names no release" ;;
+esac
 
 ASSET="warden_${VER#v}_${OS}_${ARCH}.tar.gz"
 BASE="https://github.com/${REPO}/releases/download/${VER}"
