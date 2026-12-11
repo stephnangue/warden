@@ -310,3 +310,33 @@ func TestSessionRefusal(t *testing.T) {
 	assert.Contains(t, stderr.String(), "(the command's own)")
 	assert.NotContains(t, stderr.String(), "warden login")
 }
+
+// A role that needs a key proof, refused to a saved session bound to no key
+// (one from before the server bound them), is answered with warden login
+// -force: warden login alone would keep the session, which is still valid.
+func TestSessionRefusal_UnboundSession(t *testing.T) {
+	useHome(t)
+	s := saveTestSession(t, "", "warden-admin", time.Hour)
+	refused := fmt.Errorf("failed to list from sys/auth: %w", &api.ResponseError{StatusCode: http.StatusForbidden, Errors: []string{
+		`role "warden-admin" requires proof of key possession: present a DPoP-bound ticket, or a client certificate over direct mTLS`}})
+
+	newSessionClient(t, nil)
+	assert.Contains(t, SessionRefusal(refused), "warden login -force")
+	assert.Empty(t, SessionRefusal(&api.ResponseError{StatusCode: http.StatusForbidden, Errors: []string{"permission denied"}}))
+
+	newSessionClient(t, map[string]string{api.EnvWardenToken: "wds.agent"})
+	assert.Empty(t, SessionRefusal(refused), "the credential is not the session")
+
+	key, err := dpop.GenerateKey()
+	require.NoError(t, err)
+	t.Setenv(api.EnvWardenToken, "")
+	t.Setenv(session.EnvKeystore, "file")
+	st, err := session.DefaultStore()
+	require.NoError(t, err)
+	_, err = st.StoreKey(s, key)
+	require.NoError(t, err)
+	require.NoError(t, st.Save(s))
+	newSessionClient(t, map[string]string{session.EnvKeystore: "file"})
+	require.True(t, CurrentSession().Bound())
+	assert.Empty(t, SessionRefusal(refused), "signing in again would not bind it any better")
+}

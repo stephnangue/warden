@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/api/session"
+	"github.com/stephnangue/warden/logical"
 )
 
 // ProofRefusal says why the server refused err's proof of a session's key, and
@@ -34,13 +37,29 @@ func ProofRefusal(err error) string {
 }
 
 // SessionRefusal returns a recovery hint for err when the server refused the
-// session a request presented (session.TicketRefused), or "".
+// session a request presented (session.TicketRefused), or refused the role
+// because the session in use is bound to no key, or "".
 func SessionRefusal(err error) string {
-	if !session.TicketRefused(err) {
-		return ""
+	if session.TicketRefused(err) {
+		return "the server no longer accepts this session (its mount's requirements changed, or the mount is gone): " +
+			"sign in again with warden login"
 	}
-	return "the server no longer accepts this session (its mount's requirements changed, or the mount is gone): " +
-		"sign in again with warden login"
+	// Such a session is still valid, so warden login alone keeps it.
+	if s := CurrentSession(); s != nil && !s.Bound() && keyProofRequired(err) {
+		return "this session is bound to no key: sign in again with warden login -force, " +
+			"through a mount that binds sessions (dpop_enabled)"
+	}
+	return ""
+}
+
+// keyProofRequired reports whether err is the server refusing a role that is
+// granted only to a credential proving its key.
+func keyProofRequired(err error) bool {
+	var re *api.ResponseError
+	return errors.As(err, &re) && re.StatusCode == http.StatusForbidden &&
+		slices.ContainsFunc(re.Errors, func(e string) bool {
+			return strings.Contains(e, logical.RoleDeniedKeyProofRequired)
+		})
 }
 
 // ExitCode is the typed enum of exit codes warden emits.
