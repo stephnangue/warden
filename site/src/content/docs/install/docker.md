@@ -53,7 +53,7 @@ Four numbers travel together and only two of them match. For the v0.22.0
 release: the git tag is `v0.22.0`, the image tag is `v0.22.0`, the release
 archive is `warden_0.22.0_<os>_<arch>.tar.gz`, and the Helm chart version is an
 unrelated number entirely. See
-[Chart version vs Warden version](/install/helm/#chart-version-vs-warden-version).
+[Chart version vs Warden version](/deploy/kubernetes/helm/#chart-version-vs-warden-version).
 :::
 
 ---
@@ -182,7 +182,7 @@ storage "postgres" {
 
 The first start comes up **uninitialized** — `/v1/sys/health` returns 501 and the
 server serves nothing until an operator runs `warden operator init` once. See
-[First-time initialization](/install/kubernetes/#first-time-initialization) for
+[First-time initialization](/deploy/kubernetes/#first-time-initialization) for
 the flow, and [Seal and unseal](/concepts/seal-unseal/) for what to do with the
 keys it returns.
 
@@ -249,7 +249,7 @@ docker exec warden ls -l /config
 The debug variant carries a larger attack surface by design. Use it for
 short-lived diagnostic windows, not steady-state operation. For the in-cluster
 equivalent, see
-[Debugging inside the Warden container itself](/install/kubernetes/#debugging-inside-the-warden-container-itself).
+[Debugging inside the Warden container itself](/deploy/kubernetes/#debugging-inside-the-warden-container-itself).
 
 ---
 
@@ -296,4 +296,4 @@ directory and fails under `--read-only` without that tmpfs.
 
 - [Dev Server](/concepts/dev-server/) — flags, output, and limits
 - [Configuration](/configuration/) — listener, storage, seal, audit
-- [Kubernetes](/install/kubernetes/) — the production deployment
+- [Kubernetes](/deploy/kubernetes/) — the production deployment

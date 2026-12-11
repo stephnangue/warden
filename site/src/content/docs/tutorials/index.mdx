@@ -1,0 +1,35 @@
+---
+title: "Tutorials"
+description: "Hands-on exercises with Warden, each with a running agent."
+sidebar:
+  label: Overview
+tableOfContents: false
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Each tutorial takes a running agent and changes one thing about what it may do. Start with
+the first: it needs only the playground from [Getting started](/getting-started/).
+
+<CardGrid>
+  <LinkCard
+    title="Govern an agent"
+    href="/tutorials/identity/govern-an-agent/"
+    description="Register an agent, have a person answer for it, then refuse every agent nobody registered."
+  />
+  <LinkCard
+    title="MCP tools filtering"
+    href="/tutorials/policy/mcp-tool-filtering/"
+    description="Put GitHub's MCP server behind Warden, and let a policy decide which tools an agent sees and calls."
+  />
+  <LinkCard
+    title="MCP role assertion"
+    href="/tutorials/access/mcp-role-assertion/"
+    description="Give one agent a different role for each task, and watch Warden refuse the one it was never granted."
+  />
+  <LinkCard
+    title="MCP-grade REST API access"
+    href="/tutorials/access/mcp-grade-rest-api/"
+    description="Let an agent use the plain GitHub REST API as easily as an MCP server."
+  />
+</CardGrid>

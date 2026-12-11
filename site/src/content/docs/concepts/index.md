@@ -15,10 +15,10 @@ also jump straight to a topic.
 - [CLI Reference](/cli/) — the `warden` command: connecting to a
   server, global flags, output formats, and a page per command.
 
-## Identity and access
+## Identity and policy
 
 How a caller proves who it is and what that lets it do. Start with the
-[Identity & access](/identity/) section: it follows a request through
+[Identity & policy](/identity/) section: it follows a request through
 authentication, the roles groups grant it, and authorization.
 
 - [Authentication](/identity/authentication/) — the credentials Warden accepts, implicit

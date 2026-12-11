@@ -1,0 +1,73 @@
+---
+title: "Documentation"
+description: "Everything about running Warden and calling upstream systems through it."
+tableOfContents: false
+# The cards are the way on.
+next: false
+---
+
+import DocsCards from '../../../components/DocsCards.astro';
+
+<DocsCards
+  columns={3}
+  cards={[
+    {
+      title: 'Getting started',
+      href: '/getting-started/',
+      description: 'Run Warden on your laptop and tour it with the AI agent you already use.',
+    },
+    {
+      title: 'Use cases',
+      href: '/use-cases/',
+      description: 'The problems agents bring to production, and how Warden answers each one.',
+    },
+    {
+      title: 'Concepts',
+      href: '/concepts/',
+      description: 'How Warden works: credentials, providers, MCP, delegation and audit.',
+    },
+  ]}
+/>
+
+<DocsCards
+  columns={2}
+  cards={[
+    {
+      title: 'Operations',
+      description: 'Install a server, configure it, keep it running and upgrade it.',
+      links: [
+        { label: 'Install', href: '/install/' },
+        { label: 'Deploy on Kubernetes', href: '/deploy/kubernetes/' },
+        { label: 'Configure', href: '/configuration/' },
+        { label: 'Audit devices', href: '/audit-devices/' },
+        { label: 'Upgrade', href: '/upgrade/from-v0-21/' },
+      ],
+    },
+    {
+      title: 'Access',
+      description: 'Verify who is calling, grant them roles, and decide what each role may do.',
+      links: [
+        { label: 'Identity & policy', href: '/identity/' },
+        { label: 'Auth methods', href: '/auth-methods/' },
+      ],
+    },
+    {
+      title: 'Upstreams',
+      description: 'The systems agents reach through Warden, and the credentials it uses for them.',
+      links: [
+        { label: 'Providers', href: '/provider-backends/' },
+        { label: 'Credentials', href: '/credential-drivers/' },
+        { label: 'Federation', href: '/federation/' },
+      ],
+    },
+    {
+      title: 'Reference and resources',
+      description: 'Every command of the CLI, hands-on tutorials, and posts about what Warden can do.',
+      links: [
+        { label: 'CLI', href: '/cli/' },
+        { label: 'Tutorials', href: '/tutorials/' },
+        { label: 'Blog', href: '/blog/' },
+      ],
+    },
+  ]}
+/>

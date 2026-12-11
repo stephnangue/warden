@@ -107,6 +107,11 @@ check "Links: none into the removed quickstarts or agent-identity sections" \
   '/(quickstarts|agent-identity)(/|\))' \
   "$docs" ${blog[@]+"${blog[@]}"} "${skills[@]}" site/src/pages site/astro.config.mjs README.md AGENTS.md
 
+# The Kubernetes guide and the chart reference live under /deploy/kubernetes/.
+check "Links: none to the old /install/kubernetes/ and /install/helm/" \
+  '/install/(kubernetes|helm)' \
+  "$docs" ${blog[@]+"${blog[@]}"} "${skills[@]}" site/src/pages site/astro.config.mjs README.md AGENTS.md
+
 # No release ever supported a pkcs11 seal, and the gcp seal's type is
 # `gcpckms`: either stanza fails at startup. The seal pages may still name
 # `seal "pkcs11"` in prose to say it fails, so match the opening of a block,

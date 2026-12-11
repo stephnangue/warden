@@ -1,0 +1,46 @@
+---
+// Starlight draws every sidebar group as one that folds. Here a top-level group
+// that holds groups (Operations, Access, …) is a fixed heading with its sections
+// under it, and only the sections fold. Everything below the headings is still
+// Starlight's own SidebarSublist.
+//
+// Mirrors Starlight's Sidebar.astro: re-check this file on any Starlight upgrade.
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+import SidebarPersister from '@astrojs/starlight/components/SidebarPersister.astro';
+import SidebarSublist from '@astrojs/starlight/components/SidebarSublist.astro';
+import type { StarlightRouteData } from '@astrojs/starlight/route-data';
+
+type SidebarEntry = StarlightRouteData['sidebar'][number];
+
+interface Block {
+  heading?: string;
+  entries: SidebarEntry[];
+}
+
+const blocks: Block[] = [];
+for (const entry of Astro.locals.starlightRoute.sidebar) {
+  if (entry.type === 'group' && entry.entries.some((child) => child.type === 'group')) {
+    blocks.push({ heading: entry.label, entries: entry.entries });
+    continue;
+  }
+  // Neighbours outside a heading (Start here, Use cases, Concepts) share a block.
+  const last = blocks.at(-1);
+  if (last && !last.heading) last.entries.push(entry);
+  else blocks.push({ entries: [entry] });
+}
+---
+
+<SidebarPersister>
+  {
+    blocks.map(({ heading, entries }) => (
+      <div class="docs-nav-block">
+        {heading && <h2 class="docs-nav-heading">{heading}</h2>}
+        <SidebarSublist sublist={entries} nested />
+      </div>
+    ))
+  }
+</SidebarPersister>
+
+<div class="md:sl-hidden">
+  <MobileMenuFooter />
+</div>

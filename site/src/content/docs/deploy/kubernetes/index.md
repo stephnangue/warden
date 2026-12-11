@@ -2,8 +2,7 @@
 title: "Deploying Warden on Kubernetes"
 description: "End-to-end Kubernetes deployment: PostgreSQL, TLS, Vault Transit auto-unseal, first-time initialization, and day-2 operations."
 sidebar:
-  label: Kubernetes
-  order: 5
+  label: Overview
 ---
 
 This guide walks through installing Warden on a Kubernetes cluster using the
@@ -17,7 +16,7 @@ seal key for quick local testing on kind or minikube.
 
 The chart itself — how to install it, every value it exposes, and what
 `upgrade`, `rollback`, and `uninstall` do — is documented separately on
-[The Warden Helm Chart](/install/helm/).
+[The Warden Helm Chart](/deploy/kubernetes/helm/).
 
 - [Architecture overview](#architecture-overview)
 - [Prerequisites](#prerequisites)
@@ -69,7 +68,7 @@ On leader failure, a standby acquires the lock within ~10s. See the
   key configured for auto-unseal. For dev, a single shared static seal
   key carried in a Secret.
 - **`helm` 3.16+** and **`kubectl`** locally. See
-  [Installing the chart](/install/helm/#installing-the-chart) for the OCI,
+  [Installing the chart](/deploy/kubernetes/helm/#installing-the-chart) for the OCI,
   air-gapped, and from-source paths.
 - **cert-manager (optional)** — required only when `tls.certManager.enabled=true`.
   Any v1.x install works; the chart references whatever `Issuer` or
@@ -78,7 +77,7 @@ On leader failure, a standby acquires the lock within ~10s. See the
 The commands below install from the OCI registry. Substitute the local-path
 form (`./deploy/helm/warden`) if you are working from a clone, and add
 `--version` to pin the chart — see
-[Chart version vs Warden version](/install/helm/#chart-version-vs-warden-version).
+[Chart version vs Warden version](/deploy/kubernetes/helm/#chart-version-vs-warden-version).
 
 ---
 
@@ -279,7 +278,7 @@ The install above takes the chart's defaults for everything except storage,
 seal, and TLS. The values most deployments also change — `replicaCount`,
 `image.tag`, `resources`, `topologySpreadConstraints`, `tls.requireClientCert`,
 and the audit destination — are documented in
-[Values reference](/install/helm/#values-reference).
+[Values reference](/deploy/kubernetes/helm/#values-reference).
 
 ---
 
@@ -351,7 +350,7 @@ The only required input is `tls.certManager.issuerRef.name` — the chart does
 **not** create the Issuer, since that is environment policy and typically lives
 in a different namespace. The rendered `Certificate`'s DNS names, duration,
 renewal window, and key algorithm are covered in
-[TLS values](/install/helm/#tls-tls).
+[TLS values](/deploy/kubernetes/helm/#tls-tls).
 
 ### Production: Vault PKI or internal CA
 
@@ -505,7 +504,7 @@ helm upgrade warden oci://ghcr.io/stephnangue/charts/warden \
   -n warden -f your-values.yaml
 ```
 
-See [Upgrading the release](/install/helm/#upgrading-the-release) for pinning
+See [Upgrading the release](/deploy/kubernetes/helm/#upgrading-the-release) for pinning
 and for the `--reuse-values` form.
 
 The StatefulSet has `checksum/config` and (when present) `checksum/credentials`
@@ -601,7 +600,7 @@ recoverable — especially the Postgres data and the seal token.
 
 `helm uninstall` removes only the chart-rendered objects. The namespace,
 operator-managed Secrets, and PostgreSQL are intentionally left alone — see
-[Uninstalling](/install/helm/#uninstalling) for the exact inventory.
+[Uninstalling](/deploy/kubernetes/helm/#uninstalling) for the exact inventory.
 
 ```bash
 helm uninstall warden -n warden
@@ -662,7 +661,7 @@ If you want to redeploy later against the same data, stop after
 ### Rolling back without uninstalling
 
 To undo a chart upgrade without losing any state, use `helm rollback` — see
-[Rolling back](/install/helm/#rolling-back).
+[Rolling back](/deploy/kubernetes/helm/#rolling-back).
 
 ---
 
@@ -736,4 +735,4 @@ the production image by design.
 ### Chart and `helm` command failures
 
 Preflight value errors and `helm test` failures are covered in
-[Troubleshooting the chart](/install/helm/#troubleshooting-the-chart).
+[Troubleshooting the chart](/deploy/kubernetes/helm/#troubleshooting-the-chart).

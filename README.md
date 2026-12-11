@@ -147,7 +147,7 @@ See [the architecture overview](https://wardengateway.com/architecture/) for War
 
 A first-party Helm chart deploys Warden as a 3-replica HA cluster on any Kubernetes 1.27+ cluster — bring your own Postgres, your own TLS certificate, and either a Vault Transit endpoint for auto-unseal or a static seal key for development. The chart ships production-leaning defaults; a quickstart values file shrinks the install to a single replica for kind or minikube.
 
-See [the chart reference](https://wardengateway.com/install/helm/) for the values it exposes, and [the Kubernetes guide](https://wardengateway.com/install/kubernetes/) for the full deployment walkthrough.
+See [the chart reference](https://wardengateway.com/deploy/kubernetes/helm/) for the values it exposes, and [the Kubernetes guide](https://wardengateway.com/deploy/kubernetes/) for the full deployment walkthrough.
 
 ## Contributing
 
