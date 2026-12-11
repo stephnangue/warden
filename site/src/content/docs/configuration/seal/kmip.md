@@ -34,4 +34,4 @@ seal "kmip" {
 ## See Also
 
 - [Seal and Unseal](/concepts/seal-unseal/) — the barrier model and initialization.
-- [Seal configuration](/configuration/seal/) — common parameters and other seal types.
+- [Seal configuration](/configuration/seal/) — the other seal types.

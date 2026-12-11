@@ -3,6 +3,7 @@ title: "The Warden Helm Chart"
 description: "Chart reference for the first-party Warden Helm chart: installation methods, values, versioning, upgrades, rollback, and uninstall semantics."
 sidebar:
   label: Helm chart
+updated: v0.23
 ---
 
 Warden publishes a first-party Helm chart at
@@ -10,8 +11,8 @@ Warden publishes a first-party Helm chart at
 This page is the chart reference — where to get it, which values matter, and what
 `upgrade`, `rollback`, and `uninstall` actually do.
 
-For the end-to-end deployment story — PostgreSQL, TLS, auto-unseal, first-time
-initialization, and day-2 runbooks — see
+For the end-to-end deployment story — PostgreSQL, TLS, auto-unseal, the first
+start, and day-2 runbooks — see
 [Deploying Warden on Kubernetes](/deploy/kubernetes/).
 
 - [Installing the chart](#installing-the-chart)
@@ -78,7 +79,7 @@ helm install warden ./warden/deploy/helm/warden \
   -f your-values.yaml
 ```
 
-The source tree also carries `values-dev.yaml`, a single-replica profile for kind
+The chart also carries `values-dev.yaml`, a single-replica profile for kind
 or minikube — see the
 [dev quickstart](/deploy/kubernetes/#dev-quickstart-on-kind).
 
@@ -172,25 +173,89 @@ which is commented. The values below are the ones most deployments touch.
 
 ### Required input
 
-Every install must resolve three things: where the data lives, how the barrier
-key is protected, and what certificate the listener serves.
+Every install must resolve four things: where the data lives, how the barrier
+key is protected, what certificate the listener serves, and who may operate Warden.
 
 | Value | Notes |
 |---|---|
+| `bootstrap.hcl` | Who may operate Warden: the body of the [`bootstrap` block](/configuration/bootstrap/). See [below](#who-may-operate-warden). |
+| `storage.type` | `postgres` (default) or `pebbledb`. It can't change after the install. |
 | `storage.existingSecret` | Secret holding the full `postgres://` URL under `storage.connectionUrlKey` (default `connection_url`). Recommended. |
 | `storage.connectionUrl` | Literal URL instead. The chart creates its own Secret. Avoid in production — values files are rarely encrypted. |
-| `seal.type` | `transit` (default) or `static`. Transit auto-unseals on every restart; static requires manual unseal. |
+| `seal.type` | `transit` (default) or `static`. A restarted pod unseals itself with either. Prefer transit in production: a static seal keeps its key in a Secret of this cluster. |
 | `seal.transit.address` / `.keyName` | Both required when `seal.type=transit`. |
 | `seal.transit.existingSecret` | Secret holding the Vault token under `seal.transit.tokenKey` (default `token`). A literal `seal.transit.token` works instead — avoid in production. One of the two is required. |
-| `seal.static.existingSecret` / `.keyId` | Required when `seal.type=static`. The Secret's `current_key` is projected to `/seal/key`. |
-| `tls.existingSecret` | A `kubernetes.io/tls` Secret, optionally with `ca.crt`. |
+| `seal.static.existingSecret` / `.keyId` | Required when `seal.type=static`. The Secret's `current_key` is projected to `/seal/key`, and read byte for byte: it must not end with a line break. |
+| `tls.existingSecret` | A Secret with `tls.crt`, `tls.key` and `ca.crt`. All three are needed: a pod doesn't start without `ca.crt`. |
 | `tls.certManager.enabled` | Alternative to `tls.existingSecret` — mutually exclusive, preflight rejects both. |
+
+The chart mounts each Secret read-only, only the key it needs, and the configuration refers to
+it as a file. No secret is in the ConfigMap or in an environment variable.
+
+### Who may operate Warden
+
+`bootstrap.hcl` is what goes between `bootstrap {` and `}` in a
+[server configuration](/configuration/bootstrap/). With it, the cluster initializes itself and
+mints no root token. A file that the block reads comes from a Secret or a ConfigMap named in
+`bootstrap.files`, and is mounted at `/bootstrap/<name>/<key>`:
+
+```yaml
+bootstrap:
+  files:
+    - name: oidc
+      secret: warden-oidc          # its key client_secret
+  hcl: |
+    auth "oidc" "operators" {
+      config = {
+        oidc_discovery_url    = "https://login.example.com"
+        client_id             = "warden"
+        client_secret         = "file:///bootstrap/oidc/client_secret"
+        allowed_redirect_uris = ["http://localhost/oidc/callback"]
+        facts                 = { groups = "idp_groups" }
+      }
+    }
+
+    group "platform-admins" {
+      roles = ["warden-admin"]
+      rules = [{ mount = ["auth/operators/"], idp_groups = ["platform"] }]
+    }
+```
+
+Changing it restarts the pods one at a time. Leaving it empty changes nothing that an earlier
+block declared. A body that holds only a comment takes everything back.
+
+### One pod, with no database
+
+`storage.type: pebbledb` installs a single pod that keeps its data on a volume:
+
+```yaml
+replicaCount: 1
+
+storage:
+  type: pebbledb
+  pebbledb:
+    size: 10Gi
+    storageClass: ""     # empty: the cluster's default
+```
+
+- **There is no HA.** Warden is down while its pod restarts, on every upgrade and node drain.
+  More than one replica is refused.
+- **The volume outlives the release.** The claim is `data-<fullname>-0`, and uninstalling keeps
+  it. Use block storage, not NFS.
+- **Choose it at install time.** Nothing moves the data between storage types, and the chart
+  refuses the change on an existing release.
+
+:::note[What was tested]
+Tested on kind: the pod keeps its data when it is replaced, through a `helm upgrade`, and
+through an uninstall and a reinstall. Not yet tested on a managed cluster (GKE, EKS, AKS), nor
+with a volume that moves to another node.
+:::
 
 ### Commonly overridden
 
 | Value | Default | Notes |
 |---|---|---|
-| `replicaCount` | `3` | HA election runs on PostgreSQL advisory locks, so any count works — there is no quorum to satisfy. |
+| `replicaCount` | `3` | The active node is elected with a lock row in PostgreSQL, so any count works — there is no quorum to satisfy. |
 | `image.tag` | `""` → `v<appVersion>` | Pin a Warden binary independently of the chart. |
 | `resources` | 100m CPU / 256Mi request, 512Mi limit | Raise for high-throughput deployments. |
 | `topologySpreadConstraints` | one zone constraint, `ScheduleAnyway` | Tighten to `DoNotSchedule` when you have guaranteed multi-zone capacity. |
@@ -200,7 +265,7 @@ key is protected, and what certificate the listener serves.
 | `logLevel` / `logFormat` | `info` / `json` | |
 | `ipBindingPolicy` | `optional` | `disabled`, `optional`, or `required`. |
 | `probes.startup.failureThreshold` | `30` (× 5s = 150s) | Raise if your certificate issuer is slow — see [the pod-startup race](/deploy/kubernetes/#pod-startup-race). |
-| `extraEnv` | `[]` | Extra variables for `{{ env "..." }}` placeholders in the HCL. |
+| `extraEnv` | `[]` | Extra environment variables, such as one an `env://` reference in `bootstrap.hcl` reads. |
 
 ### TLS (`tls.*`)
 
@@ -231,25 +296,22 @@ capabilities dropped.
 
 ## Upgrading the release
 
-```bash
-helm upgrade warden oci://ghcr.io/stephnangue/charts/warden \
-  -n warden -f your-values.yaml
-```
-
-To move the Warden binary without changing the chart:
+Read the release's upgrade guide first, such as
+[Upgrading from v0.22.0](/upgrade/from-v0-22/). Then:
 
 ```bash
 helm upgrade warden oci://ghcr.io/stephnangue/charts/warden \
-  -n warden --reuse-values \
-  --set image.tag=v0.23.0
+  --version 0.4.0 -n warden -f your-values.yaml
 ```
 
-Both trigger the same rolling restart. For what that restart does to a live
-cluster — and when it is safe — see
-[Upgrades](/deploy/kubernetes/#upgrades).
+This also moves Warden to the version the chart was released with. For what the rolling
+restart does to a live cluster, see [Upgrades](/deploy/kubernetes/#upgrades).
 
-Check the [upgrade guides](/upgrade/from-v0-19/) before moving a server binary
-across a release that changes configuration or policy syntax.
+:::caution[Don't use `--reuse-values` across chart versions]
+It keeps the old chart's defaults, so a setting the new chart added is missing. From a chart
+older than 0.4.0, Helm stops on `nil pointer evaluating interface {}.hcl` and changes nothing.
+Pass your values file, or use `--reset-then-reuse-values` with Helm 3.14 or later.
+:::
 
 ---
 
@@ -265,6 +327,10 @@ helm rollback warden <revision> -n warden
 This re-renders the previous values and triggers a rolling restart bounded by the
 PodDisruptionBudget. The cluster does not need to be sealed, re-initialized, or
 re-keyed — all state lives in PostgreSQL, which the chart never touches.
+
+When the rollback also takes Warden to an older version, read
+[Going back](/upgrade/from-v0-22/#going-back-to-v0220) first: stop every pod, and then roll
+back.
 
 ---
 
@@ -283,11 +349,11 @@ Everything else is deliberately outside that scope and survives:
 
 - the namespace
 - operator-managed Secrets (`warden-tls`, `warden-db`, `warden-seal-token`)
-- PostgreSQL and its data
+- PostgreSQL and its data, or the volume of a `pebbledb` release
 - the Vault Transit key
 
-That is what makes a reinstall against the same database and seal pick the
-cluster back up without re-running `sys/init`. For deleting those on purpose, in
+That is what makes a reinstall against the same data and seal pick the
+cluster back up. For deleting those on purpose, in
 the right order, see
 [Production cleanup](/deploy/kubernetes/#production-cleanup).
 
@@ -306,16 +372,24 @@ The chart's preflight validator emits the specific message:
 - `seal.transit.address is required when seal.type=transit` — Transit auto-unseal
   needs a Vault endpoint.
 - `seal.type must be 'transit' or 'static'` — typo in `--set seal.type=`.
+- `storage.type=pebbledb has no HA` — set `replicaCount` to `1`.
+- `this release was installed with storage.type=…` — the storage type can't change. Install
+  another release.
+- `bootstrap.hcl is the body of the bootstrap block` — remove `bootstrap {` and `}` from the
+  value. The chart writes them.
+- `nil pointer evaluating interface {}.hcl` — an upgrade with `--reuse-values`: see
+  [Upgrading the release](#upgrading-the-release).
+
+The chart doesn't check the block itself. The server does, when a pod starts.
 
 Setting both `tls.existingSecret` and `tls.certManager.enabled=true` is also
 rejected; pick one.
 
 ### `helm test` fails with connection_refused
 
-The test pod hits the `warden` API Service. If no pods are Ready — commonly
-because [initialization](/deploy/kubernetes/#first-time-initialization) has not
-run yet — the Service has no endpoints and the request fails. Run `helm test`
-after the init flow completes.
+The test pod hits the `warden` API Service. If no pods are Ready, the Service has no
+endpoints and the request fails. Wait for the [first start](/deploy/kubernetes/#first-start)
+to finish, then run `helm test`.
 
 ### Pods start but never become Ready
 

@@ -1,5 +1,6 @@
 ---
 title: "High Availability"
+updated: v0.23
 next:
   label: "Install Warden"
 ---
@@ -25,8 +26,8 @@ same database.
 ## Leader Election
 
 Leadership is a **lock** in the database. With `ha_enabled` on the
-[PostgreSQL](/concepts/storage/) backend, nodes contend for a single advisory lock (the
-`ha_table`); whoever holds it is the active leader, and its identity and address
+[PostgreSQL](/concepts/storage/) backend, nodes contend for a single lock row in the
+`ha_table`; whoever holds it is the active leader, and its identity and address
 are recorded in the lock so the others can find it.
 
 The lock is time-bound, using the **database's own clock** as the single source
@@ -75,8 +76,8 @@ A **sealed** node will not contend for the lock — it cannot serve requests, so
 must never become leader. This guarantees the active node is always one that can
 actually do work, and it is why **[auto-unseal](/concepts/seal-unseal/) matters for HA**:
 a standby has to be unsealed to be promotable, so for failover to be automatic,
-every node must unseal itself on startup without a human. A cluster built on
-Shamir (no auto-unseal) cannot fail over unattended.
+every node must unseal itself on startup without a human. The deprecated Shamir seal never
+unseals after a restart, so don't build a cluster on it.
 
 ## Cluster Communication
 
@@ -97,7 +98,7 @@ api_addr     = "https://node-a.example.com:8400"   # client-facing, advertised t
 cluster_addr = "https://node-a.example.com:8401"   # inter-node mTLS
 
 storage "postgres" {
-  connection_url = "postgres://warden:password@db:5432/warden?sslmode=require"
+  connection_url = "env://WARDEN_POSTGRES_URL"
   ha_enabled     = "true"
 }
 ```
@@ -112,6 +113,11 @@ storage "postgres" {
 Each node sets its own `api_addr`/`cluster_addr` and points at the shared
 database. Warden detects HA capability automatically and runs active/standby;
 `disable_clustering = true` opts out even when the backend supports it.
+
+Everything else is the same on every node: the [seal](/configuration/seal/), and the
+[`bootstrap` block](/configuration/bootstrap/), which the node that becomes active applies.
+The nodes of a new cluster can start in any order, or all at once.
+[Set up your first server](/deploy/#3-for-a-team) has a complete configuration.
 
 ## Observing the Cluster
 
@@ -133,11 +139,11 @@ This is the graceful way to drain a node for maintenance without waiting for a
 lock to time out.
 
 ```bash
-# root token, or a token whose policy grants sudo on sys/step-down
-warden write sys/step-down
+warden login
+warden -role=warden-admin write sys/step-down
 ```
 
-The endpoint is a root path: it needs the root token or a policy that grants
+The endpoint is a root path: it needs `warden-admin`, or a role whose policy grants
 `sudo` with `update` on `sys/step-down`. It is served in the root namespace only:
 a request that names a namespace, by path or by `X-Warden-Namespace`, is refused
 with a 400. A step-down sent to a standby is forwarded to the active node. The

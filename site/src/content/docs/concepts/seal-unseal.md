@@ -1,5 +1,6 @@
 ---
 title: "Seal and Unseal"
+updated: v0.23
 ---
 
 Everything Warden persists is encrypted at rest behind a **barrier**. When Warden
@@ -50,17 +51,17 @@ The **seal** is the mechanism that guards the root key. For any real deployment
 Warden runs with an **auto-unseal** seal: the root key is stored encrypted by an
 external **key-management service or HSM**, and at startup Warden asks that
 service to decrypt it — no human in the loop. A restarted node recovers on its
-own. (The [`shamir`](#the-shamir-seal) seal is the *default* when no seal stanza
-is configured, but it does not auto-unseal — see below.)
+own. The one exception is the deprecated [`shamir`](#the-shamir-seal) seal, which a server
+uses when no seal stanza is configured.
 
 The server drives this at boot in a retry loop: it repeatedly asks its configured
 seal for the stored root key until the KMS responds, then opens the barrier. A
 KMS that is briefly unreachable just delays unseal; the node keeps trying rather
 than failing.
 
-> **Configure an auto-unseal seal for any real deployment.** It is what lets a
-> node — or a whole [HA](/concepts/high-availability/) cluster — come up without an
-> operator present to feed it a key.
+> **Choose the seal before the first start.** The seal of a running cluster can't be
+> changed. Its key can be rotated, at the KMS or in the [`static`](/configuration/seal/static/)
+> stanza.
 
 Supported seal types (the `type` label of the [seal stanza](#configuring-the-seal)):
 
@@ -72,70 +73,40 @@ Supported seal types (the `type` label of the [seal stanza](#configuring-the-sea
 | `azurekeyvault` | Azure Key Vault |
 | `ocikms` | Oracle Cloud KMS |
 | `kmip` | A KMIP server |
-| `static` | A static key supplied directly in the config (`current_key` / `current_key_id`, with optional `previous_*` for rotation) |
-| `shamir` | Shamir secret sharing (the root key split into shares) — see below |
+| `static` | A key you keep yourself, read from a file or the environment (`current_key` / `current_key_id`, with optional `previous_*` for rotation) |
+| `shamir` | Shamir secret sharing. Deprecated — see below |
 
 ## Initialization
 
-A new server is **initialized once**. Initialization generates the root key,
-sets up the barrier, and issues the first [root token](/identity/tokens/):
+A new cluster is **initialized once**: the root key is generated, encrypted by the seal and
+stored, and the barrier is set up.
 
-```bash
-warden operator init
-```
+With a [`bootstrap` block](/configuration/bootstrap/) in its configuration, a server does this
+by itself at its first start. Nobody runs a command, and it mints no root token and no
+recovery key. The block says who may operate Warden, and they sign in. In a cluster, one node
+initializes the storage and the others join it, whatever the order they start in.
 
-Useful flags:
-
-| Flag | Default | Purpose |
-|------|---------|---------|
-| `-secret-shares` | `5` | Number of shares to split the unseal key into. |
-| `-secret-threshold` | `3` | Shares required to reconstruct it. |
-| `-recovery-shares` | `5` | Recovery-key shares (auto-unseal mode). |
-| `-recovery-threshold` | `3` | Recovery shares required. |
-| `-pgp-keys` / `-recovery-pgp-keys` | — | PGP keys to encrypt each returned share. |
-| `-root-token-pgp-key` | — | PGP key to encrypt the returned root token. |
-
-With an auto-unseal seal configured, `init` returns a set of **recovery keys**
-(Shamir-split, for break-glass) and the **root token**, and the server then
-unseals itself from the KMS. Store the recovery keys and root token securely and
-out of band — they are shown once. Encrypt them per-recipient with `-pgp-keys` /
-`-root-token-pgp-key` so no single operator sees a usable key.
+Without the block, the server waits for someone to run
+[`warden operator init`](/cli/operator/#operator-init), which prints a
+[root token](/identity/tokens/#the-root-token) and recovery keys. This is **deprecated**, and
+v0.24.0 removes it.
 
 ## The Shamir Seal
 
-`shamir` is the **default** seal: if the configuration declares no `seal` stanza
-at all, Warden uses it. It takes no configuration of its own —
+`shamir` is what a server uses when its configuration declares no `seal` stanza. It is
+**deprecated**, and v0.24.0 refuses to start without a `seal` stanza.
 
-```hcl
-seal "shamir" {}   # equivalent to declaring no seal stanza at all
-```
-
-Rather than delegate to an external service, a Shamir seal protects the root key
-with **Shamir secret sharing**: the key is split into `secret_shares` pieces, of
-which `secret_threshold` are required to reconstruct it. The shares produced at
-[initialization](#initialization) are handed to separate key holders so that no
-one person can recover the key alone — the classic *M-of-N* custody model. The
-same algorithm splits the recovery keys under an auto-unseal seal.
-
-A Shamir seal differs from the auto-unseal seals in one operational way that
-matters: it stores no wrapping key the server can fetch for itself, so a
-Shamir-sealed node does **not** unseal automatically at startup the way a
-KMS-, HSM-, or `static`-backed node does. The threshold of shares is held by
-operators, off the machine, by design.
-
-> **For an unattended deployment, configure an auto-unseal seal.** Auto-unseal
-> (`static`, `awskms`, `transit`, and the rest) is what lets a node — or a whole
-> [HA](/concepts/high-availability/) cluster — restart and open its barrier without a
-> human present. Shamir keeps the key in human hands, which is its strength for
-> custody and its cost for automation.
+It splits the root key into shares for several people to hold, but Warden has no call that
+takes the shares back. A server on this seal stays sealed after its first restart. See
+[Shamir](/configuration/seal/shamir/) for how to leave it.
 
 ## Sealing
 
 Sealing wipes the root key and keyring from memory; the server returns to the
 sealed state and storage is unreadable until the next unseal. Warden seals itself
 on shutdown and on a fatal error during unseal, so a failed startup never leaves
-the barrier half-open. Re-securing a node is therefore just a restart away from a
-clean sealed state.
+the barrier half-open. To keep a node sealed, stop it: with an auto-unseal seal, a restart
+opens it again.
 
 ## Configuring the Seal
 
@@ -150,8 +121,7 @@ seal "awskms" {
 ```
 
 Each type takes its own connection and credential keys (endpoints, key
-identifiers, TLS material). A stanza can also be marked `disabled` to designate a
-previous seal as a migration source when moving from one KMS to another. For every
+identifiers, TLS material). For every
 seal type and its keys, see [Configuration → Seal](/configuration/seal/).
 
 ## Dev Mode
@@ -165,5 +135,6 @@ exactly why dev mode is never for production.
 
 - [Storage](/concepts/storage/) — the backend the barrier encrypts.
 - [High Availability](/concepts/high-availability/) — why auto-unseal matters for a cluster.
-- [Tokens](/identity/tokens/) — the root token that initialization issues.
+- [Bootstrap](/configuration/bootstrap/) — the block a new cluster initializes itself from.
+- [Operator access](/operate/operator-access/) — leaving the root token behind.
 - [Dev Server](/concepts/dev-server/) — auto-init and auto-unseal for local work.

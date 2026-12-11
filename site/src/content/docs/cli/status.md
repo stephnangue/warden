@@ -46,5 +46,5 @@ warden status >/dev/null 2>&1 && echo "ready" || echo "not ready (exit $?)"
 
 - [Seal / Unseal](/concepts/seal-unseal/) — what sealed vs. unsealed means.
 - [High Availability](/concepts/high-availability/) — leader/standby state.
-- [`warden operator init`](/cli/operator/) — initialize an uninitialized server.
+- [Bootstrap](/configuration/bootstrap/) — the block an uninitialized server initializes itself from.
 - [CLI overview](/cli/) — global flags, output formats, exit codes.

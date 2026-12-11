@@ -1,29 +1,35 @@
 ---
 title: "Shamir Seal"
+deprecated: v0.23
 ---
 
 > `seal "shamir"`
 
-`shamir` is the **default** seal — declaring no `seal` stanza is equivalent to
-`seal "shamir" {}`, and it takes no configuration of its own:
+:::caution[Deprecated, removed in v0.24.0]
+Don't start a new server on this seal. Declare a [seal that unseals by
+itself](/configuration/seal/) instead.
+:::
 
-```hcl
-seal "shamir" {}
+`shamir` is what a server uses when its configuration has no `seal` stanza. It splits the
+root key into shares at `warden operator init`, and a threshold of them would be needed to
+unseal.
+
+**Warden has no unseal call**, so nothing takes these shares. A server on this seal works
+until its first restart, and then stays sealed, with data that can't be read. At the start,
+and under `-validate-config`, the server warns:
+
+```
+no seal block: the server uses the Shamir seal, which is deprecated
 ```
 
-Rather than delegate to an external service, a Shamir seal splits the root key
-into shares at [initialization](/concepts/seal-unseal/#initialization); a threshold
-of them must be supplied to unseal. The number of shares and the threshold are set
-with `warden operator init` (`-secret-shares`, `-secret-threshold`), not in the
-config file.
+## Leave it
 
-A Shamir seal stores no wrapping key the server can fetch for itself, so a
-Shamir-sealed node does **not** unseal automatically at startup — the threshold of
-shares is held by operators, off the machine, by design. For an unattended node or
-[HA cluster](/concepts/high-availability/), configure an
-[auto-unseal seal](/configuration/seal/) instead.
+The seal of a running cluster can't be changed. Set up a new cluster, with a
+[seal](/configuration/seal/) and a [`bootstrap` block](/configuration/bootstrap/), then create
+your mounts, policies, roles and groups there, before this one restarts.
+[Set up your first server](/deploy/) has complete configurations.
 
 ## See Also
 
+- [Seal configuration](/configuration/seal/) — the seals to choose from.
 - [Seal and Unseal](/concepts/seal-unseal/) — the barrier model and initialization.
-- [Seal configuration](/configuration/seal/) — the auto-unseal alternatives.

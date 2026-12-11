@@ -25,9 +25,9 @@ export WARDEN_TOKEN=wds.xxxxxxxxxxxxxxxxxxxx
 warden status
 ```
 
-A first token comes from [`warden operator init`](/cli/operator/), which
-prints a root token and an `export WARDEN_TOKEN=…` line to paste. People sign
-in with [`warden login`](/cli/login/) instead.
+People don't set a token: they sign in with [`warden login`](/cli/login/). A
+new server lets in the people its [`bootstrap` block](/configuration/bootstrap/)
+names.
 
 ## How the CLI picks a credential
 
@@ -210,7 +210,7 @@ a `{"error":{"code":…,"message":…,"hint":…}}` envelope on stderr.
 | [`server`](/cli/server/) | Start a Warden server. |
 | [`status`](/cli/status/) | Show initialization, seal, and HA state. |
 | [`dev`](/cli/dev/) | Mint playground identities, read its audit log, and print its tour. |
-| [`operator`](/cli/operator/) | Administrative operations — initialize and generate a root token. |
+| [`operator`](/cli/operator/) | Check or revoke the root token; initialize a server by hand (deprecated). |
 
 ### Auth, audit & policy
 

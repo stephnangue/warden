@@ -1,15 +1,18 @@
 ---
 title: "Configuration"
+updated: v0.23
 ---
 
 A production Warden server is driven by an **HCL configuration file** — or a
 directory of them, merged in order. The file declares the server's [storage
 backend](/configuration/storage/), one or more [listeners](/configuration/listener/),
-the [seal](/configuration/seal/) that guards the barrier, any startup [audit
+the [seal](/configuration/seal/) that guards the barrier, [who may operate
+Warden](/configuration/bootstrap/), any startup [audit
 devices](/configuration/audit/), and a set of top-level parameters covering
 logging, cluster addressing, and rotation bounds.
 
-This section is the key-by-key reference for that file. See
+This section is the key-by-key reference for that file. For complete files to start from,
+see [Set up your first server](/deploy/). See
 [`warden server`](/cli/server/) for how the server is launched and
 [Concepts](/concepts/) for the ideas each stanza builds on.
 
@@ -29,11 +32,44 @@ warden server --config-dir=/etc/warden/conf.d
 `--config` and `--config-dir` are mutually exclusive, and one of them is required
 unless the server is started with `--dev` (see [Dev Server](/concepts/dev-server/)).
 When a directory is merged, later files override earlier ones and block stanzas
-are replaced wholesale.
+are replaced wholesale. The [`bootstrap`](/configuration/bootstrap/) block is the exception:
+a second one in another file is an error.
 
 Unknown attributes and blocks are dropped rather than rejected, so a newer config
 stays loadable on an older binary; the server logs a warning for each one it
-ignores.
+ignores. The `bootstrap` block is the exception here too: it refuses a setting it doesn't
+know.
+
+Check a configuration before you start a server on it:
+
+```bash
+warden server --config=/etc/warden/config.hcl -validate-config
+```
+
+It prints each error with its line and exits `1` if there is one. It needs no storage, no
+network and no secret, so it can run in CI.
+
+## Secrets
+
+Keep secrets out of the file. Where a setting holds one, give a reference to it:
+
+| Form | Reads |
+|---|---|
+| `env://WARDEN_POSTGRES_URL` | the environment variable |
+| `file:///secrets/postgres-url` | the file, by its absolute path |
+
+```hcl
+storage "postgres" {
+  connection_url = "env://WARDEN_POSTGRES_URL"
+}
+```
+
+These work in the Postgres `connection_url`, in the credentials of the
+[seals](/configuration/seal/) and of the [signer](/configuration/signer/), and in the
+[`bootstrap`](/configuration/bootstrap/#secrets-and-other-references) block. A variable that
+isn't set, a missing file and an empty one stop the start, and the message names them.
+Spaces and line breaks around the value are removed, except in the keys of a
+[static seal](/configuration/seal/static/).
 
 ## Environment variables
 
@@ -46,10 +82,9 @@ api_addr = "https://{{ env "POD_NAME" }}.warden-headless.{{ env "POD_NAMESPACE" 
 
 The `{{ env "VAR" }}` syntax is used in preference to `${VAR}` so it does not
 collide with HCL's own `${...}` interpolation, which is left untouched. A missing
-variable expands to the empty string, matching shell semantics. This is the
-recommended way to keep secrets out of the file — for example the Postgres DSN can
-be supplied out of band via the `WARDEN_PG_CONNECTION_URL` environment variable
-instead of `connection_url`.
+variable expands to the empty string, matching shell semantics. Use it for values that aren't
+secret, such as a node's own address. For a secret, a [reference](#secrets) is better: it
+tells you when the value is missing.
 
 ### Outbound proxy
 
@@ -71,7 +106,12 @@ private token endpoint, the cluster API — to `NO_PROXY`.
 log_level = "info"
 
 storage "postgres" {
-  connection_url = "postgres://warden:password@db:5432/warden?sslmode=require"
+  connection_url = "env://WARDEN_POSTGRES_URL"
+}
+
+seal "awskms" {
+  region     = "eu-west-1"
+  kms_key_id = "alias/warden-seal"
 }
 
 listener "tcp" {
@@ -79,11 +119,33 @@ listener "tcp" {
   tls_cert_file = "/certs/warden-cert.pem"
   tls_key_file  = "/certs/warden-key.pem"
 }
+
+audit "file" "default" {
+  options = { file_path = "/var/log/warden/audit.log" }
+}
+
+bootstrap {
+  auth "oidc" "operators" {
+    config = {
+      oidc_discovery_url    = "https://login.example.com"
+      client_id             = "warden"
+      client_auth           = "none"
+      allowed_redirect_uris = ["http://localhost/oidc/callback"]
+      facts                 = { groups = "idp_groups" }
+    }
+  }
+
+  group "platform-admins" {
+    roles = ["warden-admin"]
+    rules = [{ mount = ["auth/operators/"], idp_groups = ["platform"] }]
+  }
+}
 ```
 
-With no `seal` stanza the server uses the [`shamir`](/configuration/seal/shamir/)
-seal, which requires operators to supply unseal keys at startup. Configure an
-[auto-unseal seal](/configuration/seal/) for any unattended deployment.
+Always declare a [seal](/configuration/seal/), and choose it before the first start: the seal
+of a running cluster can't be changed. With no `seal` stanza the server uses the
+[`shamir`](/configuration/seal/shamir/) seal, which is deprecated and never unseals after a
+restart.
 
 ## General parameters
 
@@ -148,13 +210,16 @@ Most deployments never need to change them.
 
 | Stanza | Purpose |
 |--------|---------|
+| [`bootstrap`](/configuration/bootstrap/) | Who may operate Warden. A new cluster initializes itself from it. |
 | [`listener`](/configuration/listener/) | Where and how the server accepts API traffic (TLS, SPIFFE). |
 | [`storage`](/configuration/storage/) | The durable backend the barrier encrypts into. |
 | [`seal`](/configuration/seal/) | The mechanism that guards the barrier's root key. |
 | [`audit`](/configuration/audit/) | Audit devices registered at startup. |
+| [`signer`](/configuration/signer/) | Where the keys that sign Warden's own assertions live. |
 
 ## See Also
 
+- [Set up your first server](/deploy/) — complete files to start from.
 - [`warden server`](/cli/server/) — the flags that pass a config file or directory.
 - [Concepts](/concepts/) — the ideas behind each stanza.
 - [High Availability](/concepts/high-availability/) — clustering and the tuning parameters above.

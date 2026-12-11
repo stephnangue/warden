@@ -13,14 +13,14 @@ key locally.
 ```hcl
 signer "transit" {
   address    = "https://bao.example.com:8200"
-  token      = "{{ env "WARDEN_OIDC_SIGNER_TOKEN" }}"
+  token      = "env://WARDEN_OIDC_SIGNER_TOKEN"
   mount_path = "transit"
 }
 ```
 
 Warden signs with keys named `<key_name_prefix>-<alg>` (e.g. `warden-oidc-rs256`) under
-the given transit mount. Keep the token out of the file with [environment-variable
-interpolation](/configuration/#environment-variables), as above.
+the given transit mount. Keep the token out of the file with a
+[reference](/configuration/#secrets), as above.
 
 ## Parameters
 
@@ -28,7 +28,7 @@ interpolation](/configuration/#environment-variables), as above.
 |-----|---------|-------------|
 | `mount_path` | *(required)* | Transit mount that holds the signing keys, e.g. `transit`. |
 | `address` | *(from the API client env)* | Address of the Transit server. Falls back to the standard client environment when unset. |
-| `token` | *(falls back to `VAULT_TOKEN`)* | Token used to authenticate to the Transit server. Prefer env interpolation. |
+| `token` | *(falls back to `VAULT_TOKEN`)* | Token used to authenticate to the Transit server. Prefer an `env://` or `file://` reference. |
 | `key_name_prefix` | `warden-oidc` | Prefix for the per-algorithm signing keys (`<prefix>-rs256`, `<prefix>-es256`). |
 | `namespace` | *(none)* | Namespace on the Transit server, if applicable. |
 | `request_timeout` | *(client default)* | Go duration bounding each KMS signing call. |

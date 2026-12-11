@@ -56,19 +56,19 @@ that names the token without being usable to authenticate.
 ### The root token
 
 The **root token** is a service token carrying the built-in `root` policy, the
-root namespace and **no expiry**. It is the bootstrap identity: the credential
-that enables auth methods, writes groups, roles and policies, and configures the
-server before any other identity exists.
+root namespace and **no expiry**. It works for whoever holds it, no policy applies to it, and
+the audit log can't say who used it.
 
-- It is returned once, by `warden operator init`.
-- The [dev server](/concepts/dev-server/) has none: `warden login` signs you in
-  to it.
-- Only one root token is valid at a time.
+**A new cluster doesn't need one.** With a [`bootstrap` block](/configuration/bootstrap/) the
+server initializes itself and mints none, and operators sign in under the
+[built-in roles](/identity/built-in-roles/). The [dev server](/concepts/dev-server/) has none
+either.
 
-Because the root policy allows everything, treat the root token as a
-break-glass credential. Set up an [oidc](/auth-methods/oidc/) mount and the
-[built-in operator roles](/identity/built-in-roles/), then sign in with
-`warden login` for day-to-day work.
+Only `warden operator init` mints one, and prints it once. That command is deprecated, and
+v0.24.0 removes it, with the root token. If your cluster has a root token, set up another way
+in and [revoke it](/operate/operator-access/#leave-the-root-token-behind). For emergencies, the
+[`warden-root` role](/operate/operator-access/#get-back-in) replaces it: it is granted to a
+person, and ends by itself.
 
 ## Tickets
 

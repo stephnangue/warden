@@ -55,9 +55,9 @@ pipeline — see [Building from source](/install/binary/#building-from-source).
 | Path | Choose this when |
 |---|---|
 | **[Binary](/install/binary/)** | You want `warden` on a laptop, a VM, or a CI runner — the client you use against every Warden, and a server for local testing. macOS, Linux, Windows. |
-| **[Docker](/install/docker/)** | You want a throwaway server with nothing on your `PATH`, or you already run a Compose stack. |
-| **[Helm](/deploy/kubernetes/helm/)** | You deploy with Helm and want the chart reference: install methods, values, versioning, upgrades, and rollback. |
-| **[Kubernetes](/deploy/kubernetes/)** | You want the end-to-end production deployment: PostgreSQL, TLS, Transit auto-unseal, first-time initialization, and day-2 runbooks. |
+| **[Docker](/install/docker/)** | You want the container image: to check it, or to try a server with nothing on your `PATH`. |
+| **[Your first server](/deploy/)** | You want a server that keeps its data: on your own machine, for a team, or set up by a pipeline. |
+| **[Kubernetes](/deploy/kubernetes/)** | You run it in production on a cluster, with the [Helm chart](/deploy/kubernetes/helm/). |
 
 ## Dev mode or a real deployment?
 
@@ -77,16 +77,20 @@ configuring anything, add `-dev-playground` and follow
 
 **A real deployment** needs four things dev mode fakes:
 
-- a PostgreSQL [storage backend](/configuration/storage/) — the only backend that supports HA
-- a TLS [listener](/configuration/listener/) — Warden requires TLS on the API port
-- a [seal](/concepts/seal-unseal/), so the barrier key is never at rest in the clear
-- a one-time `warden operator init` to generate the root token and unseal keys
+- [storage](/configuration/storage/) that lasts: PostgreSQL for several nodes, or a local
+  directory (PebbleDB) for one
+- a TLS [listener](/configuration/listener/), so that other machines can use it
+- a [seal](/configuration/seal/), so the key that protects the storage is never at rest in
+  the clear
+- a [`bootstrap` block](/configuration/bootstrap/), which says who may operate Warden
 
+[Set up your first server](/deploy/) has complete configurations to start from.
 Configuration is [HCL](/configuration/). Warden listens on **8400** for the API
 and **8401** for inter-node forwarding between cluster members.
 
 ## Next steps
 
 - [Getting started](/getting-started/) — tour the playground from the agent you already use
+- [Set up your first server](/deploy/) — one that keeps its data, and that you sign in to
 - [Concepts](/concepts/) — roles, policies, credentials, delegation
 - [CLI reference](/cli/)
