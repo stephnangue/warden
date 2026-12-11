@@ -113,6 +113,7 @@ The next release, v0.24.0, removes both.
 
 - **One failing audit device no longer refuses requests that another recorded.** The server log says when a device starts to fail and when it recovers. (#929)
 - **Audit devices close, rotate and fail cleanly.** A seal writes out what they hold, a failed rotation no longer stops a file device for good, a file that can't be written no longer takes unbounded memory, and a device is never left half enabled. A device enabled with `"enabled": false`, which locked the server out, is refused, and a stored one is loaded enabled. (#927, #933, #937, #938, #939)
+- **The server log says when a file audit device drops entries**, because its file can't be written, and how many are missing once the file works again. (#933, #1094)
 - **Disabling an audit device no longer fails a request under way.** (#1079)
 - **Two nodes can't initialize one storage at the same time**, and a node no longer unseals while another is still initializing. (#980)
 - **Stored keys are re-encrypted after the seal's key changes**, also on a cluster with no recovery key. (#984)
