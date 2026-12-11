@@ -30,13 +30,35 @@ two are Warden's own [tokens](/identity/tokens/): the root token and other
 service tokens, and the ticket a person gets from `warden login`.
 
 > **mTLS is a property of the connection.** A client certificate authenticates
-> because it is presented in the TLS handshake, by any client. A sidecar such as
-> [ghostunnel](https://github.com/ghostunnel/ghostunnel) can hold the
-> certificate for the workload, and [Robin](https://github.com/stephnangue/robin)
-> can attach a bearer JWT the same way. mTLS needs a listener configured to
-> request client certificates; it does nothing on the plain-HTTP
-> [dev server](/concepts/dev-server/) listener. See
-> [Agent Identity](/agent-identity/) for every way to present an identity.
+> because it is presented in the TLS handshake, by any client. mTLS needs a
+> listener configured to request client certificates; it does nothing on the
+> plain-HTTP [dev server](/concepts/dev-server/) listener.
+
+### An agent that holds no credential
+
+An agent doesn't have to hold the credential it is known by.
+[Agent Substrate](https://ate.dev/docs/) runs agents in sandboxes on
+Kubernetes, and everything an agent sends out passes through its egress
+gateway. The gateway presents the agent's identity to Warden, in one of two
+ways. Pick one per egress rule:
+
+- **A short-lived token.** The gateway adds a JWT that names the agent, and a
+  [`jwt`](/auth-methods/jwt/) mount checks it.
+  [Claude Code agents that act for people](/blog/claude-code-agents-act-for-people/)
+  sets this up end to end.
+- **An mTLS session.** The gateway connects with a client certificate issued to
+  that one agent: an X.509-SVID whose SPIFFE ID is
+  `spiffe://substrate-actor.local/actor/<atespace>/<name>`. A
+  [`spiffe`](/auth-methods/spiffe/) mount checks it, and the private key never
+  leaves the gateway. This is a
+  [preview feature](https://ate.dev/docs/reference/preview-gates/) from Agent
+  Substrate v1.1, `EgressClientCertificates`, which is off by default and works
+  on HTTPS rules only. Not yet verified with Warden.
+
+Outside Agent Substrate, an agent that can't present its identity itself can
+send its requests through a local proxy that does:
+[ghostunnel](https://github.com/ghostunnel/ghostunnel) with a client
+certificate, or [Robin](https://github.com/stephnangue/robin) with a JWT.
 
 ## Implicit authentication
 

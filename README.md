@@ -120,32 +120,12 @@ Agents prove who they are with the methods below; none binds a role at login, si
 
 ## Tutorials
 
-Once the playground has shown you the ideas, put them to work on real
-systems.
+Once the playground has shown you the ideas, take them further.
 
 **Governing an agent.** In the same playground: register one of the
 tour's agents, have its team sponsor it, grant its roles by name, and
 then refuse the agents nobody claimed. See
 [the tutorial](https://wardengateway.com/tutorials/identity/govern-an-agent/).
-
-**Securing agents on the workstation — from one secret on disk to
-zero.** A three-part, hands-on series that takes a local coding
-agent (Claude Code) and removes every credential from the laptop,
-one rung at a time, without changing how the agent works:
-
-- **Certificate → LLM** — the agent's model calls flow through
-  Warden under an mTLS client-certificate identity; the LLM API key
-  never touches the workstation.
-- **Certificate → LLM + MCP** — a hosted MCP server (GitHub) joins
-  the same identity, and its token never touches the workstation.
-- **SPIFFE → LLM + MCP** — the identity becomes a keyless,
-  auto-rotating SPIFFE SVID, so even the private key leaves the
-  disk. Zero long-lived credentials remain on the machine.
-
-Every rung makes the same three wins concrete — and demonstrates
-them, not just asserts them: the secret leaves the workstation, and
-each rung turns on the audit log and watches a request get denied by
-policy. See [the series](https://wardengateway.com/quickstarts/workstation/).
 
 ## Install
 

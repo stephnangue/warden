@@ -215,10 +215,6 @@ docker compose down
 
 Other services in the stack reach it as `http://warden:8400`.
 
-For a full stack with mTLS, a certificate-based agent identity, and an agent
-actually talking through Warden, see the
-[workstation quickstart](/quickstarts/workstation/01-cert-llm/).
-
 ---
 
 ## The debug image
@@ -301,4 +297,3 @@ directory and fails under `--read-only` without that tmpfs.
 - [Dev Server](/concepts/dev-server/) — flags, output, and limits
 - [Configuration](/configuration/) — listener, storage, seal, audit
 - [Kubernetes](/install/kubernetes/) — the production deployment
-- [Quickstarts](/quickstarts/workstation/)

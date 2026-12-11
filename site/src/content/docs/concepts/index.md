@@ -69,9 +69,8 @@ Warden can broker access while storing nothing.
 
 ## For AI agents
 
-- [Agent Identity](/agent-identity/) — how an agent presents its
-  identity to Warden: sidecar-presented or agent-presented, and the four
-  approaches under each.
+- [An agent that holds no credential](/identity/authentication/#an-agent-that-holds-no-credential) —
+  how Agent Substrate presents an agent's identity to Warden on its behalf.
 - [Discovery and Skills](/concepts/discovery-and-skills/) — how an agent learns, at
   runtime, what it may do and how.
 - [Delegation](/concepts/delegation/) — carrying the on-behalf-of chain into the audit
