@@ -74,24 +74,115 @@ header.header > .header {
 /* ------------------------------------------------------------------ *
  * Sidebar — HashiCorp-style: compact items, rounded hover, filled active pill.
  * ------------------------------------------------------------------ */
+/* Sizes, weights and colours are those of the Vault docs, measured 2026-12-11. */
+:root[data-theme='light'] {
+  --docs-nav-heading: #3b3d45;
+  --docs-nav-text: #656a76;
+  --docs-nav-bar: rgba(101, 106, 118, 0.2);
+}
+:root[data-theme='dark'] {
+  --docs-nav-heading: #d5d7db;
+  --docs-nav-text: #b2b6bd;
+  --docs-nav-bar: rgba(178, 182, 189, 0.2);
+}
 .sidebar-content {
   padding-top: 0.5rem;
 }
-/* Group labels: small, uppercase, muted. */
-.sidebar-content .large,
-.sidebar-content summary .group-label > span {
-  font-size: 0.72rem;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--sl-color-gray-3);
+/*
+ * A top-level group (Operations, Access, …): a bold heading that does not fold,
+ * under a bar (src/components/DocsSidebar.astro).
+ */
+/* 20px on each side of the bar, counting Starlight's 1rem gap between blocks. */
+.sidebar-content .docs-nav-block + .docs-nav-block {
+  margin-top: 0.25rem;
+  border-top: 1px solid var(--docs-nav-bar);
+  padding-top: 0.93rem;
+}
+.sidebar-content .docs-nav-heading {
+  margin: 0;
+  padding: 0.32rem 0.6rem;
+  font-size: 0.8125rem;
   font-weight: 600;
+  line-height: 1.4;
+  text-transform: uppercase;
+  color: var(--docs-nav-heading);
+}
+/* A section reads like the links around it, and opens. */
+.sidebar-content summary {
+  border-radius: 0.45rem;
+  padding: 0.32rem 0.6rem;
+  line-height: 1.35;
+}
+.sidebar-content summary .group-label > .large {
+  font-size: var(--sl-text-base);
+  font-weight: 400;
+  color: var(--docs-nav-text);
+}
+@media (min-width: 50rem) {
+  .sidebar-content summary .group-label > .large {
+    font-size: var(--sl-text-sm);
+  }
+}
+.sidebar-content summary:hover .group-label > .large {
+  color: var(--sl-color-white);
+}
+.sidebar-content summary .caret {
+  font-size: 1rem;
+  color: var(--docs-nav-text);
+}
+/*
+ * New, Updated and Deprecated pages (src/lib/docsBadges.ts). The pill always
+ * carries the word, so the colour says nothing alone.
+ */
+.sidebar-content a > .docs-badge {
+  --docs-badge-text: #14532d;
+  --docs-badge-bg: #dcfce7;
+  --docs-badge-border: #86efac;
+  margin-inline-start: 0.35rem;
+  padding: 0.12rem 0.4rem;
+  border: 1px solid var(--docs-badge-border);
+  border-radius: 999px;
+  background: var(--docs-badge-bg);
+  color: var(--docs-badge-text);
+  font-family: var(--sl-font);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: 0.1em;
+  white-space: nowrap;
+}
+.sidebar-content a > .docs-badge-updated {
+  --docs-badge-text: #1e3a8a;
+  --docs-badge-bg: #dbeafe;
+  --docs-badge-border: #93c5fd;
+}
+.sidebar-content a > .docs-badge-deprecated {
+  --docs-badge-text: #78350f;
+  --docs-badge-bg: #fef3c7;
+  --docs-badge-border: #fcd34d;
+}
+:root[data-theme='dark'] .sidebar-content a > .docs-badge {
+  --docs-badge-text: #86efac;
+  --docs-badge-bg: #0f2e1c;
+  --docs-badge-border: #1f6b3b;
+}
+:root[data-theme='dark'] .sidebar-content a > .docs-badge-updated {
+  --docs-badge-text: #93c5fd;
+  --docs-badge-bg: #10244a;
+  --docs-badge-border: #2a4f8f;
+}
+:root[data-theme='dark'] .sidebar-content a > .docs-badge-deprecated {
+  --docs-badge-text: #fcd34d;
+  --docs-badge-bg: #33240a;
+  --docs-badge-border: #7a5a14;
 }
 /* Nav links: rounded, compact, muted until hover/active. */
 .sidebar-content a {
   border-radius: 0.45rem;
   padding: 0.32rem 0.6rem;
   line-height: 1.35;
-  color: var(--sl-color-gray-2);
+  color: var(--docs-nav-text);
   transition: background 0.12s ease, color 0.12s ease;
 }
 .sidebar-content a:hover {

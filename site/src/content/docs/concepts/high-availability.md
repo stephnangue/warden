@@ -1,5 +1,7 @@
 ---
 title: "High Availability"
+next:
+  label: "Install Warden"
 ---
 
 A single Warden process is a single point of failure. **High availability (HA)**

@@ -3,8 +3,27 @@ import { glob } from 'astro/loaders';
 import { docsLoader } from '@astrojs/starlight/loaders';
 import { docsSchema } from '@astrojs/starlight/schema';
 
+/** A minor release as the sidebar badges name it: v0.23, not v0.23.0. */
+const minorRelease = z.string().regex(/^v\d+\.\d+$/, 'Write the minor release, such as v0.23');
+
 export const collections = {
-  docs: defineCollection({ loader: docsLoader(), schema: docsSchema() }),
+  docs: defineCollection({
+    loader: docsLoader(),
+    schema: docsSchema({
+      // The sidebar badges, drawn by src/lib/docsBadges.ts.
+      extend: z.object({
+        /** The release that brought the page. */
+        added: minorRelease.optional(),
+        /**
+         * The release that changed what the reader has to do. Not for a version
+         * pin, a link or a wording fix.
+         */
+        updated: minorRelease.optional(),
+        /** The release that deprecated what the page describes. */
+        deprecated: minorRelease.optional(),
+      }),
+    }),
+  }),
 
   // Blog posts render through standalone pages (src/pages/blog/), not Starlight.
   // Posts own their <head>, which is what lets each carry its own og:* tags and

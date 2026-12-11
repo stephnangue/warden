@@ -17,11 +17,16 @@ export default defineConfig({
       },
       favicon: '/favicon.svg',
       customCss: ['./src/styles/custom.css'],
+      // Marks new, updated and deprecated pages in the sidebar, from their
+      // frontmatter.
+      routeMiddleware: './src/lib/docsBadges.ts',
       // Starlight 0.36 offers no config for arbitrary top-nav links; overriding
       // this leaf component is the supported way to add one. See the component
       // for why SocialIcons and not Header.
       components: {
         SocialIcons: './src/components/HeaderLinks.astro',
+        // Draws the sidebar's top-level groups as fixed headings.
+        Sidebar: './src/components/DocsSidebar.astro',
       },
       // Starlight emits og:title/type/url per page; add the shared social card.
       head: [
@@ -54,42 +59,29 @@ export default defineConfig({
           href: 'https://github.com/stephnangue/warden',
         },
       ],
+      // Three sections to read first, then five groups of sections. A group is a
+      // heading that does not fold (DocsSidebar.astro); a section starts closed,
+      // and the one that holds the current page opens by itself.
       sidebar: [
         {
           label: 'Start here',
           items: [
-            { label: 'Home', link: '/' },
+            { slug: 'docs' },
             { slug: 'getting-started' },
             { slug: 'agent-flow' },
             { slug: 'architecture' },
           ],
         },
-        { label: 'Install', items: [{ autogenerate: { directory: 'install' } }] },
-        { label: 'Use cases', items: [{ autogenerate: { directory: 'use-cases' } }] },
         {
-          // The identity model, in the order a request meets it. Authenticate: a
-          // mount admits a credential and names the facts it verified. Resolve:
-          // groups turn facts (or a listed entity) into roles for this one
-          // request. Authorize: the role's policies, and their conditions, decide.
-          label: 'Identity & access',
-          items: [
-            { slug: 'identity' },
-            { slug: 'identity/authentication' },
-            { slug: 'identity/tokens' },
-            { slug: 'identity/groups' },
-            { slug: 'identity/entities' },
-            { slug: 'identity/sponsors' },
-            { slug: 'identity/roles' },
-            { slug: 'identity/policies' },
-            { slug: 'identity/cel-conditions' },
-            { slug: 'identity/human-operators' },
-            { slug: 'identity/built-in-roles' },
-          ],
+          label: 'Use cases',
+          collapsed: true,
+          items: [{ autogenerate: { directory: 'use-cases' } }],
         },
         {
           // Concepts follow the curated reading order from concepts/index.md,
           // not alphabetical.
           label: 'Concepts',
+          collapsed: true,
           items: [
             { slug: 'concepts' },
             { slug: 'concepts/dev-server' },
@@ -106,206 +98,300 @@ export default defineConfig({
           ],
         },
         {
-          // Federation & keyless identity: the OIDC issuer and the keyless
-          // credential story that builds on it. Curated reading order.
-          label: 'Federation & keyless identity',
+          label: 'Operations',
           items: [
-            { slug: 'federation' },
-            { slug: 'federation/oidc-issuer' },
-            { slug: 'federation/keyless-credentials' },
-            { slug: 'federation/keyless-model-access' },
-            { slug: 'federation/assertion-claims' },
-            { slug: 'federation/credential-chaining' },
-            { slug: 'federation/oauth-3lo-store' },
             {
-              // The signing key lives in an external KMS (also listed under
-              // Configuration, since it is a server-config stanza).
-              label: 'Signer',
+              // Getting the binary or the image. Running a server that keeps its
+              // data is Deploy.
+              label: 'Install',
+              collapsed: true,
+              items: [{ autogenerate: { directory: 'install' } }],
+            },
+            {
+              label: 'Deploy',
               collapsed: true,
               items: [
-                { slug: 'configuration/signer' },
-                { slug: 'configuration/signer/transit' },
+                {
+                  label: 'Run on Kubernetes',
+                  collapsed: true,
+                  items: [{ slug: 'deploy/kubernetes' }, { slug: 'deploy/kubernetes/helm' }],
+                },
               ],
             },
             {
-              // Push the issuer's public keys to a bucket/CDN (runtime config).
-              label: 'Publishers',
+              // Server HCL config reference, in reading order. The seal subgroup
+              // has one page per seal type.
+              label: 'Configure',
               collapsed: true,
               items: [
-                { slug: 'federation/publishers' },
-                { slug: 'federation/publishers/s3' },
-                { slug: 'federation/publishers/gcs' },
-                { slug: 'federation/publishers/azure-blob' },
-                { slug: 'federation/publishers/http-put' },
-                { slug: 'federation/publishers/local-file' },
+                { slug: 'configuration' },
+                { slug: 'configuration/listener' },
+                { slug: 'configuration/storage' },
+                {
+                  label: 'Seal',
+                  collapsed: true,
+                  items: [
+                    { slug: 'configuration/seal' },
+                    { slug: 'configuration/seal/shamir' },
+                    { slug: 'configuration/seal/awskms' },
+                    { slug: 'configuration/seal/azurekeyvault' },
+                    { slug: 'configuration/seal/gcpkms' },
+                    { slug: 'configuration/seal/transit' },
+                    { slug: 'configuration/seal/ocikms' },
+                    { slug: 'configuration/seal/kmip' },
+                    { slug: 'configuration/seal/static' },
+                  ],
+                },
+                { slug: 'configuration/audit' },
+                {
+                  label: 'Signer',
+                  collapsed: true,
+                  items: [
+                    { slug: 'configuration/signer' },
+                    { slug: 'configuration/signer/transit' },
+                  ],
+                },
+              ],
+            },
+            {
+              label: 'Operate',
+              collapsed: true,
+              items: [
+                {
+                  label: 'Audit devices',
+                  collapsed: true,
+                  items: [{ autogenerate: { directory: 'audit-devices' } }],
+                },
+              ],
+            },
+            {
+              label: 'Upgrade',
+              collapsed: true,
+              items: [{ autogenerate: { directory: 'upgrade' } }],
+            },
+          ],
+        },
+        {
+          label: 'Access',
+          items: [
+            {
+              // The identity model, in the order a request meets it. Authenticate:
+              // a mount admits a credential and names the facts it verified.
+              // Resolve: groups turn facts (or a listed entity) into roles for this
+              // one request. Authorize: the role's policies, and their conditions,
+              // decide.
+              label: 'Identity & policy',
+              collapsed: true,
+              items: [
+                { slug: 'identity' },
+                { slug: 'identity/authentication' },
+                { slug: 'identity/tokens' },
+                { slug: 'identity/groups' },
+                { slug: 'identity/entities' },
+                { slug: 'identity/sponsors' },
+                { slug: 'identity/roles' },
+                { slug: 'identity/policies' },
+                { slug: 'identity/cel-conditions' },
+                { slug: 'identity/human-operators' },
+                { slug: 'identity/built-in-roles' },
+              ],
+            },
+            {
+              label: 'Auth methods',
+              collapsed: true,
+              items: [{ autogenerate: { directory: 'auth-methods' } }],
+            },
+          ],
+        },
+        {
+          label: 'Upstreams',
+          items: [
+            {
+              // Grouped by upstream theme, mirroring the README "Supported
+              // systems" table.
+              label: 'Providers',
+              collapsed: true,
+              items: [
+                { slug: 'provider-backends' },
+                { slug: 'provider-backends/local-dev-setup' },
+                { slug: 'provider-backends/configuration' },
+                {
+                  label: 'MCP',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/mcp' },
+                    { slug: 'provider-backends/mcp_aws' },
+                    { slug: 'provider-backends/mcp-github' },
+                    { slug: 'provider-backends/mcp-slack' },
+                  ],
+                },
+                {
+                  label: 'LLM',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/anthropic' },
+                    { slug: 'provider-backends/openai' },
+                    { slug: 'provider-backends/mistral' },
+                    { slug: 'provider-backends/cohere' },
+                  ],
+                },
+                {
+                  label: 'Cloud',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/aws' },
+                    { slug: 'provider-backends/azure' },
+                    { slug: 'provider-backends/msgraph' },
+                    { slug: 'provider-backends/gcp' },
+                    { slug: 'provider-backends/alicloud' },
+                    { slug: 'provider-backends/ibmcloud' },
+                    { slug: 'provider-backends/ovh' },
+                    { slug: 'provider-backends/scaleway' },
+                    { slug: 'provider-backends/cloudflare' },
+                  ],
+                },
+                {
+                  label: 'CI/CD',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/github' },
+                    { slug: 'provider-backends/gitlab' },
+                    { slug: 'provider-backends/atlassian' },
+                    { slug: 'provider-backends/ansible_tower' },
+                    { slug: 'provider-backends/tfe' },
+                  ],
+                },
+                {
+                  label: 'Observability',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/datadog' },
+                    { slug: 'provider-backends/dynatrace' },
+                    { slug: 'provider-backends/elastic' },
+                    { slug: 'provider-backends/grafana' },
+                    { slug: 'provider-backends/honeycomb' },
+                    { slug: 'provider-backends/newrelic' },
+                    { slug: 'provider-backends/prometheus' },
+                    { slug: 'provider-backends/sentry' },
+                    { slug: 'provider-backends/splunk' },
+                  ],
+                },
+                {
+                  label: 'ITSM',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/pagerduty' },
+                    { slug: 'provider-backends/servicenow' },
+                    { slug: 'provider-backends/slack' },
+                  ],
+                },
+                {
+                  // Kubernetes, the Vault secrets backend, and databases.
+                  label: 'Infrastructure',
+                  collapsed: true,
+                  items: [
+                    { slug: 'provider-backends/kubernetes' },
+                    { slug: 'provider-backends/vault' },
+                    { slug: 'provider-backends/rds' },
+                    { slug: 'provider-backends/redshift' },
+                  ],
+                },
+                {
+                  label: 'Generic',
+                  collapsed: true,
+                  items: [{ slug: 'provider-backends/rest' }],
+                },
+              ],
+            },
+            {
+              // The credential drivers. A flat A–Z list: drivers are multi-mode, so
+              // the index page's capability matrix — not the sidebar — is the real
+              // map.
+              label: 'Credentials',
+              collapsed: true,
+              items: [
+                { slug: 'credential-drivers' },
+                { slug: 'credential-drivers/alicloud' },
+                { slug: 'credential-drivers/anthropic' },
+                { slug: 'credential-drivers/aws' },
+                { slug: 'credential-drivers/azure' },
+                { slug: 'credential-drivers/cloudflare' },
+                { slug: 'credential-drivers/elastic' },
+                { slug: 'credential-drivers/gcp' },
+                { slug: 'credential-drivers/github' },
+                { slug: 'credential-drivers/gitlab' },
+                { slug: 'credential-drivers/grafana' },
+                { slug: 'credential-drivers/vault' },
+                { slug: 'credential-drivers/ibm' },
+                { slug: 'credential-drivers/kubernetes' },
+                { slug: 'credential-drivers/local' },
+                { slug: 'credential-drivers/oauth2' },
+                { slug: 'credential-drivers/openai' },
+                { slug: 'credential-drivers/ovh' },
+                { slug: 'credential-drivers/scaleway' },
+                { slug: 'credential-drivers/apikey' },
+                { slug: 'credential-drivers/token-exchange' },
+              ],
+            },
+            {
+              // The OIDC issuer and the keyless credential story that builds on it.
+              // Curated reading order. The issuer's KMS signer is a server-config
+              // stanza, so it is listed under Configure.
+              label: 'Federation',
+              collapsed: true,
+              items: [
+                { slug: 'federation' },
+                { slug: 'federation/oidc-issuer' },
+                { slug: 'federation/keyless-credentials' },
+                { slug: 'federation/keyless-model-access' },
+                { slug: 'federation/assertion-claims' },
+                { slug: 'federation/credential-chaining' },
+                { slug: 'federation/oauth-3lo-store' },
+                {
+                  // Push the issuer's public keys to a bucket/CDN (runtime config).
+                  label: 'Publishers',
+                  collapsed: true,
+                  items: [
+                    { slug: 'federation/publishers' },
+                    { slug: 'federation/publishers/s3' },
+                    { slug: 'federation/publishers/gcs' },
+                    { slug: 'federation/publishers/azure-blob' },
+                    { slug: 'federation/publishers/http-put' },
+                    { slug: 'federation/publishers/local-file' },
+                  ],
+                },
               ],
             },
           ],
         },
         {
-          // Grouped by upstream theme, mirroring the README "Supported systems"
-          // table. Subgroups collapse by default; the active page's group opens.
-          label: 'Providers',
+          label: 'Reference',
           items: [
-            { slug: 'provider-backends' },
-            { slug: 'provider-backends/local-dev-setup' },
-            { slug: 'provider-backends/configuration' },
             {
-              label: 'MCP',
+              label: 'CLI',
               collapsed: true,
-              items: [
-                { slug: 'provider-backends/mcp' },
-                { slug: 'provider-backends/mcp_aws' },
-                { slug: 'provider-backends/mcp-github' },
-                { slug: 'provider-backends/mcp-slack' },
-              ],
-            },
-            {
-              label: 'LLM',
-              collapsed: true,
-              items: [
-                { slug: 'provider-backends/anthropic' },
-                { slug: 'provider-backends/openai' },
-                { slug: 'provider-backends/mistral' },
-                { slug: 'provider-backends/cohere' },
-              ],
-            },
-            {
-              label: 'Cloud',
-              collapsed: true,
-              items: [
-                { slug: 'provider-backends/aws' },
-                { slug: 'provider-backends/azure' },
-                { slug: 'provider-backends/msgraph' },
-                { slug: 'provider-backends/gcp' },
-                { slug: 'provider-backends/alicloud' },
-                { slug: 'provider-backends/ibmcloud' },
-                { slug: 'provider-backends/ovh' },
-                { slug: 'provider-backends/scaleway' },
-                { slug: 'provider-backends/cloudflare' },
-              ],
-            },
-            {
-              label: 'CI/CD',
-              collapsed: true,
-              items: [
-                { slug: 'provider-backends/github' },
-                { slug: 'provider-backends/gitlab' },
-                { slug: 'provider-backends/atlassian' },
-                { slug: 'provider-backends/ansible_tower' },
-                { slug: 'provider-backends/tfe' },
-              ],
-            },
-            {
-              label: 'Observability',
-              collapsed: true,
-              items: [
-                { slug: 'provider-backends/datadog' },
-                { slug: 'provider-backends/dynatrace' },
-                { slug: 'provider-backends/elastic' },
-                { slug: 'provider-backends/grafana' },
-                { slug: 'provider-backends/honeycomb' },
-                { slug: 'provider-backends/newrelic' },
-                { slug: 'provider-backends/prometheus' },
-                { slug: 'provider-backends/sentry' },
-                { slug: 'provider-backends/splunk' },
-              ],
-            },
-            {
-              label: 'ITSM',
-              collapsed: true,
-              items: [
-                { slug: 'provider-backends/pagerduty' },
-                { slug: 'provider-backends/servicenow' },
-                { slug: 'provider-backends/slack' },
-              ],
-            },
-            {
-              // Kubernetes, the Vault secrets backend, and databases.
-              label: 'Infrastructure',
-              collapsed: true,
-              items: [
-                { slug: 'provider-backends/kubernetes' },
-                { slug: 'provider-backends/vault' },
-                { slug: 'provider-backends/rds' },
-                { slug: 'provider-backends/redshift' },
-              ],
-            },
-            {
-              label: 'Generic',
-              collapsed: true,
-              items: [{ slug: 'provider-backends/rest' }],
+              items: [{ autogenerate: { directory: 'cli' } }],
             },
           ],
         },
         {
-          // A flat A–Z list: drivers are multi-mode, so the index page's
-          // capability matrix — not the sidebar — is the real map.
-          label: 'Credential drivers',
+          label: 'Resources',
           items: [
-            { slug: 'credential-drivers' },
-            { slug: 'credential-drivers/alicloud' },
-            { slug: 'credential-drivers/anthropic' },
-            { slug: 'credential-drivers/aws' },
-            { slug: 'credential-drivers/azure' },
-            { slug: 'credential-drivers/cloudflare' },
-            { slug: 'credential-drivers/elastic' },
-            { slug: 'credential-drivers/gcp' },
-            { slug: 'credential-drivers/github' },
-            { slug: 'credential-drivers/gitlab' },
-            { slug: 'credential-drivers/grafana' },
-            { slug: 'credential-drivers/vault' },
-            { slug: 'credential-drivers/ibm' },
-            { slug: 'credential-drivers/kubernetes' },
-            { slug: 'credential-drivers/local' },
-            { slug: 'credential-drivers/oauth2' },
-            { slug: 'credential-drivers/openai' },
-            { slug: 'credential-drivers/ovh' },
-            { slug: 'credential-drivers/scaleway' },
-            { slug: 'credential-drivers/apikey' },
-            { slug: 'credential-drivers/token-exchange' },
-          ],
-        },
-        { label: 'Auth methods', items: [{ autogenerate: { directory: 'auth-methods' } }] },
-        { label: 'CLI', items: [{ autogenerate: { directory: 'cli' } }] },
-        {
-          // Server HCL config reference, in reading order. The seal subgroup
-          // has one page per seal type and collapses by default.
-          label: 'Configuration',
-          items: [
-            { slug: 'configuration' },
-            { slug: 'configuration/listener' },
-            { slug: 'configuration/storage' },
             {
-              label: 'Seal',
+              // Listed one by one: autogenerate would add a folder per directory.
+              label: 'Tutorials',
               collapsed: true,
               items: [
-                { slug: 'configuration/seal' },
-                { slug: 'configuration/seal/shamir' },
-                { slug: 'configuration/seal/awskms' },
-                { slug: 'configuration/seal/azurekeyvault' },
-                { slug: 'configuration/seal/gcpkms' },
-                { slug: 'configuration/seal/transit' },
-                { slug: 'configuration/seal/ocikms' },
-                { slug: 'configuration/seal/kmip' },
-                { slug: 'configuration/seal/static' },
+                { slug: 'tutorials' },
+                { slug: 'tutorials/identity/govern-an-agent' },
+                { slug: 'tutorials/policy/mcp-tool-filtering' },
+                { slug: 'tutorials/access/mcp-role-assertion' },
+                { slug: 'tutorials/access/mcp-grade-rest-api' },
               ],
             },
-            { slug: 'configuration/audit' },
-            {
-              // The signer stanza; also surfaced under Federation.
-              label: 'Signer',
-              collapsed: true,
-              items: [
-                { slug: 'configuration/signer' },
-                { slug: 'configuration/signer/transit' },
-              ],
-            },
+            { label: 'Blog', link: '/blog/' },
           ],
         },
-        { label: 'Audit devices', items: [{ autogenerate: { directory: 'audit-devices' } }] },
-        { label: 'Tutorials', items: [{ autogenerate: { directory: 'tutorials' } }] },
-        { label: 'Upgrade', items: [{ autogenerate: { directory: 'upgrade' } }] },
       ],
     }),
   ],
