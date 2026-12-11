@@ -331,6 +331,5 @@ go build -ldflags "-s -w -X main.version=0.22.0" -o warden .
 ## Next steps
 
 - [Dev Server](/concepts/dev-server/) — the flags, the output, and its limits
-- [Quickstarts](/quickstarts/workstation/) — put an agent behind Warden
 - [Configuration](/configuration/) — the HCL a real server needs
 - [CLI reference](/cli/)

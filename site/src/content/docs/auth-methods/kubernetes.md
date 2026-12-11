@@ -321,5 +321,4 @@ A config write merges onto the stored configuration. A write that carries a key 
 - [Authentication](/identity/authentication/) — how auth mounts admit credentials, and the facts they record.
 - [Groups](/identity/groups/) and [Roles](/identity/roles/) — how an admitted workload is granted what it may do.
 - [Entities](/identity/entities/) — registering a workload in the identity store.
-- [Agent Identity](/agent-identity/) — how a workload or its sidecar presents this credential to Warden.
 - [Auth Methods](/auth-methods/) — the other auth methods Warden ships.

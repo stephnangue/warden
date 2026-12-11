@@ -51,8 +51,8 @@ pipeline — see [Building from source](/install/binary/#building-from-source).
 |---|---|
 | **[Binary](/install/binary/)** | You want `warden` on a laptop, a VM, or a CI runner — the client you use against every Warden, and a server for local testing. macOS, Linux, Windows. |
 | **[Docker](/install/docker/)** | You want a throwaway server with nothing on your `PATH`, or you already run a Compose stack. |
-| **[Helm](/install/helm/)** | You deploy with Helm and want the chart reference: install methods, values, versioning, upgrades, and rollback. |
-| **[Kubernetes](/install/kubernetes/)** | You want the end-to-end production deployment: PostgreSQL, TLS, Transit auto-unseal, first-time initialization, and day-2 runbooks. |
+| **[Helm](/deploy/kubernetes/helm/)** | You deploy with Helm and want the chart reference: install methods, values, versioning, upgrades, and rollback. |
+| **[Kubernetes](/deploy/kubernetes/)** | You want the end-to-end production deployment: PostgreSQL, TLS, Transit auto-unseal, first-time initialization, and day-2 runbooks. |
 
 ## Dev mode or a real deployment?
 
@@ -82,6 +82,5 @@ and **8401** for inter-node forwarding between cluster members.
 ## Next steps
 
 - [Getting started](/getting-started/) — tour the playground from the agent you already use
-- [Quickstarts](/quickstarts/workstation/) — put an agent behind Warden on your own machine
 - [Concepts](/concepts/) — roles, policies, credentials, delegation
 - [CLI reference](/cli/)

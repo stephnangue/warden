@@ -1,5 +1,5 @@
 ---
-title: "Identity & access"
+title: "Identity & policy"
 ---
 
 Every request that reaches Warden answers two questions before anything is

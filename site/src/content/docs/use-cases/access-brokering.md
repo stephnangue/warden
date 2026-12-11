@@ -93,5 +93,3 @@ itself, and Warden brokered the rest.
   and rotation.
 - [Authentication](/identity/authentication/) — implicit authentication and the
   credential forms an agent presents.
-- [Agent Identity](/agent-identity/) — how an agent presents the
-  identity Warden brokers from.

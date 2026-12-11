@@ -1,9 +1,7 @@
 # Cloudflare redirects (static assets read this file the same way Pages does).
-# The docs live at root paths (/concepts/, /provider-backends/, …), but "/docs"
-# is the obvious guess — and the nav labels it "Docs" — so send it to the
-# concepts guide rather than 404.
-/docs      /concepts/  301
-/docs/*    /concepts/  301
+# The docs live at root paths (/concepts/, /provider-backends/, …), and /docs/ is
+# their landing page. No rule for /docs/*: a redirect applies before the page is
+# looked up, so it would hide the landing page.
 
 # The playground is what the getting started page tours, and the name people
 # hear for it.
@@ -14,8 +12,22 @@
 # asset shadows a redirect on Pages anyway, so a rewrite here would be silently
 # inert. The installer is served from its real path: /install.sh.
 
+# Deploying on Kubernetes moved out of the install section. A browser keeps the
+# #anchor of the old URL.
+/install/kubernetes   /deploy/kubernetes/       301
+/install/kubernetes/  /deploy/kubernetes/       301
+/install/helm         /deploy/kubernetes/helm/  301
+/install/helm/        /deploy/kubernetes/helm/  301
+
 # The honeycomb credential driver was removed in v0.20.0 — its keys were wrong on
 # the wire and could be neither revoked nor expired. Keep the key in a vault and
 # chain it through the apikey driver instead. (The honeycomb *provider* is
 # unaffected and keeps its own page.)
 /credential-drivers/honeycomb   /credential-drivers/apikey   301
+
+# Two sections removed in December 2026. The READMEs of older releases and search
+# results still link to them.
+/quickstarts        /getting-started/          301
+/quickstarts/*      /getting-started/          301
+/agent-identity     /identity/authentication/  301
+/agent-identity/*   /identity/authentication/  301

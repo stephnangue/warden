@@ -406,11 +406,11 @@ mTLS client certificate on the TLS connection — which Warden resolves through
 }
 ```
 
-The agent need not hold or attach that credential itself — a **sidecar** can
-channel its identity to Warden (here a bearer JWT, so a tool like
-[Robin](https://github.com/stephnangue/robin)), leaving the agent to speak plain
-MCP to its local sidecar. See
-[Channelling Identity with a Sidecar](/identity/authentication/).
+The agent need not hold that credential itself. On
+[Agent Substrate](https://ate.dev/docs/), its MCP client sends a placeholder in
+the `Authorization` header, and the egress gateway replaces it with a short-lived
+JWT that names the agent. See
+[An agent that holds no credential](/identity/authentication/#an-agent-that-holds-no-credential).
 
 From there the agent uses MCP normally — `tools/list`, `tools/call`, and the rest
 — while Warden injects the real upstream credential and applies the policy. As

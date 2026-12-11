@@ -95,7 +95,7 @@ requests still need it, and `sys/` targets are rejected.)
 The role header also works *with* path routing: sending `X-Warden-Role` on a
 path-routed request overrides whatever role is baked into the URL. (This is a
 mechanism for clients that control their own headers — a programmatic caller, a
-sidecar, or git via `http.extraheader`. An **LLM's MCP tool call cannot** set it
+proxy, or git via `http.extraheader`. An **LLM's MCP tool call cannot** set it
 — its client's headers are fixed — so an agent selects a role by the URL
 instead; see [MCP and Non-MCP Providers](#mcp-and-non-mcp-providers).)
 
@@ -138,9 +138,8 @@ namespace needs neither. The CLI sets the header from `WARDEN_NAMESPACE`.
    credential to the auth mount named by its `auto_auth_path` config, which
    admits it and records the facts it verified and the caller's native identity
    (see [Authentication](/identity/authentication/#implicit-authentication)). The
-   caller's identity — a JWT or client certificate — is often
-   [channelled by a sidecar](/identity/authentication/)
-   (Robin or ghostunnel) rather than attached by the workload itself.
+   caller need not hold that credential: Agent Substrate's egress gateway, for
+   example, [presents it for the agent](/identity/authentication/#an-agent-that-holds-no-credential).
 2. **Resolve the role.** Warden takes the role the request names from — in order —
    the `X-Warden-Role` header, the `role/<role>/gateway/` path segment, a
    provider-specific extractor (e.g. the access-key ID in an AWS SigV4

@@ -2,8 +2,7 @@
 title: "The Warden Helm Chart"
 description: "Chart reference for the first-party Warden Helm chart: installation methods, values, versioning, upgrades, rollback, and uninstall semantics."
 sidebar:
-  label: Helm
-  order: 4
+  label: Helm chart
 ---
 
 Warden publishes a first-party Helm chart at
@@ -13,7 +12,7 @@ This page is the chart reference — where to get it, which values matter, and w
 
 For the end-to-end deployment story — PostgreSQL, TLS, auto-unseal, first-time
 initialization, and day-2 runbooks — see
-[Deploying Warden on Kubernetes](/install/kubernetes/).
+[Deploying Warden on Kubernetes](/deploy/kubernetes/).
 
 - [Installing the chart](#installing-the-chart)
 - [Chart version vs Warden version](#chart-version-vs-warden-version)
@@ -80,7 +79,7 @@ helm install warden ./warden/deploy/helm/warden \
 
 The source tree also carries `values-dev.yaml`, a single-replica profile for kind
 or minikube — see the
-[dev quickstart](/install/kubernetes/#dev-quickstart-on-kind).
+[dev quickstart](/deploy/kubernetes/#dev-quickstart-on-kind).
 
 ### Starting from the chart's own defaults
 
@@ -171,7 +170,7 @@ key is protected, and what certificate the listener serves.
 | `audit.enabled` / `audit.filePath` | `true`, `/var/log/warden/audit.log` | Mounted as an `emptyDir`. Swap for a PVC if audit logs must survive restarts. |
 | `logLevel` / `logFormat` | `info` / `json` | |
 | `ipBindingPolicy` | `optional` | `disabled`, `optional`, or `required`. |
-| `probes.startup.failureThreshold` | `30` (× 5s = 150s) | Raise if your certificate issuer is slow — see [the pod-startup race](/install/kubernetes/#pod-startup-race). |
+| `probes.startup.failureThreshold` | `30` (× 5s = 150s) | Raise if your certificate issuer is slow — see [the pod-startup race](/deploy/kubernetes/#pod-startup-race). |
 | `extraEnv` | `[]` | Extra variables for `{{ env "..." }}` placeholders in the HCL. |
 
 ### TLS (`tls.*`)
@@ -190,7 +189,7 @@ renders a `Certificate` and these defaults apply:
 
 `tls.certManager.issuerRef.name` is required. The chart does **not** create the
 `Issuer` — that is environment policy and typically lives elsewhere. See
-[Streamlined TLS with cert-manager](/install/kubernetes/#streamlined-tls-with-cert-manager).
+[Streamlined TLS with cert-manager](/deploy/kubernetes/#streamlined-tls-with-cert-manager).
 
 ### Security context
 
@@ -218,7 +217,7 @@ helm upgrade warden oci://ghcr.io/stephnangue/charts/warden \
 
 Both trigger the same rolling restart. For what that restart does to a live
 cluster — and when it is safe — see
-[Upgrades](/install/kubernetes/#upgrades).
+[Upgrades](/deploy/kubernetes/#upgrades).
 
 Check the [upgrade guides](/upgrade/from-v0-19/) before moving a server binary
 across a release that changes configuration or policy syntax.
@@ -261,7 +260,7 @@ Everything else is deliberately outside that scope and survives:
 That is what makes a reinstall against the same database and seal pick the
 cluster back up without re-running `sys/init`. For deleting those on purpose, in
 the right order, see
-[Production cleanup](/install/kubernetes/#production-cleanup).
+[Production cleanup](/deploy/kubernetes/#production-cleanup).
 
 ---
 
@@ -285,11 +284,11 @@ rejected; pick one.
 ### `helm test` fails with connection_refused
 
 The test pod hits the `warden` API Service. If no pods are Ready — commonly
-because [initialization](/install/kubernetes/#first-time-initialization) has not
+because [initialization](/deploy/kubernetes/#first-time-initialization) has not
 run yet — the Service has no endpoints and the request fails. Run `helm test`
 after the init flow completes.
 
 ### Pods start but never become Ready
 
 That is a deployment problem rather than a chart problem — see
-[Troubleshooting](/install/kubernetes/#troubleshooting).
+[Troubleshooting](/deploy/kubernetes/#troubleshooting).

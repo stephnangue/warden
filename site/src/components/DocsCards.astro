@@ -1,0 +1,108 @@
+---
+// The cards of the docs landing page. A card either is one link (Concepts), or
+// stands for a sidebar group, which has no page of its own, and lists the
+// group's sections (Operations: Install, Deploy, …).
+interface Link {
+  label: string;
+  href: string;
+}
+
+interface Props {
+  cards: { title: string; description: string; href?: string; links?: Link[] }[];
+  /** How many cards share a row on a wide screen. */
+  columns: 2 | 3;
+}
+
+const { cards, columns } = Astro.props;
+---
+
+<div class:list={['docs-cards', 'not-content', `cols-${columns}`]}>
+  {
+    cards.map(({ title, description, href, links }) => (
+      <section class:list={['docs-card', { whole: href }]}>
+        <h2>{href ? <a href={href}>{title}</a> : title}</h2>
+        <p>{description}</p>
+        {links && (
+          <ul>
+            {links.map((link) => (
+              <li>
+                <a href={link.href}>{link.label}</a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    ))
+  }
+</div>
+
+<style>
+  .docs-cards {
+    display: grid;
+    gap: 1rem;
+  }
+  .docs-cards + .docs-cards {
+    margin-top: 1rem;
+  }
+  @media (min-width: 50rem) {
+    .cols-2 {
+      grid-template-columns: 1fr 1fr;
+    }
+    .cols-3 {
+      grid-template-columns: 1fr 1fr 1fr;
+    }
+  }
+  .docs-card {
+    position: relative;
+    padding: 1.25rem 1.4rem;
+    border: 1px solid var(--docs-nav-bar);
+    border-radius: 0.6rem;
+  }
+  /* The class is there to win over the space and the line of a page's own h2. */
+  .docs-card h2 {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font-size: var(--sl-text-lg);
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--sl-color-white);
+  }
+  p {
+    margin: 0.35rem 0 0;
+    font-size: var(--sl-text-sm);
+    line-height: 1.55;
+    color: var(--docs-nav-text);
+  }
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 1.1rem;
+    margin: 0.9rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+  ul a {
+    font-size: var(--sl-text-sm);
+    font-weight: 500;
+    color: var(--sl-color-text-accent);
+  }
+  ul a:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+  /* A card that is one link is clickable all over. */
+  .whole a::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+  }
+  .whole:hover {
+    border-color: var(--docs-nav-text);
+  }
+</style>

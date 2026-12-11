@@ -128,6 +128,6 @@ token to revoke.
 
 - [Getting started](/getting-started/) — the playground, then
   [Governing an agent](/tutorials/identity/govern-an-agent/) in the same playground.
-- [Identity and access](/identity/) — the model, page by page.
+- [Identity and policy](/identity/) — the model, page by page.
 - [Release notes](https://github.com/stephnangue/warden/releases/tag/v0.22.0).
 - [Upgrading from v0.21.0](/upgrade/from-v0-21/).
