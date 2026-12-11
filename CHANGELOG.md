@@ -4,7 +4,7 @@ All notable changes to Warden are documented in this file.
 
 ## [Unreleased]
 
-## [v0.23.0] — 2026-12-17
+## [v0.23.0] — 2026-12-12
 
 ### Breaking Changes
 
