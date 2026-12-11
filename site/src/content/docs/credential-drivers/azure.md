@@ -43,7 +43,7 @@ to Entra as a `client_assertion` (JWT-bearer grant). Every mint method federates
   assertion, and the Warden assertion, in the actor slot, authenticates the app.
 
 The source may set `audience` (default `api://AzureADTokenExchange`); the spec sets
-`subject_token_source` (`warden_identity` or `agent_identity`), and the `client_id` and
+`subject_token_source` (`warden_identity`, `warden_entity` or `agent_identity`), and the `client_id` and
 `tenant_id` of the app registration whose federated credential trusts Warden's issuer.
 See [Keyless credential sources](/federation/keyless-credentials/).
 
@@ -51,7 +51,9 @@ An Entra federated identity credential matches `iss`, `sub` and `aud` exactly an
 other claim, so a new federated spec is written with
 [`assertion_profile=minimal`](/federation/assertion-claims/#the-minimal-profile): the
 registered claims only. The `sub` is the agent's composite `wid:…` subject — Entra cannot
-bind a user, so none is ever disclosed to it.
+bind a user, so none is ever disclosed to it. With `warden_entity` it is `wfe:…`, the same
+[however the agent signs in](/federation/assertion-claims/#the-subject-the-sign-in-or-the-agent),
+so each agent needs one federated credential per app rather than one per way in.
 
 ## Certificate authentication
 
@@ -329,11 +331,11 @@ Keys for `warden cred source create <name> -type=azure`:
 | `private_key` | For `certificate`, unless `secret_spec` | — | PEM RSA private key of the certificate, PKCS#1 or PKCS#8 (masked). Must match the certificate. |
 | `secret_spec` | No | — | `certificate` only: a `transit_signer` spec with `signing_alg=PS256` that signs with the certificate's KMS-held key. Exclusive with `private_key`. |
 | `secret_cache_ttl` | No | — | With `secret_spec` only: how long a fetched signing capability is reused. |
-| `audience` | No | `api://AzureADTokenExchange` | Audience minted into the `warden_identity` assertion (`oidc_federation` only; refused on a `static` or `certificate` source). |
+| `audience` | No | `api://AzureADTokenExchange` | Audience of the assertions Warden signs (`oidc_federation` only; refused on a `static` or `certificate` source). |
 | `activation_delay` | No | `5m` | How long a rotated client secret propagates through Entra before Warden switches to it. |
 | `login_endpoint` | No | `https://login.microsoftonline.com` | Override the Entra authority host every token request goes to. |
 | `key_vault_endpoint` | No | `https://<vault_name>.vault.azure.net` | Override the Key Vault base URL for every vault this source reads. |
-| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 A source that sets `login_endpoint` or `key_vault_endpoint` cannot set a
@@ -353,7 +355,7 @@ Graph, which those overrides do not redirect. A `certificate` source cannot set 
 | Key | Required | Default | Meaning |
 |-----|----------|---------|---------|
 | `mint_method` | No | `bearer_token` | Which credential to mint. |
-| `subject_token_source` | For keyless | — | On an `oidc_federation` source: the federated subject — `warden_identity` or `agent_identity`. |
+| `subject_token_source` | For keyless | — | On an `oidc_federation` source: the federated subject — `warden_identity`, `warden_entity` or `agent_identity`. |
 | `client_id` | Yes | — | Workload app's application (client) ID (UUID). |
 | `tenant_id` | For keyless | source `tenant_id` | Tenant of the workload app (UUID). |
 | `client_secret` | For static | — | Workload service-principal client secret. **Refused for keyless** — the assertion is the `client_assertion`. |
@@ -368,7 +370,7 @@ Graph, which those overrides do not redirect. A `certificate` source cannot set 
 | `secret_name` | Yes | — | Secret name. Accepts `{{user.<claim>}}` and `{{agent.<claim>}}` templating. |
 | `secret_version` | No | current | Pin a 32-character version identifier. A pinned spec does not follow rotation. |
 | `json_key_map` | No | — | Comma-separated `srcKey=destKey` selection of the payload's fields; unnamed keys are not vended. Omit to vend the payload verbatim. |
-| `subject_token_source` | For keyless | — | `warden_identity` or `agent_identity`. |
+| `subject_token_source` | For keyless | — | `warden_identity`, `warden_entity` or `agent_identity`. |
 | `client_id`, `tenant_id` | For keyless | — | The app registration the caller's token is exchanged at (UUIDs). Refused without `subject_token_source` — a static source reads as itself. |
 
 A disabled secret, one before its `nbf` or past its `exp`, and a value over 25 KB are
@@ -384,7 +386,7 @@ source:
 
 | Source `auth_method` | The app authenticates with | `actor_token_source` | `client_id`, `tenant_id` |
 |---|---|---|---|
-| `oidc_federation` | A Warden assertion of the agent, checked by the app's federated identity credential | `warden_identity`, required | Any app whose federated credential trusts Warden |
+| `oidc_federation` | A Warden assertion of the agent, checked by the app's federated identity credential | `warden_identity` or `warden_entity`, required | Any app whose federated credential trusts Warden |
 | `certificate` | A certificate assertion | Refused | The source's own |
 | `static` | The source's client secret | Refused | The source's own |
 
@@ -392,7 +394,7 @@ source:
 |-----|----------|---------|---------|
 | `mint_method` | Yes | — | `on_behalf_of`. |
 | `subject_token_source` | Yes | — | Must be `user_identity`: the user's token, admitted on the provider's `user_auth_path`. |
-| `actor_token_source` | For keyless | — | `warden_identity`. Its assertion uses the `minimal` profile by default, and its `sub` is the agent's composite subject, which the federated credential must name. |
+| `actor_token_source` | For keyless | — | `warden_identity` or `warden_entity`. Its assertion uses the `minimal` profile by default, and its `sub` is the agent's composite subject, which the federated credential must name. |
 | `client_id` | No | source `client_id` | The app the user's token was issued for (UUID). |
 | `tenant_id` | Yes | — | The app's tenant (UUID). |
 | `resource_uri` | No | `https://graph.microsoft.com/` | Resource the delegated token targets; the grant asks for its `.default` scope. |
@@ -424,7 +426,7 @@ read:
 user's token, so Warden does not ask the user to sign in again; over a certificate source,
 its error says to check Warden's clock. A throttled token endpoint (`429`) answers `503`.
 
-A `subject_token_source=warden_identity` spec also accepts the assertion-shaping keys
+A spec for which Warden signs the assertion (`warden_identity` or `warden_entity`) also accepts the assertion-shaping keys
 (`assertion_profile` — `minimal` by default on a new spec — `assertion_audience`,
 `assertion_metadata_claims`, `assertion_user_claims`, `assertion_algorithm`,
 `assertion_ttl`) — see [Assertion claims](/federation/assertion-claims/). Under `minimal`,

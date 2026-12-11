@@ -21,7 +21,7 @@ cluster verifies Warden's issuer itself, so no intermediate token service is inv
 
 The assertion's `audience` must match one of the audiences the cluster's authenticator
 accepts, or the API server rejects it. The spec sets `subject_token_source`
-(`warden_identity` or `agent_identity`). See
+(`warden_identity`, `warden_entity` or `agent_identity`). See
 [Keyless credential sources](/federation/keyless-credentials/).
 
 ## Credential issued
@@ -99,7 +99,7 @@ Keys for `warden cred source create <name> -type=kubernetes -config=key=value ..
 |-----|----------|---------|-------------|
 | `kubernetes_url` | Yes | — | Kubernetes API server URL. Must use `https` unless `tls_skip_verify` is set. |
 | `token` | Yes* | — | Bearer token for authenticating to the API server (secret, masked on read). |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for the cluster (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for the cluster. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (dev/test clusters only). |
 | `source_service_account` | No | — | Name of the source service account. Required for rotation. |
 | `source_namespace` | No | — | Namespace of the source service account. Required for rotation. |

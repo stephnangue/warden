@@ -54,8 +54,9 @@ grant. No actor is carried, so the upstream sees the user but not which agent ac
 <p align="center"><img alt="Warden presents the user's ID token alone to the server token endpoint as a JWT bearer assertion grant, receiving an access token that it injects to the REST API" src="/images/warden-prov-rest-token-exchange-rfc7523.png" width="860"></p>
 
 **ID-JAG** (`grant=id_jag`) — for an upstream in a different application domain than your
-IdP. Two legs inside one mint: the home IdP issues a single-use assertion bound to the
-resource's authorization server, which redeems it for an access token.
+IdP. Two steps inside one mint: the home IdP decides whether this user may reach it, and
+issues a single-use assertion bound to the resource's authorization server, which redeems it
+for an access token.
 
 <p align="center"><img alt="Warden sends the user's ID token and the agent's identity to the home user identity provider, which returns a single-use ID-JAG assertion bound to the resource authorization server; Warden redeems that for an access token and injects it to the REST API" src="/images/warden-prov-rest-token-exchange-idjag.png" width="860"></p>
 
@@ -278,9 +279,10 @@ warden cred spec create billing-ops -json '{
 
 `actor_token_source` is accepted only alongside `subject_token_source=user_identity`. Use
 `warden_identity` as the actor when the agent authenticates by certificate or SPIFFE and
-has no bearer to forward. For `jwt_bearer` drop the actor; for `id_jag` set the source's
-`grant` and add `resource_token_url`. See
-[Token exchange](/credential-drivers/token-exchange/).
+has no bearer to forward, or `warden_entity` when it is registered. For `jwt_bearer` drop the
+actor; for `id_jag` set the source up as in
+[ID-JAG](/credential-drivers/token-exchange/#id-jag-cross-app-access), with a client for each
+of the two servers. See [Token exchange](/credential-drivers/token-exchange/).
 
 ### Option B: Chaining — a per-user token from OpenBao/Vault
 

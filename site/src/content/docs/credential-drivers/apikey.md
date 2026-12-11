@@ -186,7 +186,7 @@ claims, so one spec resolves to a different secret per caller. Dashboards and mo
 warden cred spec create datadog-key-per-user \
   -source=gcp-keyless \
   -config=mint_method=secret_read \
-  -config=secret_name=datadog-{{agent.metadata.team}}-{{user.username}} \
+  -config=secret_name=datadog-{{agent.team}}-{{user.username}} \
   -config=project=my-project \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=team \
@@ -241,7 +241,7 @@ Keys for `warden cred source create <name> -type=apikey -config=key=value ...`:
 | `extra_headers` | No | — | Additional static headers as comma-separated `key:value` pairs. |
 | `credential_fields` | No | — | Comma-separated spec-config field names to copy into the minted credential data. |
 | `display_name` | No | `API Key` | Human-readable label used in logs and errors. |
-| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. (secret, masked on read) |
+| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 :::caution[Renamed in v0.20.0]

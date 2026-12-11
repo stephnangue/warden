@@ -181,7 +181,7 @@ bao write auth/jwt/role/warden-oauth \
     role_type=jwt \
     bound_audiences=https://vault.example.com \
     user_claim=sub \
-    bound_claims='{"warden_namespace":"root","/act/warden_role":"slack-agent"}' \
+    bound_claims='{"warden_namespace":"root","/act/warden_role":"root/slack-agent"}' \
     claim_mappings='{"/act/sub":"warden_agent","/act/warden_role":"warden_agent_role","warden_namespace":"warden_namespace"}' \
     token_policies=warden-oauth-user
 ```
@@ -194,7 +194,8 @@ gets their **own** entity alias, named by their principal id — the same value
 `bound_claims` does two jobs. **`warden_namespace`** qualifies that id: a raw user id is
 not unique across Warden namespaces, so a verifier must bind the namespace beside `sub` —
 the path, such as `team-payments/`, or `root` for the root namespace. **`/act/warden_role`**,
-a JSON pointer into the `act` claim, pins which agents may log in at all.
+a JSON pointer into the `act` claim, pins which agents may log in at all. Its value is the
+namespace's ID and the role, `<namespace ID>/<role>`; the ID of the root namespace is `root`.
 
 The `claim_mappings` line is not part of the gate — it puts the **agent** into the store's
 audit log. See [Keeping the agent in the store's audit log](#keeping-the-agent-in-the-stores-audit-log).

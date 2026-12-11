@@ -235,6 +235,7 @@ AWS verifies:
 | Value | What STS verifies |
 |---|---|
 | `warden_identity` | An assertion Warden mints and signs, describing the agent. Use this unless AWS already trusts your agent's IdP. |
+| `warden_entity` | The same, with the agent's [entity](/identity/entities/) as the subject: one subject for a registered agent, [however it signs in](/federation/assertion-claims/#the-subject-the-sign-in-or-the-agent). |
 | `agent_identity` | The agent's own inbound JWT, forwarded unchanged. Requires AWS to trust that issuer directly, and bypasses Warden's issuer entirely. |
 
 ```bash
@@ -252,8 +253,8 @@ warden cred spec create developer -json '{
 ```
 
 The spec is stored with `assertion_profile=aws`: the assertion's `sub` is the agent's
-composite `wid:…` subject, and the agent's role travels as the `warden_role`
-[session tag](/federation/assertion-claims/#the-aws-profile), with each key listed in
+composite `wid:…` subject, and the agent's role travels, as `<namespace ID>/<role>`, in the
+`warden_role` [session tag](/federation/assertion-claims/#the-aws-profile), with each key listed in
 `assertion_metadata_claims` as a tag of its own. The target role's trust policy must
 accept it — federated `AssumeRoleWithWebIdentity` against Warden's issuer, plus
 `sts:TagSession`, not the IAM-user trust shown in the Prerequisites:
@@ -271,7 +272,7 @@ accept it — federated `AssumeRoleWithWebIdentity` against Warden's issuer, plu
       "Condition": {
         "StringEquals": {
           "warden.example.com:aud": "sts.amazonaws.com",
-          "aws:RequestTag/warden_role": "aws-user"
+          "aws:RequestTag/warden_role": "root/aws-user"
         }
       }
     }
@@ -279,8 +280,9 @@ accept it — federated `AssumeRoleWithWebIdentity` against Warden's issuer, plu
 }
 ```
 
-The `aws:RequestTag/warden_role` condition pins the role to one Warden role; drop it to
-trust every agent the issuer vouches for. To mint without tags — and without
+The `aws:RequestTag/warden_role` condition pins the role to one Warden role of one namespace;
+drop it to trust every agent the issuer vouches for. `root` is the ID of the root namespace.
+For any other, `warden namespace read <path>` shows the `id`. To mint without tags — and without
 `sts:TagSession` — set `assertion_profile=default` on the spec. See
 [Keyless credentials](/federation/keyless-credentials/) for the IAM OIDC provider setup.
 
@@ -648,8 +650,8 @@ aws iam update-open-id-connect-provider \
 
 A provider you have not created yet takes the same `--context-provider` when you create
 it; see [Keyless credentials](/federation/keyless-credentials/#aws). This works only on
-the keyless path: `auth_method=oidc_federation` with
-`subject_token_source=warden_identity`. A session minted from stored IAM keys carries no
+the keyless path: `auth_method=oidc_federation` with `subject_token_source` set to
+`warden_identity` or `warden_entity`. A session minted from stored IAM keys carries no
 agent. With `agent_identity`, AWS applies the settings of your identity provider's IAM
 provider, not Warden's.
 
@@ -665,8 +667,10 @@ characters for the agent's own ID. That ID is the JWT claim named by the jwt mou
 
 An Auth0 subject such as `auth0|64f1…` fails because of the `|`, and so does a long SPIFFE
 ID. Check the `auth.principal_id` values in the [audit log](/concepts/audit/#auth) before
-you turn it on. If one does not fit, point `user_claim` or `principal_claim` at a field
-that does.
+you turn it on. If one does not fit, register the agent and set
+`subject_token_source=warden_entity` on its specs: the subject is then
+`wfe:<namespaceID>:<entityID>`, which always fits. Or point `user_claim` or `principal_claim`
+at a field that does.
 :::
 
 ### What CloudTrail shows

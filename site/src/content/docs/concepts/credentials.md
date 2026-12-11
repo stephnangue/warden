@@ -107,6 +107,14 @@ with `keyless_enforcement_level=enforce`; `warden cred source keyless-plan` and
 `warden cred spec keyless-plan` print the keyless replacement. See
 [Keyless enforcement](/federation/keyless-credentials/#keyless-enforcement).
 
+A mask stands for the secret it hides, and is never stored in its place: an update that sends
+it back keeps the stored secret, and a create that sends it is refused. To know which keys of a
+type are masked before you write one, run `warden cred source types <type>` or
+`warden cred spec types <type>`.
+
+Deleting a source first **revokes the credentials it issued**, for up to 5 seconds. What can't
+be revoked in that time stays valid until it expires, and the answer says how many are left.
+
 ### Specs
 
 A spec references a source and describes what to mint, plus TTL constraints and its own
@@ -162,7 +170,8 @@ whether it can be **revoked** early.
 records this as `Revocable`:
 
 - **Revocable** — Warden can destroy the credential upstream ahead of its TTL, and does so
-  when the bound token ends. Vault and GitLab tokens are revocable.
+  when the bound token ends. Vault tokens are revocable, and so are GitLab tokens from a
+  source that stores its credential.
 - **Not revocable** — Warden holds no revocation handle for the credential, so it can only
   run out its TTL. GCP, Azure, and Kubernetes access tokens, database IAM tokens, and
   **GitHub App installation tokens** are **dynamic but not revocable** — short-lived by
@@ -202,7 +211,7 @@ Warden ships drivers for:
 | `hvault` | HashiCorp Vault / OpenBao |
 | `aws` | AWS IAM / STS |
 | `azure` | Azure AD / Microsoft Graph |
-| `gcp` | Google Cloud IAM |
+| `gcp` | Google Cloud IAM, Google Workspace |
 | `github` | GitHub (PATs, App installation tokens) |
 | `gitlab` | GitLab |
 | `oauth2` | Generic OAuth2 providers |
@@ -245,6 +254,10 @@ If a stage fails it is retried with exponential backoff and jitter; a cleanup th
 failing is persisted and retried daily for up to a week before being abandoned with an
 error. Source rotation rotates the privileged secret Warden authenticates *with*; spec
 rotation rotates a secret a source manages *on behalf of* a workload.
+
+A rotation writes over keys you wrote, such as a source's access key, and the value you wrote
+is retired. Reads name those keys as **`rotation_managed`**, so a tool that keeps the config
+declared elsewhere knows to leave them alone.
 
 An operator edit always wins over a rotation in flight. An update or delete that changes
 a source's or spec's config **discards** any rotation staged for it, and the rotation
@@ -292,6 +305,7 @@ warden cred source read   <name>
 warden cred source list
 warden cred source update <name> -config=k=v ...
 warden cred source delete <name>
+warden cred source types  [<type>]       # the types, or the keys a read of one masks
 warden cred source keyless-plan <name>   # print the keyless replacement; writes nothing
 
 # Specs
@@ -300,6 +314,7 @@ warden cred spec read   <name>
 warden cred spec list
 warden cred spec update <name> -config=k=v ...
 warden cred spec delete <name>
+warden cred spec types  [<type>]
 warden cred spec connect <name>   # OAuth2 authorization-code consent
 warden cred spec keyless-plan <name>
 ```

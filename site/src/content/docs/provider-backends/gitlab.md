@@ -1,15 +1,16 @@
 ---
 title: "GitLab"
-description: "Proxy the GitLab REST API through Warden: chain the root credential from a vault per request and mint scoped project or group access tokens with it."
+description: "Proxy GitLab's REST API, GraphQL API and Git through Warden: chain the root credential from a vault per request and mint scoped, short-lived tokens with it, for a project, a group, a bot or the user."
 ---
 
-The GitLab provider enables proxied access to the GitLab REST API through Warden. It supports **Personal Access Token (PAT)** and **OAuth2** authentication, can mint scoped project and group access tokens on demand, and works with both GitLab.com and self-hosted instances.
+The GitLab provider gives agents access to GitLab's REST API, its GraphQL API and Git over HTTPS through Warden, without a GitLab token of their own. Warden mints a short-lived token for the work: for a project or a group, for a bot account with only the permissions you name, or for the person the agent works for. It works with GitLab.com and self-hosted instances.
 
 ## How a request flows
 
 The credential reaching GitLab is always **minted**: Warden uses a root credential — a PAT
-or an OAuth2 application — to create a scoped **project** or **group access token** for the
-request. The question is where that root credential lives.
+or an OAuth2 application — to create a scoped token for the request: a **project** or **group
+access token** in the diagrams below, or one of the [other kinds](#what-to-mint). The question
+is where that root credential lives.
 
 The recommended setup keeps it in the vault that owns it.
 
@@ -51,7 +52,7 @@ Warden can rotate the stored credential on a schedule.
 | **Stored root → short-lived mint** | Yes | `auth_method=oauth2` or `pat` on the source, rotated on a schedule |
 | **Keyless federation** | No | GitLab exposes no workload-identity federation for this exchange |
 | **Static inline** | No | The access token is always minted; only the root credential varies |
-| **Delegated user token** | No | The minted token is scoped to a project or group, not to the calling user |
+| **Acting for the user** | GitLab Self-Managed and Dedicated | The minted token is the user's own in GitLab, limited to the permissions and projects you name. See [Acting for the user](#acting-for-the-user) |
 
 See the [GitLab credential driver](/credential-drivers/gitlab/) for every source and spec
 key.
@@ -61,7 +62,7 @@ key.
 - Docker and Docker Compose installed and running
 - One of the following:
   - **OAuth2 application** credentials (`application_id` and `application_secret`), OR
-  - **Personal Access Token** with `api` scope (and `admin` scope if rotation is needed)
+  - **Personal Access Token** with `api` scope
 
 :::note[New to Warden?]
 Follow [Local dev setup](/provider-backends/local-dev-setup/) to start a local dev environment (Ory Hydra + a Warden dev server) before Step 1.
@@ -119,7 +120,15 @@ warden write gitlab/config <<EOF
 EOF
 ```
 
-See [Provider configuration](/provider-backends/configuration/) for the full list of common config fields (`proxy_domains`, `timeout`, `tls_skip_verify`, `ca_data`, and more).
+These settings are GitLab's own. [Provider configuration](/provider-backends/configuration/) lists the common ones (`proxy_domains`, `timeout`, `tls_skip_verify`, `ca_data`, and more).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `gitlab_address` | Required | GitLab's address, such as `https://gitlab.com`. REST, GraphQL and Git all go there. |
+| `preserve_escaped_path` | `true` on a new mount | Forward the client's escaping, so `projects/team%2Fproject` reaches GitLab as sent. A mount created before v0.23.0 keeps it off until you set it: see [Projects named by path](#projects-named-by-path). |
+| `rewrite_links` | `true` | Rewrite the REST addresses GitLab writes in its `Link` and `Location` headers onto the gateway. See [Paging and redirects](#paging-and-redirects). |
+| `gitlab_external_url` | `gitlab_address` | The address GitLab writes in its links, its `external_url`, when Warden reaches it at another one. |
+| `git_max_body_size` | `2147483648` (2 GiB) | Largest Git request body. See [Sizing](#sizing-git_max_body_size-and-timeout). |
 
 Verify the configuration:
 
@@ -171,7 +180,7 @@ first request.
 ### Option B: Root credential stored on the source
 
 Either an OAuth2 application (**Admin Area > Applications**) or a PAT (**User Settings >
-Access Tokens**, `api` scope at minimum, `admin` for rotation support).
+Access Tokens**, with the `api` scope, which also lets Warden rotate it).
 
 ```bash
 warden cred source create gitlab-src -json '{
@@ -205,8 +214,14 @@ rejected with *"field 'gitlab_address' is required"*.
 
 ### What to mint
 
-Both mint methods require `token_name` **and** `scopes`; omitting either is rejected naming
-it. `access_level` defaults to `30` (developer).
+| `mint_method` | The token acts for | Limited by |
+|---|---|---|
+| `project_access_token`, `group_access_token` | The project or the group | GitLab's scopes and an access level |
+| `personal_access_token` | The source's own user, such as a bot | The permissions and projects you name |
+| `impersonation_token`, `user_personal_access_token` | The user of the request | The permissions and projects you name. See [Acting for the user](#acting-for-the-user) |
+
+A project or group token needs `token_name`, `scopes` and `access_level`; a spec without one of
+them is refused, naming it.
 
 **Project access token:**
 
@@ -241,6 +256,26 @@ warden cred spec create gitlab-group-token -json '{
   }
 }'
 ```
+
+**Fine-grained token**, for GitLab 19.2 or later and a source with `auth_method=pat`. It belongs
+to the source's own user and holds only what the spec names, on REST, GraphQL and Git:
+
+```bash
+warden cred spec create gitlab-ci-read -json '{
+  "source": "gitlab-src",
+  "min_ttl": 600,
+  "max_ttl": 3600,
+  "config": {
+    "mint_method": "personal_access_token",
+    "project_ids": "123",
+    "permissions": "read_project,read_job,read_pipeline",
+    "ttl": "1h"
+  }
+}'
+```
+
+The [driver page](/credential-drivers/gitlab/#fine-grained-tokens) has the permissions and
+everything else a spec can set.
 
 Verify:
 
@@ -455,6 +490,190 @@ So `git clone https://<role>:$JWT@<host>/...` resolves to the username even when
 - **Do not crank `git_max_body_size` to the 10 GiB ceiling reflexively.** The ceiling is a sanity cap, not a recommended value. Bodies stream through Warden chunk-by-chunk so memory is fine, but each accepted request pins one goroutine, one outbound socket, and 2× the body's bandwidth (ingress + egress to the Git host) for the duration of the transfer. Size to your actual largest expected push, not the maximum theoretical push.
 - **Tune `timeout` for the longest expected push.** The mount-level `timeout` controls how long Warden will wait for the full request/response cycle. The default suits REST API calls, not multi-minute Git pushes. Rough heuristic: `timeout ≥ (git_max_body_size / smallest expected client bandwidth) × 2`, rounded up generously. Example: a 2 GiB cap with clients on a 100 Mbps link needs at least 320 s — set `timeout = 600s`. Too-tight `timeout` shows up as half-uploaded pushes that fail at the same byte count, which is a confusing failure mode.
 
+## Projects named by path
+
+GitLab takes a project, group, file, branch or tag by its path, with each `/` written `%2F`. On a mount with `preserve_escaped_path` on, Warden forwards that spelling as sent:
+
+```bash
+curl "${GITLAB_ENDPOINT}/api/v4/projects/team%2Fproject/repository/files/lib%2Fclass.rb/raw?ref=main" \
+  -H "Authorization: Bearer ${JWT_TOKEN}"
+```
+
+**Policy sees the path decoded**, here `…/api/v4/projects/team/project/repository/files/lib/class.rb/raw`. So write the project's path as it reads:
+
+```bash
+warden policy write gitlab-team-project - <<EOF
+path "gitlab/role/+/gateway/api/v4/projects/team/project" {
+  capabilities = ["read"]
+}
+
+path "gitlab/role/+/gateway/api/v4/projects/team/project/*" {
+  capabilities = ["read"]
+}
+EOF
+```
+
+- **A project has two names**, its path and its numeric ID. Allow the one your agents use. A `deny` has to cover both, and a project that moved may still answer to its old path.
+- **`+` stands for one segment**, so it matches a numeric ID but not `team/project`.
+- **Don't grant `delete` through a `+` in the place of an ID.** A rule on `…/projects/+/fork`, meant for a project's fork link, also matches the project `team/fork`, and `DELETE` there deletes the project.
+- **Let the token set the limit.** A project token, or a fine-grained one, reaches only its own projects, whichever name a request uses.
+
+A mount created before v0.23.0 forwards the decoded path, and GitLab answers `404` to a project named this way. Check its policies for rules that name a project by ID only, then turn the setting on:
+
+```bash
+warden write gitlab/config '{
+  "preserve_escaped_path": true
+}'
+```
+
+A proxy in front of Warden must leave `%2F` alone.
+
+## Paging and redirects
+
+GitLab puts the address of the next page in a `Link` header, and a moved project's new address in `Location`. Warden rewrites both onto the gateway, so a client that follows them stays on Warden. It needs the address clients reach Warden at, set once for the whole deployment in the root namespace:
+
+```bash
+warden protected-resource configure -resource-url=https://warden.example.com
+```
+
+GitLab writes its links under its own `external_url`. If Warden reaches GitLab at another address, name both:
+
+```bash
+warden write gitlab/config '{
+  "gitlab_address": "https://gitlab.internal.example.com",
+  "gitlab_external_url": "https://gitlab.example.com"
+}'
+```
+
+Only REST addresses in the headers of a `GET` or `HEAD` are rewritten, never the body. A redirect to object storage, for an artifact for example, goes there directly, unless GitLab is set to proxy its downloads.
+
+## GraphQL
+
+GraphQL is one address, `/api/graphql`, for every query and every change, so the path tells policy nothing. Either let a [fine-grained token](#what-to-mint) set the limit, or list the documents a role may send:
+
+```bash
+warden policy write gitlab-graphql - <<'EOF'
+path "gitlab/role/+/gateway/api/graphql" {
+  capabilities = ["create"]
+  condition    = <<-CEL
+    request.data.query in [
+      'query($path: ID!) { project(fullPath: $path) { id name } }'
+    ] &&
+    request.data.variables.path in ['team/project'] &&
+    !has(request.data.operationName)
+  CEL
+}
+EOF
+```
+
+```bash
+curl -X POST "${GITLAB_ENDPOINT}/api/graphql" \
+  -H "Authorization: Bearer ${JWT_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "query($path: ID!) { project(fullPath: $path) { id name } }",
+    "variables": { "path": "team/project" }
+  }'
+```
+
+- **The text must match exactly**, spaces and line breaks included. List the document as the client sends it: python-gitlab, for one, reprints a query before sending it.
+- **A broader rule doesn't open it up.** The role can keep `gitlab/role/+/gateway*` in another policy, because [the most specific path decides](/identity/policies/#path-matching).
+
+Warden accepts one shape of request: a `POST` of a JSON object with a string `query`, and no other fields than `variables`, `operationName`, `extensions` and `remove_deprecated`.
+
+## Acting for the user
+
+With an administrator's token on the source, Warden can mint a token that is the **user's own** in GitLab: what the agent does shows under their name, and it reaches only what they can reach, within the permissions the spec names. It works on GitLab Self-Managed and GitLab Dedicated, 19.2 or later, not on GitLab.com.
+
+**1. Give the user an auth mount**, of kind `human`, that trusts the provider they sign in with:
+
+```bash
+warden auth enable -path=jwt-users jwt
+warden write auth/jwt-users/config '{
+  "oidc_discovery_url": "https://idp.example.com",
+  "bound_issuer": "https://idp.example.com",
+  "bound_audiences": ["warden"],
+  "entity_kind": "human",
+  "facts": {
+    "/may_act/sub": "authorized_agent"
+  }
+}'
+```
+
+**2. Name it on the provider**, next to the agent's:
+
+```bash
+warden write gitlab/config '{
+  "auto_auth_path": "auth/jwt/",
+  "user_auth_path": "auth/jwt-users/"
+}'
+```
+
+**3. Create the source and the spec** as in [Tokens that act for a user](/credential-drivers/gitlab/#tokens-that-act-for-a-user), with `delegated_user_auth_mount` set to `auth/jwt-users/`.
+
+**4. Pair the agent with the user**, in the role's policy. Without the condition, any agent that holds the role could act for any user whose token it got hold of:
+
+```bash
+warden policy write gitlab-as-user - <<'EOF'
+path "gitlab/role/+/gateway/api/v4/projects/*" {
+  capabilities = ["read"]
+  condition    = "user.present && user.metadata.authorized_agent == agent.principal"
+}
+EOF
+```
+
+`authorized_agent` comes from the `may_act` claim of the user's token. [Bind the user to the agent](/identity/cel-conditions/#9-bind-the-user-to-the-agent-acting-for-them) has the other ways to pair them.
+
+**5. Create the role and grant it**, as in Step 5, with this policy and this spec:
+
+```bash
+warden role create gitlab-as-user -json '{
+  "policies": ["gitlab-as-user"],
+  "cred_spec_name": "gitlab-as-user",
+  "provider_path": "gitlab/"
+}'
+```
+
+**6. Send both identities.** The user goes in `Authorization`, and the agent in `X-Warden-Agent-Token` or a client certificate:
+
+```bash
+curl "${WARDEN_ADDR}/v1/gitlab/role/gitlab-as-user/gateway/api/v4/projects/6/jobs" \
+  -H "Authorization: Bearer ${USER_TOKEN}" \
+  -H "X-Warden-Agent-Token: ${AGENT_JWT}"
+```
+
+For Git, the user's token is the password, and the spec needs `download_code` to clone and `push_code` to push.
+
+| Case | Answer |
+|---|---|
+| No user on the request, or their token expired | `401` |
+| A user of another mount, without the claim, or with no ordinary active GitLab account | `403` |
+
+## What Warden refuses
+
+These are refused whatever policy says, and nothing reaches GitLab:
+
+| Request | Answer |
+|---|---|
+| Rotating or revoking the injected token, or creating a personal access token or an SSH key for its user, over REST or GraphQL | `403` |
+| A GraphQL request of another shape than [the one above](#graphql) | `400`, `405` or `415` |
+| A form `POST` with a `_method` field | `400`. Send the request with the method itself. |
+| A `POST` with a body and no `Content-Type` | `415` |
+
+Creating project and group tokens is left to policy and to the token's own permissions. [Request bodies and policy](/provider-backends/configuration/#request-bodies-and-policy) lists what every provider refuses.
+
+## Client libraries
+
+Give the client the role's address and its Warden JWT, in `Authorization` rather than GitLab's `PRIVATE-TOKEN` header:
+
+| Client | Setup |
+|---|---|
+| python-gitlab | `gitlab.Gitlab(url="<role URL>", oauth_token="<jwt>")` |
+| client-go | `gitlab.NewOAuthClient("<jwt>", gitlab.WithBaseURL("<role URL>"))` |
+| glab | `GITLAB_HOST` is Warden's host, `GITLAB_SUBFOLDER` the role URL's path, and `GLAB_API_PROTOCOL` its scheme |
+
+The role URL is `$WARDEN_ADDR/v1/gitlab/role/<role>/gateway`. client-go's `GraphQL.Do`, which most glab commands use too, drops that path. Give it `$WARDEN_ADDR` as its address, with the headers `X-Warden-Provider: gitlab` and `X-Warden-Role: <role>`.
+
 ## Cleanup
 
 To stop Warden and the identity provider:
@@ -470,39 +689,43 @@ Since Warden dev mode uses in-memory storage, all configuration is lost when the
 
 ## Minting Project and Group Access Tokens
 
-Warden mints short-lived, scoped access tokens for GitLab projects and groups through credential specs (configured in Step 3).
+Project and group tokens (`project_access_token` and `group_access_token`, configured in Step 3) are limited by an access level and by GitLab's scopes.
 
 ### Access Levels
 
-| Value | Role |
+Give the number or the word:
+
+| Value | Word |
 |-------|------|
-| 10 | Guest |
-| 15 | Planner |
-| 20 | Reporter |
-| 30 | Developer |
-| 40 | Maintainer |
+| 10 | `guest` |
+| 20 | `reporter` |
+| 30 | `developer` |
+| 40 | `maintainer` |
+| 50 | `owner` |
 
-### Available Scopes
+The source's own account must hold at least that level on the project or group.
 
-`api`, `read_api`, `read_user`, `read_repository`, `write_repository`, `read_registry`, `write_registry`, `sudo`, `admin_mode`, `create_runner`, `manage_runner`, `ai_features`, `k8s_proxy`
+### Scopes
+
+GitLab lists them for [project](https://docs.gitlab.com/user/project/settings/project_access_tokens/) and [group](https://docs.gitlab.com/user/group/settings/group_access_tokens/) tokens. The usual ones are `read_api`, `api`, `read_repository` and `write_repository`. They apply to the whole project or group: to name single permissions, use a [fine-grained token](/credential-drivers/gitlab/#fine-grained-tokens).
 
 ## Authentication Methods
 
-| Method | Header Used | Token Caching | Rotation |
-|--------|-------------|---------------|----------|
-| **PAT** | `PRIVATE-TOKEN` | N/A | Supported via GitLab rotate API |
-| **OAuth2** | `Authorization: Bearer` | Cached with 30s expiry buffer | Supported via application secret rotate API |
+How the source signs in to GitLab to mint tokens, when it stores its credential:
 
-**OAuth2** is recommended because the application identity is organization-owned and not tied to a personal account. **PAT** is simpler to set up but creates a dependency on a single user account.
+| Method | What it is | Rotation |
+|--------|------------|----------|
+| **PAT** | A personal access token, best of a bot account | Through GitLab's rotate API |
+| **OAuth2** | An application ID and secret, owned by the instance rather than a person | Through GitLab's renew-secret API |
+
+Fine-grained tokens, and tokens that act for a user, need PAT.
 
 ## Credential Rotation
 
-GitLab credentials support the two-stage async rotation pattern:
+Set `rotation_period` on a source that stores its credential. GitLab replaces the old one and ends it in the same call, so there is no waiting period to configure:
 
-- **PAT mode:** Rotates via `POST /api/v4/personal_access_tokens/{id}/rotate`. GitLab immediately revokes the old token and issues a new one.
-- **OAuth2 mode:** Rotates via `POST /api/v4/applications/{id}/renew-secret`. GitLab immediately invalidates the old secret.
-
-The default activation delay is **1 minute** (configurable via `activation_delay` in the credential source config). No cleanup is needed since GitLab automatically invalidates old credentials during rotation.
+- **PAT mode:** `POST /api/v4/personal_access_tokens/{id}/rotate`. The new token [expires](/credential-drivers/gitlab/#capabilities), so a source taken off rotation stops working when its last token does.
+- **OAuth2 mode:** `POST /api/v4/applications/{id}/renew-secret`.
 
 ## TLS Certificate Authentication
 

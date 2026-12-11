@@ -52,7 +52,7 @@ upstream, or chain the secret from your own store per request.
 - [Model Context Protocol](/concepts/mcp/) — fronting MCP servers and authorizing
   individual tool calls.
 
-## Federation and keyless identity
+## Federation
 
 Letting an upstream trust *who the caller is* instead of *what secret Warden holds* — so
 Warden can broker access while storing nothing.

@@ -255,6 +255,7 @@ export default defineConfig({
                     { slug: 'provider-backends/azure' },
                     { slug: 'provider-backends/msgraph' },
                     { slug: 'provider-backends/gcp' },
+                    { slug: 'provider-backends/gws' },
                     { slug: 'provider-backends/alicloud' },
                     { slug: 'provider-backends/ibmcloud' },
                     { slug: 'provider-backends/ovh' },

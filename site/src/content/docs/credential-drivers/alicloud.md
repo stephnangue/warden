@@ -22,8 +22,8 @@ name the OIDC provider Alibaba Cloud trusts, and the RAM role's trust policy fed
 Warden's issuer.
 
 `assume_role` is the **only** mint method that federates. The spec sets
-`subject_token_source` (`warden_identity` or `agent_identity`), and a `warden_identity`
-subject additionally requires an audience — set `audience` on the source (or
+`subject_token_source` (`warden_identity`, `warden_entity` or `agent_identity`), and a subject
+Warden signs (the first two) additionally requires an audience — set `audience` on the source (or
 `assertion_audience` on the spec), matching a client id registered on the RAM OIDC
 provider. Without one the spec is rejected at create. See
 [Keyless credential sources](/federation/keyless-credentials/).
@@ -107,7 +107,7 @@ Keys for `warden cred source create <name> -type=alicloud -config=key=value ...`
 | `ram_endpoint` | No | `https://ram.aliyuncs.com` | RAM API endpoint (used for rotation). |
 | `management_user_name` | No | — | RAM user that owns the management access key (required for rotation). |
 | `activation_delay` | No | `5m` | Wait between creating a new management key and using it, for RAM eventual consistency. |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 Although the schema marks no key required, `assume_role` needs `access_key_id` and `access_key_secret`, and rotation additionally needs `management_user_name`.

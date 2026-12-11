@@ -31,15 +31,17 @@ writes that would store one.
 | `subject_token_source` | The upstream sees | Needs the Warden issuer? |
 |---|---|---|
 | `warden_identity` | A Warden-issued assertion naming the agent — or, when the spec [discloses a user](/federation/assertion-claims/#when-a-user-is-disclosed), the user with the agent in `act`. | Yes — the issuer must be configured and its keys reachable. |
+| `warden_entity` | The same assertion, naming the agent's [entity](/identity/entities/): [one subject](/federation/assertion-claims/#the-subject-the-sign-in-or-the-agent), however the agent signs in. For registered agents only. | Yes. |
 | `agent_identity` | The **agent's own inbound JWT**, federated directly at the cloud's web-identity endpoint. | No — the cloud trusts the agent's original IdP. |
 
 A keyless spec **must set `subject_token_source`** — it has no default, and a spec that
 omits it fails closed at mint. Use `warden_identity` for the full Warden identity model
-(per-user claims, resource pinning, a claim shape per verifier); use `agent_identity`
+(per-user claims, resource pinning, a claim shape per verifier); use `warden_entity` when an
+agent signs in more than one way, or may move from one way to another; use `agent_identity`
 when the agent already carries a JWT the cloud can trust and you want no Warden-issued
-hop. The Anthropic and OpenAI sources accept `warden_identity` only.
+hop. The Anthropic and OpenAI sources refuse `agent_identity`.
 
-The shape of a `warden_identity` assertion is chosen per spec with
+The shape of an assertion Warden signs is chosen per spec with
 [`assertion_profile`](/federation/assertion-claims/#assertion-profiles): new AWS specs get
 `aws` (session tags), new Azure specs `minimal` (registered claims only), and everything
 else `default`.
@@ -101,7 +103,9 @@ and `aud`. See [Azure driver](/credential-drivers/azure/).
 
 - **Workload Identity Federation** at `sts.googleapis.com`, then a Google access token.
   Mint methods are **`access_token`** and **`impersonated_access_token`** (the latter
-  impersonates a `target_service_account`), plus **`secret_read`** for Secret Manager. The
+  impersonates a `target_service_account`), **`delegated_access_token`** to
+  [act as a Workspace user](/credential-drivers/gcp/#acting-as-a-workspace-user), and
+  **`secret_read`** for Secret Manager. The
   source sets `auth_method=oidc_federation` and the full `workload_identity_provider`
   resource name. See [GCP driver](/credential-drivers/gcp/).
 

@@ -256,7 +256,7 @@ Spec-config keys set with `warden cred spec create ... -config=key=value`:
 
 | Key | Required | Default | Meaning |
 |-----|----------|---------|---------|
-| `subject_token_source` | For keyless | — | On an `oidc_federation` source: the federated subject — `warden_identity` or `agent_identity`. A keyless `vault_token` spec needs no `token_role`. |
+| `subject_token_source` | For keyless | — | On an `oidc_federation` source: the federated subject — `warden_identity`, `warden_entity` or `agent_identity`. A keyless `vault_token` spec needs no `token_role`. |
 | `jwt_role` | No | source `jwt_role` | Per-spec override of the keyless Vault JWT-auth role. |
 | `kv2_mount` | For static | — | KV v2 mount holding the secret. |
 | `secret_path` | For static | — | Path of the secret within the KV mount. Supports `{{user.<claim>}}` [per-user templating](/concepts/delegation/). |

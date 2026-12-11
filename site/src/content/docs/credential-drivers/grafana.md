@@ -95,7 +95,7 @@ claims, so one spec resolves to a different secret per caller. Staging and produ
 warden cred spec create grafana-admin-per-env \
   -source=gcp-keyless \
   -config=mint_method=secret_read \
-  -config=secret_name=grafana-admin-{{agent.metadata.env}} \
+  -config=secret_name=grafana-admin-{{agent.env}} \
   -config=project=my-project \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=env
@@ -148,7 +148,7 @@ Keys for `warden cred source create <name> -type=grafana -config=key=value ...`:
 |-----|----------|---------|-------------|
 | `grafana_url` | Yes | — | Grafana API base URL, e.g. `https://mystack.grafana.net`. Must be `https://` (or `http://` only with `tls_skip_verify`). |
 | `admin_token` | Yes* | — | Admin service-account token with ServiceAccount admin permissions (secret, masked on read). |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 \* Required only when the source is **not** keyless. A source that sets

@@ -233,6 +233,8 @@ warden write auth/spiffe/trust-domain/remote.example.org/refresh '{}'
 
 A refresh that can't reach the endpoint fails the call with `502` but keeps the last-good bundle in place, so a transient outage at the remote domain doesn't break admissions for already-fetched authorities. Reading a federated trust domain shows its fetch status (`sequence`, `last_refresh`, `last_error`).
 
+A read never returns the bundles. It returns the SHA-256 of each one as you wrote it (`bundle_pem_sha256`, `bundle_json_sha256`, `web_pki_ca_pem_sha256`), so a tool can tell whether what it wrote still stands. A refresh doesn't change them. One that is left out is unknown, not changed.
+
 ## Facts and Native Identity
 
 Every admission through a spiffe mount carries these facts:

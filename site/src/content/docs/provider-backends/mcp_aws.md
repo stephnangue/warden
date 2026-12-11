@@ -37,6 +37,8 @@ An IAM trust policy conditions on the agent's `sub` and its session tags — say
 namespace beside it, so any Warden namespace could mint it. To vary what a tool call reaches
 by the human behind it, give each population its own Warden role and spec, and bind the
 user to the agent with a [CEL condition](/identity/cel-conditions/#agent-acting-for-a-user).
+To reach the AWS MCP Server **as the user** instead, through your identity provider, see
+[ID-JAG with AWS](/credential-drivers/token-exchange/#the-aws-mcp-server-as-the-user).
 
 :::note[Steps 3–6 run only on a cache miss]
 Warden caches the minted credential, so most tool calls skip straight from step 2 to step
@@ -298,8 +300,8 @@ warden cred source create aws-src -json '{
 `subject_token_source=warden_identity` makes Warden mint the assertion. A new spec on an
 AWS source is stored with
 [`assertion_profile=aws`](/federation/assertion-claims/#the-aws-profile): the agent's role
-travels as the `warden_role` session tag, and each key named in
-`assertion_metadata_claims` as a tag of its own:
+travels as the `warden_role` session tag, written `<namespace ID>/<role>`, and each key named
+in `assertion_metadata_claims` as a tag of its own:
 
 ```bash
 warden cred spec create aws-s3-reader -json '{
@@ -318,7 +320,8 @@ warden cred spec create aws-s3-reader -json '{
 
 The role's trust policy must allow **`sts:TagSession`** beside
 `sts:AssumeRoleWithWebIdentity`, or STS refuses the tagged token; it can then condition on
-`aws:RequestTag/warden_role` and `aws:RequestTag/team`. To mint without tags, set
+`aws:RequestTag/warden_role` (`root/aws-user` for a role `aws-user` of the root namespace) and
+`aws:RequestTag/team`. To mint without tags, set
 `assertion_profile=default` on the spec. Tag keys must be valid AWS tag keys, at most 49 of
 them besides the role.
 

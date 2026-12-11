@@ -89,7 +89,7 @@ claims, so one spec resolves to a different secret per caller. A GitHub App is r
 warden cred spec create github-key-per-org \
   -source=aws-keyless \
   -config=mint_method=secret_read \
-  -config=secret_id=github/{{agent.metadata.org}}/app-key \
+  -config=secret_id=github/{{agent.org}}/app-key \
   -config=role_arn=arn:aws:iam::123456789012:role/SecretReader \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=org
@@ -210,7 +210,7 @@ Keys for `warden cred source create <name> -type=github -config=key=value ...`:
 | Key | Required | Default | Description |
 |-----|----------|---------|-------------|
 | `github_url` | No | `https://api.github.com` | GitHub API URL — the default for github.com, or a GitHub Enterprise URL. |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom or self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom or self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 ## Specs and mint methods

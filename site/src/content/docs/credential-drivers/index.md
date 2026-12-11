@@ -74,11 +74,13 @@ Orthogonal to storage:
   becomes a delegation token with the user as `sub` and the agent in `act` — so the
   upstream authorizes the real agent, and can gate on the user. See
   [Assertion claims](/federation/assertion-claims/).
-- **Delegated / on-behalf-of** — the upstream authorizes the *caller*, by one of two
-  mechanisms (both on the [Delegation](/concepts/delegation/) page): **`token_exchange`**
+- **Delegated / on-behalf-of** — the upstream authorizes the *caller*, by one of three
+  mechanisms (all on the [Delegation](/concepts/delegation/) page): **`token_exchange`**
   forwards the caller's token so the downstream token carries `sub`=user / `act`=agent
   (RFC 7523 / 8693 / ID-JAG); **`oauth2`** injects a per-user OAuth token (from a
-  consent-sealed or [chained](/federation/credential-chaining/) per-user refresh token).
+  consent-sealed or [chained](/federation/credential-chaining/) per-user refresh token);
+  **`gcp`**, **`azure`** and **`gitlab`** use the platform's own delegation, for Google
+  Workspace, Microsoft 365 and a GitLab you run yourself.
   `token_exchange` is *just another driver on Axis 1* — inline or keyless-via-chaining,
   like GitHub.
 
@@ -101,7 +103,7 @@ view. **Keyless** columns are best; **Inline: static** is discouraged.
 | `token_exchange` | | ✓ | ✓ | | ✓ |
 | `oauth2` | | ✓ | ✓ | | ✓ |
 | `github` | | ✓ | ✓ | ✓ | |
-| `gitlab` | | ✓ | ✓ | | |
+| `gitlab` | | ✓ | ✓ | | ✓ |
 | `scaleway` | | ✓ | ✓ | ✓ | |
 | `ovh` | | ✓ | ✓ | | |
 | `ibm` | | ✓ | ✓ | | |
@@ -196,9 +198,9 @@ and rotation behaviour.
 | [Azure](/credential-drivers/azure/) | `azure` | Azure AD bearer tokens, Key Vault secrets |
 | [Cloudflare](/credential-drivers/cloudflare/) | `cloudflare` | API tokens and R2 keys, chained from your secret store |
 | [Elasticsearch](/credential-drivers/elastic/) | `elastic` | `/_security` API keys |
-| [GCP](/credential-drivers/gcp/) | `gcp` | IAM access tokens, service-account impersonation |
+| [GCP](/credential-drivers/gcp/) | `gcp` | IAM access tokens, service-account impersonation, Google Workspace as the user |
 | [GitHub](/credential-drivers/github/) | `github` | App installation tokens and PATs |
-| [GitLab](/credential-drivers/gitlab/) | `gitlab` | project and group access tokens |
+| [GitLab](/credential-drivers/gitlab/) | `gitlab` | project and group access tokens, fine-grained tokens, tokens that act for the user |
 | [Grafana](/credential-drivers/grafana/) | `grafana` | service-account tokens |
 | [HashiCorp Vault / OpenBao](/credential-drivers/vault/) | `hvault` | KV, AWS/GCP/IBM engines, tokens, OAuth2 |
 | [IBM Cloud](/credential-drivers/ibm/) | `ibm` | IAM bearer tokens, COS keys |

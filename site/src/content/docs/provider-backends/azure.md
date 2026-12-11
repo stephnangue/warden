@@ -285,7 +285,9 @@ exact subject, and the audience — see [Keyless credentials](/federation/keyles
 Entra matches the subject exactly, with no wildcard, so each agent needs its own federated
 credential, and an app holds at most 20. To build an agent's subject, read
 `auth.namespace_id`, `auth.mount_accessor` and `auth.principal_id` from the audit entry of
-one of its requests; in the root namespace, the namespace ID is `root`. The `subject` in a
+one of its requests; in the root namespace, the namespace ID is `root`. For an agent that
+signs in more than one way, set `subject_token_source=warden_entity`: its subject is then
+`wfe:<namespaceID>:<entityID>` for all of them. The `subject` in a
 `bearer_token` credential's metadata is the app's client ID, not the agent.
 
 Three things about a federated spec are easy to get wrong:

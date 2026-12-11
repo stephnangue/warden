@@ -52,7 +52,7 @@ source whose verifier can bind more than `iss`, `sub` and `aud`.
 | Claim | Before | After |
 |---|---|---|
 | `sub` | composite `wid:…` | unchanged, byte for byte |
-| `warden_role` | the agent's role | unchanged |
+| `warden_role` | the agent's role | unchanged in v0.21.0; from v0.23.0 on, [its namespace's ID comes first](/upgrade/from-v0-22/#2-warden_role-names-its-namespace) |
 | `warden_metadata` | opt-in | unchanged |
 | `warden_namespace` | the agent's namespace | **removed** — the composite `sub` carries it |
 | `warden_sub`, `warden_auth_mount` | present | **removed** |

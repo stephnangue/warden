@@ -97,7 +97,7 @@ warden cred spec create claude-research -json '{
 | `organization_id` | Yes | — | Anthropic organization the federation issuer and rules are registered in (a UUID). |
 | `audience` | No | — | Audience the assertion is minted with — the one the federation rule matches. When unset, every spec must set `assertion_audience`. |
 | `anthropic_url` | No | `https://api.anthropic.com` | Where the token exchange is sent. |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs (masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 `federation_rule_id`, `service_account_id` and `workspace_id` are refused on the source:
@@ -109,7 +109,7 @@ There is no `mint_method`: the exchange yields one kind of credential.
 
 | Key | Required | Default | Description |
 |-----|----------|---------|-------------|
-| `subject_token_source` | Yes | — | Must be `warden_identity`: the federation rule trusts a Warden-signed assertion. |
+| `subject_token_source` | Yes | — | `warden_identity` or `warden_entity`: the federation rule trusts a Warden-signed assertion. |
 | `federation_rule_id` | Yes | — | Federation rule the assertion must satisfy; starts with `fdrl_`. |
 | `service_account_id` | Yes | — | Service account the token acts as; starts with `svac_`. |
 | `workspace_id` | No | — | Workspace the token acts in, needed only when the rule covers more than one; starts with `wrkspc_`. |

@@ -70,8 +70,9 @@ caller-supplied, per-request-validated token path):
 | Source value | Identity |
 |---|---|
 | `agent_identity` | The agent's verified inbound JWT. |
-| `user_identity` | The user principal's own auth-method-validated credential. Valid only on a `token_exchange` source. |
+| `user_identity` | The user principal's own auth-method-validated credential. Valid on a `token_exchange` source, and on an `azure` source for [`on_behalf_of`](/credential-drivers/azure/). |
 | `warden_identity` | A [Warden-minted assertion](/federation/oidc-issuer/) for the caller. |
+| `warden_entity` | The same, naming the caller's [entity](/identity/entities/): one subject for a registered agent, however it signs in. |
 | `none` | Omitted. |
 
 An actor is only meaningful in the delegation shape, so **`actor_token_source ≠ none`
@@ -93,9 +94,9 @@ actor_token_source=agent_identity       # act = the agent's inbound JWT
 
 Either way the minted token carries `sub`=user, `act`=agent, keyless.
 
-## Two ways to act on behalf of a user
+## Three ways to act on behalf of a user
 
-Not every upstream speaks the same on-behalf-of protocol. Warden supports two mechanisms.
+Not every upstream speaks the same on-behalf-of protocol. Warden supports three mechanisms.
 
 ### Native token exchange
 
@@ -111,9 +112,17 @@ forwards the user's token so the downstream token carries `sub`=user / `act`=age
 
 <p align="center"><img alt="RFC 8693: Warden presents the user's subject token and the agent's actor token and receives a token carrying sub=user, act=agent" src="/images/warden-cred-keyless-delegated-rfc8693.png" width="760"></p>
 
-**ID-JAG cross-app access.** The home IdP issues an ID-JAG from the user and agent identities; Warden redeems it at the resource's authorization server for the final token.
+**ID-JAG cross-app access.** The home IdP decides whether the agent may reach this application for this user, and with what scope. It answers with an ID-JAG, which Warden redeems at the resource's authorization server for the final token. See [ID-JAG](/credential-drivers/token-exchange/#id-jag-cross-app-access).
 
 <p align="center"><img alt="ID-JAG: the IdP issues an ID-JAG from the user and agent identities; Warden redeems it at the resource authorization server" src="/images/warden-cred-keyless-delegated-id-jag.png" width="820"></p>
+
+### The provider's own delegation
+
+Some platforms have a delegation of their own, and their drivers use it:
+
+- **Google Workspace**: domain-wide delegation, for [Gmail, Drive and Calendar as the user](/provider-backends/gws/).
+- **Microsoft 365**: Entra's on-behalf-of grant, through the [Azure driver](/credential-drivers/azure/) and the [Microsoft Graph provider](/provider-backends/msgraph/).
+- **GitLab**: a token created for the user by an administrator's credential, on [Self-Managed and Dedicated](/provider-backends/gitlab/#acting-for-the-user).
 
 ### Per-user OAuth token from OpenBao / Vault
 
@@ -184,7 +193,7 @@ persisted `user_token_header` loads with a warning and is ignored. See
 [Upgrading from v0.19.0](/upgrade/from-v0-19/#2-dual-token-extraction-user_token_header-retired).
 :::
 
-On a `warden_identity` spec, `assertion_user_claims` (comma-separated) discloses the user:
+On a `warden_identity` or `warden_entity` spec, `assertion_user_claims` (comma-separated) discloses the user:
 the assertion's `sub` becomes the user and the agent moves into `act`. See
 [When a user is disclosed](/federation/assertion-claims/#when-a-user-is-disclosed).
 

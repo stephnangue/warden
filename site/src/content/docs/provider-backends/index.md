@@ -45,6 +45,7 @@ per request, to the callers whose verified facts match its rules.
 | [Azure](/provider-backends/azure/) | Microsoft Azure resource management and services |
 | [Microsoft Graph](/provider-backends/msgraph/) | Microsoft 365 data through Graph, as the user (Entra on-behalf-of) or as the app |
 | [GCP](/provider-backends/gcp/) | Google Cloud Platform APIs |
+| [Google Workspace](/provider-backends/gws/) | Gmail, Drive, Calendar and the other Workspace APIs, as the user |
 | [Alicloud](/provider-backends/alicloud/) | Alibaba Cloud OpenAPI (ACS3) and OSS object storage |
 | [IBM Cloud](/provider-backends/ibmcloud/) | IBM Cloud platform services |
 | [OVH](/provider-backends/ovh/) | OVHcloud public cloud and hosting APIs |
