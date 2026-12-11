@@ -4,7 +4,6 @@ description: "Pull and verify the Warden container image, run a dev server in it
 sidebar:
   label: Docker
   order: 3
-updated: v0.23
 ---
 
 Every Warden release publishes a container image to the GitHub Container

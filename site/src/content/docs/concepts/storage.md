@@ -1,6 +1,5 @@
 ---
 title: "Storage"
-updated: v0.23
 ---
 
 **Storage** is the durable backend where Warden persists its data. It is the one

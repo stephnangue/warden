@@ -3,7 +3,6 @@ title: "Deploying Warden on Kubernetes"
 description: "End-to-end Kubernetes deployment: PostgreSQL, TLS, Vault Transit auto-unseal, who may operate Warden, and day-2 operations."
 sidebar:
   label: Overview
-updated: v0.23
 ---
 
 This guide walks through installing Warden on a Kubernetes cluster using the

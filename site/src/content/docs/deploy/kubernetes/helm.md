@@ -3,7 +3,6 @@ title: "The Warden Helm Chart"
 description: "Chart reference for the first-party Warden Helm chart: installation methods, values, versioning, upgrades, rollback, and uninstall semantics."
 sidebar:
   label: Helm chart
-updated: v0.23
 ---
 
 Warden publishes a first-party Helm chart at

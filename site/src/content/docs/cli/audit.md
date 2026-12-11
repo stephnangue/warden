@@ -5,8 +5,8 @@ title: "audit"
 Manage [audit devices](/audit-devices/) — the backends that log every
 request and response for compliance and forensics.
 
-> **Fail-closed at serve time:** once any audit device is registered, every
-> request must be successfully audited or it is rejected. Disabling the *last*
+> **Fail-closed at serve time:** once any audit device is registered, a
+> request is served only if at least one device records it. Disabling the *last*
 > device is **not** blocked, though — it drops the server to zero registered
 > devices, which fails *open* (serves unaudited) so a fresh cluster can bootstrap
 > one. Re-enable a device promptly. Devices declared in HCL config cannot be

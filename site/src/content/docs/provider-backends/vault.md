@@ -444,11 +444,18 @@ path "vault/role/+/gateway/secret/data/*" {
   CEL
 }
 
+# The same path again, for what needs no condition there.
+path "vault/role/+/gateway/secret/data/*" {
+  capabilities = ["read", "create", "update", "patch"]
+}
+
 path "vault/role/+/gateway*" {
   capabilities = ["read", "create", "update", "patch"]
 }
 EOF
 ```
+
+The second stanza is needed because [the most specific path decides](/identity/policies/#path-matching): without it, the role could only delete there. A condition gates only its own stanza.
 
 The `condition` is a [CEL](https://cel.dev) expression (see [CEL conditions](/identity/cel-conditions/)): `cidrContains` restricts by network and `now.getHours`/`now.getDayOfWeek` by time of day and weekday. It must evaluate to `true` for the rule to apply, and fails closed.
 
@@ -534,6 +541,18 @@ The gateway automatically prepends `/v1` to API paths when not already present:
 /vault/gateway/secret/data/my-secret    → /v1/secret/data/my-secret
 /vault/gateway/v1/secret/data/my-secret → /v1/secret/data/my-secret
 /vault/gateway/sys/health               → /v1/sys/health
+```
+
+A policy sees the path before this, as the caller wrote it. A [`deny`](/identity/policies/#deny) on a Vault path therefore needs two stanzas, one for each spelling:
+
+```hcl
+path "vault/role/+/gateway/secret/data/hr/*" {
+  capabilities = ["deny"]
+}
+
+path "vault/role/+/gateway/v1/secret/data/hr/*" {
+  capabilities = ["deny"]
+}
 ```
 
 ## Cleanup

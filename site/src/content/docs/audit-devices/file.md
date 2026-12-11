@@ -1,5 +1,6 @@
 ---
 title: "File Audit Device"
+updated: v0.23
 ---
 
 The **file** device writes the audit log to a local file, one JSON object per line.
@@ -75,17 +76,18 @@ audit "file" "default" {
 
 A few things specific to declared devices:
 
-- **They register at startup, before the API listener accepts traffic.** A
-  misconfigured sink — unwritable path, missing parent directory, permission
-  denied — **fails startup** rather than leaving a half-initialized server.
+- **They register when the server unseals, before it serves requests.** If Warden
+  can't create or open the file, the server **stays sealed** and its log says why. It
+  tries again every few seconds, so it unseals once the path works.
 - **They are immutable from the API.** A device declared in HCL cannot be modified
   or deleted via `sys/audit/`; edit the file and restart instead. Declared and
   API-enabled devices coexist at their own mount paths.
 - **All `options` values are strings.** Non-string knobs such as `rotate_size` and
   `rotate_daily` are best tuned through the HTTP API (below) for now.
-- **Declare at least two devices in production.** With zero devices the server
-  fail-opens (so a fresh server can serve `sys/audit/` long enough to bootstrap
-  one); a single device that wedges can otherwise block traffic.
+- **Declare at least two devices in production**, on different disks. A request is
+  served when one of them records it, so one that fails doesn't stop the service. With a
+  single device, its failure refuses every request. (With none, the server serves
+  unaudited, so that a fresh one can enable its first.)
 
 ### HTTP API
 
@@ -117,19 +119,19 @@ These keys go in the CLI `-json` payload, the HTTP `config` object, or — as st
 
 | Key | Default | Purpose |
 |-----|---------|---------|
-| `file_path` | `warden_audit.log` | File to write to. Required; the parent directory must exist and be writable. |
+| `file_path` | `warden_audit.log` | File to write to. Required. Its directory is created if it is missing, and must be writable: rotation renames the file there. |
 | `file_mode` | `0600` | Octal permissions on the log file. |
 | `format` | `json` | Serialization format. Only `json` is supported. |
 | `rotate_size` | `104857600` (100 MB) | Rotate when the file reaches this many bytes. `0` disables size-based rotation. |
-| `rotate_daily` | `true` | Also rotate at UTC midnight. |
+| `rotate_daily` | `true` | Also rotate each day, at the first write after midnight, in the server's time zone. |
 | `max_backups` | `5` | Number of rotated files to keep; older ones are pruned. |
-| `buffer_size` | `100` | Entries buffered before a flush. |
+| `buffer_size` | `100` | Entries buffered before a flush. See [Buffering, and a file that fails](#buffering-and-a-file-that-fails). |
 | `flush_period` | `5s` | Maximum time between flushes. |
-| `hmac_key` | _(auto-generated)_ | The salt key for hashing sensitive fields. Generated if you don't supply one, or supply an empty one; masked on read. |
+| `hmac_key` | _(auto-generated)_ | The salt key for hashing sensitive fields. Generated if you don't supply one, or supply an empty one; masked on read. The mask sent back as a key is refused. |
 | `salt_fields` | _(none)_ | Dot-paths to HMAC instead of logging in clear, added to `response.credential.data`, which every device salts. |
 | `omit_fields` | _(none)_ | Dot-paths to drop entirely. |
 | `prefix` | _(none)_ | Optional string prefixed to each log line. |
-| `enabled` | `true` | Whether the device is active. |
+| `enabled` | `true` | Only `true` is accepted. To stop a device, disable it. |
 | `skip_test` | `false` | Skip the write-test performed when the device is created. |
 
 Validation bounds (a value outside these is rejected at enable time):
@@ -143,15 +145,45 @@ Validation bounds (a value outside these is rejected at enable time):
 
 The file device rotates on two independent triggers:
 
-- **Size** — when the active file reaches `rotate_size` bytes (default 100 MB). Set
-  `rotate_size` to `0` to turn this off.
-- **Daily** — when `rotate_daily` is `true` (the default), the file also rotates at
-  UTC midnight regardless of size.
+- **Size** — when the active file reaches `rotate_size` bytes (default 100 MB). The size
+  is checked before each flush, so a file can pass it by one buffer. Set `rotate_size` to
+  `0` to turn this off.
+- **Daily** — when `rotate_daily` is `true` (the default), the file also rotates at the
+  first write after midnight, in the server's time zone, regardless of size.
 
-On each rotation the active file is rolled to a timestamped backup and a fresh file
-is opened. Warden keeps the most recent `max_backups` files (default 5) and prunes
-the rest. If you ship logs off-box with an external collector, size the buffer and
-backups so a collector hiccup doesn't lose entries before they're forwarded.
+On each rotation the active file is renamed with the time, as in
+`audit.log.20261217-000004`, and a fresh file is opened. Warden keeps the most recent
+`max_backups` files (default 5) and prunes the rest. If you ship logs off-box with an
+external collector, size the backups so a collector hiccup doesn't lose entries before
+they're forwarded.
+
+A rotation that fails is tried again at the next write. Until it works, the device counts as
+failing.
+
+## Buffering, and a file that fails
+
+Entries are buffered, then written together when `buffer_size` is reached or every
+`flush_period`, whichever comes first. A seal or a clean stop writes out what is left. A
+crash loses what was in the buffer.
+
+When the file can't be written, because its disk is full for example, the device keeps
+entries to write them later, up to **twice `buffer_size`**. Past that, it drops what it is
+given. What happens to the requests depends on the other devices:
+
+- **Another device records the request:** it is served.
+- **No other device does:** it is refused with a `500`.
+
+The device writes again as soon as the file does, with no restart. The server's own log
+tells you when to look:
+
+| Message | Meaning |
+|---|---|
+| `audit device is failing` | The device started to refuse entries. Logged once, with the device's name and the cause, not for each request. |
+| `audit device recovered` | It takes entries again. `writes_refused` counts the ones it refused, and its file may miss as many. |
+| `failed to audit request` | No device recorded the request, so it was refused. Logged for each one. |
+
+A write that the disk cut short leaves one line that isn't valid JSON. The entry is written
+again, whole, on the next line, so have your log parser skip a line it can't read.
 
 ## Salting and omission
 
@@ -166,8 +198,8 @@ for the reasoning; the operational summary:
   replace it. Add paths to hash more, e.g. `auth.token_id`, `auth.principal_id`,
   `auth.alias_name`, or the inputs a policy `condition` referenced — a whole map
   (`auth.policy_results.condition.inputs`) or a single key
-  (`auth.policy_results.condition.inputs.request.data.model`). A path below
-  another listed path is dropped, so no value is hashed twice.
+  (`auth.policy_results.condition.inputs.request.data.model`). A value that several
+  paths reach is hashed once.
 - **`omit_fields`** — dot-paths dropped from the entry entirely, e.g.
   `response.upstream_url` or `auth.policy_results.mcp_decision`. Nothing is
   omitted by default.
@@ -209,19 +241,26 @@ re-enabled device gets a fresh key, so hashes from before no longer correlate.
 
 ## Troubleshooting
 
-- **Server won't start after adding an HCL `audit` block.** A declared device that
-  can't write fails startup by design. Check that `file_path`'s parent directory
-  exists and is writable by the Warden process, and that `file_mode` is a valid
-  octal string.
-- **`enable` returns an error instead of failing startup.** API- and CLI-created
-  devices surface the same write/permission problems as an error response rather
-  than a crash — fix the path or permissions and retry.
-- **Can't disable a device** (`cannot disable the last audit device`). Once any
-  device is enabled, Warden runs fail-closed and refuses to remove the last one,
-  which would silently stop auditing. Enable a replacement first, then disable.
+- **The server stays sealed after adding an HCL `audit` block.** The server log has
+  `failed to create audit backend`, with the cause. Check that the Warden process can
+  create `file_path`'s directory or write to it, and that `file_mode` is a valid octal
+  string.
+- **`enable` returns a write or permission error.** A device created through the API or
+  the CLI meets the same problems, and answers with the error. Fix the path or the
+  permissions and retry.
+- **Every request gets a `500`.** Look for `failed to audit request` in the server's own
+  log: no device can write. Make room on the disk or fix the permissions, and requests are
+  served again. Then add a second device, on another disk.
+- **Nothing is audited after you disabled a device.** Warden lets you disable the last one,
+  and then serves requests unaudited. To replace a device, enable the new one first.
 - **`hmac_key` reads back masked.** Expected — the salt is never returned. Use
   `sys/audit-hash/<path>` to hash a known value under the device's key.
-- **`enable` returns `invalid audit device configuration`.** A `salt_fields` or
+- **`enable` refuses an `hmac_key` that "is what a read shows in place of the key".** The
+  payload comes from a read of the device, with the mask in it. Leave `hmac_key` out to have
+  a key generated, or send the key itself.
+- **`enable` refuses `"enabled": false`.** Such a device would record nothing. One stored
+  that way by an earlier version now loads enabled, and the server log says so.
+- **`enable` returns `invalid audit device configuration` for a path.** A `salt_fields` or
   `omit_fields` path names nothing the device can act on, and the error names it:
   - `matches no audit field` — a misspelt name, or a `salt_fields` path under
     `auth.policy_results.mcp_decision`;

@@ -1,6 +1,5 @@
 ---
 title: "Built-in roles"
-updated: v0.23
 ---
 
 Warden defines its operator roles in code, so a deployment does not have to

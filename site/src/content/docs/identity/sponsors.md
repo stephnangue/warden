@@ -1,6 +1,5 @@
 ---
 title: "Sponsors"
-updated: v0.23
 ---
 
 An entity's **sponsor** is the team of people who answer for the agent. It is

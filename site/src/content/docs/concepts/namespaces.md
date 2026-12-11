@@ -1,6 +1,5 @@
 ---
 title: "Namespaces"
-updated: v0.23
 ---
 
 A **namespace** is Warden's isolation boundary — its unit of multi-tenancy.

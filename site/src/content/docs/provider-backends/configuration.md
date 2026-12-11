@@ -53,7 +53,19 @@ bodies.
 Media types are matched case-insensitively, and a body is read only up to the mount's
 `max_body_size`. Because an unread body has no fields, write body conditions to fail
 closed — `has(request.data.amount) && request.data.amount <= 100` — never with a default
-such as `orValue(0)`, which lets a relabelled body through.
+such as `orValue(0)`, which lets a relabelled body through. A
+[`deny`](/identity/policies/#deny) is the other way round: leave `has()` out.
+
+Warden refuses with `400` a request that the upstream could read differently from policy:
+
+- a JSON body that repeats a key, at any level;
+- a body whose `Content-Type` is repeated, empty, or not a single media type;
+- a request with the same field in its URL and in its JSON or form body.
+
+**A gateway forwards the method the request was sent with.** Every provider removes the
+headers that ask an upstream to run another one: `X-HTTP-Method-Override`,
+`X-HTTP-Method` and `X-Method-Override`. A client that relies on them has to send the method
+itself.
 
 ## Secondary user authentication
 

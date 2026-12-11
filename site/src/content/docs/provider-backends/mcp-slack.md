@@ -433,7 +433,9 @@ EOF
 
 An open-then-subtract shape — allow every method and tool, then blocklist the
 dangerous ones. Under deny-by-default the `["*"]` allow-lists are required; the
-`denied_*` lists carve exceptions out of them:
+`denied` list carves exceptions out of them. It is
+[final](/concepts/mcp/#several-mcp-policies): no other policy on the role can allow what it
+names.
 
 ```bash
 warden policy write mcp-slack-safe - <<EOF

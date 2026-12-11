@@ -353,11 +353,11 @@ path "github/gateway/*" {
 EOF
 ```
 
-For tighter control, add runtime conditions to protect destructive operations on specific paths. For example, restrict repository deletion to trusted networks during business hours while leaving read and create access unconditional:
+For tighter control, add runtime conditions to protect destructive operations on specific paths. For example, restrict deletion in your organization's repositories to trusted networks during business hours while leaving read and create access unconditional:
 
 ```bash
 warden policy write github-prod-restricted - <<EOF
-path "github/role/+/gateway/repos/+/*" {
+path "github/role/+/gateway/repos/my-org/*" {
   capabilities = ["delete"]
   condition = <<-CEL
     cidrContains("10.0.0.0/8", request.client_ip) &&
@@ -366,11 +366,18 @@ path "github/role/+/gateway/repos/+/*" {
   CEL
 }
 
+# The same path again, for what needs no condition there.
+path "github/role/+/gateway/repos/my-org/*" {
+  capabilities = ["create", "read", "update", "patch"]
+}
+
 path "github/role/+/gateway*" {
   capabilities = ["create", "read", "update", "patch"]
 }
 EOF
 ```
+
+The second stanza is needed because [the most specific path decides](/identity/policies/#path-matching): without it, the role could only delete there. For the same reason, name the organization: with a second `+` in its place, the wide stanza would decide. A condition gates only its own stanza.
 
 The `condition` is a [CEL](https://cel.dev) expression (see [CEL conditions](/identity/cel-conditions/)): `cidrContains` restricts by network and `now.getHours`/`now.getDayOfWeek` by time of day and weekday. It must evaluate to `true` for the rule to apply, and fails closed.
 

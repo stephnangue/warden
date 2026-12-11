@@ -1,6 +1,5 @@
 ---
 title: "namespace"
-updated: v0.23
 ---
 
 Manage [namespaces](/concepts/namespaces/) — the isolation boundary that

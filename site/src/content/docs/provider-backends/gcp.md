@@ -374,7 +374,7 @@ For tighter control, add runtime conditions to protect destructive operations on
 
 ```bash
 warden policy write gcp-prod-restricted - <<EOF
-path "gcp/role/+/gateway/compute.googleapis.com/compute/v1/projects/+/zones/+/instances/*" {
+path "gcp/role/+/gateway/compute.googleapis.com/compute/v1/projects/my-project/zones/europe-west1-b/instances/*" {
   capabilities = ["delete"]
   condition = <<-CEL
     cidrContains("10.0.0.0/8", request.client_ip) &&
@@ -383,11 +383,18 @@ path "gcp/role/+/gateway/compute.googleapis.com/compute/v1/projects/+/zones/+/in
   CEL
 }
 
+# The same path again, for what needs no condition there.
+path "gcp/role/+/gateway/compute.googleapis.com/compute/v1/projects/my-project/zones/europe-west1-b/instances/*" {
+  capabilities = ["create", "read", "update", "patch"]
+}
+
 path "gcp/role/+/gateway*" {
   capabilities = ["create", "read", "update", "patch"]
 }
 EOF
 ```
+
+The second stanza is needed because [the most specific path decides](/identity/policies/#path-matching): without it, the role could only delete there. For the same reason, name the project and the zone: with more `+` in their place, the wide stanza would decide. A condition gates only its own stanza.
 
 The `condition` is a [CEL](https://cel.dev) expression (see [CEL conditions](/identity/cel-conditions/)): `cidrContains` restricts by network and `now.getHours`/`now.getDayOfWeek` by time of day and weekday. It must evaluate to `true` for the rule to apply, and fails closed.
 

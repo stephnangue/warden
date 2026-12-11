@@ -41,7 +41,7 @@ one call that genuinely needs it. Nothing accumulates; each call is judged on it
 own terms.
 
 The check reaches past the path into the content of the request. A policy can gate
-an operation on its [parameters](/identity/policies/#parameter-constraints) and
+an operation on its [parameters](/identity/policies/#fine-grained-access) and
 on request context — source IP, time of day, day of week, and the calling identity's
 own [verified attributes](#authorize-on-whose-behalf-it-acts) — before any credential is
 minted. For [MCP](/concepts/mcp/) traffic it goes all the way inside the tool
@@ -57,7 +57,7 @@ failure — and every decision, allow or deny, is recorded.
 
 Some rules are not "which tool" but "how much": a payment under €1,500, a grant no
 longer than an hour, a refund within a smaller cap than a charge. For these a policy
-carries a [`condition`](/identity/policies/#cel-conditions) — a CEL expression
+carries a [`condition`](/identity/cel-conditions/) — a CEL expression
 evaluated against the same request, down to the tool-call arguments
 (`call.args.amount <= 1500`, `call.args.currency in ["USD","EUR"]`). It runs
 alongside the allow/deny lists and, like every other gate, fails closed: the value
@@ -112,7 +112,7 @@ explainable down to *why*. (The condition that expresses this reads
 
 An agent drives a GitHub MCP server through an `mcp` mount. Its policy allows the
 `tools/call` method for `get_repository` and `list_issues`, denies any tool matching
-`delete_*`, and denies the `env` argument when it is `prod`. The agent works
+`delete_*`, and refuses, with a condition, a call whose `env` argument is `prod`. The agent works
 normally — listing issues, reading repositories — until a poisoned issue body
 convinces it to call `delete_repository`. Warden parses the JSON-RPC body, matches
 the denied-tools rule, and refuses the call with a 403 before it reaches GitHub. The

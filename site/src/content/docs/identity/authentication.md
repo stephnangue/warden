@@ -1,6 +1,5 @@
 ---
 title: "Authentication"
-updated: v0.23
 ---
 
 Every request to Warden carries a credential. Authentication is how Warden

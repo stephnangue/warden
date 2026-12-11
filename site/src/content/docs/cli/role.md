@@ -1,6 +1,5 @@
 ---
 title: "role"
-updated: v0.23
 ---
 
 Manage the [roles](/identity/roles/) of a namespace, see which ones you are

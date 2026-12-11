@@ -273,11 +273,18 @@ path "gitlab/role/+/gateway/api/v4/projects/*" {
   CEL
 }
 
+# The same path again, for what needs no condition there.
+path "gitlab/role/+/gateway/api/v4/projects/*" {
+  capabilities = ["create", "read", "update", "patch"]
+}
+
 path "gitlab/role/+/gateway*" {
   capabilities = ["create", "read", "update", "patch"]
 }
 EOF
 ```
+
+The second stanza is needed because [the most specific path decides](/identity/policies/#path-matching): without it, the role could only delete there. A condition gates only its own stanza.
 
 The `condition` is a [CEL](https://cel.dev) expression (see [CEL conditions](/identity/cel-conditions/)): `cidrContains` restricts by network and `now.getHours`/`now.getDayOfWeek` by time of day and weekday. It must evaluate to `true` for the rule to apply, and fails closed.
 

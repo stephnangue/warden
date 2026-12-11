@@ -1,6 +1,5 @@
 ---
 title: "auth"
-updated: v0.23
 ---
 
 Manage [auth methods](/auth-methods/) — the backends that verify a caller's

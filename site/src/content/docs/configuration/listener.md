@@ -1,6 +1,5 @@
 ---
 title: "Listener"
-updated: v0.23
 ---
 
 > Server config stanza: `listener "<type>"`

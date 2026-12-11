@@ -187,12 +187,12 @@ carry it and what else they carry.
 deny carries it, and a grant still has to allow it:
 
 ```hcl
-path "vault/+/gateway/hr/*" {
+path "files/role/+/gateway/hr/*" {
   capabilities = ["deny"]
-  condition    = "!request.path.endsWith('/hr/handbook')"
+  condition    = "!request.path.endsWith('/gateway/hr/handbook')"
 }
 
-path "vault/+/gateway/hr/handbook" {
+path "files/role/+/gateway/hr/handbook" {
   capabilities = ["read"]
 }
 ```
@@ -202,17 +202,21 @@ Between the upgrade and this write, `handbook` is refused.
 **A guardrail with a break-glass group:**
 
 ```hcl
-path "vault/+/gateway/prod/*" {
+path "files/role/+/gateway/prod/*" {
   capabilities = ["deny"]
   condition    = "!('break-glass' in agent.groups)"
 }
 ```
 
+Check the paths of your denies while you are there. A deny on a path that no request matches
+protects nothing, and a gateway URL has two spellings: with the role in it, and without. See
+[Gateway paths](/identity/policies/#gateway-paths).
+
 **A read-only MCP contract beside a writer's.** An `allowed` list already refuses what it
 doesn't name, so drop the `denied` list that now blocks the writer:
 
 ```diff
- path "github/gateway/*" {
+ path "github-mcp/role/+/gateway*" {
    tools {
      allowed = ["get_*", "list_*"]
 -    denied  = ["create_*", "delete_*"]
