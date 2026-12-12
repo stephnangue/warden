@@ -1,5 +1,6 @@
 ---
 title: "Tokens"
+updated: v0.23
 ---
 
 A **token** is Warden's record of an authenticated caller. Every authorized
@@ -75,9 +76,10 @@ person, and ends by itself.
 A ticket is the session a person gets from an `oidc` mount. After the browser
 sign-in, the mount seals what it verified into the ticket value itself: the
 native identity, the kind (`human`), the facts the mount publishes from the ID
-token, the namespace, the issuing mount, the issue and expiry times, and when
-the person last authenticated at the identity provider. The value is `wdt.`
-followed by that payload, encrypted under Warden's key.
+token, the namespace, the issuing mount, the key it is bound to, the issue and
+expiry times, and when the person last authenticated at the identity provider, if
+the ID token says so. The value is `wdt.` followed by that payload, encrypted
+under Warden's key.
 
 A ticket is **self-contained**. Warden stores nothing when it issues one, and
 any node of a cluster can read it. It carries **no role and no policies**: each
@@ -92,12 +94,23 @@ warden role use auditor
 
 `warden login` keeps the ticket in `~/.warden/sessions`, one per Warden address
 and namespace, and later commands send it with the chosen role.
-`warden print token` prints it for other tools, which send it as an
-`Authorization` bearer and name the role with `X-Warden-Role`.
 
-A ticket is accepted on `X-Warden-Token` or as an `Authorization` bearer, and
-nowhere else: not on `X-Warden-Agent-Token`, not in a provider-specific
-channel, and never as the user of a provider with a user leg.
+**A ticket is bound to a key.** `warden login` makes the key, keeps it on the
+person's machine, and signs every request with it. The ticket alone is worth
+nothing: a copy is refused. This is the default of every `oidc` mount. A mount
+with `dpop_enabled` off issues tickets that work for whoever holds them, for tools
+that can't sign, and the roles that can change Warden refuse those. See
+[Tickets bound to a key](/auth-methods/oidc/#tickets-bound-to-a-key).
+
+| | Bound to a key | From a mount with `dpop_enabled` off |
+|---|---|---|
+| Sent on | `X-Warden-Token`, with a signature in `DPoP` | `X-Warden-Token`, or as an `Authorization` bearer |
+| Used by | the `warden` CLI | the CLI, and tools that take a fixed token |
+| `warden-viewer` and your own roles | granted | granted, unless the role is [`key_proof_only`](/identity/roles/#key_proof_only-roles) |
+| `warden-admin` and the other roles that change Warden | granted | refused |
+
+A ticket is accepted nowhere else: not on `X-Warden-Agent-Token`, not in a
+provider-specific channel, and never as the user of a provider with a user leg.
 
 Its claims are fixed when it is issued. A change to the person's groups at the
 identity provider reaches Warden at the next sign-in; `warden login -force`
@@ -116,7 +129,10 @@ A token is accepted only if it passes every check, on every request:
   checked against the request's address, as the server's `ip_binding_policy`
   says (see [Configuration](/configuration/)). A ticket has no IP binding.
 - **Issuing mount.** A ticket's `oidc` mount must still exist in the ticket's
-  namespace.
+  namespace, and the sign-in must still meet the mount's
+  [`mfa_options`](/auth-methods/oidc/#require-mfa).
+- **Key.** A request with a bound ticket must be signed with the ticket's key, for
+  that very request, less than 30 seconds ago.
 
 ## Expiry and revocation
 
@@ -133,8 +149,8 @@ got the first.
 early is to disable the `oidc` mount that issued them: every ticket it issued is
 refused from the next request, and a mount enabled again at the same path is a
 new mount whose tickets are new. Keep `session_ttl` short for that reason.
-`warden logout` only forgets the local copy; the ticket itself stays valid
-until it expires.
+`warden logout` only forgets the local copy and its key; the ticket itself stays
+valid until it expires.
 
 Revoking a token is rarely what you need, because tokens carry no permissions
 for an agent or a person. To stop a caller now:
@@ -161,7 +177,9 @@ under. The token value is never logged.
 | `auth.mount_accessor` | the auth mount that admitted the credential; absent for the root token |
 | `auth.alias_name` | the native identity the credential presented |
 | `auth.entity_kind` | `agent` or `human` |
-| `auth.auth_time` | for a ticket, when the person last signed in at the identity provider |
+| `auth.auth_time` | for a ticket, when the person last signed in at the identity provider; absent when the ID token doesn't say |
+| `auth.dpop_jkt` | for a bound ticket, the thumbprint of its key |
+| `auth.proof_id` | for a bound ticket, the ID of the request's signature; the same ID on two requests means that one was replayed |
 | `auth.user.token_id` | on a request with a user leg, the user's identity token |
 
 The role granted for the request is recorded beside it, in `auth.role_name`,

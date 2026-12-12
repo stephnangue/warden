@@ -1,5 +1,6 @@
 ---
 title: "namespace"
+updated: v0.23
 ---
 
 Manage [namespaces](/concepts/namespaces/) — the isolation boundary that
@@ -34,7 +35,11 @@ above. A write from inside a namespace to itself is refused with 400.
 
 ### `namespace create`
 
-Create a namespace at `<path>`. Optionally attach custom metadata.
+Create a namespace at `<path>`. Optionally attach custom metadata. It needs the
+`create` capability on `sys/namespaces/<path>`.
+
+A path that exists already is refused with 409 (exit 9). So that URLs stay clear,
+no segment of a new path can be `auth`, `sys`, `role` or `gateway`.
 
 **Usage:** `warden namespace create <path> [options]`
 
@@ -68,6 +73,15 @@ The root namespace always has the built-in roles. Any other namespace has them
 only when its parent sets `enable_builtin_roles`, and since the parent writes
 the record, a namespace cannot turn them on for itself.
 
+The mount that checks a pipeline's own JWT or certificate is not set here. Once
+it is enabled, name it from inside the namespace:
+
+```bash
+warden -n my-team identity config write -auto-auth-path=auth/ci/
+```
+
+Putting `auto_auth_path` in the metadata, as v0.22.0 did, is refused with 400.
+
 ### `namespace list`
 
 List namespaces.
@@ -99,7 +113,9 @@ metadata, `locked` and `tainted`.
 
 Replace the custom metadata of an existing namespace, or turn its built-in
 roles on or off. Mounted backends and configuration are unaffected.
-`--metadata` or `--enable-builtin-roles` is required (or use `--json`).
+`--metadata` or `--enable-builtin-roles` is required (or use `--json`). It needs
+the `update` capability, and a namespace that doesn't exist is refused with 404
+(exit 6).
 
 **Usage:** `warden namespace update <path> [options]`
 

@@ -443,9 +443,10 @@ See [Upgrading the release](/deploy/kubernetes/helm/#upgrading-the-release) for 
 The StatefulSet has `checksum/config` and (when present) `checksum/credentials`
 pod annotations. Any change that affects the rendered ConfigMap or
 chart-managed credentials Secret triggers a rolling restart bounded by
-the PDB's `maxUnavailable: 1`: one pod at a time, the leader steps down
-when its pod is replaced, and a standby is promoted within ~10s. There
-is no client-visible downtime as long as `replicaCount >= 2`.
+the PDB's `maxUnavailable: 1`: one pod at a time, and the leader steps down
+when its pod is replaced. Requests get a 503 for about a second while a standby
+takes over, so have clients retry. See
+[What clients see](/operate/cluster/#what-clients-see).
 
 ### Warden binary upgrades
 
@@ -482,11 +483,8 @@ warden -role=warden-admin write sys/step-down
 warden status        # leader_address names another pod
 ```
 
-Any pod will do: a standby forwards the call to the active one. It takes `warden-admin`, or a
-role whose policy grants `sudo` with `update` on `sys/step-down`. The call is audited, and it
-is refused in a namespace. A standby is promoted within ~10s.
-
-To test a failure instead, delete the active pod.
+[Run a cluster](/operate/cluster/#hand-over-to-another-node) says who may do it and what
+clients see meanwhile. To test a failure instead, delete the active pod.
 
 ### Increasing replica count
 

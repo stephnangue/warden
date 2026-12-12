@@ -65,7 +65,7 @@ verified, such as the IdP groups they belong to.
 | **Virtual group** | Grants roles to callers whose facts match its rules. It has no members. |
 | **Static group** | Grants roles to the entities it lists. |
 | **Role** | What a caller may do: policies, an optional credential spec, and how discovery describes it. Granted per request. |
-| **Ticket** | A person's signed-in session, issued by `warden login`. It carries their verified identity and no role. |
+| **Ticket** | A person's signed-in session, issued by `warden login`. It carries their verified identity and no role, and works only with the key on their machine. |
 
 ## Observe, then enforce
 
@@ -104,7 +104,7 @@ static group before you claim the agent's native identity.
 **People and operators**
 
 - [Human operators](/identity/human-operators/) — `warden login`, tickets, and roles from your identity provider.
-- [Built-in roles](/identity/built-in-roles/) — the four operator roles Warden defines for you.
+- [Built-in roles](/identity/built-in-roles/) — the operator roles Warden defines for you.
 
 Coming from v0.21.0, where roles were bound at login? See
 [Upgrading from v0.21.0](/upgrade/from-v0-21/).

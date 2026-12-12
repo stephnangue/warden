@@ -1,5 +1,6 @@
 ---
 title: "Authentication"
+updated: v0.23
 ---
 
 Every request to Warden carries a credential. Authentication is how Warden
@@ -21,13 +22,19 @@ For what changed from the previous model, see
 | **SPIFFE JWT-SVID** | `Authorization: Bearer <jwt>` | a [`spiffe`](/auth-methods/spiffe/) mount |
 | **mTLS client certificate** or **X.509-SVID** | the TLS handshake, or `X-Forwarded-Client-Cert` from a trusted proxy | a [`cert`](/auth-methods/cert/) or `spiffe` mount |
 | **Service token** (`wds.…`) | `X-Warden-Token` | Warden's token store; no mount |
-| **Ticket** (`wdt.…`) | `X-Warden-Token`, or `Authorization: Bearer` | Warden itself; issued by an [`oidc`](/auth-methods/oidc/) mount |
+| **Ticket** (`wdt.…`) | `X-Warden-Token`, with a signature in `DPoP`; the `warden` CLI does it | Warden itself; issued by an [`oidc`](/auth-methods/oidc/) mount |
 
 The first four are credentials the caller already holds. Warden verifies them
 on the request itself, so an agent built for the upstream API points its
 client at Warden and keeps presenting the token or certificate it has. The last
-two are Warden's own [tokens](/identity/tokens/): the root token and other
-service tokens, and the ticket a person gets from `warden login`.
+two are Warden's own [tokens](/identity/tokens/): service tokens, and the ticket
+a person gets from `warden login`. A ticket is
+[bound to a key](/auth-methods/oidc/#tickets-bound-to-a-key) unless its mount
+says otherwise, and only then is it accepted as a bearer token.
+
+Some credentials prove that the caller holds a key: a bound ticket, and a
+certificate in a TLS connection to Warden itself. A role can ask for that proof:
+see [key_proof_only roles](/identity/roles/#key_proof_only-roles).
 
 > **mTLS is a property of the connection.** A client certificate authenticates
 > because it is presented in the TLS handshake, by any client. mTLS needs a
@@ -71,8 +78,19 @@ Which mount is asked comes from configuration, never from the request:
 
 - **A provider's gateway and access paths** use the provider's
   `auto_auth_path`.
-- **Other paths** use the namespace's `auto_auth_path`, kept in the
-  namespace's custom metadata.
+- **Other paths**, Warden's own API first, use the namespace's `auto_auth_path`.
+  It is part of the namespace's identity configuration, and you set it from
+  inside the namespace:
+
+  ```bash
+  warden -n team-a identity config write -auto-auth-path=auth/ci/
+  ```
+
+  A namespace has one, and it must name a mount that admits agents: not an
+  `oidc` mount. It follows the mount, not its path, so set it again after you
+  disable and enable a mount. In the root namespace, the server's
+  [`bootstrap` block](/configuration/bootstrap/) can own it, and the API then
+  refuses to change it.
 
 `X-Warden-Token` opts out. A request that carries it is authenticated by the
 service token or ticket on that header, and the mount is not asked.
@@ -83,6 +101,31 @@ none. On a gateway path the role is the `role/<role>/` segment of the URL, the
 `?role=` query parameter or `X-Warden-Role`. A request that selects no role is
 refused with `400` before its credential is checked; one with no credential at
 all gets `401`.
+
+### A credential from a namespace above
+
+A JWT or a certificate is checked in the namespace the request goes to. A
+pipeline that is registered in root is therefore unknown in `team-a`, unless it
+says where its credential belongs. The `X-Warden-Auth-Namespace` header does, and
+the CLI takes it from `WARDEN_AUTH_NAMESPACE`:
+
+```bash
+export WARDEN_CLIENT_CERT=pipeline.pem WARDEN_CLIENT_KEY=pipeline-key.pem
+export WARDEN_AUTH_NAMESPACE=/
+export WARDEN_ROLE=warden-provider-admin
+
+warden -n team-a provider enable aws
+```
+
+- **Root is written `/`.** Any other value is a namespace path, such as `team-a`.
+- **That namespace decides everything about the caller**: its `auto_auth_path`
+  admits the credential, and its groups grant the role.
+- **It must be the request's own namespace or one above it.** Any other is
+  refused with `400`.
+- **It is for Warden's own API.** On a provider's gateway the provider's
+  `auto_auth_path` decides, and the header is refused with `400`.
+- **A `warden login` session doesn't need it.** A ticket already works in every
+  namespace below its own.
 
 ## What "admit" means
 
@@ -273,9 +316,14 @@ The user leg is resolved on gateway requests only.
 People do not hold workload credentials, so they sign in through an `oidc`
 mount with `warden login`. The browser opens at the identity provider; once the
 person signs in, the mount issues a **ticket**: a sealed record of who they are
-and the facts their ID token proved. It carries no role. Each command picks one,
-which the person's groups must grant. See
+and the facts their ID token proved, bound to a key on their machine. It carries
+no role. Each command picks one, which the person's groups must grant. The mount
+can [require MFA](/auth-methods/oidc/#require-mfa). See
 [Human operators](/identity/human-operators/) and [Tokens](/identity/tokens/).
+
+Without an identity provider, a person presents a client certificate, as a
+workload does. See
+[With a certificate](/identity/human-operators/#with-a-certificate).
 
 ## CLI and client behaviour
 
@@ -289,11 +337,13 @@ The CLI reads `WARDEN_`-prefixed environment variables:
 | `WARDEN_CACERT` / `WARDEN_CAPATH` | CA certificates that verify the server. |
 | `WARDEN_TLS_SERVER_NAME` / `WARDEN_SKIP_VERIFY` | TLS verification tuning; skipping is for dev only. |
 | `WARDEN_NAMESPACE` | Sets `X-Warden-Namespace`. |
+| `WARDEN_AUTH_NAMESPACE` | Sets `X-Warden-Auth-Namespace`: the namespace above that admits your JWT or certificate. `/` is root. |
 | `WARDEN_ROLE` | Sets `X-Warden-Role`, the role the request asks for. |
 
 With neither `WARDEN_TOKEN` nor a client certificate set, the CLI uses the
 session `warden login` saved for the address and namespace, and the role chosen
-with `warden role use`.
+with `warden role use`. [`warden whoami`](/cli/whoami/) shows which identity and
+role are in use.
 
 ## Troubleshooting
 
@@ -304,6 +354,12 @@ with `warden role use`.
 - **`401` with a valid-looking JWT.** Check `bound_issuer`, `bound_audiences`
   and `max_age` on the mount the path's `auto_auth_path` names, and that the
   mount is not a `human` mount.
+- **`401`, the presented credential is not admitted in this namespace.** The
+  namespace names no `auto_auth_path`, or its mount refuses the credential. If a
+  namespace above admits it, set `WARDEN_AUTH_NAMESPACE`.
+- **`role … requires proof of key possession`.** The role takes a bound ticket, or
+  a certificate presented to Warden directly. Run `warden login -force`, or
+  connect without the proxy that ends TLS.
 - **A role is refused.** The credential was admitted, but no group grants that
   role for these facts. The audit entry's `role_denied_reason` and `groups` say
   why.

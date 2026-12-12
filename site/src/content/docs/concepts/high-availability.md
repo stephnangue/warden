@@ -119,39 +119,20 @@ Everything else is the same on every node: the [seal](/configuration/seal/), and
 The nodes of a new cluster can start in any order, or all at once.
 [Set up your first server](/deploy/#3-for-a-team) has a complete configuration.
 
-## Observing the Cluster
-
-To find the active node and a node's role:
-
-```bash
-warden status      # reports is_leader and leader_address
-```
-
-backed by `sys/leader` (`ha_enabled`, `is_leader`, `leader_address`, and the
-active node's `active_time`) and the `ha_enabled` field of `sys/seal-status`.
-
 ## Step-Down
 
-The active node can be told to **relinquish leadership** on demand via the
-`sys/step-down` endpoint — it releases the lock, a standby is promoted, and the
-former leader rejoins as a standby (pausing briefly before contending again).
-This is the graceful way to drain a node for maintenance without waiting for a
-lock to time out.
+The active node can also **relinquish leadership** on demand: it releases the
+lock, a standby is promoted, and the former leader rejoins as a standby (pausing
+briefly before contending again). This is the graceful way to drain a node for
+maintenance without waiting for a lock to time out. A node that is stopped cleanly
+does the same before it exits.
 
-```bash
-warden login
-warden -role=warden-admin write sys/step-down
-```
-
-The endpoint is a root path: it needs `warden-admin`, or a role whose policy grants
-`sudo` with `update` on `sys/step-down`. It is served in the root namespace only:
-a request that names a namespace, by path or by `X-Warden-Namespace`, is refused
-with a 400. A step-down sent to a standby is forwarded to the active node. The
-request and its response are audited like any other `sys` call, and the node steps
-down once the response is written.
+[Run a cluster](/operate/cluster/) has the commands: finding the active node, health
+checks, stepping down, and restarting the nodes one at a time.
 
 ## See Also
 
+- [Run a cluster](/operate/cluster/) — the day-to-day commands.
 - [Storage](/concepts/storage/) — the shared backend and the `ha_enabled` lock table.
 - [Seal and Unseal](/concepts/seal-unseal/) — why auto-unseal is required for unattended
   failover.

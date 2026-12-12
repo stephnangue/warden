@@ -1,5 +1,6 @@
 ---
 title: "Sponsors"
+updated: v0.23
 ---
 
 An entity's **sponsor** is the team of people who answer for the agent. It is
@@ -35,21 +36,30 @@ people signed in at `team-a`'s. Keep sponsor groups where your people sign in,
 usually the root namespace, and point to them with `-group-namespace /`.
 
 A sponsor group needs no roles. Assuming the oidc mount publishes the identity
-provider's `groups` claim as a fact:
+provider's `groups` and `acr` claims as facts:
 
 ```bash
 warden identity group create billing-team -json '{
   "type": "virtual",
-  "description": "The billing team, signed in through the company identity provider",
+  "description": "The billing team, signed in with MFA through the company identity provider",
   "rules": [
     {
       "mount": ["auth/oidc/"],
       "kind": ["human"],
-      "groups": ["billing-team"]
+      "groups": ["billing-team"],
+      "acr": ["mfa"]
     }
   ]
 }'
 ```
+
+The `acr` line makes a second factor part of being a member. Sponsors act with no
+role, so the sponsor group is where to ask for it. The claim and its
+values depend on your identity provider: see
+[Require MFA](/auth-methods/oidc/#require-mfa).
+
+Sponsoring needs a sign-in, so it needs an identity provider. People who reach
+Warden with a client certificate can propose a sponsor, but can't be one.
 
 ## One group or two
 
@@ -96,9 +106,9 @@ What happens depends on who proposes:
   warden -n team-a identity sponsor accept billing-agent
   ```
 
-- **Root** is a member of no group, so its proposals are always pending, and
-  root cannot accept one either. An entity becomes governed only when a person
-  in the sponsor group has agreed to it.
+- **A pipeline**, or a root token, is a member of no sponsor group. Its proposals
+  are always pending, and it can't accept one. An entity becomes governed only
+  when a person in the sponsor group has agreed to it.
 
 A proposal is never refused for who can act on it, but it warns about a group
 that cannot work as a sponsor: when no auth mount of the group's namespace admits humans, when no

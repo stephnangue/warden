@@ -1,5 +1,6 @@
 ---
 title: "Namespaces"
+updated: v0.23
 ---
 
 A **namespace** is Warden's isolation boundary — its unit of multi-tenancy.
@@ -26,7 +27,9 @@ deleted, and is where server-wide operations live (see
 Namespaces are **hierarchical**. A namespace has a path like `team-a/` or
 `team-a/service-b/`, and a child can only be created beneath a parent that
 already exists. Paths are canonicalized to always end in `/`. A path with an
-empty, `.` or `..` segment (`team-a//b/`, `team-a/../b/`) is refused with 400.
+empty, `.` or `..` segment (`team-a//b/`, `team-a/../b/`) is refused with 400. So
+is a new path with a segment named `auth`, `sys`, `role` or `gateway`, which
+Warden uses in its own URLs.
 
 ```
 ""                       ← root
@@ -68,6 +71,10 @@ in a **parent** namespace is valid in that namespace **and all of its
 descendants**, but never in a sibling or an ancestor. This is the *only* way
 identity crosses a namespace line — a child's token cannot reach up to its
 parent, and unrelated namespaces are completely sealed from one another.
+
+A pipeline that presents its own JWT or certificate can do the same: it says in
+`WARDEN_AUTH_NAMESPACE` which namespace above admits it. See
+[A credential from a namespace above](/identity/authentication/#a-credential-from-a-namespace-above).
 
 ### People are administered centrally
 
@@ -113,13 +120,22 @@ does not touch the server everyone shares.
 
 ## Implicit Auth per Namespace
 
-A namespace carries a `custom_metadata` map. One key is meaningful to Warden:
-**`auto_auth_path`**, which names the auth mount used for
-[implicit authentication](/identity/authentication/#implicit-authentication)
-on *operational* requests in that namespace — the namespace-level counterpart to
-a [provider's](/concepts/providers/) own `auto_auth_path` for gateway requests. Set it so
-that callers in the namespace can authenticate implicitly from a JWT or
-certificate, presenting no Warden token.
+A namespace can name one auth mount that checks the JWTs and certificates sent to
+Warden's own API there: its **`auto_auth_path`**. With it, a pipeline presents its
+own credential and needs no Warden token. A [provider](/concepts/providers/) has
+an `auto_auth_path` of its own, for gateway requests.
+
+Set it from inside the namespace, once the mount is enabled:
+
+```bash
+warden -n team-a auth enable jwt -path=ci
+warden -n team-a identity config write -auto-auth-path=auth/ci/
+```
+
+It is part of the namespace's identity configuration, not of its
+`custom_metadata`, where v0.22.0 kept it: a write that puts it there is refused
+with 400. See
+[Implicit authentication](/identity/authentication/#implicit-authentication).
 
 ## Built-in Roles per Namespace
 
@@ -135,6 +151,9 @@ a namespace only when it has them:
   Whoever writes `acme/dev/`'s record decides for it.
 - **Turning it off is refused** while a group of the namespace still grants
   one of them. The refusal names each group, its type and the role.
+
+A fifth role, [`warden-root`](/identity/built-in-roles/#warden-root), is for
+emergencies and exists in root only.
 
 ```bash
 warden namespace create acme -enable-builtin-roles
@@ -163,6 +182,9 @@ namespace the request runs in. A few lifecycle rules:
   its parent or an ancestor. A write from inside a namespace to itself is
   refused with 400 (`refusing to modify a namespace from inside it; write it
   from its parent`), so a tenant cannot change its own metadata or settings.
+- **Creating and updating are two permissions.** Creating takes the `create`
+  capability on `sys/namespaces/<path>`, and updating takes `update`. Creating
+  one that exists is refused with 409, and updating one that doesn't with 404.
 - **Deletion cascades.** Removing a namespace revokes its tokens and clears its
   mounts, policies, and credential configuration in one operation; large
   deletions run asynchronously.

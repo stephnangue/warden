@@ -1,13 +1,18 @@
 ---
 title: "login"
+updated: v0.23
 ---
 
 Sign in as a person. `warden login` opens your identity provider in the
 browser through the namespace's [oidc](/auth-methods/oidc/) auth mount, saves
-the session Warden issues (a [ticket](/identity/tokens/#tickets)), and chooses
-the role the commands that follow run under. See
+the session Warden issues (a [ticket](/identity/tokens/#tickets) and the key it
+is bound to), and chooses the role the commands that follow run under. See
 [Human operators](/identity/human-operators/) for the model and the mount's
 setup.
+
+With a client certificate there is no sign-in: set `WARDEN_CLIENT_CERT` and
+`WARDEN_CLIENT_KEY` instead. See
+[With a certificate](/identity/human-operators/#with-a-certificate).
 
 ## Usage
 
@@ -26,6 +31,7 @@ Global flags apply to every command — see the [CLI overview](/cli/#global-flag
 | `login` | Sign in with your identity provider and choose a role. |
 | `logout` | Forget the session of the current Warden address and namespace. |
 | `print token` | Print the session token of the current Warden address and namespace. |
+| [`whoami`](/cli/whoami/) | Show who Warden says you are, and whether you hold a role. |
 | [`role use [name]`](/cli/role/) | Choose the role commands run under in the current session, without signing in again. |
 
 ### `login`
@@ -45,6 +51,15 @@ one (arrows to move, type to filter, Enter to select):
   chosen: pick one with `warden role use <name>`.
 
 Switch later with [`warden role use`](/cli/role/).
+
+**Before the browser.** `warden login` first asks the identity provider to sign
+you in with no page. [Dev mode](/concepts/dev-server/) does, so no browser opens
+there, in a script or a container too. Most providers answer that they need a
+page, and the browser opens as usual.
+
+**The key.** Each sign-in makes a new key, and the session works only with it.
+The CLI keeps it in the operating system's keystore and signs every request. See
+[Tickets bound to a key](/auth-methods/oidc/#tickets-bound-to-a-key).
 
 **Usage:** `warden login [options]`
 
@@ -88,8 +103,12 @@ naming `-callback-port`.
 5 minutes left, which the server still accepts, is kept: there is no new
 sign-in, and only the role `-role` names, if any, is applied. A parent
 namespace's session does not count here, since this namespace's mount was
-asked for. `-force` signs in again. That is how a change to your groups at the
-identity provider reaches the session: its claims are fixed when it is issued.
+asked for. `-force` signs in again. You need it in two cases:
+
+- your groups changed at the identity provider: a session's claims are fixed
+  when it is issued;
+- the session is older than the server's upgrade to v0.23.0: it is bound to no
+  key, and roles such as `warden-admin` refuse it.
 
 ```bash
 warden login -force
@@ -97,7 +116,12 @@ warden login -force
 
 **Without saving.** `-no-store` always signs in, prints the session token on
 stdout, and saves nothing, for a tool that keeps the token itself. The role
-chosen is not saved either.
+chosen is not saved either. Nothing keeps a key, so it works only with a mount
+that has [`dpop_enabled` off](/auth-methods/oidc/#a-mount-for-tools-that-cant-sign):
+
+```bash
+TOKEN=$(warden login -path=oidc-clients -no-store)
+```
 
 While it signs in, `warden login` sends no credential: a `WARDEN_TOKEN` in the
 environment is not used.
@@ -106,10 +130,12 @@ environment is not used.
 
 Delete the session `warden login` saved for the current Warden address and
 namespace or, when the namespace has none, the nearest parent's, which is the
-one commands use there. A session file that cannot be read is removed too.
+one commands use there. Its key is deleted with it. A session file that cannot be
+read is removed too.
 
 The session token itself stays valid until it expires: a session cannot be
-revoked before then. Disabling its auth mount ends every session it issued.
+revoked before then. Without the key, nobody can use it. Disabling its auth mount
+ends every session it issued.
 
 **Usage:** `warden logout`
 
@@ -125,15 +151,28 @@ session or it has expired; run `warden login`.
 
 **Usage:** `warden print token`
 
+Most sessions are bound to a key, and their token is refused without it. The
+command says so on stderr:
+
+```text
+Note: this session's token is bound to the key warden login keeps with it; it is refused without a proof of that key.
+```
+
+Another tool needs a token from a mount with
+[`dpop_enabled` off](/auth-methods/oidc/#a-mount-for-tools-that-cant-sign). Get
+it with `-no-store`, which leaves your own session alone:
+
 ```bash
-curl -H "Authorization: Bearer $(warden print token)" "$WARDEN_ADDR/v1/sys/introspect/roles"
+TOKEN=$(warden login -path=oidc-clients -no-store)
+
+curl -H "Authorization: Bearer $TOKEN" "$WARDEN_ADDR/v1/sys/introspect/roles"
 ```
 
 The token carries no role. Name one the way the path asks for one, such as
 the `X-Warden-Role` header on Warden's own API:
 
 ```bash
-curl -H "Authorization: Bearer $(warden print token)" \
+curl -H "Authorization: Bearer $TOKEN" \
      -H "X-Warden-Role: warden-viewer" \
      "$WARDEN_ADDR/v1/sys/roles?warden-list=true"
 ```
@@ -144,6 +183,11 @@ Sessions are kept in `~/.warden/sessions` (mode `0700`), one `0600` file per
 Warden address and namespace, so several clusters and namespaces coexist. Each
 file holds the session token, the mount that issued it, its expiry, and the
 role chosen with `warden login` or `warden role use`.
+
+| Variable | Effect |
+|---|---|
+| `WARDEN_SESSION_KEYSTORE=file` | Keeps keys in the session files instead of the operating system's keystore. The CLI does it by itself, with a warning, when the keystore can't be written. |
+| `WARDEN_SESSION_DIR` | Keeps sessions in this directory, with their keys in the files, and reads no other. Export it in a shell to give that shell sign-ins of its own. An absolute path: the CLI creates the directory, and refuses one that others can open. |
 
 - **Credential.** When `WARDEN_TOKEN` or `WARDEN_CLIENT_CERT` is set, no
   session is sent at all.
@@ -161,6 +205,7 @@ role chosen with `warden login` or `warden role use`.
 - [Human operators](/identity/human-operators/) — sign-in, tickets, and roles for people.
 - [OIDC auth method](/auth-methods/oidc/) — registering Warden at your identity provider.
 - [Tokens](/identity/tokens/) — tickets beside the other token kinds.
+- [whoami](/cli/whoami/) — who Warden says you are.
 - [role](/cli/role/) — `warden role use` and the roles you can assume.
 - [identity](/cli/identity/) — the sponsor commands a session reaches.
 - [CLI overview](/cli/) — global flags, output formats, exit codes.

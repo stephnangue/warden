@@ -1,5 +1,6 @@
 ---
 title: "Roles"
+updated: v0.23
 ---
 
 A **role** is what a caller acts as on one request. It names what the caller may
@@ -57,7 +58,8 @@ skill and URL; the agent picks one per step. See
 | `description` | What the role is for, in prose an agent reads to choose it (up to 1024 bytes). |
 | `skill` | Optional. The skill discovery hands an agent for this role; without one the role uses its provider's skill. |
 | `provider_path` | Optional. The provider mount the role is used with, relative to the namespace (`aws/`). Discovery builds the role's URL from it, and checks an agent's credential at the auth mount that provider's `auto_auth_path` names. |
-| `governed_only` | `false` by default. See [governed_only roles](#governed-only-roles). |
+| `governed_only` | `false` by default. See [governed_only roles](#governed_only-roles). |
+| `key_proof_only` | `false` by default. See [key_proof_only roles](#key_proof_only-roles). |
 | `metadata` | Free-form labels (up to 32 keys). |
 
 :::note[Making sure agents find a role]
@@ -185,6 +187,42 @@ No virtual group does, so neither an unclaimed agent nor a human holds it:
 
 `warden role update prod-deploy -governed-only=false` clears the flag.
 
+## key_proof_only roles
+
+A token works for whoever holds it, so a copied one is as good as the original.
+For the roles where that is too much risk, require a credential that proves it
+holds a key on each request. Mark them `key_proof_only`:
+
+```bash
+warden role create release-prod -json '{
+  "description": "Releases to production",
+  "policies": ["release-prod"],
+  "cred_spec_name": "release-prod-role",
+  "provider_path": "aws/",
+  "key_proof_only": true
+}'
+```
+
+| The caller presents | `key_proof_only` role |
+|---|---|
+| A [`warden login`](/identity/human-operators/) session, bound to its key as it is by default | granted |
+| A client certificate or an X.509-SVID, in a TLS connection to Warden itself | granted |
+| The same certificate, through a proxy that ends TLS and passes it in a header | refused |
+| A ticket from a mount with `dpop_enabled` off | refused |
+| A JWT, a Kubernetes token or a JWT-SVID | refused |
+
+A group still has to grant the role. This only adds a condition on the credential.
+
+- **Discovery doesn't offer the role** to a caller whose credential can't hold it.
+- **Behind a load balancer**, have it pass TLS through to Warden. A connection
+  from an address in [`trusted_proxies`](/configuration/listener/#trusted-proxies)
+  never proves a key.
+- **It isn't MFA.** It shows that the caller holds the key, not how a person
+  signed in. For that, see [Require MFA](/auth-methods/oidc/#require-mfa).
+- **It can change at any time.** `warden role update release-prod -key-proof-only`
+  applies from the next request. On a cluster, finish the upgrade to v0.23.0
+  first: an older node drops the flag when it writes the role.
+
 ## Listing and reading roles
 
 `warden role list` shows the roles **granted to you**: every role of the
@@ -277,6 +315,7 @@ names the role and the mount, never a group, fact or selector value:
 | No group grants it (unclaimed caller) | `role "deploy" is not assumable through auth/jwt/: no group grants it to this caller` |
 | No static group of its entity grants it (claimed caller) | `role "deploy" is not assumable: the caller's entity holds no static group granting it` |
 | Granted only through a virtual group | `role "prod-deploy" requires governed membership: only a static group listing a governed entity grants it` |
+| A credential that proves no key | `role "release-prod" requires proof of key possession: present a DPoP-bound ticket, or a client certificate over direct mTLS` |
 | A Warden token presented instead of the credential | `admission token presented explicitly; present the credential instead` |
 
 A claimed caller whose entity is not governed, suspended or retired is refused
