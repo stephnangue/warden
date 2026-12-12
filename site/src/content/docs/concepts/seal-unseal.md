@@ -1,6 +1,5 @@
 ---
 title: "Seal and Unseal"
-updated: v0.23
 ---
 
 Everything Warden persists is encrypted at rest behind a **barrier**. When Warden

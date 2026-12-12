@@ -1,6 +1,5 @@
 ---
 title: "Static Seal"
-updated: v0.23
 ---
 
 > `seal "static"`

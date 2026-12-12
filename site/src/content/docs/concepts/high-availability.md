@@ -1,6 +1,5 @@
 ---
 title: "High Availability"
-updated: v0.23
 next:
   label: "Install Warden"
 ---

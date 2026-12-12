@@ -1,6 +1,5 @@
 ---
 title: "Tokens"
-updated: v0.23
 ---
 
 A **token** is Warden's record of an authenticated caller. Every authorized

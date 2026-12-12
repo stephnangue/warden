@@ -1,6 +1,5 @@
 ---
 title: "Configuration"
-updated: v0.23
 ---
 
 A production Warden server is driven by an **HCL configuration file** — or a

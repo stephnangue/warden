@@ -1,6 +1,5 @@
 ---
 title: "Roles"
-updated: v0.23
 ---
 
 A **role** is what a caller acts as on one request. It names what the caller may

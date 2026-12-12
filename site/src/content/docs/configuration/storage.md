@@ -1,6 +1,5 @@
 ---
 title: "Storage"
-updated: v0.23
 ---
 
 > Server config stanza: `storage "<type>"`

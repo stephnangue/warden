@@ -66,12 +66,23 @@ path "secret/metadata/myapp/*" {
 EOF
 ```
 
+A policy can also **deny**. What it denies is refused whatever else the role is granted
+(see [Deny](/identity/policies/#deny)):
+
+```bash
+warden policy write no-hr - <<'EOF'
+path "files/role/+/gateway/hr/*" {
+  capabilities = ["deny"]
+}
+EOF
+```
+
 An MCP policy uses `-type mcp` and a different grammar — family blocks rather
 than `capabilities`:
 
 ```bash
 warden policy write -type mcp github-tools - <<'EOF'
-path "mcp/gateway/github/*" {
+path "mcp/role/+/gateway*" {
   methods { allowed = ["tools/list", "tools/call"] }
   tools {
     allowed = ["get_repository", "list_issues"]
@@ -132,7 +143,8 @@ Conditions are **validated and cost-bounded when the policy is written**: a
 malformed, non-boolean, or too-expensive expression makes `warden policy write`
 fail with a directed error, so a broken condition never reaches the request path.
 At request time evaluation is **fail-closed** — a `false` result or any error
-(missing field, type mismatch) denies.
+(missing field, type mismatch) denies. On a `deny`, the condition says when the deny
+applies, and an error applies it.
 
 ```bash
 warden policy write pin-model - <<'EOF'

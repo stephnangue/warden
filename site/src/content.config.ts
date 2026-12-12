@@ -15,8 +15,9 @@ export const collections = {
         /** The release that brought the page. */
         added: minorRelease.optional(),
         /**
-         * The release that changed what the reader has to do. Not for a version
-         * pin, a link or a wording fix.
+         * The release in which something the page describes, and readers rely
+         * on, works differently. Not for a new feature, a link or a wording
+         * fix: a badge on every page points at none.
          */
         updated: minorRelease.optional(),
         /** The release that deprecated what the page describes. */

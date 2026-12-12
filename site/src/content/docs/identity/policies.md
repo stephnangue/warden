@@ -1,5 +1,6 @@
 ---
 title: "Policies"
+updated: v0.23
 ---
 
 A **policy** is how Warden decides what an authenticated caller may do. Every
@@ -24,7 +25,7 @@ field lists them together, by name: a name is unique across the two types.
 
 A request to an MCP gateway needs both: a capability policy that grants its path,
 and an MCP policy that allows the call. When several MCP policies apply, one
-that allows the call is enough.
+that allows the call is enough, as long as none of them denies it.
 
 Most of this page describes capability policies, which can also reach into a
 proxied [provider](/concepts/providers/) request to authorize individual upstream
@@ -48,14 +49,16 @@ instead and takes no role. At request time Warden:
 3. **Authorize.** Compiles the role's policies (or the service token's), with
    the namespace's [built-in policies](#built-in-policies), into a single
    evaluatable rule set, and evaluates the request against it, allowing only if
-   a rule grants the needed capability — and never if a rule explicitly denies
-   it.
+   a rule grants the needed capability, and never if a rule denies it.
 
-When several policies grant capabilities on the **same path**, those grants are
-**unioned** (capabilities add up). When policies match a request through
-*different* path patterns, the most specific pattern wins (see
-[Path matching](#path-matching)). A `deny` is absolute: it overrides any allow
-for that path, in any policy.
+Grants and denies combine in different ways:
+
+- **Grants: the most specific path decides.** When policies match a request
+  through *different* path patterns, only the most specific one counts (see
+  [Path matching](#path-matching)). Grants on that **same path** add up, whichever
+  policies they come from.
+- **Denies: every one counts.** A [`deny`](#deny) refuses each request it matches,
+  however specific the grants are, and whichever policy holds it.
 
 Besides the role's policies, every request that is not a root request gets the
 [built-in policies](#built-in-policies) of its token's namespace. They grant
@@ -90,7 +93,7 @@ A path block grants one or more capabilities, which map to request operations:
 | `scan` | recursively enumerate keys under a path |
 | `patch` | partial update |
 | `sudo` | access to root-protected paths (in addition to the operation capability) |
-| `deny` | explicitly deny — overrides every other grant on the path |
+| `deny` | refuse everything the path matches, whatever else grants it (see [Deny](#deny)) |
 
 A capability corresponds to the request's **HTTP method**, not the action it
 ultimately triggers: a `GET` needs `read`, a `POST` needs `create`, a `PUT` needs
@@ -111,8 +114,9 @@ first:
   `secret/+/config` matches `secret/app/config` but not `secret/app/x/config`.
   A `+` may be combined with a trailing `*` (`secret/+/data/*`).
 
-When more than one pattern matches a request, **one** rule decides it — the most
-specific — not the union of all matches. Specificity is resolved in this order:
+When more than one pattern grants a request, **one** decides it — the most
+specific — not the union of all matches. (A [`deny`](#deny) doesn't compete: it
+applies on every path it matches.) Specificity is resolved in this order:
 
 1. **An exact path wins** over any pattern containing a wildcard.
 2. Otherwise, the pattern that matches the most of the path **literally** wins —
@@ -139,6 +143,94 @@ two candidates, so the named rule is what breaks the tie.
 pattern — a different, less-specific pattern that also matches does not add its
 capabilities.)
 
+So a stanza on a narrower path takes over there, and has to grant everything the role
+needs on it. A stanza that grants only `delete` on `secret/data/app/*` leaves the role
+unable to read there, even if it reads all of `secret/data/*`.
+
+A path that looks narrower can lose, because of rule 4. On a gateway,
+`github/role/+/gateway/repos/+/*` has one `+` more than `github/role/+/gateway*`, so the
+wide one decides and the narrow stanza never applies. Name the segment in place of the
+second `+`, as in `github/role/+/gateway/repos/my-org/*`.
+
+### Gateway paths
+
+A policy names a gateway path as the caller's URL spells it, after `/v1/`. There are two
+spellings, and a pattern for one doesn't match the other. For a provider mounted at
+`files/`:
+
+| The caller names its role | The URL | The path in the policy |
+|---|---|---|
+| in the URL, the usual way | `/v1/files/role/deploy/gateway/hr/x` | `files/role/+/gateway/hr/*` |
+| with `X-Warden-Role`, or the provider's `default_role` | `/v1/files/gateway/hr/x` | `files/gateway/hr/*` |
+
+`+` is one segment: `files/+/gateway/*` matches neither. For a whole mount, end the
+pattern right after `gateway`, as in `files/role/+/gateway*`: `gateway/*` doesn't match
+the gateway's own URL, which is the one an MCP client calls.
+
+Grant only the spelling your callers use. If a role is granted both, or a pattern as wide
+as `files/*`, then a [`deny`](#deny) needs a stanza for each spelling too. The
+[`vault`](/provider-backends/vault/#path-rewriting) provider adds a choice of its own: it
+takes a path with or without `/v1`.
+
+### Deny
+
+Anything no policy grants is already refused, so most policies need no `deny`. Use one
+for a rule that must hold **whatever else is granted**:
+
+```hcl
+path "files/role/+/gateway/hr/*" {
+  capabilities = ["deny"]
+}
+```
+
+A role that carries this policy can't reach `hr/`, even if another of its policies
+grants `hr/handbook` by its exact path. The order of the policies and of the stanzas
+makes no difference.
+
+**A deny with an exception.** Write the exception in the deny itself, as a
+`condition`. The deny then applies only when its condition holds, and the exception
+still needs a grant:
+
+```hcl
+path "files/role/+/gateway/hr/*" {
+  capabilities = ["deny"]
+  condition    = "!request.path.endsWith('/gateway/hr/handbook')"
+}
+
+path "files/role/+/gateway/hr/handbook" {
+  capabilities = ["read"]
+}
+```
+
+The exception can also be a group, for a guardrail that people can pass in an
+emergency:
+
+```hcl
+path "files/role/+/gateway/prod/*" {
+  capabilities = ["deny"]
+  condition    = "!('break-glass' in agent.groups)"
+}
+```
+
+:::caution[A deny with a condition that can't be read applies]
+A condition that **errors** fails closed, and for a deny that means it refuses. So
+`request.data.amount > 1000` on a deny refuses an amount over 1000, and also a request
+with no amount, or whose body Warden didn't read. **Don't add a `has()` guard to a
+deny**: `has(request.data.amount) && request.data.amount > 1000` lets a caller past by
+leaving the field out, or by sending the body under another type. On a grant it is the
+other way round: the guard is right there.
+:::
+
+**A deny for everyone in a namespace.** A deny binds the roles whose `policies` list
+it. To bind every role, put it in the namespace's
+[built-in](#built-in-policies) `default-cbp`, after what that policy already holds.
+It then applies to operators too, `warden-admin` included: only
+[`warden-root`](/identity/built-in-roles/#warden-root) passes it. A deny on a path as
+wide as `sys/*` locks everyone else out.
+
+When a deny refuses a request, the [audit log](/concepts/audit/) names the policy that
+holds it, in `auth.policy_results.denying_policy`.
+
 ### Fine-grained access
 
 A path block can gate access on request context and values with a
@@ -155,7 +247,27 @@ path "db/issue-grant" {
 ```
 
 A `condition` is evaluated against the request after capability and path
-matching select the rule — it refines a grant, it does not create one.
+matching select the rule — it refines a grant, it does not create one. On a
+[`deny`](#deny), it says when the deny applies.
+
+**A condition gates only its own stanza.** Two stanzas can name the same path, in one
+policy or in two, and each keeps its own condition. Here anyone with the role reads,
+and only the office network deletes:
+
+```hcl
+path "files/role/+/gateway/app/*" {
+  capabilities = ["read"]
+}
+
+path "files/role/+/gateway/app/*" {
+  capabilities = ["delete"]
+  condition    = "cidrContains('10.0.0.0/8', request.client_ip)"
+}
+```
+
+When several stanzas on the path grant the **same** capability, one is enough: a stanza
+with no condition grants it outright, and otherwise any of their conditions has to hold.
+`sudo` answers to its own stanza in the same way.
 
 **What an expression can read.** Conditions evaluate against a fixed set of
 namespaces built from the request: `request` (path, operation, client IP, mount
@@ -183,11 +295,15 @@ there instead.
 
 **Semantics:**
 
-- **Fail-closed.** A condition that evaluates `false` *or errors* (a type
+- **Fail-closed.** On a grant, a condition that evaluates `false` *or errors* (a type
   mismatch, or reading a key that isn't present) denies the request. This means
   reading an **absent** field denies — the safe default for an authorization
   gate. To treat a missing value as acceptable, say so explicitly with optional
-  syntax: `request.data.?ttl_seconds.orValue(0) <= 3600`.
+  syntax: `request.data.?ttl_seconds.orValue(0) <= 3600`. On a [`deny`](#deny), a
+  condition that errors makes the deny apply.
+- **A body is read one way.** Warden refuses with `400` a body that the upstream could
+  read differently: a JSON object that repeats a key, a malformed `Content-Type`, or a
+  forwarded request with the same field in its URL and its body.
 - **A body Warden did not read has no fields.** On a gateway, `request.data` holds the
   body only when it is JSON (`application/json`, `text/json`, any `+json` type, or
   unlabelled) or form data, within the mount's `max_body_size`; any other type streams
@@ -256,9 +372,13 @@ block: other `path` blocks in the same policy are untouched.
 Expiration **removes a grant; it does not add a deny.** When a rule expires,
 evaluation simply falls back to whatever other rules match the request — a
 broader prefix in the same or another policy keeps applying, and if nothing else
-matches, the request is denied by the [default-deny](#policies) baseline. To
-guarantee a path becomes inaccessible at a deadline regardless of other grants,
-use a `deny` rule, not an expiration.
+matches, the request is denied by the
+[default-deny](#how-policies-decide-a-request) baseline. To guarantee a path becomes
+inaccessible at a deadline regardless of other grants, use a [`deny`](#deny) whose
+condition is the date: `now >= timestamp('2026-07-01T00:00:00Z')`.
+
+An `expiration` on a `deny` does the opposite of one on a grant: once it passes, the
+deny is gone, and what it refused is decided by the grants again.
 
 A common pattern is time-boxed access: a temporary elevation for an incident, a
 contractor grant that lapses on a known date, or a break-glass rule that admits
@@ -266,14 +386,18 @@ access for a fixed window and then closes on its own.
 
 ## Order of Evaluation
 
-Within the single [most-specific](#path-matching) rule that decides a request,
-the checks run as a fixed sequence of gates. Each must pass before the next is
+The checks run as a fixed sequence of gates. Each must pass before the next is
 even considered, and any failure denies the request immediately:
 
-1. **Capability** — does the rule grant the capability for this operation? If
-   not, the request is denied and nothing further runs.
-2. **Condition** — does the path-level `condition` (CEL) hold?
-3. **MCP policy** — for MCP traffic, does the parsed body pass the
+1. **Denies with no condition** — does any of them match the path? If one does, the
+   request is denied and nothing further runs.
+2. **Capability** — does the [most specific](#path-matching) rule that matches grant the
+   capability for this operation?
+3. **Denies with a condition** — for each one that matches the path, does its
+   `condition` hold, or fail to evaluate? Then the request is denied.
+4. **Condition** — does the `condition` (CEL) of a stanza granting the capability hold,
+   if none grants it outright?
+5. **MCP policy** — for MCP traffic, does the parsed body pass the
    [MCP policies](/concepts/mcp/) in scope (including their per-call
    `condition`)? With no MCP policy in scope, MCP traffic is denied.
 
@@ -314,7 +438,7 @@ an MCP policy governs *calls*:
 
 ```bash
 warden policy write -type mcp github-tools - <<'EOF'
-path "mcp/gateway/*" {
+path "mcp/role/+/gateway*" {
   methods {
     allowed = ["tools/list", "tools/call"]
     denied  = ["tools/dangerous"]
@@ -329,9 +453,10 @@ EOF
 ```
 
 The two compose as an **intersection**: a request must be granted by a capability
-policy **and** permitted by the MCP policies in scope (when several apply, one
-that allows the call is enough). An MCP policy is purely restrictive — it can
-never grant access a capability policy withholds. MCP traffic with no MCP
+policy **and** permitted by the MCP policies in scope. When several MCP policies
+apply, one that allows the call is enough, unless a `denied` list in any of them names
+it: **a `denied` list is final**, as a `deny` is. An MCP policy is purely restrictive —
+it can never grant access a capability policy withholds. MCP traffic with no MCP
 policy in scope is denied.
 
 See [MCP](/concepts/mcp/) for the full grammar and denial reasons. This is the
@@ -382,12 +507,12 @@ warden policy read default-sponsor
   EOF
   ```
 
-- **Narrow them with an exact-path deny.** The built-ins merge with the other
+- **Narrow them with a deny.** The built-ins merge with the other
   policies of the request. A condition or an MCP contract that another policy
   puts on a discovery path does not narrow what the built-ins grant there:
-  the built-in's stanza has no condition, so the merged path is unconditional,
+  the built-in's stanza has no condition, so it grants the path outright,
   and MCP contracts are alternatives. Warden warns when such a policy is
-  written. A deny on the exact path does narrow it:
+  written. A deny does narrow it, and so does an MCP `denied` list:
 
   ```hcl
   path "sys/mcp" {
@@ -411,8 +536,10 @@ exists only in the root [namespace](/concepts/namespaces/), a token holding
 `root` may hold no other policy, and no role can list it. It is immutable — it
 cannot be edited or deleted through the API.
 
-Treat `root` as a break-glass grant: use it to bootstrap auth methods and
-policies, then rely on least-privilege policies for ordinary work.
+A cluster set up with the [`bootstrap` block](/configuration/bootstrap/) has no token
+that holds `root`: its operators sign in and are granted
+[built-in roles](/identity/built-in-roles/). On a cluster that still has a root token,
+see [Leave the root token behind](/operate/operator-access/#leave-the-root-token-behind).
 
 ## Namespaces
 

@@ -25,7 +25,9 @@ Between them they capture:
 - **How the role was granted** — the [role](/identity/roles/) the request ran under, the
   [group](/identity/groups/) that granted it (or why none did), the caller's groups, and
   the policies the role carries.
-- **Why a decision went the way it did** — when a policy `condition` decided the request, the
+- **Why a decision went the way it did** — when a [`deny`](/identity/policies/#deny)
+  refused the request, `auth.policy_results.denying_policy` names the policy that holds it.
+  When a policy `condition` decided the request, the
   values it read are recorded under `auth.policy_results.condition.inputs`, keyed by CEL path.
   This is the *only* route by which a token's login-derived
   [`agent.metadata`](/identity/policies/#fine-grained-access) reaches the log: there is no
@@ -119,7 +121,8 @@ Three rules keep a configuration honest:
   that path, and Warden logs a warning naming the device.
 - **A device without an HMAC key omits its salt paths** instead of writing them in clear,
   and logs a warning. Warden generates a key for every device it enables.
-- **A path below another salt path is dropped**, so no value is hashed twice.
+- **A value is salted once**, however many paths reach it. You can list a map and one of
+  its keys.
 
 To check whether a known plaintext appears in the log, hash it with the same
 device key via the `sys/audit-hash/<path>` endpoint and compare:
@@ -150,8 +153,8 @@ entry is `{subject}`, plus `issuer` when that `act` layer named one — there is
 **User attribution.** When a request carries a [user principal](/concepts/delegation/)
 — a human or another agent the agent acts for, presented by secondary transparent
 authentication — both the request and response entries stamp `auth.user` with the user's
-`subject`, token ID, namespace, and the user token's **own** `act` chain as `actors` — who
-handled the user's token before the agent presented it. The mint the user scopes is
+`subject`, the auth mount that admitted it, token ID, namespace, and the user token's
+**own** `act` chain as `actors` — who handled the user's token before the agent presented it. The mint the user scopes is
 thereby traceable to that user, while the **raw user credential is never logged** — only
 the identity is recorded.
 
@@ -227,7 +230,7 @@ request with a bad token logs `error` and no `auth`, because no identity existed
 | Field | Description |
 |---|---|
 | `token_id`, `token_accessor` | The calling token. A ticket has no accessor. |
-| `token_type` | `identity_token` (a caller admitted by its own credential on each request), `service_token` (a token Warden issued and stores, such as the root token) or `ticket_token` (a person's signed-in session). See [Tokens](/identity/tokens/). |
+| `token_type` | `identity_token` (a caller admitted by its own credential on each request), `service_token` (a token Warden issued and stores, such as the root token) or `ticket_token` (what a person gets from `warden login`). See [Tokens](/identity/tokens/). |
 | `principal_id` | The authenticated principal. |
 | `mount_accessor` | The auth mount that admitted the credential. Absent for a token no mount issued, such as the root token. |
 | `alias_name` | The native identity the credential presented, as the admitting mount derived it. |
@@ -243,11 +246,13 @@ request with a bad token logs `error` and no `auth`, because no identity existed
 | `policies` | Policies the request ran with. |
 | `policy_results` | The authorization decision — see below. |
 | `token_ttl`, `expires_at` | Seconds remaining; Unix expiry. |
-| `auth_time` | For a ticket, when the person last signed in at the identity provider (Unix). |
+| `auth_time` | For a ticket, when the person last signed in at the identity provider (Unix). Absent when the provider's ID token doesn't say. |
+| `dpop_jkt` | For a ticket bound to a key, the thumbprint of that key. Absent for a ticket from a mount that issues bearer tickets. |
+| `proof_id` | The proof of that key this request carried. The CLI signs a new proof for every request, so the same `proof_id` on two requests means that a proof was replayed. |
 | `namespace_id`, `namespace_path` | Token's namespace. |
 | `created_by_ip` | Where the token was issued from. |
 | `actors` | The **agent** token's verified RFC 8693 delegation chain, outermost first. Each entry is `{subject}`, plus `issuer` when that `act` layer named one. |
-| `user` | The user principal — `subject`, `token_id`, `namespace_id`, `namespace_path`, and `actors`, the **user** token's own `act` chain in the same shape. Empty fields are omitted; `namespace_path` is empty in the root namespace. |
+| `user` | The user principal — `subject`, `mount_accessor` (the auth mount that admitted the user's credential), `token_id`, `namespace_id`, `namespace_path`, and `actors`, the **user** token's own `act` chain in the same shape. Empty fields are omitted; `namespace_path` is empty in the root namespace. |
 | `discovery` | On a discovery request admitted without a service token — see below. |
 
 :::note[There is no `auth.metadata`]
@@ -278,13 +283,16 @@ fields in `admitted_by[]` too: they are the same identity.
 |---|---|
 | `allowed` | Whether the request was permitted. |
 | `granting_policies` | Which policies allowed it. |
+| `denying_policy` | The policy whose [`deny`](/identity/policies/#deny) refused it. Absent when nothing granted the request, and when a grant's own condition failed: no policy denied it then. |
 | `condition` | The path-level CEL decision, when a condition applied. |
 | `mcp_decision` | The MCP rule decision, for MCP traffic. |
 | `mcp_client` | The client's **self-reported** name and version. |
 
 **`condition`** carries `decision`, the `expression` evaluated, `error_kind` when evaluation
 failed rather than returned false, `user_absent` when it referenced `user.*` with no user
-present, and `inputs` — the values it read, keyed by CEL path.
+present, and `inputs` — the values it read, keyed by CEL path. With `denying_policy` set, it
+is the condition of the deny: `decision` is `deny` because it held, or because it failed to
+evaluate.
 
 **`mcp_decision`** carries `method` (empty for structural denials that bail before the method
 is parsed), `name` (`params.name` for `tools/call` and `prompts/get`, `params.uri` for
@@ -300,7 +308,7 @@ The rule family that decided. Three groups:
 |---|---|
 | Rule matches | `allowed_methods`, `denied_methods`, `allowed_tools`, `denied_tools`, `allowed_resources`, `denied_resources`, `allowed_prompts`, `denied_prompts` |
 | CEL | `condition` (the expression returned false), `condition_error` (it failed to evaluate) |
-| Structural | `header_mismatch`, `missing_body`, `malformed_jsonrpc`, `duplicate_key`, `oversized_body`, `batch_empty`, `malformed_params`, `batch_unsupported`, `batch_list_unfilterable`, `no_mcp_policy` |
+| Structural | `header_mismatch`, `missing_body`, `malformed_jsonrpc`, `duplicate_key`, `oversized_body`, `batch_empty`, `malformed_params`, `batch_unsupported`, `batch_too_large`, `batch_list_unfilterable`, `no_mcp_policy` |
 
 Structural values outrank explicit denials when several rule-sets refuse, so a multi-policy
 deny surfaces the structural reason — more useful than "tool not allowed" when the body was
@@ -314,9 +322,13 @@ expressed as a CEL `condition` over `call.args`.
 On **allow**, evaluation stops at the first rule-set that permits the call, so this names *a*
 policy that allowed it — others may also have allowed it and were never consulted.
 
-On **deny**, every rule-set refused and the most informative refusal is reported, so this
-names the source of the reported *reason*, not the sole cause. Editing that one policy need
-not lift the denial, because the others denied too.
+On a **deny by a `denied` list** (`rule_type` starts with `denied_`), it names the policy
+that holds the list. The list is [final](/concepts/mcp/#several-mcp-policies): no other
+policy can allow the call.
+
+On **any other deny**, every rule-set refused and the most informative refusal is reported,
+so this names the source of the reported *reason*, not the sole cause. Editing that one
+policy need not lift the denial, because the others denied too.
 :::
 
 `mcp_client` is the client's own description of itself, taken from the request body. It is
@@ -449,7 +461,7 @@ the call.
     "token_id": "wdi_9f2c...",
     "token_type": "identity_token",
     "principal_id": "agent-7",
-    "mount_accessor": "jwt_5e2a91c4",
+    "mount_accessor": "auth_jwt_5e2a91c4",
     "alias_name": "agent-7",
     "entity_kind": "agent",
     "identity_status": "unclaimed",
@@ -527,7 +539,7 @@ request also carried a user principal, recorded under `auth.user`.
     "token_id": "wdi_9f2c...",
     "token_type": "identity_token",
     "principal_id": "agent-7",
-    "mount_accessor": "jwt_5e2a91c4",
+    "mount_accessor": "auth_jwt_5e2a91c4",
     "alias_name": "agent-7",
     "entity_kind": "agent",
     "entity_id": "3b8e0c52-61d4-4f0a-9e27-5c1a7d9b2e48",
@@ -550,6 +562,7 @@ request also carried a user principal, recorded under `auth.user`.
     },
     "user": {
       "subject": "U012ABCDEF",
+      "mount_accessor": "auth_jwt_b7d04e16",
       "token_id": "wdi_7a1b...",
       "namespace_id": "root"
     },
@@ -620,7 +633,7 @@ the `call.args.*` paths the expression read.
 Given this policy:
 
 ```hcl
-path "mcp/gateway/payments/*" {
+path "mcp/role/+/gateway*" {
   methods { allowed = ["tools/call"] }
   tools   { allowed = ["create_transfer"] }
   condition = "call.args.amount <= 1500 && call.args.currency in ['USD','EUR']"
@@ -771,8 +784,14 @@ Auditing is a hard guarantee once you opt in:
   is rejected rather than processed silently.
 
 With several devices enabled, entries are broadcast to all of them and the
-operation succeeds as long as **at least one** writes successfully. So a single
-flaky sink degrades but does not block; losing *all* of them does.
+operation succeeds as long as **at least one** writes successfully. So one device that
+fails doesn't stop the service; losing *all* of them does.
+
+A device buffers what it writes, so a failure shows once its buffer is full. The server's
+own log then says `audit device is failing`, with the device's name, and
+`audit device recovered` when it writes again. Set an alert on the first: the entries that
+device missed are only in the others. When the only device fails, requests get a `500` until
+it can write, with no restart needed.
 
 > **The [dev server](/concepts/dev-server/) ships with zero audit devices** — it runs
 > fail-open and unaudited, which is fine for local work and unacceptable in

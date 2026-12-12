@@ -48,15 +48,17 @@ be set here. Tune those through the `sys/audit/{path}` API after startup.
 
 ## Startup semantics
 
-- A device declared here is registered **before** the listener accepts traffic. A
-  misconfigured sink (unwritable path, missing parent directory, permission
-  denied) **fails startup** rather than leaving a half-initialized cluster.
+- A device declared here is registered when the server unseals, **before** it serves
+  requests. If Warden can't create or open the file, the server **stays sealed** and its
+  log says why. It tries again every few seconds, so it unseals once the path works.
 - Config-declared devices **cannot** be modified or deleted through the API — edit
   the file and restart instead. They coexist at different paths with devices
   enabled at runtime via `sys/audit/{path}`.
 - With **zero** audit devices the broker fail-opens, so a fresh cluster can serve
   `sys/audit/{path}` long enough to bootstrap one. In production, declare **two or
-  more** devices so a single wedged sink cannot lock the cluster out.
+  more** devices, on different disks: a request is served when one of them records it, so
+  a single one that fails cannot lock the cluster out. See
+  [Buffering, and a file that fails](/audit-devices/file/#buffering-and-a-file-that-fails).
 
 ## See Also
 

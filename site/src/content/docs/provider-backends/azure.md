@@ -445,7 +445,7 @@ For tighter control, add runtime conditions to protect destructive operations on
 
 ```bash
 warden policy write azure-prod-restricted - <<EOF
-path "azure/role/+/gateway/management.azure.com/subscriptions/+/resourcegroups/*" {
+path "azure/role/+/gateway/management.azure.com/subscriptions/my-subscription-id/resourcegroups/*" {
   capabilities = ["delete"]
   condition = <<-CEL
     cidrContains("10.0.0.0/8", request.client_ip) &&
@@ -454,11 +454,18 @@ path "azure/role/+/gateway/management.azure.com/subscriptions/+/resourcegroups/*
   CEL
 }
 
+# The same path again, for what needs no condition there.
+path "azure/role/+/gateway/management.azure.com/subscriptions/my-subscription-id/resourcegroups/*" {
+  capabilities = ["create", "read", "update", "patch"]
+}
+
 path "azure/role/+/gateway*" {
   capabilities = ["create", "read", "update", "patch"]
 }
 EOF
 ```
+
+The second stanza is needed because [the most specific path decides](/identity/policies/#path-matching): without it, the role could only delete there. For the same reason, name the subscription: with a second `+` in its place, the wide stanza would decide. A condition gates only its own stanza.
 
 The `condition` is a [CEL](https://cel.dev) expression (see [CEL conditions](/identity/cel-conditions/)): `cidrContains` restricts by network and `now.getHours`/`now.getDayOfWeek` by time of day and weekday. It must evaluate to `true` for the rule to apply, and fails closed.
 

@@ -414,7 +414,7 @@ pruned to what the caller could fetch. A contract that allows every method but g
 resources now refuses them. Add a `resources` grant:
 
 ```hcl
-path "mcp/gateway/*" {
+path "mcp/role/+/gateway*" {
   methods   { allowed = ["*"] }
   tools     { allowed = ["*"] }
   resources { allowed = ["skill://*"] }

@@ -19,6 +19,9 @@ A `condition` can appear in two places, and they use **separate CEL environments
 
 A rule passes only if its structural gates pass **and** its condition evaluates to `true`.
 Evaluation is **fail-closed**: `false`, a type mismatch, or reading an absent key all deny.
+On a [`deny`](/identity/policies/#deny), the condition says when the deny applies, and
+failing closed means that an error applies it
+([recipe 23](#23-write-an-exception-to-a-deny)).
 
 This page is the cookbook. For the full semantics — the activation contract, cost bounds,
 how inputs reach the audit log — see
@@ -92,6 +95,9 @@ string `"1000"` does *not* satisfy `> 1000`, it denies. **Absent-is-OK** — whe
 field should pass, use `has(...)` or `x.?field.orValue(default)` rather than a bare
 reference — but never default a **body** field on a gateway: a body Warden did not read has
 no fields, so the default lets it through ([recipe 17](#17-optional-field-with-a-safe-default)).
+
+All three are about grants. On a `deny`, use no guard at all
+([recipe 24](#24-deny-on-a-body-field)).
 :::
 
 ---
@@ -367,6 +373,9 @@ path "anthropic/role/+/gateway*" {
 }
 ```
 
+Prefer `in` with a list to a chain of `==` and `||`. Warden prepares a list of fixed
+values when it loads the policy, so a long one costs no more per request than a short one.
+
 ### 16. Require a field to be present
 
 ```hcl
@@ -436,7 +445,7 @@ every request resolves to the balancer's address and this condition sees that in
 `getDayOfWeek` returns `0` for Sunday through `6` for Saturday:
 
 ```hcl
-path "aws/role/+/*" {
+path "files/role/+/gateway*" {
   capabilities = ["update", "delete"]
   condition    = <<-CEL
     now.getDayOfWeek('America/New_York') in [1, 2, 3, 4, 5]
@@ -478,6 +487,44 @@ condition = "request.operation in ['read', 'list'] || agent.namespace == request
 
 ---
 
+## Conditions on a deny
+
+A [`deny`](/identity/policies/#deny) refuses whatever else is granted. With a condition,
+it refuses only when the condition holds, so these conditions say what is **refused**,
+where the others say what is allowed.
+
+### 23. Write an exception to a deny
+
+Nothing under `hr/` except the handbook. The exception goes in the deny, because a grant
+on the exact path can't override it:
+
+```hcl
+path "files/role/+/gateway/hr/*" {
+  capabilities = ["deny"]
+  condition    = "!request.path.endsWith('/gateway/hr/handbook')"
+}
+```
+
+The handbook still needs a grant. To let a group past the deny instead, use
+`!('break-glass' in agent.groups)`.
+
+### 24. Deny on a body field
+
+Refuse a large transfer, whichever policy allows transfers:
+
+```hcl
+path "billing-api/role/+/gateway/v1/transfers" {
+  capabilities = ["deny"]
+  condition    = "request.data.amount > 1000"
+}
+```
+
+A condition that errors applies the deny. So this also refuses a transfer with no amount, an
+amount sent as text, and a body Warden didn't read. Leave it that way: with `has()` in
+front or a default, those requests would pass.
+
+---
+
 ## MCP tool calls
 
 These conditions belong in an **MCP policy** (`warden policy write -type mcp`), whose
@@ -488,22 +535,25 @@ Referencing `call.args` in a capability policy's `path` condition is a **compile
 error**, not a silent deny — the two layers use separate CEL environments by design.
 :::
 
-### 23. Gate a single tool
+A condition gates only what its stanza allows. It has no effect on a `denied` list, which is
+[final](/concepts/mcp/#several-mcp-policies).
+
+### 25. Gate a single tool
 
 ```hcl
-path "mcp/gateway/github/*" {
+path "mcp/role/+/gateway*" {
   methods { allowed = ["tools/list", "tools/call"] }
   tools   { allowed = ["get_repository", "list_issues"] }
   condition = "call.tool != 'delete_repository'"
 }
 ```
 
-### 24. Constrain tool arguments
+### 26. Constrain tool arguments
 
 Argument restrictions are a CEL condition over `call.args`:
 
 ```hcl
-path "mcp/gateway/deploy/*" {
+path "deploy/role/+/gateway*" {
   methods { allowed = ["tools/call"] }
   tools   { allowed = ["deploy_service"] }
   condition = "call.args.?env.orValue('') != 'prod'"
@@ -513,7 +563,7 @@ path "mcp/gateway/deploy/*" {
 The optional access matters: a caller who simply omits `env` would otherwise deny on a
 missing key.
 
-### 25. Scope a condition to one method
+### 27. Scope a condition to one method
 
 A condition runs for **every** method its block governs. If the block covers more than
 `tools/call`, an expression reading `call.args` fails closed on the others. Scope it:
@@ -522,25 +572,25 @@ A condition runs for **every** method its block governs. If the block covers mor
 condition = "call.method != 'tools/call' || call.args.amount <= 1500"
 ```
 
-### 26. Per-user tool arguments
+### 28. Per-user tool arguments
 
 Combine the user principal with the call to keep a user inside their own resources:
 
 ```hcl
-path "mcp/gateway/github/*" {
+path "mcp/role/+/gateway*" {
   methods { allowed = ["tools/call"] }
   tools   { allowed = ["*"] }
   condition = "user.present && call.args.?owner.orValue('') == user.metadata.github_login"
 }
 ```
 
-### 27. A full payments contract
+### 29. A full payments contract
 
 The most complex case combines every layer — structural tool gates, per-tool budgets over
 `call.args`, and identity, network and time context, all fail-closed:
 
 ```hcl
-path "mcp/payments/*" {
+path "payments/role/+/gateway*" {
   methods { allowed = ["tools/call"] }
   tools   { allowed = ["create_payment", "refund"] }
   condition = <<-CEL

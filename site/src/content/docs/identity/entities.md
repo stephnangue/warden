@@ -1,6 +1,5 @@
 ---
 title: "Entities"
-updated: v0.23
 ---
 
 An **entity** is a registered agent: a record that says what the agent is, who
@@ -308,7 +307,7 @@ as `agent.alias`, and its entity, when one claims it, as `agent.entity`, with
 with `has()`; an unguarded read on an unclaimed caller fails closed:
 
 ```hcl
-path "aws/role/+/gateway/*" {
+path "billing-api/role/+/gateway*" {
   capabilities = ["create", "read", "update", "delete"]
   condition    = "has(agent.entity) && agent.entity.metadata.team == 'billing'"
 }

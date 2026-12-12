@@ -1,5 +1,6 @@
 ---
 title: "Model Context Protocol (MCP)"
+updated: v0.23
 ---
 
 The **Model Context Protocol** is the JSON-RPC protocol an AI agent uses to talk
@@ -45,7 +46,7 @@ evaluates each call against the rules before the request reaches the upstream.
 
 ```bash
 warden policy write -type mcp github-tools - <<'EOF'
-path "mcp/gateway/*" {
+path "mcp/role/+/gateway*" {
   methods { allowed = ["tools/list", "tools/call"] }
   tools {
     allowed = ["get_*", "list_*"]
@@ -55,8 +56,13 @@ path "mcp/gateway/*" {
 EOF
 ```
 
+The path is the mount's gateway as the client's URL spells it, here for a mount at `mcp/`.
+End it right after `gateway`, with no slash: see
+[Gateway paths](/identity/policies/#gateway-paths).
+
 The two types compose as an **intersection**: a request must be granted by a
-capability policy **and** permitted by every MCP policy in scope. An MCP policy is
+capability policy **and** permitted by the MCP policies in scope (see
+[Several MCP policies](#several-mcp-policies)). An MCP policy is
 purely restrictive — it can never grant access a capability policy withholds.
 
 An MCP policy comes into scope exactly the way a capability policy does: by being
@@ -109,7 +115,7 @@ contract with `methods { allowed = ["*"] }` and no `resources` block refuses bot
 grant the resources to open them:
 
 ```hcl
-path "mcp/gateway/*" {
+path "mcp/role/+/gateway*" {
   methods   { allowed = ["*"] }
   tools     { allowed = ["*"] }
   resources { allowed = ["skill://*"] }
@@ -120,7 +126,7 @@ To let a caller fetch one skill and browse its files, grant its folder and its
 root:
 
 ```hcl
-path "mcp/gateway/*" {
+path "mcp/role/+/gateway*" {
   methods {
     allowed = ["skills/list", "skills/get", "resources/read", "resources/directory/read"]
   }
@@ -166,15 +172,15 @@ for "anything"), case-insensitively. To open a mount fully, allow-list `["*"]`:
 
 ```hcl
 # fully open (the explicit form of "no restriction")
-path "mcp/gateway/*" {
+path "mcp/role/+/gateway*" {
   methods   { allowed = ["*"] }
   tools     { allowed = ["*"] }
   resources { allowed = ["*"] }
   prompts   { allowed = ["*"] }
 }
 
-# read-only: list and call get_*/list_* only; delete_* is never callable
-path "mcp/gateway/*" {
+# read-only: list and call get_*/list_* only
+path "mcp/role/+/gateway*" {
   methods { allowed = ["tools/list", "tools/call"] }
   tools   { allowed = ["get_*", "list_*"] }
 }
@@ -182,6 +188,38 @@ path "mcp/gateway/*" {
 
 Argument-value constraints are expressed in the per-call `condition` (below), not
 as structured lists.
+
+### Several MCP policies
+
+A role can carry several MCP policies, and one policy can hold several stanzas. Their
+`allowed` and `denied` lists combine in different ways:
+
+- **One stanza that allows the call is enough.** The stanzas on the most specific
+  matching path decide what is allowed, and any of them can allow.
+- **A `denied` list is final.** What one stanza denies, no other allows again, on every
+  path the stanza matches, however specific the others are. The call is refused, and
+  list responses leave the item out.
+
+So a stanza that holds only `denied` lists is a guardrail, to add beside the policies
+that allow:
+
+```hcl
+path "mcp/role/+/gateway*" {
+  tools { denied = ["delete_*", "archive_*"] }
+}
+```
+
+It allows nothing. Alone on a role, it refuses what it names, and every other call is
+refused with `no_mcp_policy`, the `initialize` handshake included.
+
+Two consequences:
+
+- **Keep a `denied` list for what nobody may do with that role.** An `allowed` list
+  already refuses what it doesn't name. A read-only policy that also denies `create_*`
+  blocks a writer's policy on the same role.
+- **A `condition` doesn't soften a `denied` list.** It gates only what its stanza
+  allows. On a stanza with only `denied` lists it has no effect, and Warden warns when you
+  write one.
 
 ### Filtering list responses
 
@@ -203,7 +241,12 @@ contract that allows `resources/directory/read` but not `resources/read` lists a
 empty directory, as `tools/list` without `tools/call` lists no tools. A
 `skills/list` entry is kept or dropped whole: a kept skill's file list is never
 trimmed, since a client checks it against the skill. Discovery matches
-enforcement: what the agent sees is what it can call.
+enforcement: what the agent sees is what it can call. An item that a `denied` list
+names is left out too, even for a role whose `allowed` list is `["*"]`.
+
+To prune a list, Warden reads the upstream's whole answer first. An answer larger than
+the mount's `max_body_size`, or one it can't parse, is refused with a 502 rather than
+passed on unpruned. The message says that the upstream could not be reached.
 
 Per-call CEL `condition`s are *not* evaluated during filtering — a list carries
 no arguments — so a condition-gated tool still appears in the list and its
@@ -224,7 +267,7 @@ its condition pass. It is the expressive escape hatch for value logic the lists
 can't express — per-tool budgets, currency sets, cross-argument rules:
 
 ```hcl
-path "mcp/payments/*" {
+path "payments/role/+/gateway*" {
   methods { allowed = ["tools/call"] }
   tools   { allowed = ["create_payment", "refund"] }
   condition = <<-CEL
@@ -265,10 +308,8 @@ condition = "call.method != 'tools/call' || call.args.amount <= 1500"
   structural reason (`malformed_jsonrpc`, `duplicate_key`, `oversized_body`, …)
   distinct from a policy denial, so operators can tell bad input from a refused
   call.
-- When more than one MCP policy applies, their stanzas combine with **OR** (any
-  that allows, allows); on denial the **strongest reason** is surfaced — a
-  structural failure outranks a policy refusal. Note this ORs *within* the MCP
-  layer; the MCP layer as a whole still intersects with the capability policy.
+- When more than one MCP policy applies and none allows the call, the **strongest
+  reason** is surfaced — a structural failure outranks a policy refusal.
 
 ### What the agent sees on a denial
 
@@ -321,7 +362,7 @@ denial:
 | `denied_tools` / `allowed_tools` | `tools/call` with a `params.name` matching a deny pattern, or not in the allow list |
 | `denied_resources` / `allowed_resources` | `resources/read`, `resources/subscribe`, `resources/directory/read` or `skills/get` with a `params.uri` matching a deny pattern, or not in the allow list — also applied per URI when `subscriptions/listen` subscribes |
 | `denied_prompts` / `allowed_prompts` | `prompts/get` with a `params.name` matching a deny pattern, or not in the allow list |
-| `no_mcp_policy` | MCP traffic reached a path with **no MCP policy in scope** |
+| `no_mcp_policy` | MCP traffic reached a path with **no MCP policy in scope**, or with only `denied` lists that don't name the call |
 | `header_mismatch` | MCP transport headers contradict, or fail to describe, the body Warden parsed — for example an `Mcp-Name` that disagrees with the name or URI in the body, on any name-bearing method. `Mcp-Name` is required only on `tools/call`, `resources/read` and `prompts/get`, but one that is sent is always checked. Structural rather than a policy decision — no contract was consulted, and none can permit it |
 | `missing_method_header` | A legacy sentinel for a transport that declared no method. Effectively unreachable on the body-authoritative path, where `header_mismatch` covers transport contradictions |
 | `batch_unsupported` | A batch arrived from a client negotiating a modern protocol revision, where batching left the spec |

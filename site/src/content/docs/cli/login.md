@@ -1,6 +1,5 @@
 ---
 title: "login"
-updated: v0.23
 ---
 
 Sign in as a person. `warden login` opens your identity provider in the

@@ -680,7 +680,7 @@ warden identity alias remove -json '{
 }'
 
 warden identity alias remove \
-  -mount-accessor=jwt_8f3a2c1d \
+  -mount-accessor=auth_jwt_8f3a2c1d \
   -name=repo:corp/billing-agent:ref:refs/heads/main \
   -from=billing-agent
 ```
