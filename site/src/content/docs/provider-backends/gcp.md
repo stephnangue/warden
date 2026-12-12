@@ -222,7 +222,10 @@ gcloud iam workload-identity-pools providers create-oidc warden-oidc \
 
 `google.subject` may not exceed 127 bytes. The condition admits agent assertions from one
 namespace (whose `sub` is the composite `wid:<namespaceID>:…`) and delegation tokens for
-users of the root namespace; narrow either side to what you trust.
+users of the root namespace; narrow either side to what you trust. With
+`subject_token_source=warden_entity`, agents' subjects start with `wfe:<namespaceID>:` instead.
+A condition on the role reads `<namespace ID>/<role>`, such as
+`assertion.warden_role == 'root/gcp-user'`.
 `warden cred source keyless-plan` prints this command for an existing keyed source.
 
 A spec on a keyless source **must** set `subject_token_source`, and

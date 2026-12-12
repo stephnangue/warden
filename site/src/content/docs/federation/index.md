@@ -1,5 +1,5 @@
 ---
-title: "Federation & keyless identity"
+title: "Federation"
 description: "How Warden proves identity to upstreams and mints credentials without holding a stored secret."
 ---
 

@@ -117,6 +117,9 @@ Both paths perform implicit authentication and credential injection. The only di
 | `RefuseRequest` | `nil` | Refuse a request the provider will not forward, before any credential is extracted. See [Refusing requests](#refusing-requests). |
 | `RewriteResponse` | `nil` | Decide per request whether the upstream response is rewritten. See [Rewriting responses](#rewriting-responses). |
 | `ModifyResponse` | `nil` | Rewrite the upstream response. Both this and `RewriteResponse` must be set. See [Rewriting responses](#rewriting-responses). |
+| `RewriteWithoutPrefix` | `false` | Run `ModifyResponse` even when Warden's external address is unknown, with an empty `Prefix`. See [Rewriting responses](#rewriting-responses). |
+| `RewriteHeadersOnly` | `false` | `ModifyResponse` rewrites headers only, so the client keeps its compression. See [Rewriting responses](#rewriting-responses). |
+| `PreserveEscapedPath` | `nil` | Decide, from the mount's state, whether the client's escaping of the API path is forwarded, so an identifier sent as `team%2Fproject` reaches the upstream as sent. Used only when it decodes to exactly the path the request was authorized on; policy always sees the decoded path. |
 | `GetAuthRoleFromRequest` | `nil` | Optional hook to derive the auth role from the HTTP request (e.g., Basic Auth username for Git smart-HTTP). Consulted after URL-path role lookup; `X-Warden-Role` header always wins. See [Custom role extraction](#custom-role-extraction). |
 | `IsUnauthenticatedRequest` | `nil` | Optional hook to declare that a specific request should bypass authentication and pass through to the upstream. Used by protocols that probe for auth (e.g., Git smart-HTTP first probe → upstream `WWW-Authenticate` → client retry with Basic Auth). The static `UnauthenticatedPaths` list still applies as a fallback when the hook is unset or returns `false`. The handler runs with `req.Credential == nil` for unauthenticated requests — see the `StreamUnauthenticated` guard in `gateway.go`. |
 | `ShouldEnforceMCPPolicy` | `nil` | Opt into body-authoritative MCP policy enforcement. Requires `ParseStreamBody: false`. See [MCP providers](#mcp-providers). |
@@ -307,6 +310,7 @@ A provider that serves a single protocol on a single upstream URL needs nothing 
 ```go
 type Dispatch struct {
     UpstreamURL        string              // overrides providerURL when non-empty
+    DropSegments       int                 // leading path segments that name the upstream, such as a host, and are not forwarded
     ExtractCredentials CredentialExtractor // overrides Spec.ExtractCredentials when non-nil
     Accept             string              // overrides Spec.DefaultAccept when non-empty
     SkipDefaultAccept  bool                // suppress Accept injection entirely
@@ -425,14 +429,16 @@ var Spec = &httpproxy.ProviderSpec{
 `RefuseRequest` lets a provider refuse a request it will not forward — an operation it does not support, or an upstream it no longer trusts:
 
 ```go
-RefuseRequest func(r *http.Request, providerURL string, state map[string]any) (int, error)
+RefuseRequest func(req *logical.Request, providerURL string, state map[string]any) (int, error)
 ```
+
+It gets the logical request, so it can read what policy read: `req.Data` holds the body's fields for a provider that parses bodies, and `req.HTTPRequest` is the HTTP request. Write to neither.
 
 A `nil` error lets the request through. It runs in the gateway after authentication, policy and credential issuance, with `providerURL` already resolved by `ResolveUpstream`, and before any credential is extracted — so nothing reaches the upstream for a refused request. It only ever narrows what policy allowed. A status outside 400–599 is answered as 400. The error is rendered through `RenderGatewayError` when the spec sets it, otherwise written as plain text, so its message is client-facing. The state rules of `ResolveUpstream` apply.
 
 ```go
-RefuseRequest: func(r *http.Request, _ string, _ map[string]any) (int, error) {
-    if api, ok := httpproxy.PathAfterGateway(r.URL.Path); ok && strings.HasSuffix(api, "/$batch") {
+RefuseRequest: func(req *logical.Request, _ string, _ map[string]any) (int, error) {
+    if api, ok := httpproxy.PathAfterGateway(req.HTTPRequest.URL.Path); ok && strings.HasSuffix(api, "/$batch") {
         return http.StatusBadRequest, errBatchNotSupported
     }
     return 0, nil
@@ -448,14 +454,17 @@ RewriteResponse func(r *http.Request, state map[string]any) bool
 ModifyResponse  func(resp *http.Response, rc RewriteContext) error
 
 type RewriteContext struct {
-    Prefix      string // this mount's gateway URL as the client addressed it, through "/gateway"
-    MaxBodySize int64  // how much of a response the hook may buffer
+    Prefix       string         // this mount's gateway URL as the client addressed it, through "/gateway"
+    UpstreamBase string         // the base URL this request was sent to
+    State        map[string]any // the mount's extra state; read it, never write it
+    MaxBodySize  int64          // how much of a response the hook may buffer
 }
 ```
 
 - Both hooks must be set for either to take effect; a provider that sets neither pays nothing.
 - `RewriteResponse` decides per request. It sees the **outbound** request — URL already pointed at the upstream, headers already prepared — and the state rules of `ResolveUpstream` apply.
-- When it returns true and Warden knows its external base URL, `Accept-Encoding` is dropped so the body arrives uncompressed, and the response is handed to `ModifyResponse`. Without an external base URL the response streams through untouched.
+- When it returns true and Warden knows its external base URL, `Accept-Encoding` is dropped so the body arrives uncompressed, and the response is handed to `ModifyResponse`. Without an external base URL the response streams through untouched, unless the spec sets `RewriteWithoutPrefix`: the hook then runs with an empty `Prefix`, and can refuse a response that would hand the client an upstream URL.
+- With `RewriteHeadersOnly`, the body is not asked for uncompressed. The hook must leave it as it is.
 - `ModifyResponse` runs concurrently on the proxy's response path, so it must be safe for concurrent use, and should fail open: a body it cannot rewrite is better passed through than refused. An error it returns is answered as a 502.
 - A hook that replaces the body must also fix `ContentLength`, `Content-Length` and `Transfer-Encoding` — see `provider/msgraph/links.go`.
 - On a response the policy layer prunes with an MCP list filter, the filter runs instead of `ModifyResponse`.

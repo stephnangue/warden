@@ -177,7 +177,7 @@ claims, so one spec resolves to a different secret per caller. A multi-tenant se
 warden cred spec create oauth-client-per-tenant \
   -source=gcp-keyless \
   -config=mint_method=secret_read \
-  -config=secret_name=oauth-client-{{agent.metadata.tenant}} \
+  -config=secret_name=oauth-client-{{agent.tenant}} \
   -config=project=my-project \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=tenant
@@ -259,7 +259,7 @@ Keys for `warden cred source create <name> -type=oauth2 -config=key=value ...`:
 | `auth_header_type` | No | `bearer` | How to attach the token for verification: `bearer`, `token`, or `custom_header`. |
 | `auth_header_name` | No | — | Header name when `auth_header_type=custom_header` (required in that case). |
 | `display_name` | No | `OAuth2` | Human-readable label for logs and errors. |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 ## Specs and mint methods

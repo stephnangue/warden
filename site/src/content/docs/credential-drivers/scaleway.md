@@ -105,7 +105,7 @@ warden cred spec create scaleway-key-per-project \
   -source=vault-keyless \
   -config=mint_method=kv2_read \
   -config=kv2_mount=secret \
-  -config=secret_path=scaleway/projects/{{agent.metadata.project}}/management-key \
+  -config=secret_path=scaleway/projects/{{agent.project}}/management-key \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=project
 ```
@@ -159,7 +159,7 @@ Keys for `warden cred source create <name> -type=scaleway -config=key=value ...`
 | `management_access_key` | No | — | Access key of the management key (starts with `SCW`). Required for rotation. |
 | `management_secret_key` | No | — | Secret key with IAM permission to create/delete API keys (UUID format). Required for dynamic minting and rotation. (secret, masked on read) |
 | `iam_api_path` | No | `/iam/v1alpha1` | IAM API path prefix. Update when Scaleway promotes the API to stable. |
-| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. (secret, masked on read) |
+| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 ## Specs and mint methods

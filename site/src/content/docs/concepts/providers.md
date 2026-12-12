@@ -291,6 +291,7 @@ ones, by area:
 | Databases (IAM auth) | `rds`, `redshift` |
 | Source / CI | `github`, `gitlab`, `tfe`, `ansible_tower` |
 | Observability | `datadog`, `dynatrace`, `newrelic`, `grafana`, `honeycomb`, `prometheus`, `sentry`, `splunk` |
+| Office, as the user | `gws` (Google Workspace), `msgraph` (Microsoft 365) |
 | Collaboration / ITSM | `slack`, `pagerduty`, `servicenow`, `atlassian` |
 | Infrastructure | `vault`, `kubernetes`, `elastic`, `cloudflare` |
 | Generic | `rest` |

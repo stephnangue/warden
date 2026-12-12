@@ -95,7 +95,7 @@ warden cred spec create gpt-batch -json '{
 | `identity_provider_id` | Yes | — | OpenAI workload identity provider that trusts Warden's issuer. |
 | `audience` | No | — | Audience the assertion is minted with — the one the identity provider expects. When unset, every spec must set `assertion_audience`. |
 | `openai_auth_url` | No | `https://auth.openai.com` | Where the token exchange is sent. |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs (masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 `service_account_id` is refused on the source: it names one exchange target, and a
@@ -107,7 +107,7 @@ There is no `mint_method`: the exchange yields one kind of credential.
 
 | Key | Required | Default | Description |
 |-----|----------|---------|-------------|
-| `subject_token_source` | Yes | — | Must be `warden_identity`: the identity provider trusts a Warden-signed assertion. |
+| `subject_token_source` | Yes | — | `warden_identity` or `warden_entity`: the identity provider trusts a Warden-signed assertion. |
 | `service_account_id` | Yes | — | Service account the token acts as. |
 
 A spec refuses keys that would be read by nothing: `identity_provider_id` (it belongs on

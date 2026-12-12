@@ -32,12 +32,21 @@ A credential source holds an upstream's type, configuration, and rotation policy
 | `list` | List sources. |
 | `read <name>` | Show a source's configuration. |
 | `update <name>` | Update a source. |
-| `delete <name>` | Delete a source. |
+| `delete <name>` | Delete a source, after revoking what it issued. Refused while a spec still uses it. |
+| `types [<type>]` | List the source types, or name the config keys that a read of one masks. |
 | `keyless-plan <name>` | Print the keyless replacement for a source that stores a secret, and for its specs. Writes nothing. See [keyless-plan](#keyless-plan). |
 
 `read` and `list` show **Stored Secrets** — the names of the secret fields a source
 holds (`stored_secrets` in JSON output), or `none`. Values are never shown: a secret
-field reads back masked, and one an update cleared reads back as `""`.
+field reads back masked, and one an update cleared reads back as `""`. `read` also shows
+**Rotation Managed**, the keys that [rotation](/concepts/credentials/#rotation) rewrites
+(`rotation_managed`): after the first one, they no longer hold what you wrote.
+
+An `update` that sends a mask back keeps the stored secret. A `create` that sends one is
+refused, and so is an update that names another `type`: create a new source instead.
+
+`delete` first revokes the credentials the source issued, for up to 5 seconds. If some are
+left, it warns how many stay valid until they expire, and the server log names them.
 
 ### `cred source create`
 
@@ -81,10 +90,12 @@ A credential spec binds to a source and defines what callers receive.
 | `read <name>` | Show a spec's configuration. |
 | `update <name>` | Update a spec. |
 | `delete <name>` | Delete a spec. |
+| `types [<type>]` | List the credential types, or name the config keys that a read of a spec of one masks. |
 | `connect <name>` | Complete interactive OAuth2 consent for a spec. |
 | `keyless-plan <name>` | Print the keyless replacement for a spec that stores its own secret. Writes nothing. See [keyless-plan](#keyless-plan). |
 
-`read` and `list` show **Stored Secrets**, as for sources.
+`read` and `list` show **Stored Secrets**, and `read` **Rotation Managed**, as for sources.
+An update can't change a spec's `type` or `source`.
 
 ### `cred spec create`
 

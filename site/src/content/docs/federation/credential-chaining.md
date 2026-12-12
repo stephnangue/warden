@@ -103,7 +103,7 @@ A producer can itself be keyless — an AWS, GCP or Azure `secret_read` on an
 makes a chain keyless end to end, with nothing standing stored at either hop.
 
 The referenced spec must run as the caller — it sets `subject_token_source`
-(`warden_identity` or `agent_identity`) — and must yield a credential with no lease; a
+(`warden_identity`, `warden_entity` or `agent_identity`) — and must yield a credential with no lease; a
 write that names a missing spec, or one that itself sets `secret_spec`, is refused.
 
 ## Configuration
@@ -115,7 +115,7 @@ it; a spec's own `secret_spec` wins:
 |---|---|
 | `secret_spec` | The cred spec to mint and read the secret from. |
 | `secret_field` | Which field of the referenced spec's credential holds the secret, when its payload has multiple keys. |
-| `secret_cache_ttl` | Opt-in: cache the fetched material for a bounded TTL to avoid re-fetching every request. The cache entry is **per caller** (keyed on the namespace, referenced spec, and the agent identity — plus the user when present), not a single shared entry. Off unless set. |
+| `secret_cache_ttl` | Opt-in: cache the fetched material for a bounded TTL to avoid re-fetching every request. The cache entry is **per caller** (keyed on the namespace, referenced spec, and the agent identity — plus the user when present), not a single shared entry. When the referenced spec sets `subject_token_source=warden_entity`, the agent identity is its [entity](/identity/entities/), so all its sign-ins share one entry. Off unless set. |
 
 :::caution[The inline secret must be omitted]
 Setting `secret_spec` **and** the driver's own inline secret is rejected at write — for

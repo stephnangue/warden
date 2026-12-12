@@ -251,3 +251,84 @@ func TestGitLabCookbook_OneDocument(t *testing.T) {
 		})
 	}
 }
+
+// gwsCookbook is the policy the Google Workspace guide publishes: read mail, add
+// events with people of the company only, and upload files, for a user who named
+// this agent.
+const gwsCookbook = `
+path "gws/role/+/gateway/gmail.googleapis.com/gmail/v1/users/me/messages*" {
+  capabilities = ["read"]
+  condition    = "user.present && user.metadata.authorized_agent == agent.principal"
+}
+
+path "gws/role/+/gateway/www.googleapis.com/calendar/v3/calendars/primary/events" {
+  capabilities = ["create"]
+  condition    = <<-CEL
+    user.present &&
+    user.metadata.authorized_agent == agent.principal &&
+    (!has(request.data.attendees) ||
+      request.data.attendees.all(a, a.email.endsWith('@example.com')))
+  CEL
+}
+
+path "gws/role/+/gateway/www.googleapis.com/upload/drive/v3/files" {
+  capabilities = ["create", "update"]
+  condition    = "user.present && user.metadata.authorized_agent == agent.principal"
+}
+`
+
+func TestGWSCookbook(t *testing.T) {
+	ctx := testContext()
+	cbp, err := NewCBP(ctx, []*Policy{testParsePolicy(t, gwsCookbook)})
+	require.NoError(t, err)
+
+	const (
+		mail   = "gmail.googleapis.com/gmail/v1/users/me/messages"
+		events = "www.googleapis.com/calendar/v3/calendars/primary/events"
+		upload = "www.googleapis.com/upload/drive/v3/files"
+	)
+	attendees := func(emails ...string) map[string]any {
+		list := make([]any, len(emails))
+		for i, e := range emails {
+			list[i] = map[string]any{"email": e}
+		}
+		return map[string]any{"attendees": list}
+	}
+	user := func(agent string) *logical.UserPrincipal {
+		return &logical.UserPrincipal{TokenEntry: &logical.TokenEntry{
+			PrincipalID: "alice",
+			Metadata:    map[string]string{"authorized_agent": agent},
+		}}
+	}
+	for _, tc := range []struct {
+		name  string
+		op    logical.Operation
+		path  string
+		data  map[string]any
+		user  *logical.UserPrincipal
+		allow bool
+	}{
+		{"list mail", logical.ReadOperation, mail, nil, user("assistant"), true},
+		{"read one mail", logical.ReadOperation, mail + "/18c1", nil, user("assistant"), true},
+		{"send mail", logical.CreateOperation, mail + "/send", nil, user("assistant"), false},
+		{"a user who named another agent", logical.ReadOperation, mail, nil, user("other"), false},
+		{"no user", logical.ReadOperation, mail, nil, nil, false},
+		{"event alone", logical.CreateOperation, events, map[string]any{"summary": "Sync"}, user("assistant"), true},
+		{"event inside the company", logical.CreateOperation, events, attendees("bob@example.com"), user("assistant"), true},
+		{"event with one outsider", logical.CreateOperation, events, attendees("bob@example.com", "eve@example.org"), user("assistant"), false},
+		{"attendee with no address", logical.CreateOperation, events, map[string]any{"attendees": []any{map[string]any{"id": "1"}}}, user("assistant"), false},
+		{"open an upload", logical.CreateOperation, upload, nil, user("assistant"), true},
+		{"send a chunk", logical.UpdateOperation, upload, nil, user("assistant"), true},
+		{"list the upload path", logical.ReadOperation, upload, nil, user("assistant"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := cbp.AllowOperation(ctx, &logical.Request{
+				Operation: tc.op,
+				Path:      "gws/role/workspace-agent/gateway/" + tc.path,
+				Data:      tc.data,
+				User:      tc.user,
+			}, &logical.TokenEntry{PrincipalID: "assistant"}, false)
+			assert.Equal(t, tc.allow, res.Allowed)
+		})
+	}
+}

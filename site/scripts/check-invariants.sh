@@ -177,6 +177,18 @@ check "Dev mode: none of the flags it refuses" \
   'dev-root-token|dev-tls-require-client-cert|dev-tls-spiffe' \
   "$docs" ${blog[@]+"${blog[@]}"} site/src/pages README.md
 
+# A credential template names an agent claim by its own name, `{{agent.team}}`.
+# `agent.metadata.team` is the spelling of policy conditions: in a template it
+# matches no claim, and every mint fails.
+check "Credential templates: no \`{{agent.metadata.x}}\`" \
+  '\{\{ *(agent|user)\.metadata\.' \
+  "$docs" ${blog[@]+"${blog[@]}"} "${skills[@]}" core/seed/skills
+
+# No driver masks `ca_data`: a CA certificate is public, and a read shows it.
+check "Credential sources: no \`ca_data\` described as masked" \
+  '`ca_data`.*(masked|secret, )' \
+  "$docs"
+
 # --- Pending checks -----------------------------------------------------------
 #
 # A check may only be enabled by the PR that removes the LAST occurrence of its

@@ -20,7 +20,7 @@ of `access_key_id`/`secret_access_key`, Warden mints an
 `sts:AssumeRoleWithWebIdentity` for a short-lived session. The IAM role's trust policy
 federates Warden's issuer. Works for `sts_assume_role`, and for keyless
 `secrets_manager` and `secret_read` reads. The spec sets `subject_token_source`
-(`warden_identity` or `agent_identity`). See
+(`warden_identity`, `warden_entity` or `agent_identity`). See
 [Keyless credential sources](/federation/keyless-credentials/) for the full model.
 
 A new spec that mints a Warden assertion on an AWS source is written with
@@ -142,7 +142,7 @@ Keys for `warden cred source create <name> -type=aws -config=key=value ...`:
 | `region` | Yes | — | AWS region for API calls (e.g. `us-east-1`). |
 | `sts_endpoint` | No | *(SDK default)* | Override the STS endpoint. |
 | `secretsmanager_endpoint` | No | *(SDK default)* | Override the Secrets Manager endpoint. |
-| `audience` | For keyless | — | Audience minted into the `warden_identity` assertion for this source (`oidc_federation` only; default `sts.amazonaws.com`). Rejected on a `static` source. |
+| `audience` | For keyless | — | Audience of the assertions Warden signs for this source (`oidc_federation` only; default `sts.amazonaws.com`). Rejected on a `static` source. |
 | `assume_role_arn` | No | — | Optional IAM role ARN to assume for elevated permissions. **Static sources only** — not supported for `oidc_federation`. |
 | `session_name` | No | `warden-source-session` | Session name for AssumeRole operations (with `assume_role_arn`). |
 | `session_duration` | No | `1h` | Duration for AssumeRole sessions. |
@@ -181,7 +181,7 @@ Spec-config keys set with `warden cred spec create ... -config=key=value`:
 | Key | Required | Default | Meaning |
 |-----|----------|---------|---------|
 | `mint_method` | Yes | — | Which minting path to use — one of the five values above. Must be set explicitly; there is no default. |
-| `subject_token_source` | For keyless | — | On an `oidc_federation` source: the federated subject — `warden_identity` or `agent_identity`. |
+| `subject_token_source` | For keyless | — | On an `oidc_federation` source: the federated subject — `warden_identity`, `warden_entity` or `agent_identity`. |
 | `credential_type` | No | `aws_access_keys` | Shape a Secrets Manager read vends: `aws_access_keys` or `api_key`. **Valid only with `mint_method=secrets_manager`** — rejected on any other mint method. |
 | `role_arn` | Yes (`sts_assume_role`) | — | Role the session assumes. |
 | `ttl` | No | `1h` | STS session lifetime; bounded by the spec's MinTTL/MaxTTL. |
@@ -202,7 +202,7 @@ Spec-config keys set with `warden cred spec create ... -config=key=value`:
 | `duration_seconds` | No | `900` | Redshift token lifetime, 900–3600 seconds. |
 | `region` | No | source `region` | Overrides the source region for the DB token. |
 
-A `subject_token_source=warden_identity` spec also accepts the assertion-shaping keys —
+A spec for which Warden signs the assertion (`warden_identity` or `warden_entity`) also accepts the assertion-shaping keys —
 `assertion_profile` (`aws` by default on a new spec), `assertion_audience`,
 `assertion_resource`, `assertion_metadata_claims`, `assertion_user_claims`,
 `assertion_algorithm` and `assertion_ttl` — documented on

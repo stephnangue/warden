@@ -99,7 +99,7 @@ claims, so one spec resolves to a different secret per caller. OVHcloud service 
 warden cred spec create ovh-account-per-region \
   -source=aws-keyless \
   -config=mint_method=secret_read \
-  -config=secret_id=ovh/{{agent.metadata.region}}/service-account \
+  -config=secret_id=ovh/{{agent.region}}/service-account \
   -config=role_arn=arn:aws:iam::123456789012:role/SecretReader \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=region
@@ -161,7 +161,7 @@ Keys for `warden cred source create <name> -type=ovh -config=key=value ...`:
 | `client_id` | Yes | — | OAuth2 service account client ID. |
 | `client_secret` | Yes | — | OAuth2 service account client secret (secret, masked on read). |
 | `ovh_endpoint` | No | `ovh-eu` | Regional endpoint: `ovh-eu`, `ovh-ca`, or `ovh-us`. |
-| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA certificate for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 ## Specs and mint methods

@@ -37,7 +37,7 @@ EOF
 ## Request bodies and policy
 
 Most providers that front a token-authenticated HTTP API — the LLM, Git, observability
-and ITSM providers, `vault`, `kubernetes` — read a request's body before policy runs, so a
+and ITSM providers, `gws`, `msgraph`, `vault`, `kubernetes` — read a request's body before policy runs, so a
 [condition](/identity/cel-conditions/) can gate on its fields as `request.data.<field>`.
 The [`rest`](/provider-backends/rest/#request-bodies-and-policy) provider does so when its
 `parse_request_body` setting is on. The `mcp` providers parse the JSON-RPC call instead, for
@@ -61,6 +61,10 @@ Warden refuses with `400` a request that the upstream could read differently fro
 - a JSON body that repeats a key, at any level;
 - a body whose `Content-Type` is repeated, empty, or not a single media type;
 - a request with the same field in its URL and in its JSON or form body.
+
+Some providers refuse more, for their own upstream: see
+[GitLab](/provider-backends/gitlab/#what-warden-refuses) and
+[Google Workspace](/provider-backends/gws/#what-the-gateway-refuses).
 
 **A gateway forwards the method the request was sent with.** Every provider removes the
 headers that ask an upstream to run another one: `X-HTTP-Method-Override`,

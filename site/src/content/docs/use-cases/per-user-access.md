@@ -29,7 +29,7 @@ Warden resolves **two identities per request**: the **agent** that calls, and th
 per request and validated through the same auth methods. The user is identity-only, so
 it never widens what the agent may do; it is there to *scope* and *attribute* the access.
 
-Carrying the user through to the upstream works two ways:
+Carrying the user through to the upstream works three ways:
 
 - **Native on-behalf-of.** Where the upstream or its IdP supports it, Warden exchanges the
   user's token. With **RFC 8693** or **ID-JAG** the downstream token carries both identities
@@ -41,6 +41,10 @@ Carrying the user through to the upstream works two ways:
   a secrets vault's `jwt` auth mount) scopes access to that user while still binding the
   agent. (AWS STS, Entra ID and Alibaba Cloud RAM bind trust only on `sub`/`aud`, so there
   the assertion names the agent alone.)
+- **The platform's own delegation.** Warden acts as the user in
+  [Gmail, Drive and Calendar](/provider-backends/gws/), in
+  [Microsoft 365](/provider-backends/msgraph/), and in a
+  [GitLab you run yourself](/provider-backends/gitlab/#acting-for-the-user).
 - **A per-user token from OpenBao / Vault — at scale.** For the many upstreams without
   ID-JAG, Warden reaches a Vault/OpenBao **OAuth-app secrets engine** (an OAuth secrets-engine
   plugin) with a per-user identity assertion; a single **templated policy** scopes the read to

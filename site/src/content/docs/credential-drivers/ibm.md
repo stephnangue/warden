@@ -99,7 +99,7 @@ warden cred spec create ibm-cos-per-analyst \
   -source=vault-keyless \
   -config=mint_method=kv2_read \
   -config=kv2_mount=secret \
-  -config=secret_path=cos/{{agent.metadata.team}}/analysts/{{user.email}}/hmac \
+  -config=secret_path=cos/{{agent.team}}/analysts/{{user.email}}/hmac \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=team \
   -config=assertion_user_claims=email
@@ -162,7 +162,7 @@ Keys for `warden cred source create <name> -type=ibm -config=key=value ...`:
 | `api_key` | Yes* | — | IBM Cloud API key (secret, masked on read). |
 | `account_id` | No | discovered from the API key | IBM Cloud account ID; auto-filled from the key's details when omitted. |
 | `iam_endpoint` | No | `https://iam.cloud.ibm.com` | IAM endpoint; must use `https` unless `tls_skip_verify` is set. |
-| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 \* Required only when the source is **not** keyless. A source that sets

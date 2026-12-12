@@ -91,10 +91,11 @@ carried, so the upstream sees the user but not which agent acted.
 <p align="center"><img alt="Warden presents the user's ID token alone to the OAuth token endpoint as a JWT bearer assertion grant, receiving an access token that it injects as a bearer token to the MCP server" src="/images/warden-prov-mcp-token-exchange-rfc-7523.png" width="860"></p>
 
 **ID-JAG cross-app access** (`grant=id_jag`) — for an upstream in a *different*
-application domain than your IdP. It runs two legs inside one mint: the home IdP issues a
-single-use ID-JAG assertion bound to the resource's authorization server, and that server
-redeems it for an access token. Only the final token is returned. It needs
-`resource_token_url` for leg 2.
+application domain than your IdP. It runs two steps inside one mint: the home IdP decides
+whether this user may reach that application, with which scope, and issues a single-use
+ID-JAG bound to the resource's authorization server; that server redeems it for an access
+token. Only the final token is returned. This is the flow MCP calls enterprise-managed
+authorization.
 
 <p align="center"><img alt="Warden sends the user's ID token and the agent's identity to the home user identity provider, which returns a single-use ID-JAG assertion bound to the resource authorization server; Warden redeems that at the resource token endpoint for an access token and injects it to the MCP server" src="/images/warden-prov-mcp-token-exchange-idjag.png" width="860"></p>
 
@@ -333,8 +334,9 @@ warden cred spec create mcp-creds -json '{
 
 `agent_identity` forwards the agent's own inbound JWT, so it exists **only for an agent
 that authenticated with one**. An agent authenticated by client certificate or SPIFFE
-X509-SVID has no bearer to forward — there set `actor_token_source=warden_identity` and
-Warden mints an assertion describing the agent for the actor slot instead:
+X509-SVID has no bearer to forward — there set `actor_token_source=warden_identity` (or
+`warden_entity`, for a registered agent) and Warden mints an assertion describing the agent
+for the actor slot instead:
 
 ```bash
 warden cred spec create mcp-creds -json '{
@@ -354,10 +356,11 @@ warden cred spec create mcp-creds -json '{
 |---|---|---|
 | `agent_identity` | The agent authenticates with a JWT | The agent's own IdP |
 | `warden_identity` | The agent authenticates any other way — cert, SPIFFE — or you would rather federate one issuer | Warden's issuer |
+| `warden_entity` | The agent is [registered](/identity/entities/), and the upstream should see [one name](/federation/assertion-claims/#the-subject-the-sign-in-or-the-agent) for it however it signs in | Warden's issuer |
 
 Either way `actor_token_source` is accepted only alongside
 `subject_token_source=user_identity`: an actor is meaningful only in the delegation shape,
-and any other pairing is rejected at write. At most one slot is ever `warden_identity`, so
+and any other pairing is rejected at write. Warden signs at most one of the two slots, so
 the `assertion_*` keys apply unambiguously to whichever it is.
 
 **JWT bearer (RFC 7523)** — set the source's `grant` to `jwt_bearer` and drop the actor:
@@ -374,26 +377,49 @@ warden cred spec create mcp-creds -json '{
 }'
 ```
 
-**ID-JAG** — set `grant=id_jag` and add `resource_token_url`, the resource authorization
-server's endpoint for leg 2. Both legs authenticate as the same client, so one keyless
-client credential covers both:
+**ID-JAG** — set `grant=id_jag` and add `resource_token_url`, the token endpoint of the MCP
+server's authorization server. That server usually knows Warden as another client than your
+IdP does, so the source signs in to each with its own:
 
 ```bash
 warden cred source create mcp-idjag-src -json '{
   "type": "token_exchange",
   "config": {
-    "token_url": "https://idp.example.com/oauth2/v1/token",
-    "resource_token_url": "https://auth.resourceapp.example.com/oauth2/token",
     "grant": "id_jag",
-    "client_auth": "kms_private_key_jwt",
-    "secret_spec": "idp-client-signer"
+    "token_url": "https://idp.example.com/oauth2/v1/token",
+    "client_auth": "client_secret_post",
+    "resource_token_url": "https://auth.resourceapp.example.com/oauth2/token",
+    "resource_client_auth": "client_secret_post",
+    "secret_spec": "mcp-idjag-clients"
+  }
+}'
+
+warden cred spec create mcp-creds -json '{
+  "source": "mcp-idjag-src",
+  "min_ttl": 600,
+  "max_ttl": 3600,
+  "config": {
+    "subject_token_source": "user_identity",
+    "audience": "https://auth.resourceapp.example.com",
+    "resources": "https://mcp.example.com/mcp",
+    "scope": "mcp.read"
   }
 }'
 ```
 
-Where a KMS is not available, `client_secret_post` with an inline `client_id` and
-`client_secret` works — see [Token exchange](/credential-drivers/token-exchange/) for every
-`client_auth` option and the chaining alternative.
+- `mcp-idjag-clients` is a spec that reads both clients from your secret store: `client_id`,
+  `client_secret`, `resource_client_id` and `resource_client_secret`.
+- The user's token must be an **ID token your IdP issued to that `client_id`**, so the mount at
+  `user_auth_path` lists that id in its `bound_audiences`.
+- `audience` is the issuer of the MCP server's authorization server.
+
+[ID-JAG](/credential-drivers/token-exchange/#id-jag-cross-app-access) has the rest, with one
+key for both servers, public clients, and the
+[AWS MCP Server](/credential-drivers/token-exchange/#the-aws-mcp-server-as-the-user).
+
+For the other two grants, where a KMS is not available, `client_secret_post` works with the
+client chained from your secret store — see [Token exchange](/credential-drivers/token-exchange/)
+for every `client_auth` option.
 
 ### Option B: Chaining — a per-user token from OpenBao/Vault
 

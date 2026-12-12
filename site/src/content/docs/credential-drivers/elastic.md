@@ -99,7 +99,7 @@ claims, so one spec resolves to a different secret per caller. Each squad holds 
 warden cred spec create elastic-key-per-squad \
   -source=aws-keyless \
   -config=mint_method=secret_read \
-  -config=secret_id=elastic/{{agent.metadata.squad}}/api-key \
+  -config=secret_id=elastic/{{agent.squad}}/api-key \
   -config=role_arn=arn:aws:iam::123456789012:role/SecretReader \
   -config=subject_token_source=warden_identity \
   -config=assertion_metadata_claims=squad
@@ -153,7 +153,7 @@ Keys for `warden cred source create <name> -type=elastic -config=key=value ...`:
 | `api_key_id` | No | derived | API key ID; extracted from `api_key` if omitted. |
 | `activation_delay` | No | `10s` | Wait for key propagation during source rotation. |
 | `key_name_prefix` | No | `warden` | Prefix for generated API key names. |
-| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs (secret, masked on read). |
+| `ca_data` | No | — | Base64-encoded PEM CA bundle for custom/self-signed CAs. |
 | `tls_skip_verify` | No | `false` | Skip TLS certificate verification (development only). |
 
 \* Required only when the source is **not** keyless. A source that sets
