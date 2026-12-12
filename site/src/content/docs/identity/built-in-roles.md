@@ -259,6 +259,8 @@ It presents its own JWT or certificate with each request, so it needs no
 `warden login` and no stored token. To work in the namespaces below the one it
 is registered in, see
 [A credential from a namespace above](/identity/authentication/#a-credential-from-a-namespace-above).
+[Run Terraform from a pipeline](/configuration/terraform/pipeline/) gives a
+pipeline roles of its own instead, one to plan and one to apply.
 
 ### Warnings
 

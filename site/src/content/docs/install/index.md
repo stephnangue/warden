@@ -92,5 +92,6 @@ and **8401** for inter-node forwarding between cluster members.
 
 - [Getting started](/getting-started/) — tour the playground from the agent you already use
 - [Set up your first server](/deploy/) — one that keeps its data, and that you sign in to
+- [Manage Warden with Terraform](/configuration/terraform/) — once your server is running
 - [Concepts](/concepts/) — roles, policies, credentials, delegation
 - [CLI reference](/cli/)
