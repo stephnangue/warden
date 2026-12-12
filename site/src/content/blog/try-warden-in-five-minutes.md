@@ -2,7 +2,7 @@
 title: "Try Warden in five minutes"
 description: "Warden v0.21.0 ships a playground: one container with its own identity provider and a bank to protect, and a nine-scenario tour you take from the agent you already use."
 publishDate: 2026-10-05
-updatedDate: 2026-12-17
+updatedDate: 2026-12-12
 tags: [release, playground, mcp, policy]
 ---
 
