@@ -1,6 +1,7 @@
 ---
 title: "Getting started"
 description: "Try Warden in a few minutes: a local playground with its own identity provider and a protected bank, toured from the agent you already use."
+updated: v0.23
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -38,11 +39,11 @@ The tour keeps three tabs apart, on purpose:
 | Tab | What runs there |
 |---|---|
 | `Server tab` | Warden itself. |
-| `Warden tab` | Every command of the tour. It holds the root token. |
+| `Warden tab` | Every command of the tour. You are signed in here as the administrator. |
 | `Agent's tab` | Your agent, and nothing else, always started from `$HOME/warden-playground`. |
 
-The root token can do anything, including rewriting the policies the tour shows your
-agent cannot get past. An agent started in the `Warden tab` would inherit it, so the
+The administrator can change anything, including the policies the tour shows your agent
+cannot get past. An agent started in the `Warden tab` would inherit that sign-in, so the
 agent always starts in a tab of its own.
 
 ## 1. Start the playground
@@ -54,22 +55,20 @@ In the `server tab`:
 
 ```bash
 docker run --rm --name warden-playground -p 127.0.0.1:8400:8400 \
-  ghcr.io/stephnangue/warden:latest -dev-playground -dev-root-token=root
+  ghcr.io/stephnangue/warden:latest -dev-playground
 ```
 
-In the `Warden tab`, set the root token, and give the tab a `warden` command that
-runs the CLI inside the container:
+In the `Warden tab`, create a `warden` command that runs the CLI inside the container:
 
 ```bash
-export WARDEN_TOKEN=root
 warden() {
-  docker exec -i -e WARDEN_ADDR=http://127.0.0.1:8400 -e WARDEN_TOKEN -e WARDEN_OUTPUT=table \
-    warden-playground ./warden "$@"
+  docker exec -i -e WARDEN_ADDR=http://127.0.0.1:8400 -e WARDEN_OUTPUT=table \
+    -e WARDEN_SESSION_DIR=/tmp/warden-tab warden-playground ./warden "$@"
 }
 ```
 
-Nothing is installed on your machine. The function lives in this tab only, which is
-where the tour runs every `warden` command.
+Nothing is installed on your machine, and your sign-in stays inside the container. The
+command exists in this tab only, which is where the tour uses it.
 
 </TabItem>
 <TabItem label="Binary">
@@ -83,17 +82,14 @@ curl -sL https://wardengateway.com/install.sh | bash
 In the `server tab`:
 
 ```bash
-warden server -dev-playground -dev-root-token=root
-```
-
-In the `Warden tab`, set the root token:
-
-```bash
-export WARDEN_TOKEN=root
+warden server -dev-playground
 ```
 
 </TabItem>
 </Tabs>
+
+There is no password or token to copy: the tour's setup, in step 2, signs the
+`Warden tab` in with `warden login`, and no browser opens.
 
 After the usual dev-server banner, Warden says where the playground's pieces are:
 
@@ -219,6 +215,8 @@ Both are described under [`warden dev`](/cli/dev/).
 
 ## Troubleshooting
 
+- **A `warden` command says `permission denied`, or that the session expired.** Your
+  sign-in in the `Warden tab` lasts an hour. Run `warden login` there again.
 - **Every call is refused after a restart, or after eight hours.** The identities the
   setup minted are gone or expired. Run the setup again in the `Warden tab`, then the
   scenario you were on.
@@ -232,8 +230,9 @@ Both are described under [`warden dev`](/cli/dev/).
   with `source $HOME/warden-playground/agent.env`, then restart the agent from there.
 - **Codex cannot reach Warden in scenario 8.** Restart Codex once the scenario's
   config is written; it reads the network setting at start.
-- **Your shell profile exports `WARDEN_TOKEN`.** Run `unset WARDEN_TOKEN` in the
-  `agent's tab` before starting the agent.
+- **Your shell profile exports `WARDEN_TOKEN`.** The CLI uses it instead of your
+  sign-in. Run `unset WARDEN_TOKEN` in the `Warden tab`, and in the `agent's tab` before
+  starting the agent.
 
 ## Where next
 

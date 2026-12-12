@@ -107,19 +107,23 @@ match on.
 ### Step 2 — start Warden (dev mode)
 
 In a **separate terminal**, run the Warden server in the foreground (dev mode: in-memory,
-auto-unsealed, root token `root`):
+auto-unsealed):
 
 ```bash
-warden server --dev --dev-root-token=root
+warden server --dev
 ```
 
-Back in your first terminal, point the CLI at it:
+Back in your first terminal, point the CLI at it and sign in:
 
 ```bash
 export WARDEN_ADDR=http://127.0.0.1:8400
-export WARDEN_TOKEN=root
-warden status          # sealed: false
+export WARDEN_SESSION_DIR=$(mktemp -d)
+warden login
 ```
+
+No browser opens: dev mode signs you in as its administrator, for an hour. Run
+`warden login` again if the tutorial takes you longer. `WARDEN_SESSION_DIR` keeps the
+sign-in to this terminal, away from the agent, which gets a terminal of its own in Step 6.
 
 ### Step 3 — trust Hydra's JWTs
 
@@ -360,6 +364,10 @@ warden audit enable file -file-path=/tmp/warden-audit.log
 
 ### Step 6 — connect Claude
 
+**Open a third terminal for the agent**, in the same directory, and run this step there. Your
+first terminal is signed in as Warden's administrator, and an agent started in it could change
+the very policies it is held to.
+
 **1. Get a JWT from Hydra.** This is the agent's *own* identity credential — unlike the
 GitHub PAT, it's meant for Claude to present, so exporting it is fine:
 
@@ -428,7 +436,7 @@ door no group opened for it — there is no ambient authority to fall back on.
 
 ### Step 7 — discover: what roles can I assume?
 
-Open a `claude` session and ask, in plain language:
+In the agent's terminal, open a `claude` session and ask, in plain language:
 
 > **use the warden mcp server to list the roles I can assume**
 
@@ -571,5 +579,5 @@ claude mcp remove gh-forbidden
 # stop the `warden server --dev` process (Ctrl-C in its terminal)
 docker compose down -v
 rm -f /tmp/warden-audit.log
-unset WARDEN_ADDR WARDEN_TOKEN JWT
+unset WARDEN_ADDR WARDEN_SESSION_DIR JWT
 ```

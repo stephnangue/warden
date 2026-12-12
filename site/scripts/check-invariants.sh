@@ -158,6 +158,13 @@ check "Dev mode: no \`-dev-root-token\` in the skills" \
 # second is named only in callouts telling readers it is gone. A grep cannot
 # tell either from teaching a removed key.
 
+# Since v0.23.0 dev mode refuses to start with these flags: it mints no root
+# token, and its own sign-in can't reach a listener that requires a client
+# certificate or serves a SPIFFE identity.
+check "Dev mode: none of the flags it refuses" \
+  'dev-root-token|dev-tls-require-client-cert|dev-tls-spiffe' \
+  "$docs" ${blog[@]+"${blog[@]}"} site/src/pages README.md
+
 # --- Pending checks -----------------------------------------------------------
 #
 # A check may only be enabled by the PR that removes the LAST occurrence of its

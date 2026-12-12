@@ -1,9 +1,10 @@
 ---
 title: "Run Warden with Docker"
-description: "Pull the Warden container image, run a dev server, mount an HCL config, and use the debug image variant."
+description: "Pull and verify the Warden container image, run a dev server, mount an HCL config, and use the debug image variant."
 sidebar:
   label: Docker
   order: 3
+updated: v0.23
 ---
 
 Every Warden release publishes a container image to the GitHub Container
@@ -13,6 +14,7 @@ your dependencies, or as the starting point for a deployment you build yourself.
 
 - [The image](#the-image)
 - [Pull](#pull)
+- [Verify the image](#verify-the-image)
 - [Dev mode in a container](#dev-mode-in-a-container)
 - [Running with a config file](#running-with-a-config-file)
 - [Docker Compose](#docker-compose)
@@ -26,7 +28,7 @@ your dependencies, or as the starting point for a deployment you build yourself.
 | | |
 |---|---|
 | Repository | `ghcr.io/stephnangue/warden` (public — no `docker login` needed) |
-| Release tag | `v<version>` — **with a leading `v`**, e.g. `v0.22.0` |
+| Release tag | `v<version>` — **with a leading `v`**, e.g. `v0.23.0` |
 | Moving tags | `latest`, `debug` |
 | Debug variant | `v<version>-debug` |
 | Base | `gcr.io/distroless/static-debian12:nonroot` — no shell, no package manager, no DNS tools |
@@ -49,9 +51,9 @@ and fail. The same applies to `command:` in a Compose file.
 :::
 
 :::note[Image tags carry a `v`, chart versions do not]
-Four numbers travel together and only two of them match. For the v0.22.0
-release: the git tag is `v0.22.0`, the image tag is `v0.22.0`, the release
-archive is `warden_0.22.0_<os>_<arch>.tar.gz`, and the Helm chart version is an
+Four numbers travel together and only two of them match. For the v0.23.0
+release: the git tag is `v0.23.0`, the image tag is `v0.23.0`, the release
+archive is `warden_0.23.0_<os>_<arch>.tar.gz`, and the Helm chart version is an
 unrelated number entirely. See
 [Chart version vs Warden version](/deploy/kubernetes/helm/#chart-version-vs-warden-version).
 :::
@@ -61,9 +63,30 @@ unrelated number entirely. See
 ## Pull
 
 ```bash
-docker pull ghcr.io/stephnangue/warden:v0.22.0   # pin this for anything persistent
+docker pull ghcr.io/stephnangue/warden:v0.23.0   # pin this for anything persistent
 docker pull ghcr.io/stephnangue/warden:latest    # fine for a throwaway
 ```
+
+---
+
+## Verify the image
+
+From v0.23.0, every image is signed by Warden's release workflow. With
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3.1.6 or
+later, check that an image comes from the release you expect:
+
+```bash
+TAG=v0.23.0
+
+cosign verify "ghcr.io/stephnangue/warden:$TAG" \
+  --certificate-identity "https://github.com/stephnangue/warden/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The command fails when the signature is missing or was made by anyone else.
+[SECURITY.md](https://github.com/stephnangue/warden/blob/main/SECURITY.md#verifying-a-release)
+also covers the build provenance, the list of components in the image, and the
+`latest` and `debug` tags.
 
 ---
 
@@ -71,14 +94,34 @@ docker pull ghcr.io/stephnangue/warden:latest    # fine for a throwaway
 
 ```bash
 docker run --rm --name warden-dev -p 127.0.0.1:8400:8400 \
-  ghcr.io/stephnangue/warden:latest -dev -dev-root-token=root
+  ghcr.io/stephnangue/warden:latest -dev
 ```
+
+With the [`warden` binary](/install/binary/) on your machine, sign in from another
+terminal. No browser opens:
 
 ```bash
 export WARDEN_ADDR='http://127.0.0.1:8400'
-export WARDEN_TOKEN='root'
-warden status
+warden login
+warden whoami
 ```
+
+Without the binary, run the CLI inside the container:
+
+```bash
+warden() {
+  docker exec -i -e WARDEN_ADDR=http://127.0.0.1:8400 -e WARDEN_OUTPUT=table \
+    -e WARDEN_SESSION_DIR=/tmp/warden-cli warden-dev ./warden "$@"
+}
+warden login
+warden whoami
+```
+
+:::tip[On another port]
+To sign in from your machine, the published port must be the one Warden listens on. To
+use 9400, change both: `-p 127.0.0.1:9400:9400` before the image name, and
+`-dev-listen-address=0.0.0.0:9400` after `-dev`.
+:::
 
 The image sets `WARDEN_DEV_LISTEN_ADDRESS=0.0.0.0:8400`, so dev mode listens on
 every interface of the *container* — the published port reaches it, and so can
@@ -86,9 +129,9 @@ other containers on the same Docker network. To keep it on the container's
 loopback, pass `-dev-listen-address=127.0.0.1:8400`.
 
 :::caution
-Dev mode serves plain HTTP with an in-memory barrier and a known root token.
+Anyone who reaches a dev server can sign in as its administrator, with no password.
 Publish it on `127.0.0.1` as shown — `-p 127.0.0.1:8400:8400`. A bare
-`-p 8400:8400` exposes the root-token listener to your whole network.
+`-p 8400:8400` opens it to your whole network.
 :::
 
 To try Warden with an agent rather than a bare server, run the playground instead:
@@ -101,8 +144,18 @@ To try Warden with an agent rather than a bare server, run the playground instea
 docker run --rm --name warden-dev -p 127.0.0.1:8400:8400 \
   -v warden-certs:/certs \
   ghcr.io/stephnangue/warden:latest \
-  -dev -dev-root-token=root -dev-tls \
-  -dev-tls-cert-dir=/certs -dev-tls-san=warden-dev
+  -dev -dev-tls -dev-tls-cert-dir=/certs -dev-tls-san=warden-dev
+```
+
+Copy the certificate out of the container, so that the CLI on your machine can trust
+it, then sign in:
+
+```bash
+docker cp warden-dev:/certs/cert.pem warden-dev.pem
+
+export WARDEN_ADDR='https://127.0.0.1:8400'
+export WARDEN_CACERT="$PWD/warden-dev.pem"
+warden login
 ```
 
 `-dev-tls` generates a self-signed certificate; `-dev-tls-cert-dir` writes it to a
@@ -129,7 +182,7 @@ docker run -d --name warden \
   -v "$PWD/certs:/certs:ro" \
   -v "$PWD/seal:/seal:ro" \
   -v warden-audit:/var/log/warden \
-  ghcr.io/stephnangue/warden:v0.22.0
+  ghcr.io/stephnangue/warden:v0.23.0
 ```
 
 Every path the configuration names has to be mounted — `/certs` and `/seal`
@@ -198,7 +251,7 @@ name: warden-dev
 services:
   warden:
     image: ghcr.io/stephnangue/warden:latest
-    command: ["-dev", "-dev-root-token=root"]
+    command: ["-dev"]
     ports:
       - "127.0.0.1:8400:8400"
 ```
@@ -207,8 +260,8 @@ services:
 docker compose up -d
 
 export WARDEN_ADDR='http://127.0.0.1:8400'
-export WARDEN_TOKEN='root'
-warden status
+warden login
+warden whoami
 
 docker compose down
 ```
@@ -284,7 +337,7 @@ docker run --read-only --tmpfs /tmp:rw,size=64m \
   -p 8400:8400 \
   -v "$PWD/warden.hcl:/config/warden.hcl:ro" \
   -v warden-audit:/var/log/warden \
-  ghcr.io/stephnangue/warden:v0.22.0
+  ghcr.io/stephnangue/warden:v0.23.0
 ```
 
 `-dev-tls` without explicit certificate files needs a writable temporary

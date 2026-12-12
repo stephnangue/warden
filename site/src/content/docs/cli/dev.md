@@ -5,9 +5,17 @@ description: "Mint playground identities, read the playground's audit log, and p
 
 Commands for the playground started by `warden server -dev-playground`. They mint the
 identities the tour's agents and people present, read what the audit log recorded, and
-print the tour in the terminal. Every subcommand needs the dev server's **root token**
-in `WARDEN_TOKEN`. The paths behind them exist only on a server started with
-`-dev-playground`; any other server answers that it has no such path.
+print the tour in the terminal. Every subcommand needs the `warden-admin` role, which
+`warden login` gets from the playground with no browser. Keep that sign-in to one
+terminal, out of your agent's reach:
+
+```bash
+WARDEN_SESSION_DIR=$(mktemp -d) && export WARDEN_SESSION_DIR &&
+warden login
+```
+
+The paths behind these commands exist only on a server started with `-dev-playground`;
+any other server answers that it has no such path.
 
 The tour itself is on [Getting started](/getting-started/), written out for each agent.
 

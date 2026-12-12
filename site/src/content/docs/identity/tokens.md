@@ -60,10 +60,9 @@ root namespace and **no expiry**. It is the bootstrap identity: the credential
 that enables auth methods, writes groups, roles and policies, and configures the
 server before any other identity exists.
 
-- It is printed once in the [dev server](/concepts/dev-server/) banner, or
-  returned by `warden operator init` on a production server.
-- On a dev server, `-dev-root-token` sets its value, which is convenient for
-  fixtures and scripts.
+- It is returned once, by `warden operator init`.
+- The [dev server](/concepts/dev-server/) has none: `warden login` signs you in
+  to it.
 - Only one root token is valid at a time.
 
 Because the root policy allows everything, treat the root token as a

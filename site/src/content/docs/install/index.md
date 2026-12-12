@@ -22,7 +22,12 @@ Windows has no install script — see [Binary](/install/binary/#windows).
 
 :::note[What the script does]
 It resolves the latest release, downloads the archive for your platform, and
-installs `warden` into the first of `~/.local/bin`, `/opt/homebrew/bin`,
+checks it against the release's checksums. When
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 or
+later is installed, it also checks the release's signature. A failed check stops
+the install.
+
+It then installs `warden` into the first of `~/.local/bin`, `/opt/homebrew/bin`,
 `/usr/local/bin`, `~/bin` that exists, is writable, and is already on your
 `PATH` — falling back to `~/.local/bin` when none qualifies. Override the
 destination with `WARDEN_INSTALL_DIR`. Whenever the destination is not already
@@ -59,14 +64,15 @@ pipeline — see [Building from source](/install/binary/#building-from-source).
 **Dev mode** is one command and no configuration:
 
 ```bash
-warden server -dev -dev-root-token=root
+warden server -dev
 ```
 
-Storage is in-memory, the cluster initializes and unseals itself, and the
-listener is plain HTTP on `127.0.0.1:8400`. Everything is lost when the process
-exits. That is the right tool for a tutorial, a demo, or a local agent
-experiment — see [Dev Server](/concepts/dev-server/). To see Warden govern an agent
-before configuring anything, add `-dev-playground` and follow
+Storage is in-memory, the server initializes and unseals itself, `warden login`
+signs you in with no browser, and the listener is plain HTTP on
+`127.0.0.1:8400`. Everything is lost when the process exits. That is the right
+tool for a tutorial, a demo, or a local agent experiment — see
+[Dev Server](/concepts/dev-server/). To see Warden govern an agent before
+configuring anything, add `-dev-playground` and follow
 [Getting started](/getting-started/).
 
 **A real deployment** needs four things dev mode fakes:

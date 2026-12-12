@@ -157,9 +157,9 @@ seal type and its keys, see [Configuration → Seal](/configuration/seal/).
 ## Dev Mode
 
 The [dev server](/concepts/dev-server/) sidesteps all of this. It uses an in-memory test
-seal, **auto-initializes and auto-unseals** on startup, and prints the unseal key
-and root token in its banner. Everything lives in memory and is lost on restart —
-which is exactly why dev mode is never for production.
+seal and **auto-initializes and auto-unseals** on startup, with no unseal key to keep
+and no root token. Everything lives in memory and is lost on restart — which is
+exactly why dev mode is never for production.
 
 ## See Also
 

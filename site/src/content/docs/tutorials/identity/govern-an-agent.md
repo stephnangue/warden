@@ -22,20 +22,26 @@ terminal, with Docker:
 
 ```bash
 docker run --rm -p 127.0.0.1:8400:8400 -p 127.0.0.1:8410:8410 \
-  ghcr.io/stephnangue/warden:latest -dev-playground -dev-root-token=root \
+  ghcr.io/stephnangue/warden:latest -dev-playground \
   -dev-playground-as-addr=0.0.0.0:8410
 ```
 
-or with the binary: `warden server -dev-playground -dev-root-token=root`. With Docker, the
-second port and `-dev-playground-as-addr` let your machine reach the playground's identity
-provider on `https://localhost:8410`, where a person signs in in step 3.
+or with the binary: `warden server -dev-playground`. With Docker, the second port and
+`-dev-playground-as-addr` let your machine reach the playground's identity provider on
+`https://localhost:8410`, where a person signs in in step 3.
 
-In a second terminal, the **admin terminal**, set the address and the root token:
+In a second terminal, the **admin terminal**, set the address and sign in:
 
 ```bash
 export WARDEN_ADDR=http://127.0.0.1:8400
-export WARDEN_TOKEN=root
+export WARDEN_SESSION_DIR=$(mktemp -d)
+warden login
 ```
+
+No browser opens: dev mode signs you in at once, as a person named `dev` who holds the
+`warden-admin` role. `WARDEN_SESSION_DIR` keeps that sign-in to this terminal, so that
+another person can sign in from another one in step 3. It lasts an hour; run `warden login`
+again after that.
 
 ## 1. An unregistered agent calls Warden
 
@@ -98,13 +104,14 @@ warden identity entity create teller-bot -json '{
 ```
 
 An entity is governed once it has a description and an accepted sponsor. A sponsor is a
-virtual group of people, so people need a way to sign in. The playground's identity provider
-signs people in for the `oidc` auth method, as the public client `warden-login`. Enable the
-method and point it at the provider, whose certificate is signed by the playground's own
-CA. The `agent/` mount already holds that CA:
+virtual group of people, so those people need a way to sign in. The mount you signed in
+through, `oidc/`, belongs to dev mode and knows only `dev`. The playground's identity
+provider signs in someone else, through the public client `warden-login`. Enable a second
+`oidc` mount, at `people/`, and point it at that provider, whose certificate is signed by
+the playground's own CA. The `agent/` mount already holds that CA:
 
 ```bash
-warden auth enable oidc
+warden auth enable -path=people oidc
 warden read -o json auth/agent/config | jq '{
   "oidc_discovery_url": "https://localhost:8410",
   "oidc_discovery_ca_pem": .jwks_ca_pem,
@@ -114,10 +121,10 @@ warden read -o json auth/agent/config | jq '{
   "allowed_redirect_uris": ["http://localhost/oidc/callback"],
   "facts": { "roles": "roles" }
 }' > oidc.json
-warden write auth/oidc/config < oidc.json
+warden write auth/people/config < oidc.json
 ```
 
-Both writes print `Success!`. The configuration is checked against the provider when it is
+Both commands print `Success!`. The configuration is checked against the provider when it is
 written. `facts` publishes the ID token's `roles` claim, so a group rule can match it. The
 playground's one person, `ada@playground.example`, holds the app role `Warden.Operator`.
 Create the sponsor group around it, and propose it:
@@ -128,7 +135,7 @@ warden identity group create bank-ops -json '{
   "description": "Bank operators, signed in through the playground identity provider",
   "rules": [
     {
-      "mount": ["auth/oidc/"],
+      "mount": ["auth/people/"],
       "kind": ["human"],
       "roles": ["Warden.Operator"]
     }
@@ -142,23 +149,24 @@ warden identity entity sponsor propose teller-bot -json '{
 ```
 warning: handover to /bank-ops is pending: a member must accept it
 | Governed By     | (ungoverned: no sponsor (handover to group "bank-ops" pending)) |
-| Pending Sponsor | /bank-ops  proposed by 00000000-0000-0000-0000-000000000000     |
+| Pending Sponsor | /bank-ops  proposed by auth/oidc/ dev                           |
 ```
 
-Root is a member of no group, so its proposal waits for a person. Open a third terminal,
-**Ada's terminal**, with no `WARDEN_TOKEN`, and sign in:
+`dev` is not a member of `bank-ops`, so the proposal waits for someone who is. Open a third
+terminal, **Ada's terminal**, and sign in through the new mount:
 
 ```bash
 export WARDEN_ADDR=http://127.0.0.1:8400
-warden login
+export WARDEN_SESSION_DIR=$(mktemp -d)
+warden login -path=people
 ```
 
 Your browser opens on the playground's identity provider. It serves its own certificate, so
 accept the browser's warning once. There is no sign-in form: the provider signs Ada in
 straight away and sends the answer back to the listener `warden login` runs.
 
-No browser on this machine (an SSH session, say)? Run `warden login -no-browser` instead: it
-prints the URL to open. From another terminal, follow it with curl, which skips the
+No browser on this machine (an SSH session, say)? Run `warden login -path=people -no-browser`
+instead: it prints the URL to open. From another terminal, follow it with curl, which skips the
 certificate check:
 
 ```bash
@@ -177,8 +185,8 @@ warden identity sponsor accept teller-bot
 ```
 
 ```
-| Governed By | warden                                                   |
-| Sponsor     | /bank-ops  accepted by auth/oidc/ ada@playground.example |
+| Governed By | warden                                                     |
+| Sponsor     | /bank-ops  accepted by auth/people/ ada@playground.example |
 ```
 
 The entity is governed. Nothing changed for the agent yet: no entity claims its native
@@ -274,7 +282,7 @@ curl -s "$WARDEN_ADDR/v1/bank-api/role/teller/gateway/accounts/me" \
 { "account": "teller-bot", "balance": 1000 }
 ```
 
-Root is never judged by a native identity, so this write cannot lock you out. `stray-bot`
+`deny` never judges people who signed in, so this write cannot lock you out. `stray-bot`
 is refused with `403` at Resolve, before any role is considered, whichever role it asks
 for. The refusal names what it presented and nothing more. The audit log records it:
 
@@ -295,8 +303,8 @@ A sponsor can stop the agent with no Warden role. In Ada's terminal:
 warden identity sponsor suspend teller-bot
 ```
 
-It prints the entity, now in state `suspended`. The agent is refused on its next request. Its JWT is still valid, and there is no token to
-revoke. In the admin terminal:
+It prints the entity, now in state `suspended`. The agent is refused on its next request,
+though its JWT is still valid, and there is no token to revoke. In the admin terminal:
 
 ```bash
 curl -s "$WARDEN_ADDR/v1/bank-api/role/teller/gateway/accounts/me" \
@@ -328,7 +336,7 @@ curl -s "$WARDEN_ADDR/v1/bank-api/role/teller/gateway/accounts/me" \
 - **Observed** an unregistered agent: admitted under `observe`, its roles from virtual
   groups, and `identity_status: unclaimed` in the audit log.
 - **Registered** it: an entity with a description in the identity store, and a sponsor that
-  a person accepted with her own ticket, signed in through the `oidc` auth method.
+  a person accepted with her own ticket, signed in through an `oidc` mount.
 - **Moved** its roles to a static group first, and claimed its native identity last, so it
   never went without a role.
 - **Kept** `teller` for governed agents with `governed_only`, and **required** registration

@@ -32,13 +32,13 @@ Config files may reference environment variables via `{{ env "VAR_NAME" }}`.
 ## Dev mode
 
 `--dev` starts an in-memory server that auto-initializes and auto-unseals — no
-config file, no persistence. It prints a root token and an unseal key on startup.
-Dev mode always uses `inmem` storage, so `--config`/`--config-dir` cannot be
-combined with it. See [Dev Server](/concepts/dev-server/).
+config file, no persistence. It has no root token: [`warden login`](/cli/login/)
+signs you in as `warden-admin` at once, with no browser. Dev mode always uses
+`inmem` storage, so `--config`/`--config-dir` cannot be combined with it. See
+[Dev Server](/concepts/dev-server/).
 
 ```bash
 warden server --dev
-warden server --dev --dev-root-token=root
 warden server --dev --dev-tls          # self-signed TLS listener
 warden server --dev-playground         # dev mode, plus the playground
 ```
@@ -61,14 +61,10 @@ provider, a protected bank, and the roles and policies the
 | Flag | Default | Description |
 |---|---|---|
 | `--dev` | `false` | Enable dev mode: inmem storage, auto-init, auto-unseal. |
-| `--dev-root-token` | *(none)* | Custom root token for dev mode (requires `--dev`). |
 | `--dev-tls` | `false` | Enable TLS on the dev listener (auto-generates a self-signed cert). |
 | `--dev-tls-cert-file` | *(none)* | TLS certificate file for dev mode (implies `--dev-tls`). |
 | `--dev-tls-key-file` | *(none)* | TLS private key file for dev mode (paired with the cert file). |
-| `--dev-tls-ca-cert-file` | *(none)* | CA certificate for verifying client certs in dev mode. |
-| `--dev-tls-require-client-cert` | `false` | Require client certificates (needs `--dev-tls-ca-cert-file`). |
-| `--dev-tls-spiffe` | `false` | Serve dev TLS using a SPIFFE Workload API X509-SVID (auto-rotating). |
-| `--dev-tls-spiffe-socket` | `$SPIFFE_ENDPOINT_SOCKET` | Workload API socket for `--dev-tls-spiffe`. |
+| `--dev-tls-ca-cert-file` | *(none)* | CA certificate for verifying the client certs presented in dev mode (implies `--dev-tls`). |
 | `--dev-tls-cert-dir` | *(a temp dir)* | Directory to write the auto-generated dev TLS certificate and key to, kept after shutdown. |
 | `--dev-tls-san` | *(none)* | Extra DNS name or IP for the auto-generated dev TLS certificate. Repeatable. |
 | `--dev-listen-address` | `127.0.0.1:8400` | Address the dev listener binds. Falls back to `WARDEN_DEV_LISTEN_ADDRESS`. |
@@ -76,9 +72,10 @@ provider, a protected bank, and the roles and policies the
 | `--dev-playground-as-addr` | `127.0.0.1:8410` | Address the playground's identity provider listens on. |
 | `--dev-playground-bank-addr` | `127.0.0.1:8420` | Address the playground's bank listens on. |
 
-The dev-TLS and dev-listener flags require `--dev`. The SPIFFE serving mode is
-mutually exclusive with the file-based dev-TLS flags, and with `--dev-playground`.
-The two playground address flags require `--dev-playground`.
+The dev-TLS and dev-listener flags require `--dev`, and the two playground address
+flags `--dev-playground`. Dev mode can't require client certificates or serve a
+SPIFFE identity, since its own sign-in couldn't reach such a listener: use a
+[configuration file](/configuration/listener/) for either.
 
 ## See Also
 
