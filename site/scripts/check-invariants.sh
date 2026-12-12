@@ -120,6 +120,18 @@ check "Seals: no \`pkcs11\` or \`gcpkms\` stanza" \
   'seal "(pkcs11|gcpkms)" *\{|configuration/seal/pkcs11' \
   "$docs" ${blog[@]+"${blog[@]}"} site/astro.config.mjs deploy
 
+# Warden serves no seal or unseal call. sys/seal-status is served.
+check "Seals: no \`sys/seal\` or \`sys/unseal\` call" \
+  'sys/(un)?seal([^-a-z]|$)' \
+  "$docs" ${blog[@]+"${blog[@]}"} "${skills[@]}" core/seed/skills
+
+# --reuse-values keeps the old chart's defaults, so an upgrade across charts
+# misses the new settings and fails. Matches a command, not the prose that
+# warns about it.
+check "Helm: no \`--reuse-values\` in a command" \
+  '^[^\`]*--reuse-values' \
+  "$docs" ${blog[@]+"${blog[@]}"}
+
 # Roles moved off the auth mounts to sys/roles, granted per request by groups:
 # a Warden auth role path answers 410 (v0.22.0). Scoped to Warden commands and
 # Warden URLs, because Vault's own JWT auth roles (`vault write

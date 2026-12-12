@@ -1,6 +1,6 @@
 ---
 title: "Run Warden with Docker"
-description: "Pull and verify the Warden container image, run a dev server, mount an HCL config, and use the debug image variant."
+description: "Pull and verify the Warden container image, run a dev server in it, and use the debug image variant."
 sidebar:
   label: Docker
   order: 3
@@ -16,10 +16,8 @@ your dependencies, or as the starting point for a deployment you build yourself.
 - [Pull](#pull)
 - [Verify the image](#verify-the-image)
 - [Dev mode in a container](#dev-mode-in-a-container)
-- [Running with a config file](#running-with-a-config-file)
-- [Docker Compose](#docker-compose)
+- [A server that keeps its data](#a-server-that-keeps-its-data)
 - [The debug image](#the-debug-image)
-- [File ownership and read-only filesystems](#file-ownership-and-read-only-filesystems)
 
 ---
 
@@ -163,87 +161,12 @@ directory you can read, and keeps it after shutdown. `/certs` ships in the image
 owned by the container's user, so a new named volume mounted there needs no
 `chown`. Add `-dev-tls-san` for each name clients reach the container by. To serve
 your own certificate instead, mount it and pass `-dev-tls-cert-file` and
-`-dev-tls-key-file`. See [Serving TLS](/concepts/dev-server/#serving-tls).
+`-dev-tls-key-file`. Under `--read-only`, add `--tmpfs /tmp`: the generated
+certificate needs a directory to write to. See [Serving TLS](/concepts/dev-server/#serving-tls).
 
 ---
 
-## Running with a config file
-
-The image's default command is `--config /config/warden.hcl`, so mounting your
-configuration at exactly that path needs no command override:
-
-```bash
-# 32 raw bytes for AES-256-GCM — not base64. Warden reads the file verbatim.
-mkdir -p seal && openssl rand 32 > seal/key
-
-docker run -d --name warden \
-  -p 8400:8400 -p 8401:8401 \
-  -v "$PWD/warden.hcl:/config/warden.hcl:ro" \
-  -v "$PWD/certs:/certs:ro" \
-  -v "$PWD/seal:/seal:ro" \
-  -v warden-audit:/var/log/warden \
-  ghcr.io/stephnangue/warden:v0.23.0
-```
-
-Every path the configuration names has to be mounted — `/certs` and `/seal`
-above. See [File ownership](#file-ownership-and-read-only-filesystems) for who
-must be able to read them.
-
-:::caution[The listener must bind `0.0.0.0`]
-A listener bound to `127.0.0.1` is reachable only from inside the container —
-the same failure as dev mode above, but silent, because the server starts
-normally. Sample configurations written for a binary running on the host bind
-loopback; change the address when you move them into a container.
-:::
-
-A minimal container-shaped configuration:
-
-```hcl
-api_addr     = "https://warden.example.com:8400"
-cluster_addr = "https://warden.example.com:8401"
-
-listener "tcp" {
-  address            = "0.0.0.0:8400"
-  tls_cert_file      = "/certs/warden-cert.pem"
-  tls_key_file       = "/certs/warden-key.pem"
-  tls_client_ca_file = "/certs/ca.pem"
-}
-
-storage "postgres" {
-  connection_url = "postgres://warden:PASSWORD@postgres:5432/warden?sslmode=require"
-  ha_enabled     = "true"
-}
-
-seal "static" {
-  current_key_id = "20260914-1"
-  current_key    = "file:///seal/key"
-}
-```
-
-Use `--config-dir /config` instead to merge every `.hcl` file in a directory in
-lexical order.
-
-The configuration supports `{{ env "VAR" }}` interpolation, so secrets belong in
-`--env` or `--env-file` rather than baked into the mounted file:
-
-```hcl
-storage "postgres" {
-  connection_url = "{{ env "WARDEN_POSTGRES_URL" }}"
-  ha_enabled     = "true"
-}
-```
-
-The first start comes up **uninitialized** — `/v1/sys/health` returns 501 and the
-server serves nothing until an operator runs `warden operator init` once. See
-[First-time initialization](/deploy/kubernetes/#first-time-initialization) for
-the flow, and [Seal and unseal](/concepts/seal-unseal/) for what to do with the
-keys it returns.
-
----
-
-## Docker Compose
-
-A minimal dev stack:
+### Dev mode in a Compose stack
 
 ```yaml
 name: warden-dev
@@ -267,6 +190,14 @@ docker compose down
 ```
 
 Other services in the stack reach it as `http://warden:8400`.
+
+---
+
+## A server that keeps its data
+
+Without `-dev`, the container reads `/config/warden.hcl`, so mount your configuration at that
+path. [Run Warden on Docker](/deploy/docker/) has a complete one, with the volumes, the
+sign-in, a Compose file, upgrades and backups.
 
 ---
 
@@ -306,47 +237,8 @@ equivalent, see
 
 ---
 
-## File ownership and read-only filesystems
-
-**UID 65532.** The container runs as `nonroot:nonroot` — UID and GID 65532. Every
-bind-mounted file has to be readable by that user. A TLS private key mounted
-`0600 root:root` produces a startup failure that reads like a configuration
-error:
-
-```bash
-sudo chown 65532:65532 ./certs/warden-key.pem
-chmod 0600 ./certs/warden-key.pem
-```
-
-Docker Desktop on macOS and Windows remaps ownership inside its VM, so this only
-bites on Linux.
-
-**Writable paths.** The file audit device writes to the path in its `file_path`
-option, and that directory has to be writable by 65532. The image ships
-`/var/log/warden` and `/certs` owned by 65532, and a new **named volume** mounted
-there takes that ownership — so `-v warden-audit:/var/log/warden` works with no
-preparation. A **bind mount** keeps the host directory's ownership instead:
-`sudo chown 65532:65532 ./audit` on the host, once.
-
-**Read-only root filesystem.** Warden runs fine with `--read-only`, but the
-distroless base has no writable `/tmp`:
-
-```bash
-docker run --read-only --tmpfs /tmp:rw,size=64m \
-  --cap-drop ALL --security-opt no-new-privileges \
-  -p 8400:8400 \
-  -v "$PWD/warden.hcl:/config/warden.hcl:ro" \
-  -v warden-audit:/var/log/warden \
-  ghcr.io/stephnangue/warden:v0.23.0
-```
-
-`-dev-tls` without explicit certificate files needs a writable temporary
-directory and fails under `--read-only` without that tmpfs.
-
----
-
 ## Next steps
 
+- [Run Warden on Docker](/deploy/docker/) — a server that keeps its data
 - [Dev Server](/concepts/dev-server/) — flags, output, and limits
-- [Configuration](/configuration/) — listener, storage, seal, audit
-- [Kubernetes](/deploy/kubernetes/) — the production deployment
+- [Kubernetes](/deploy/kubernetes/) — several nodes, in production

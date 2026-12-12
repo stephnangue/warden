@@ -5,14 +5,15 @@ title: "Architecture"
 Warden is a Go service that sits between workloads and providers. A [provider](/concepts/providers/) is a mounted backend that proxies a workload's request to an upstream service — authenticating the caller, checking [policy](/identity/policies/), and injecting a [credential](/concepts/credentials/) on the way through. The workload talks to Warden as if it were the upstream and never holds the upstream secret.
 
 **Key design decisions:**
-- **Seal/unseal model** — Warden protects secrets at rest with envelope encryption behind a barrier. A running server unseals itself at startup from an auto-unseal seal (Transit, AWS/GCP/Azure/OCI KMS, PKCS#11, KMIP, or a static key); `shamir` is the default seal type and splits the key into shares. Dev mode uses an in-memory seal. See [Seal and Unseal](/concepts/seal-unseal/).
+- **Seal/unseal model** — Warden protects secrets at rest with envelope encryption behind a barrier. A server unseals itself at startup from its [seal](/configuration/seal/) (Transit, AWS/GCP/Azure/OCI KMS, KMIP, or a static key). Dev mode uses an in-memory seal. See [Seal and Unseal](/concepts/seal-unseal/).
+- **No root token** — The server's configuration says who may operate Warden, in a [`bootstrap` block](/configuration/bootstrap/). A new cluster initializes itself from it, and people sign in.
 - **Access brokering** — Warden mints or fetches the upstream credential — by [federation](/federation/keyless-credentials/), by [chaining](/federation/credential-chaining/) it from your secret store, or from a secret it stores itself — and injects a scoped, often short-lived [credential](/concepts/credentials/) into each proxied request, so workloads reach upstreams without ever holding long-lived keys.
 - **Active/standby HA** — See [High Availability](#high-availability) below.
 - **Namespace isolation** — Every credential source, policy, and mount point is scoped to a [namespace](/concepts/namespaces/) with hard boundaries. Policies cannot leak across namespaces.
 
 ## High Availability
 
-Warden supports active/standby HA. Multiple nodes share the same storage backend and use PostgreSQL advisory locks for leader election. One node becomes the active leader; the rest are hot standbys that automatically promote on leader failure.
+Warden supports active/standby HA. Multiple nodes share the same storage backend and elect a leader with a lock row in PostgreSQL. One node becomes the active leader; the rest are hot standbys that automatically promote on leader failure.
 
 **How it works:**
 
@@ -23,25 +24,31 @@ Warden supports active/standby HA. Multiple nodes share the same storage backend
 **Configuration** — each node needs `api_addr` (its own API address, used by the leader to advertise itself), `cluster_addr` (its mTLS cluster address for inter-node communication), and a shared storage backend with `ha_enabled`:
 
 ```hcl
-api_addr     = "http://10.0.1.1:8400"
-cluster_addr = "https://10.0.1.1:8401"
+api_addr     = "https://warden-1.example.com:8400"
+cluster_addr = "https://warden-1.example.com:8401"
 
 storage "postgres" {
-  connection_url = "postgres://warden:password@db:5432/warden?sslmode=require"
-  table          = "warden_store"
-  ha_table       = "warden_ha_locks"
+  connection_url = "env://WARDEN_POSTGRES_URL"
   ha_enabled     = "true"
 }
 
+seal "awskms" {
+  region     = "eu-west-1"
+  kms_key_id = "alias/warden-seal"
+}
+
 listener "tcp" {
-  address     = "0.0.0.0:8400"
-  tls_disable = true
+  address       = "0.0.0.0:8400"
+  tls_cert_file = "/certs/warden.pem"
+  tls_key_file  = "/certs/warden-key.pem"
 }
 ```
 
+[Set up your first server](/deploy/#3-for-a-team) has the complete file, with who may operate it.
+
 ## Configuration
 
-Warden uses HCL configuration files. See `deploy/config/warden.local.hcl` for a full example covering storage backend, listener, providers, and auth methods, and the [Configuration reference](/configuration/) for every stanza and parameter.
+Warden uses HCL configuration files. See the [Configuration reference](/configuration/) for every stanza and parameter.
 
 The listener stanza follows the `tls_disable` convention: TLS is on by default and the listener requires both `tls_cert_file` and `tls_key_file`. Set `tls_disable = true` to run plain HTTP (intended for loopback dev work).
 

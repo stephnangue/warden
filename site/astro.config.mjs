@@ -111,6 +111,8 @@ export default defineConfig({
               label: 'Deploy',
               collapsed: true,
               items: [
+                { slug: 'deploy' },
+                { slug: 'deploy/docker' },
                 {
                   label: 'Run on Kubernetes',
                   collapsed: true,
@@ -125,6 +127,7 @@ export default defineConfig({
               collapsed: true,
               items: [
                 { slug: 'configuration' },
+                { slug: 'configuration/bootstrap' },
                 { slug: 'configuration/listener' },
                 { slug: 'configuration/storage' },
                 {
@@ -157,6 +160,7 @@ export default defineConfig({
               label: 'Operate',
               collapsed: true,
               items: [
+                { slug: 'operate/operator-access' },
                 {
                   label: 'Audit devices',
                   collapsed: true,
@@ -165,9 +169,16 @@ export default defineConfig({
               ],
             },
             {
+              // By hand, to have the newest first: add a release's guide at the top.
               label: 'Upgrade',
               collapsed: true,
-              items: [{ autogenerate: { directory: 'upgrade' } }],
+              items: [
+                { slug: 'upgrade/from-v0-22' },
+                { slug: 'upgrade/from-v0-21' },
+                { slug: 'upgrade/from-v0-20' },
+                { slug: 'upgrade/from-v0-19' },
+                { slug: 'upgrade/from-v0-18' },
+              ],
             },
           ],
         },

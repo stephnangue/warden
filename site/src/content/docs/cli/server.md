@@ -26,7 +26,8 @@ warden server --config=/etc/warden/config.hcl
 warden server --config-dir=/etc/warden/conf.d
 ```
 
-Config files may reference environment variables via `{{ env "VAR_NAME" }}`.
+Config files may reference environment variables via `{{ env "VAR_NAME" }}`, and
+[read secrets](/configuration/#secrets) from `env://` and `file://` references.
 `--config` and `--config-dir` are mutually exclusive.
 
 ## Dev mode
@@ -55,6 +56,7 @@ provider, a protected bank, and the roles and policies the
 |---|---|---|
 | `-c`, `--config` | *(none)* | Path to a configuration file. |
 | `--config-dir` | *(none)* | Path to a directory of `.hcl` files, merged in lexical order. |
+| `--validate-config` | `false` | Check the configuration, print each error with its line, and exit: `0` when it is valid, `1` when it isn't. Starts nothing. |
 
 **Dev mode**
 

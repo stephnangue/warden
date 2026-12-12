@@ -1,5 +1,6 @@
 ---
 title: "Storage"
+updated: v0.23
 ---
 
 **Storage** is the durable backend where Warden persists its data. It is the one
@@ -35,11 +36,13 @@ A backend is selected by the `type` label of the [storage stanza](#configuring-s
 
 | `type` | Use | Persistent | HA |
 |--------|-----|-----------|----|
-| `postgres` | Production | yes | yes |
+| `postgres` | Production, several nodes | yes | yes |
+| `pebbledb` | One node, with no database to run | yes | no |
 | `inmem` | Dev / tests | **no** | no |
 | `inmem_ha` | HA tests | no | yes |
 
-**PostgreSQL is the production backend.** `inmem` keeps everything in memory and
+**PostgreSQL is the production backend.** `pebbledb` keeps a single node's data in a local
+directory. `inmem` keeps everything in memory and
 loses it on exit — it is what the [dev server](/concepts/dev-server/) uses and is never
 for production. `inmem_ha` exists only to exercise the HA code paths in tests.
 
@@ -52,13 +55,13 @@ there is no runtime command to change it.
 
 ```hcl
 storage "postgres" {
-  connection_url = "postgres://warden:password@db:5432/warden?sslmode=require"
+  connection_url = "env://WARDEN_POSTGRES_URL"
   ha_enabled     = "true"
 }
 ```
 
-`connection_url` is the Postgres DSN (required); it can be supplied out of band
-via the `WARDEN_PG_CONNECTION_URL` environment variable. For every storage key and
+`connection_url` is the Postgres URL (required). It holds a password, so the file names the
+environment variable or the file to read it from. For every storage key and
 its default, see [Configuration → Storage](/configuration/storage/).
 
 By default Warden creates its tables on first boot and verifies the server is a
@@ -69,7 +72,7 @@ rotation.
 ## Storage and High Availability
 
 High availability is a property of the storage backend. PostgreSQL is HA-capable:
-with `ha_enabled = "true"`, nodes elect a leader through advisory locks in the
+with `ha_enabled = "true"`, nodes elect a leader with a lock row in the
 `ha_table`, using the database's own clock as the single source of truth. Warden
 detects this capability automatically and runs active/standby when it is present.
 See [High Availability](/concepts/high-availability/) for how the cluster behaves.

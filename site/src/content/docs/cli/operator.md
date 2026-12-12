@@ -1,10 +1,10 @@
 ---
 title: "operator"
+updated: v0.23
 ---
 
-Administrative operations on a Warden server. Today this groups a single
-subcommand, `init`, which initializes a fresh server and generates the first root
-token.
+Administrative operations on a Warden server: check or revoke the root token, and initialize
+a server by hand, which is deprecated.
 
 ## Usage
 
@@ -14,28 +14,59 @@ warden operator <subcommand> [options]
 
 Global flags apply — see the [CLI overview](/cli/#global-flags).
 
+| Subcommand | What it does |
+|---|---|
+| [`root-token status`](#operator-root-token) | Says whether a root token exists. |
+| [`root-token revoke`](#operator-root-token) | Revokes it. |
+| [`init`](#operator-init) | Initializes a server by hand. **Deprecated.** |
+
+## `operator root-token`
+
+A cluster that was started with `operator init` has a root token that never expires. These
+commands end it. [Operator access](/operate/operator-access/#leave-the-root-token-behind) has
+the whole path, from the other way in to the revocation.
+
+**Examples:**
+
+```bash
+unset WARDEN_TOKEN
+warden login
+
+# Is there one?
+warden -role=warden-viewer operator root-token status
+
+# Revoke it
+warden -role=warden-admin operator root-token revoke
+
+# In a script
+warden -role=warden-admin operator root-token revoke -force -o json
+```
+
+- **Revoking takes `warden-admin` or `warden-root`**, and the root token itself is refused.
+  So the token is dropped only by someone who has shown that another way in works.
+- **It asks for confirmation.** `-force` skips the question, and is required when the input is
+  not a terminal.
+- **It is safe to run twice.** A server whose configuration holds a
+  [`bootstrap` block](/configuration/bootstrap/) never mints another one.
+
 ## `operator init`
 
-Initialize a new server. The root key is split into shares using Shamir's secret
-sharing; a threshold of those shares is required to unseal. `init` prints the
-unseal keys (and recovery keys, under auto-unseal) and the **root token** — once,
-and never again. Store them securely.
+:::caution[Deprecated, removed in v0.24.0]
+Declare a [`bootstrap` block](/configuration/bootstrap/) instead: the server then initializes
+itself and mints no root token. A server that has the block refuses `init`.
+:::
+
+Initialize a new server by hand. It prints the **root token** and the recovery keys once, and
+never again.
 
 **Usage:** `warden operator init [options]`
 
 **Examples:**
 
 ```bash
-# Default: 5 shares, threshold 3
 warden operator init
 
-# Custom shares and threshold
-warden operator init --secret-shares=7 --secret-threshold=4
-
-# PGP-encrypt each unseal key
-warden operator init --pgp-keys="keybase:u1,keybase:u2,keybase:u3,keybase:u4,keybase:u5"
-
-# Machine-readable output for IaC
+# Machine-readable output
 warden operator init -o json
 ```
 
@@ -43,16 +74,16 @@ warden operator init -o json
 
 | Flag | Default | Description |
 |---|---|---|
-| `--secret-shares` | `5` | Number of unseal key shares to generate. |
-| `--secret-threshold` | `3` | Shares required to unseal. |
-| `--pgp-keys` | *(none)* | Comma-separated PGP public keys (base64 or `keybase:user`) to encrypt the unseal keys. |
+| `--recovery-shares` | `5` | Number of recovery key shares. |
+| `--recovery-threshold` | `3` | Recovery shares required. |
+| `--recovery-pgp-keys` | *(none)* | PGP keys to encrypt the recovery keys. |
 | `--root-token-pgp-key` | *(none)* | PGP public key to encrypt the root token. |
-| `--stored-shares` | `0` | Shares to store (auto-unseal only). |
-| `--recovery-shares` | `5` | Recovery key shares (auto-unseal only). |
-| `--recovery-threshold` | `3` | Recovery shares required (auto-unseal only). |
-| `--recovery-pgp-keys` | *(none)* | PGP keys to encrypt the recovery keys (auto-unseal only). |
+| `--stored-shares` | `0` | Shares to store. |
+| `--secret-shares` | `5` | Unseal key shares, with the deprecated [Shamir seal](/configuration/seal/shamir/) only. |
+| `--secret-threshold` | `3` | Unseal shares required, with the Shamir seal only. |
+| `--pgp-keys` | *(none)* | PGP public keys (base64 or `keybase:user`) to encrypt the unseal keys, with the Shamir seal only. |
 
-After init, export the printed token so subsequent commands authenticate:
+Use the printed token only to set up another way in, then revoke it:
 
 ```bash
 export WARDEN_TOKEN=<root-token>
@@ -61,7 +92,8 @@ warden status
 
 ## See Also
 
-- [Seal / Unseal](/concepts/seal-unseal/) — the seal model and unseal flow.
-- [High Availability](/concepts/high-availability/) — auto-unseal and recovery keys.
+- [Operator access](/operate/operator-access/) — who can get in, and what to do when nobody can.
+- [Bootstrap](/configuration/bootstrap/) — the block that replaces `init`.
+- [Seal / Unseal](/concepts/seal-unseal/) — the seal model.
 - [`warden status`](/cli/status/) — check initialization and seal state.
 - [CLI overview](/cli/) — global flags, output formats, exit codes.

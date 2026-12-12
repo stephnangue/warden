@@ -11,14 +11,14 @@ its barrier without an operator present.
 ```hcl
 seal "transit" {
   address    = "https://vault.example.com:8200"
-  token      = "{{ env "TRANSIT_TOKEN" }}"
+  token      = "env://WARDEN_SEAL_TOKEN"
   key_name   = "warden-unseal"
   mount_path = "transit/"
 }
 ```
 
-Keep the Transit token out of the file with [environment-variable
-interpolation](/configuration/#environment-variables), as above.
+Keep the Transit token out of the file with a [reference](/configuration/#secrets), as above,
+or `file:///secrets/seal/token`.
 
 Environment variables win over the stanza: `VAULT_TRANSIT_SEAL_ADDR`, `_TOKEN`,
 `_KEY_NAME`, `_MOUNT_PATH` and `_DISABLE_RENEWAL` (or the same names under
@@ -56,4 +56,4 @@ A `seal "pkcs11"` stanza fails at startup with an error that points here.
 ## See Also
 
 - [Seal and Unseal](/concepts/seal-unseal/) — the barrier model and initialization.
-- [Seal configuration](/configuration/seal/) — common parameters and other seal types.
+- [Seal configuration](/configuration/seal/) — the other seal types.
