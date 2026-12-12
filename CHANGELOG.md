@@ -4,6 +4,162 @@ All notable changes to Warden are documented in this file.
 
 ## [Unreleased]
 
+## [v0.23.0] — 2026-12-12
+
+### Breaking Changes
+
+- **Policies: a deny is final, and a condition gates only its own stanza.** Review your policies: the first and the last point below **can allow more than before**. (#897, #898, #899, #900)
+  - **A deny applies on every path it matches.** It beats a more specific grant, so a tree can no longer be denied and one leaf granted back: move the exception into the deny, as a `condition`. A deny's `condition`, which was dropped when the policy was stored, now counts: the deny refuses when its condition holds or errors, where it used to refuse always. v0.22.0 also stored a deny whose condition doesn't compile, with no warning. Every request under such a policy now answers `500` until it is rewritten, so check every deny that has a `condition`. Audit names the policy that refused in `denying_policy`.
+  - **A condition gates only its own stanza.** A stanza with no condition used to lift the condition of another stanza on the same path, for every capability. Each capability now answers to the stanzas that grant it, and `sudo` to its own. This only narrows access. Review paths where a conditional stanza sits beside an unconditional one.
+  - **An MCP `denied` list is final.** What one contract denies, no other contract on the request allows again, and list responses hide it. A stanza with only `denied` lists is no longer a contract, so a call it doesn't name is decided by the broader contract, where it used to be refused. Alone on a path, such a stanza refuses everything, the handshake included. Review every stanza that holds only `denied` lists.
+- **`warden_role` names its namespace.** In the assertions Warden signs, and in the AWS session tag, it is now `<namespace ID>/<role>`. Rewrite every upstream rule that reads it: AWS `aws:RequestTag/warden_role` and `aws:PrincipalTag/warden_role`, GCP `attribute.warden_role` and `principalSet`, Vault `bound_claims`, Kubernetes mappings. `warden cred source keyless-plan <source>` prints the namespace ID. (#942)
+- **`oidc` mounts bind their tickets to a key by default**, the mounts you already have included. A binding mount refuses a sign-in that offers no key, so people need the v0.23.0 CLI. A client that presents a ticket itself, such as an MCP client with a `wdt.` header or a script using `warden print token`, needs a mount of its own with `dpop_enabled=false`. (#888)
+
+### Behavior Changes
+
+- **`warden-admin`, `warden-provider-admin` and `warden-security-admin` need a key proof from a ticket.** A ticket that is bound to no key is refused these roles: one issued before the upgrade, by a mount with `dpop_enabled=false`, or by `warden login -no-store`. `warden-viewer` needs none, and a workload's own token or certificate holds them as before. Keep `dpop_enabled` on for the mount operators sign in through; turning it off while a group grants such a role through the mount needs `force`. (#963, #980)
+- **A namespace's `auto_auth_path` is set in `sys/identity/config`**, from inside the namespace, root included: `warden identity config write -auto-auth-path=auth/ci/`. A namespace write whose `custom_metadata` sets it is refused with `400`. At unseal, the active node moves a stored value that names a valid auth mount; any other is left, and the namespace's read says why. The setting follows the mount and not its path, so set it again after a mount is disabled and enabled. (#964, #965, #966, #967, #969)
+- **`auth` and `sys` are reserved in new namespace paths**, with `role` and `gateway`, and `tune` can't end a new auth mount's path. Existing ones still load, but replace a namespace or role named exactly `gateway`: its gateway paths never routed correctly. (#916, #980, #1014)
+- **Creating a namespace takes the `create` capability and updating one takes `update`.** A policy that grants one no longer does both, and `warden write sys/namespaces/<path>`, an update, no longer creates. (#1020)
+- **Status codes and bodies**: a response with warnings is `{"data", "warnings"}` and never `204`, and the codes listed under Fixed changed, with the CLI's exit codes. `warden namespace delete` prints the server's message. Check the scripts that read them. (#1012, #1025, #1026, #1036)
+- **Method override headers are stripped by every provider**, so a client that relies on one has to send the method itself. An empty `Content-Type` with a body is refused. (#914, #1056)
+- **`auth_time` is recorded only when the ID token carries it.** It used to fall back to the token's issue time. (#952)
+- **An audit file may pass `rotate_size`** by one batch of entries. (#931)
+
+### Security
+
+- **A request body is read one way.** A JSON body that repeats a key, a repeated or malformed `Content-Type`, and a forwarded request with the same field in its URL and its body are refused with `400`. (#914, #1038)
+- **The gateway is matched as a whole path segment**, and `role` and `gateway` are reserved as namespace and role names, as they were for mounts. (#916)
+- **Every provider strips the method override headers**, so the method policy checked is the one the upstream runs. (#1056)
+- **The GitLab gateway refuses requests that rotate or revoke the token it injects, or add a credential for its user**, and `/api/glql`. (#1055)
+- **`grant=id_jag` requires client authentication at the IdP.** A source with `client_auth=none` is refused on a write, and a stored one can't mint. (#920)
+- **A condition input listed for salting is always salted**, also when its name begins with another listed input's. (#936)
+- **A request under way when the server seals is refused once the audit devices are closed.** (#940)
+- **A delete under `sys/providers` removes only a provider, and one under `sys/auth` only an auth method.** (#962)
+- **`role=` is a filter on paths that declare a `role` field**, `sys/identity/group` and `sys/dev/audit`, and selects no role there. (#986)
+- **The mask a read shows is never stored as a secret.** A write that sends it back keeps the stored value, and one with nothing stored behind it is refused; the same holds for an audit device's `hmac_key`. An update naming another `type` or `source` is refused instead of ignored. (#1010, #1013)
+- **The API client fails closed.** A request it can't sign is not sent, and a redirect is an error. (#1002)
+- **Deleting a credential source revokes what it issued**, for up to 5 seconds, and the answer says how many credentials could not be revoked. (#1061)
+- **Revoking the root token removes every root token from storage**, and a storage error is returned. (#1068)
+- **Releases are signed.** The checksums, the images and the Helm chart carry keyless cosign signatures and build provenance, and the archives and images an SBOM. `install.sh` checks the checksums, and the signature when cosign v3 or later is installed. A release waits for a reviewer's approval, only the release environment can push images, and an hourly check compares `latest` and `debug` with the newest release. [SECURITY.md](SECURITY.md) says how to verify a release and how to report a vulnerability. (#956, #957, #958, #1076, #1080, #1081, #1082)
+
+### Deprecated
+
+The next release, v0.24.0, removes both.
+
+- **Manual initialization, and the root token it mints.** `warden operator init` still works and warns. Declare a `bootstrap` block, sign in through it, then run `warden operator root-token revoke`. (#1071)
+- **The Shamir seal**, which a server uses when its config has no `seal` block. The start and `-validate-config` warn. Declare an auto-unseal `seal` on a new cluster; the seal of an existing cluster can't be changed. (#1071)
+
+### New Features
+
+**No root token**
+
+- **The `bootstrap` block.** The server config declares root's `auto_auth_path`, auth mounts and groups. The active node applies the block each time it takes over, owns what it declares, and takes back what the block drops. The API refuses to change an owned object, or to create one under a declared name. The block is checked before the server starts, and by `warden server -config=… -validate-config`, which reports every finding with its position. (#970, #972, #973, #974, #976, #980, #997)
+- **A server with a `bootstrap` block initializes itself**, with no root token and no recovery key, and `sys/init` answers `400` on it. The nodes of a cluster can start together, before the identity provider or the seal is up. (#978, #979)
+- **`sys/bootstrap` shows what each declared object came to**, and `sys/bootstrap/apply` runs the block again. Claiming a native identity that a declared group relies on needs `force`. (#975, #977)
+- **The `warden-root` role** skips every policy check, for emergencies. Only a group the block declares can grant it, for seven days at most, and only to a credential that proves its key. (#963, #972, #973)
+- **`warden operator root-token status` and `revoke`.** Revoking needs `warden-admin` or `warden-root`, so whoever drops the token has shown that another way in works. (#1069)
+- **Dev mode mints no root token.** It serves its own identity provider and `warden login` signs you in with no browser, in a container or a script too. `-dev-root-token`, `-dev-tls-spiffe` and `-dev-tls-require-client-cert` are refused. (#987, #988, #991, #992, #993, #994, #995)
+- **`warden login` tries a silent sign-in first**, and opens a browser only when the identity provider needs a page. `WARDEN_SESSION_DIR` gives a shell, and what it starts, sign-ins of its own. (#989, #990)
+- **A workload registered in a namespace can act in the ones below it.** `X-Warden-Auth-Namespace`, or `WARDEN_AUTH_NAMESPACE` in the CLI, names the ancestor that admits its credential and grants its role. (#968, #969)
+- **`file://` and `env://` references** in the `bootstrap` block, the Postgres `connection_url`, and the seals' and the signer's credentials, read and trimmed by Warden. (#970, #985)
+- **The Helm chart takes the block** in `bootstrap.hcl` and mounts the files it reads from `bootstrap.files`. The dev profile signs in with a client certificate. (#983, #996)
+
+**Signing in**
+
+- **Tickets bound to a key.** `warden login` makes a key for each sign-in, keeps it in the OS keystore, or in a file with `WARDEN_SESSION_KEYSTORE=file`, and signs every request with it (DPoP, RFC 9449). Audit records `dpop_jkt` and `proof_id`. (#885, #886, #887, #888, #889)
+- **`key_proof_only` roles** are granted only to a credential that proves its key: a bound ticket, or a certificate from a TLS handshake with Warden itself. A certificate a proxy passes on, a bearer token and a service token are refused, and discovery doesn't list the role to them. (#892, #893, #894, #895, #980)
+- **`mfa_options` on the `oidc` auth method.** `require` holds every sign-in to facts the identity provider verified, such as its `acr`, and `reauthenticate_after` bounds its age. Warden asks the identity provider for both, checks the answer, and checks tickets already issued from the next request. (#951, #952, #953)
+- **Refusals say what to do.** The server's log names the check a ticket failed, and the CLI says when to sign in again, and when `-force` is needed. (#954, #1084)
+- **`warden whoami`**, and `sys/introspect/self` behind it, tells a caller who it is, which namespace it belongs to, and whether it holds a role. (#1005)
+
+**Policies**
+
+- **Conditions cost less.** CEL moves to `cel.dev/cel-go` v0.33, and a condition does its constant work once, when it is built: an `in` over a constant list is a set lookup, and a constant `matches` pattern is compiled once. (#905, #906)
+
+**Entities upstream**
+
+- **`warden_entity`** as a `subject_token_source` or `actor_token_source`: Warden asserts the entity that claims the caller's native identity, as `wfe:<namespace ID>:<entity ID>`. An agent is one subject upstream, whichever of its identities it presents. (#944, #945)
+- **`{{agent.entity_id}}`** in credential templates, and cached credentials kept apart by entity. (#943)
+- **An auth mount's accessor says it is one**: `auth_<type>_<hex>` for new mounts. Existing accessors are kept. (#948)
+
+**Providers and credentials**
+
+- **Google Workspace: the `gws` provider.** Gmail, Drive, Calendar, Docs, Sheets, Chat, the Admin SDK and more, as the verified user, through domain-wide delegation with no service account key: `mint_method=delegated_access_token` on a federated `gcp` source. (#909, #910, #911, #912, #913)
+- **Fine-grained GitLab tokens.** `mint_method=personal_access_token` creates a token for the source's own user with only the permissions, projects and groups the spec names. `user_personal_access_token` and `impersonation_token` create one for the verified user of the request. (#1062, #1063, #1064, #1065)
+- **The GitLab gateway forwards `team%2Fproject` as sent** (`preserve_escaped_path`, on for new mounts), rewrites paging links onto itself (`rewrite_links`), and takes one GraphQL request shape, so a policy can allow named queries. This began as the first contribution from outside the project, by [superbiche](https://github.com/superbiche). (#1037)
+- **`grant=id_jag` follows draft -06.** The scope and resources go to the IdP, every retry redeems a new ID-JAG, and the subject is sent as an ID token unless the spec names another type. The resource server can have a client of its own (`resource_client_auth` and the `resource_client_*` keys), a public one included, which the AWS MCP Server needs. Audit names the scope and the ID-JAG. (#918, #919, #921, #922, #923, #925, #1019)
+- **Audit says which mount verified a user** (`auth.user.mount_accessor`), and names the GitLab user a token acts for. (#1066)
+
+**Storage**
+
+- **`storage "pebbledb"`** keeps a single node's data in a local directory, with no database server and no HA. The Helm chart installs one pod on it with `storage.type: pebbledb`. (#1045, #1049, #1053)
+- **Every storage passes the same tests**: the SDK's suites, and random operations and transactions compared across storages, through core's own layers. (#1044, #1046, #1047, #1048, #1050)
+
+**API, CLI and the Go client**
+
+- **The Go client is a module of its own**, `github.com/stephnangue/warden/api`, with the DPoP code and the CLI's saved sign-ins, and can be built from its `Config` alone. It gains typed calls for skills, the OIDC issuer, protected-resource metadata and check-and-set policy writes. (#1000, #1001, #1003, #1004, #1016, #1018, #1027)
+- **Responses carry warnings.** A field an endpoint ignored is named in the answer, and the CLI prints it on stderr. (#1012, #1021)
+- **`warden auth tune`** changes an auth mount's description in place. (#1014)
+- **Reads say more.** A source or spec names the keys its rotation rewrites (`rotation_managed`), a trust domain the digests of the bundles written, and enabling a mount or a device returns its accessor. `warden cred source types` and `warden cred spec types` show which config keys a read masks. (#1015, #1022, #1028, #1031)
+
+**Performance**
+
+- **Auditing a gateway request takes about 2.3 µs and no allocation**, down from 12.5 µs and 46: entries are encoded without reflection, redacted as they are written, salted with a pooled hash, and flushed in one write outside the lock that accepts them. What a device writes is unchanged. (#926, #928, #930, #931, #932, #934, #935)
+- **A namespace costs about 14 KB of memory**, down from 87 to 133 KB: all of them share one system backend. (#949)
+- **A ticket sign-in registers no expiry timer.** (#1035)
+
+### Fixed
+
+- **One failing audit device no longer refuses requests that another recorded.** The server log says when a device starts to fail and when it recovers. (#929)
+- **Audit devices close, rotate and fail cleanly.** A seal writes out what they hold, a failed rotation no longer stops a file device for good, a file that can't be written no longer takes unbounded memory, and a device is never left half enabled. A device enabled with `"enabled": false`, which locked the server out, is refused, and a stored one is loaded enabled. (#927, #933, #937, #938, #939)
+- **The server log says when a file audit device drops entries**, because its file can't be written, and how many are missing once the file works again. (#933, #1094)
+- **Disabling an audit device no longer fails a request under way.** (#1079)
+- **Two nodes can't initialize one storage at the same time**, and a node no longer unseals while another is still initializing. (#980)
+- **Stored keys are re-encrypted after the seal's key changes**, also on a cluster with no recovery key. (#984)
+- **The Postgres backend reads `ha_table`**, and names its constraints after their table, so two can share a schema. (#961)
+- **Postgres storage**: a list takes its prefix literally and reports a failure partway, a refused commit is rolled back, and `ha_enabled` takes any boolean. (#1042, #1043)
+- **`storage "inmem_ha"` starts**, and a new namespace's mounts are stored together or not at all. (#1040, #1041)
+- **GitLab**: an `access_level` given as a word is honored, where it always minted `developer`; a token create is not sent twice; and a rotated source token outlasts the next rotation. (#1054, #1057, #1058)
+- **Numbers in a JSON config keep their digits**: a `project_id` of `1000000` was stored as `1e+06`. (#1059)
+- **An identity provider that can't be reached answers `502`** on an `oidc` or `jwt` config write, and `sys/auth` reads mask a mount's secrets. (#971)
+- **Namespace and mount writes answer what happened.** Creating a namespace that exists is `409` and no longer clears its metadata, updating one that doesn't exist is `404`, bad requests are `4xx` instead of `500`, a delete says whether there was anything to delete, and a request inside a namespace being created or deleted is `409`. (#1020, #1025, #1026, #1036)
+- **A skill update can clear a field**, and two updates at once no longer lose one. (#1023)
+- **Reads return public certificates** instead of a mask: `ca_data`, and a cert mount's `trusted_ca_pem`. (#971, #1029)
+- **A trust domain's refresh no longer undoes a write or delete** made while it fetched. (#1030)
+- **`warden write` uses its arguments before stdin**, so it no longer hangs in a script, and `-json` enables take the type from `TYPE`. (#903, #1024)
+- **A seal or step-down waits for a namespace deletion under way.** (#902)
+- **Two data races**, in protected-resource metadata and in rotation. (#1009, #1011)
+- **`install.sh` finds the latest version without GitHub's rate-limited API.** (#1085)
+- **The playground bank's refusals keep their text.** (#1073)
+
+### Dependencies
+
+- **Go** 1.26.7 → 1.27.3, **cel-go** 0.30.0 → 0.33.4 under its new path, `cel.dev/cel-go`, **OpenBao SDK** 2.6.2 → 2.7.1, **go-kms-wrapping** 2.8.0 → 2.9.0, **MCP go-sdk** 1.8.0 → 1.9.0, **go-jose** 4.1.6 → 4.1.9, with v3 gone from `go.mod`, **pgx** 5.10.0 → 5.13.0, and grouped minor and patch bumps. (#891, #905, #908, #917, #947, #982, #1075, #1077)
+- **Site**: Astro 7 and Starlight 0.41, which need Node 22.23.4 or later, and fast-xml-parser 5.12.1. (#514, #1008)
+- **Docs, site and test tooling.** (#876, #877, #878, #879, #880, #881, #882, #904, #950, #960, #1032, #1052, #1083)
+
+### Upgrade notes
+
+- **Check `ha_table` before a rolling upgrade on Postgres.** It was ignored, and every cluster locked in `warden_ha_locks`. If your config sets another name, remove it first, or stop every node before starting any on v0.23.0: old and new nodes would lock in different tables, and two would be active. (#961)
+- **Check `ha_enabled`.** A value such as `"1"` or `"True"` used to leave HA off and now turns it on, and one that isn't a boolean stops the start. (#1042)
+- **Upgrade every standby before the active node steps down.** `auto_auth_path` moves once, when the first upgraded node takes over, and a v0.22.0 node can't read it in its new place. To go back to v0.22.0, write it into each namespace's `custom_metadata` again. (#966)
+- **Finish the rollout before you set `mfa_options` or `key_proof_only`.** A v0.22.0 node drops them when it writes the mount or the role. (#893, #952)
+- **Upgrade the CLI first**, since it can sign in to a v0.22.0 server. After the upgrade, operators run `warden login -force` once: plain `warden login` keeps a ticket from before, which the operator roles refuse. (#888, #963, #1084)
+- **Change policies after the upgrade, not before.** v0.22.0 drops a deny's condition, so a deny written with its exception refuses everything there. (#898)
+- **On an existing cluster, give the `bootstrap` block a mount path of its own.** It never takes over a mount made through the API: it reports a conflict, and applies nothing that depends on that mount. Sign in there with `warden login -path=<mount>`, then revoke the root token. (#974, #1069)
+- **A cluster on the Shamir seal needs a new cluster**, with an auto-unseal `seal`, before v0.24.0. (#1071)
+- **Seal credentials are read more strictly.** For the fields Warden resolves, a relative `file://` path, an empty variable and an empty file stop the start. (#985)
+- **`grant=id_jag` sources**: set a client authentication, and a resource client where the IdP client uses a secret. An `agent_identity` subject goes out as an ID token, so the IdP must accept it as one. (#920, #921, #922)
+- **GitLab**: a spec that names its `access_level` by word gets that level from its next mint on. A rotated source token now always expires. On every mount, `/api/graphql` takes only a JSON `POST` with a string `query`, and a `POST` body needs a `Content-Type`. Existing mounts forward decoded paths until you set `preserve_escaped_path`; check their policies first, since a project is then reachable by path as well as by ID. (#1037, #1054, #1056, #1058)
+- **A number stored as `1e+06` stays so** until its source, spec or namespace is written again. (#1059)
+- **`warden whoami` is refused in existing namespaces** until you grant read on `sys/introspect/self` in `default-cbp`. (#1005)
+- **Seeded skills are not refreshed on existing clusters.** Update one with `warden skill update <name> -body-file <file>`.
+- **A policy written on v0.23.0 may not load on v0.22.0**, which accepts fewer conditions. (#905)
+- **The Helm chart is 0.4.0.** It reads the Postgres URL and the transit token through `file://` references, so it needs a v0.23.0 image. (#983)
+- **In the Go client**, `Sys().ClaimAlias` takes `force`, and an empty `UpdateNamespaceInput.CustomMetadata` clears the metadata. (#980, #1021)
+- Work through [Upgrading from v0.22.0](https://wardengateway.com/upgrade/from-v0-22/) before rolling out the binary.
+
 ## [v0.22.0] — 2026-11-06
 
 ### Breaking Changes
