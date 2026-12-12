@@ -1,5 +1,7 @@
 ---
 title: "Configuration"
+sidebar:
+  label: Overview
 ---
 
 A production Warden server is driven by an **HCL configuration file** — or a
@@ -9,6 +11,10 @@ the [seal](/configuration/seal/) that guards the barrier, [who may operate
 Warden](/configuration/bootstrap/), any startup [audit
 devices](/configuration/audit/), and a set of top-level parameters covering
 logging, cluster addressing, and rotation bounds.
+
+The file configures the server. What runs in it, such as namespaces, auth methods,
+policies, roles and providers, you write through the API, with the `warden` CLI or with
+[Terraform](/configuration/terraform/).
 
 This section is the key-by-key reference for that file. For complete files to start from,
 see [Set up your first server](/deploy/). See

@@ -121,37 +121,54 @@ export default defineConfig({
               ],
             },
             {
-              // Server HCL config reference, in reading order. The seal subgroup
-              // has one page per seal type.
+              // Two groups: the server's file, and what runs in the server,
+              // written through the API with Terraform. Sidebar only: the pages
+              // keep their URLs under configuration/.
               label: 'Configure',
               collapsed: true,
               items: [
-                { slug: 'configuration' },
-                { slug: 'configuration/bootstrap' },
-                { slug: 'configuration/listener' },
-                { slug: 'configuration/storage' },
                 {
-                  label: 'Seal',
+                  // The server's HCL config reference, in reading order. The
+                  // seal subgroup has one page per seal type.
+                  label: 'Server file',
                   collapsed: true,
                   items: [
-                    { slug: 'configuration/seal' },
-                    { slug: 'configuration/seal/shamir' },
-                    { slug: 'configuration/seal/awskms' },
-                    { slug: 'configuration/seal/azurekeyvault' },
-                    { slug: 'configuration/seal/gcpkms' },
-                    { slug: 'configuration/seal/transit' },
-                    { slug: 'configuration/seal/ocikms' },
-                    { slug: 'configuration/seal/kmip' },
-                    { slug: 'configuration/seal/static' },
+                    { slug: 'configuration' },
+                    { slug: 'configuration/bootstrap' },
+                    { slug: 'configuration/listener' },
+                    { slug: 'configuration/storage' },
+                    {
+                      label: 'Seal',
+                      collapsed: true,
+                      items: [
+                        { slug: 'configuration/seal' },
+                        { slug: 'configuration/seal/shamir' },
+                        { slug: 'configuration/seal/awskms' },
+                        { slug: 'configuration/seal/azurekeyvault' },
+                        { slug: 'configuration/seal/gcpkms' },
+                        { slug: 'configuration/seal/transit' },
+                        { slug: 'configuration/seal/ocikms' },
+                        { slug: 'configuration/seal/kmip' },
+                        { slug: 'configuration/seal/static' },
+                      ],
+                    },
+                    { slug: 'configuration/audit' },
+                    {
+                      label: 'Signer',
+                      collapsed: true,
+                      items: [
+                        { slug: 'configuration/signer' },
+                        { slug: 'configuration/signer/transit' },
+                      ],
+                    },
                   ],
                 },
-                { slug: 'configuration/audit' },
                 {
-                  label: 'Signer',
+                  label: 'Terraform',
                   collapsed: true,
                   items: [
-                    { slug: 'configuration/signer' },
-                    { slug: 'configuration/signer/transit' },
+                    { slug: 'configuration/terraform' },
+                    { slug: 'configuration/terraform/pipeline' },
                   ],
                 },
               ],

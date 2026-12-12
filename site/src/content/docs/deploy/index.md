@@ -381,6 +381,9 @@ jobs:
 The job needs the [`warden` binary](/install/binary/) on its path. The token is
 short-lived, so a long job asks for a new one before it calls Warden again.
 
+With Terraform, the provider asks for the token itself, and for a new one before it
+expires: see [Run Terraform from a pipeline](/configuration/terraform/pipeline/).
+
 ### With no person at hand
 
 A test cluster that a script creates and deletes has no one to register the pipeline. The
