@@ -69,8 +69,8 @@ curl -X POST -H "Authorization: Bearer $USER_TOKEN" -H "X-Warden-Agent-Token: $A
   501 `uploadNotRoutable` means Warden has no external address: upload in one
   request (`uploadType=multipart`) instead. Upload bodies are not parsed for policy.
 - **Do not send your own credentials**: `access_token`, `key`, `userProject` or
-  a `$` parameter other than `$alt`, `$fields`, `$prettyPrint` in the query is
-  refused, and method-override and API-key headers are dropped.
+  a `$` parameter other than `$alt`, `$fields`, `$prettyPrint`, `$.xgafv` in the
+  query is refused, and method-override and API-key headers are dropped.
 - **401** means the user must sign in (follow `WWW-Authenticate`); **403
   `userNotAllowed`** means the user is outside the domains this role may act
   for — retrying will not help; **403 `hostNotAllowed`** means this mount does

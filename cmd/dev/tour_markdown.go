@@ -14,9 +14,7 @@ import (
 const docsWardenAddr = "$WARDEN_ADDR"
 
 // docsSetupAddr is the address the docs' setup exports: the dev server's
-// default. The root token is not set here: the page sets it before the setup,
-// in a way that depends on how the server runs, and never to a value an agent
-// could guess.
+// default.
 const docsSetupAddr = "http://127.0.0.1:8400"
 
 // renderTourMarkdown writes the whole tour for c as Markdown, for the getting
@@ -28,9 +26,9 @@ const docsSetupAddr = "http://127.0.0.1:8400"
 // page renders one fragment per client, and their ids would collide) and no
 // asides (Starlight applies those to its own pages only).
 func renderTourMarkdown(w io.Writer, setup []string, scenarios []playground.Scenario, c client) {
-	fmt.Fprintln(w, "**Setup, once.** "+mdText("In the Warden tab, where you set the root token above:"))
+	fmt.Fprintln(w, "**Setup, once.** "+mdText("In the Warden tab, which signs in with a session of its own:"))
 	fmt.Fprintln(w)
-	cmds := append([]string{"export WARDEN_ADDR=" + docsSetupAddr}, setup...)
+	cmds := append(append([]string{"export WARDEN_ADDR=" + docsSetupAddr}, signInCommands...), setup...)
 	writeCodeBlock(w, append(cmds, c.setup...))
 	fmt.Fprintln(w, mdText(c.launch))
 	fmt.Fprintln(w)

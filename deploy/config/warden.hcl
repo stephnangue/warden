@@ -20,9 +20,71 @@ log_level   = "trace"
 # Required when ha_enabled = "true".
 # cluster_addr = "https://warden.example.com:8401"
 
+# The seal encrypts the keys that protect the storage, and unseals the server by
+# itself after every start. Choose it before the first start: the seal of an
+# existing cluster can't be changed. Without a seal block the server uses the
+# Shamir seal, which is deprecated and goes in the next release.
+#
+# static takes its key from the environment, or from a file ("file:///path/key").
+# Create one with `openssl rand -hex 32` and keep it: without it, the storage
+# can't be read. A key file must not end with a newline: write it with
+# `openssl rand -out <file> 32`.
+seal "static" {
+  current_key_id = "1"
+  current_key    = "env://WARDEN_STATIC_SEAL_KEY"
+}
+
+# In production, prefer a key that stays in a KMS (transit, awskms,
+# azurekeyvault, gcpckms and others):
+#
+# seal "awskms" {
+#   region     = "eu-west-1"
+#   kms_key_id = "alias/warden-seal"
+# }
+
+# connection_url can also be a reference, "file:///secrets/postgres-url" or
+# "env://WARDEN_POSTGRES_URL", so that no password is kept here.
 storage "postgres" {
   connection_url = "postgres://hydra:hydrapassword@postgres-hydra:5432/hydra?sslmode=disable"
 }
+
+# A single node can do without a database server. pebbledb keeps the data in a
+# local directory, which one server uses at a time, and has no HA.
+#
+# storage "pebbledb" {
+#   path = "/var/lib/warden/data"
+# }
+
+# --- Who may operate Warden --------------------------------------------------
+#
+# With a bootstrap block, a new cluster initializes itself and mints no root
+# token. The active node applies the block each time it takes over, and the API
+# refuses to change what the block declares. Without one, a new cluster waits
+# for `warden operator init`, which is deprecated.
+#
+# Check the file before a start: warden server -config=<file> -validate-config
+#
+# Here the people whose identity provider puts them in "platform" hold
+# warden-admin: `warden login -path=operators -role=warden-admin`. On a cluster
+# that already runs, use a mount path of its own: the block never takes over a
+# mount made through the API.
+#
+# bootstrap {
+#   auth "oidc" "operators" {
+#     config = {
+#       oidc_discovery_url    = "https://login.example.com"
+#       client_id             = "warden"
+#       client_secret         = "env://WARDEN_OIDC_CLIENT_SECRET"
+#       allowed_redirect_uris = ["http://localhost:8251/oidc/callback"]
+#       facts                 = { groups = "idp_groups" }
+#     }
+#   }
+#
+#   group "platform-admins" {
+#     roles = ["warden-admin"]
+#     rules = [{ mount = ["auth/operators/"], idp_groups = ["platform"] }]
+#   }
+# }
 
 listener "tcp" {
     address            = ":8400"
