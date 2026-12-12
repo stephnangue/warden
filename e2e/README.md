@@ -49,7 +49,7 @@ bash e2e/setup.sh
 
 | Service | Address | Purpose |
 |---------|---------|---------|
-| PostgreSQL | `localhost:5433` | Warden HA backend (advisory locks, KV store) |
+| PostgreSQL | `localhost:5433` | Warden HA backend (lock row, KV store) |
 | Vault dev server | `http://127.0.0.1:8200` | Secrets backend (KV v2, AppRole, token minting) |
 | Ory Hydra (public) | `http://localhost:4444` | OIDC provider for JWT issuance |
 | Ory Hydra (admin) | `http://localhost:4445` | Client management |

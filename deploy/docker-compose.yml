@@ -143,6 +143,9 @@ services:
       TLS_CERT_FILE: "/certs/warden-cert.pem"
       TLS_KEY_FILE: "/certs/warden-key.pem"
       TLS_CA_FILE: "/certs/ca.pem"
+      # The key of the seal in config/warden.hcl, taken from your shell:
+      # export WARDEN_STATIC_SEAL_KEY=$(openssl rand -hex 32)
+      WARDEN_STATIC_SEAL_KEY:
     volumes:
       - ./config/warden.hcl:/config/warden.hcl:ro
       - ../certs/warden:/certs:ro

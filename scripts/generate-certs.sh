@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 echo "Generating TLS certificates..."
 
 # Create certificate directories
-mkdir -p certs/{vault,mysql,warden}
+mkdir -p certs/{vault,mysql,warden,admin}
 
 # Generate CA certificate
 echo "Generating CA certificate..."
@@ -83,10 +83,19 @@ openssl x509 -req -days 365 -in certs/warden/warden.csr \
 
 cp certs/ca.pem certs/warden/ca.pem
 
+# Generate the operator's client certificate, which deploy/config/warden.local.hcl
+# grants warden-admin
+echo "Generating the local operator's certificate..."
+openssl genrsa -out certs/admin/local-admin.key 4096
+openssl req -new -key certs/admin/local-admin.key -subj "/CN=local-admin" |
+  openssl x509 -req -days 365 \
+    -CA certs/ca.pem -CAkey certs/ca-key.pem -CAcreateserial \
+    -out certs/admin/local-admin.pem -extfile <(echo "extendedKeyUsage = clientAuth")
+
 # Set proper permissions
 chmod 644 certs/**/*.pem
 chmod 600 certs/**/*-key.pem
-chmod 600 certs/ca-key.pem
+chmod 600 certs/ca-key.pem certs/admin/local-admin.key
 
 echo "Certificates generated successfully!"
 echo ""
@@ -95,3 +104,4 @@ echo "  CA: certs/ca.pem"
 echo "  Vault: certs/vault/"
 echo "  MySQL: certs/mysql/"
 echo "  Warden: certs/warden/"
+echo "  Local operator: certs/admin/local-admin.pem"
