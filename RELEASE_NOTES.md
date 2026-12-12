@@ -1,83 +1,108 @@
-## Warden v0.22.0
+## Warden v0.23.0
 
-v0.22.0 is the **agent identity and governance** release: register every agent, name the team that answers for it, and refuse the ones nobody claimed. Every caller already had a native identity — the JWT subject, certificate, service account or SPIFFE ID its auth mount verified. What is new is the **entity**: a record in Warden's identity store that claims an agent's native identities and names its **sponsor**, a group of humans who accepted it. Entities are optional. Under the default `unknown_aliases=observe`, the audit log tells you which agents `deny` would refuse; switch to `deny` and unclaimed or ungoverned agents are refused. Suspend an entity and every native identity it claims is refused from the next request.
+v0.23.0 is the **no root token** release. A new cluster initializes itself from a **`bootstrap` block** in its server config, and you sign in as yourself. A root token minted by hand can now be revoked, and dev mode no longer mints one.
 
-Roles are no longer bound at login. A login admits a credential and names the facts its mount verified, and groups grant roles one request at a time: **virtual groups** by rules over those facts, **static groups** by listing governed entities. A **`governed_only`** role is never granted by a rule.
+**Three breaking changes: read "Breaking changes", "Behavior changes" and "Before you upgrade" first.** The policy change can make a policy allow more than it did.
 
-People sign in with **`warden login`** through the new **`oidc`** auth method and hold roles through their IdP's claims, without becoming entities. Four **built-in operator roles** — `warden-admin`, `warden-provider-admin`, `warden-security-admin` and `warden-viewer` — cover the usual operator jobs, and none ever reaches a data plane.
+### Try it
 
-Discovery now answers to policy and audit like every other request. Agents reach **Microsoft 365 as the user** through Entra on-behalf-of and the new **msgraph** provider. Azure sources can authenticate with a **certificate** whose key stays in a KMS, oauth2 sources gain `client_secret_basic`, `private_key_jwt` and KMS-signed assertions, and **Bedrock** model calls go through the aws gateway. Policy compilation is about 2.7 times cheaper, and the token and credential caches are sized by the bytes they hold.
+```bash
+docker run --rm --name warden-playground -p 127.0.0.1:8400:8400 \
+  ghcr.io/stephnangue/warden:latest -dev-playground
+```
 
-**Twelve breaking changes — read Upgrading before you bump.**
+Then sign in with `warden login`. Dev mode serves its own identity provider and signs you in without a browser. `-dev-root-token` is gone.
 
-### Breaking Changes
+On Kubernetes, the Helm chart is `0.4.0`:
 
-- **Auth roles are removed.** `auth/<mount>/role/*` answers `410`; roles live at `sys/roles/<name>` and groups grant them per request. Logins take no role, and the role-era mount keys (`default_role`, `groups_claim`, `group_policy_prefix`, `metadata_claims`, `metadata_mappings`, `token_type`) and the provider's `user_auth_role` are refused.
-- **Agent jwt and spiffe mounts require `bound_audiences`**, and `max_age` moves from the role to the mount.
-- **Token types are `identity_token` and `service_token`** (`wds.`). Root and other `cws.` tokens no mount issued resolve until they expire; tokens a v0.21.0 auth mount issued are refused, so agents log in again.
-- **Reserved names**: policies `default` and `default-*`, roles `warden-*`.
-- **Discovery runs through the request path**: authorized by built-in policies, audited, `401` without a credential, `503` when no mount admitted it and one could not decide, batches capped at 50.
-- **The MCP `resources` family covers `skills/get` and `resources/directory/read`.** A contract allowing every method with no `resources` block now refuses them.
-- **gcp and azure forward only to `allowed_host_suffixes`**, and azure refuses Graph `$batch`.
-- **Policy names and request paths have one spelling**: non-canonical policy names and percent-encoded dot or empty segments get `400`.
-- **Credential sources are held to their own config**: `hvault` edits need `auth_method`, `wid:` user principals are refused, impersonation and routing headers are stripped, and edits reach live sessions.
-- **Audit has a floor**: no headers or bodies, `salt_fields` extends the default salting, unknown paths are refused at enable.
-- **Nested namespaces written through an ancestor were misplaced** — recreate them; no repair ships.
-- **Mixed-version clusters**: a v0.21.0 node cannot read PS256 capabilities, roles or groups, and the token cache holds about 113,000 service tokens at its default 100 MiB.
+```bash
+helm install warden oci://ghcr.io/stephnangue/charts/warden -f values.yaml
+```
 
-### Security
+### What's new
 
-- **Canonical policy names and request paths** close two inherited upstream policy advisories.
-- **SigV4 upstreams stay on AWS hosts**, and gcp and azure carry a token only to allowed hosts.
-- **Every stored secret is masked on read**, and an `hvault` source never inherits the server process's environment.
-- **`sys/step-down` requires root or sudo**, and discovery is authorized and audited.
-- **No credential reaches an audit entry or log in clear.**
-- **The `wid:` prefix is reserved for agents**, and Kubernetes impersonation and Elastic run-as headers are stripped.
-- **Skills on MCP gateways are gated by URI**, and Graph `$batch` is refused.
+**No root token**
 
-### New Features
+- **The `bootstrap` block.** The server config declares the auth mounts and groups a cluster starts with. The active node applies the block every time it takes over, and a new cluster initializes itself with no root token. `warden operator init` is no longer needed.
+- **Revoke the root token.** Sign in through a group that grants `warden-admin` or `warden-root`, then run `warden operator root-token revoke`. `warden operator root-token status` tells you whether one is left.
+- **The `warden-root` role**, for emergencies. Only a group the bootstrap block declares can grant it, for seven days at most.
 
-**Agent identity and governance**
+**Signing in**
 
-- **Native identities** on every admission, and **entities** that claim them, managed with `warden identity entity` and `warden identity alias`; `entity list -ungoverned` shows the agents nobody answers for.
-- **Sponsors**: a virtual group of humans who accept an agent, and can read, suspend and hand it over with `warden identity sponsor` and no Warden role.
-- **`unknown_aliases`**: `observe` records why `deny` would refuse each request; `deny` refuses unclaimed and ungoverned agents.
-- **Static groups** and **`governed_only` roles**: a claimed agent holds only what its entity's static groups grant.
+- **Tickets bound to a key.** `warden login` keeps a key for each sign-in and signs every request with it (DPoP), so a copied ticket is refused without its key. A role can be set to `key_proof_only`, so it is granted only to a credential that proves its key.
+- **MFA for people.** `mfa_options` on the `oidc` auth method sets how people must sign in, and how recently.
 
-**Roles, groups and people**
+**Providers and credentials**
 
-- **Namespace roles and virtual groups**, with mounts naming the facts they verify, and group writes that name their type.
-- **The `oidc` auth method, ticket tokens, and `warden login | logout | role use | print token`.**
-- **Built-in operator roles**, turned on per namespace by its parent with `enable_builtin_roles`, and **`request.data_plane`** in CEL.
+- **Google Workspace**: the new `gws` provider reaches Gmail, Drive, Calendar and the rest as the verified user, through domain-wide delegation and with no service account key.
+- **GitLab fine-grained personal access tokens**, also minted for the verified user of a request. The gateway now keeps `team%2Fproject` paths and rewrites paging links, which began as the first contribution from outside the project. Thank you, [superbiche](https://github.com/superbiche).
+- **`warden_entity`**: an agent is one subject upstream, whichever of its native identities it presents.
+- **`grant=id_jag`** follows the current draft, and can redeem at a server that knows Warden as a public client, such as the AWS MCP Server.
 
-**Discovery under policy**
+**Running Warden**
 
-- **Built-in `default-cbp`, `default-mcp` and `default-sponsor` policies**, and policy compilation about 2.7 times cheaper.
+- **PebbleDB storage** for a single node, with no database server, and a Helm chart that installs one pod on it.
+- **Faster audit**: recording a gateway request takes about 2.3 µs, down from 12.5 µs, and one failing device no longer refuses requests that another recorded.
+- **The Go client is a module of its own**: `github.com/stephnangue/warden/api@v0.23.0`. Responses carry the warnings a request raised. The [Terraform provider](https://github.com/WardenGateway/terraform-provider-warden) is built on it; its version 0.1.0 follows this release. Until then, its release candidate needs an exact `version = "0.1.0-rc.1"`.
+- **Signed releases**, with SBOMs and build provenance. See "Verify this release".
 
-**Microsoft 365, Entra and credentials**
+### Deprecated
 
-- **The msgraph provider** and **Entra on-behalf-of**, with challenges MSAL understands.
-- **Azure certificate authentication**, with a local or KMS-held key.
-- **oauth2 `client_secret_basic`, `private_key_jwt` and `kms_private_key_jwt`**, and an issuer audience on oauth2 and token_exchange.
-- **Bedrock Runtime through the aws gateway**, bounded by the mount's `timeout`.
-- **`token_cache_megabytes` and `credential_cache_megabytes`**, and pooled copy buffers on every proxied response.
+The next release, v0.24.0, removes both.
 
-### Fixed
+- **Manual init and the root token it mints.** To leave it behind: declare a `bootstrap` block, sign in through it, then run `warden operator root-token revoke`.
+- **The Shamir seal**, which a server uses when its config has no `seal` block. A Shamir cluster never unseals: Warden has no unseal call. Declare an auto-unseal `seal` (`static`, `transit` or a cloud KMS) on a new cluster. Changing the seal of an existing cluster is not supported.
 
-- **The chained-secret cache holds 10,000 secrets**; it held 175.
-- **A transit seal configured in HCL works** — it failed in every release up to v0.21.0.
-- **The root token is recognised after a restart.**
-- **Access backends authenticate agents implicitly**, without minting each other's credential.
-- **Credential lifetimes and leases are bounded in one place**, a create is never replayed after an ambiguous failure, and one caller's cancellation no longer fails the others.
+### Breaking changes
 
-### Upgrading
+- **Policies:** a deny applies on every path it matches, and beats a more specific grant. A condition gates only its own stanza. An MCP `denied` list can't be re-allowed by another contract. **Two shapes now allow more than before**:
+  - A deny with a `condition` refuses only when the condition holds. Before, the condition was ignored and the deny always applied.
+  - An MCP stanza with only `denied` lists refuses only what it names when a broader contract covers its path. Before, it refused every call there.
+- **`warden_role`** in the assertions Warden signs is now `<namespace ID>/<role>`. Update the AWS, GCP, Vault and Kubernetes rules that read it.
+- **Every `oidc` mount binds its tickets to a key**, the mounts you already have included. Sign in with a v0.23.0 CLI: an older one offers no key, and its login is refused. A client that sends a ticket itself, such as an MCP client with a `wdt.` header or a script using `warden print token`, needs a mount of its own with `dpop_enabled=false`.
 
-Twelve changes need action. Work through [Upgrading from v0.21.0](https://wardengateway.com/upgrade/from-v0-21/) before rolling out the binary.
+### Behavior changes
 
-- **Export your auth roles before upgrading** — after it, their paths answer `410`. Convert each into a `warden role create` and a `warden identity group create` with one rule per mount, naming the claims it matched as mount `facts`.
-- **Agents holding v0.21.0 login tokens log in again**, and long-lived `cws.` service tokens should be rotated.
-- **Update the seeded `troubleshooting` skill** with `warden skill update troubleshooting -body-file <file>`: existing clusters keep their copy.
-- **Recreate nested namespaces** created, updated or deleted through an ancestor.
-- **Set `bound_audiences` on agent jwt and spiffe mounts**, add non-default Azure hosts to `allowed_host_suffixes`, and set `auth_method` on every `hvault` source.
+- **The operator roles** `warden-admin`, `warden-provider-admin` and `warden-security-admin` need a key proof (DPoP) when granted to a ticket, so keep `dpop_enabled` on for the mount your operators sign in through.
+- **A namespace's `auto_auth_path`** moves from its `custom_metadata` to `sys/identity/config`. A value that names a valid auth mount is moved for you at unseal. Set it in the new place from now on: a namespace write that still sets it in `custom_metadata` is refused.
+- New auth mounts' accessors are `auth_<type>_<hex>`; existing ones are kept.
+- `role`, `gateway`, `auth` and `sys` are reserved in new namespace paths, and `role` and `gateway` as names of new roles.
+- A JSON body that repeats a key is refused, and so is a forwarded request that carries one field in both its URL and its body.
+- Every provider strips the method override headers.
+- Creating a namespace that exists answers `409`; updating one that doesn't exist answers `404`.
 
-A ticket cannot be revoked before it expires; disabling its `oidc` mount ends every session it issued. Graph `$batch` is refused. A sponsor is always a group, never a single person.
+### Before you upgrade
+
+Work through [Upgrading from v0.22.0](https://wardengateway.com/upgrade/from-v0-22/) before rolling out the binary. The points that can hurt most:
+
+**Postgres now reads `ha_table`**, which was ignored: every cluster locked in `warden_ha_locks`. If your config sets `ha_table` to another name, remove it before you upgrade, or stop every node and then upgrade. During a rolling upgrade, old and new nodes would lock in different tables, and two nodes would be active at once.
+
+**Check every deny that has a `condition`.** v0.22.0 gave no warning when that condition didn't compile. After the upgrade, every request under such a policy is answered `500` until you fix it.
+
+**Upgrade every standby before the active node steps down.** The `auto_auth_path` move happens once, when the first upgraded node takes over, and a node on the old version can't read the new place.
+
+**Upgrade the CLI, then sign in again with `warden login -force`.** A ticket from before the upgrade stays valid until it expires, so plain `warden login` keeps it, but the operator roles refuse it.
+
+**Give the `bootstrap` block a mount path of its own** on an existing cluster. It never takes over a mount made through the API: it reports a conflict and applies nothing that depends on that mount.
+
+The [changelog](https://github.com/stephnangue/warden/blob/v0.23.0/CHANGELOG.md) has every change and its pull requests.
+
+### Verify this release
+
+The checksums, images and chart are signed with keyless cosign (v3.1.6 or later) and carry build provenance:
+
+```bash
+ID=https://github.com/stephnangue/warden/.github/workflows/release.yml@refs/tags/v0.23.0
+ISS=https://token.actions.githubusercontent.com
+
+cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISS"
+shasum -a 256 -c checksums.txt --ignore-missing
+
+cosign verify ghcr.io/stephnangue/warden:v0.23.0 \
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISS"
+gh attestation verify oci://ghcr.io/stephnangue/warden:v0.23.0 -R stephnangue/warden
+
+cosign verify ghcr.io/stephnangue/charts/warden:0.4.0 \
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISS"
+```

@@ -80,7 +80,8 @@ func TestTourDocs_Markdown(t *testing.T) {
 		assert.NotContains(t, prose, "\n#", "%s: no headings, which would collide across the page's tabs", name)
 		assert.NotContains(t, md, ":::", "%s: Starlight asides do not render in an imported fragment", name)
 		assert.Contains(t, md, "List the open issues in &lt;owner&gt;/&lt;repo&gt;.", name)
-		assert.NotContains(t, md, "WARDEN_TOKEN", "%s: the page sets the root token, never to a value an agent could guess", name)
+		assert.NotContains(t, md, "WARDEN_TOKEN", "%s: the Warden tab signs in; no token is set", name)
+		assert.Equal(t, 2, strings.Count(md, "WARDEN_SESSION_DIR"), "%s: only the Warden tab's setup names its session directory", name)
 		for _, line := range strings.Split(md, "\n") {
 			if strings.TrimSpace(line) == "EOF" {
 				assert.Equal(t, "EOF", line, "%s: an indented delimiter never ends the heredoc", name)

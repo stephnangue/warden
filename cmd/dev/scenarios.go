@@ -239,7 +239,7 @@ func renderTour(w io.Writer, resp scenariosResponse, only int, wardenAddr string
 	if only == 0 {
 		fmt.Fprintln(w, "Setup, once:")
 		fmt.Fprintln(w)
-		setup := append([]string{"export WARDEN_ADDR=" + wardenAddr}, resp.Setup...)
+		setup := append(append([]string{"export WARDEN_ADDR=" + wardenAddr}, signInCommands...), resp.Setup...)
 		printCommands(w, append(setup, c.setup...))
 		if c.launch != "" {
 			fmt.Fprintf(w, "   %s\n\n", c.launch)
