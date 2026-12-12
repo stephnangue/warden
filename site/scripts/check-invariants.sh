@@ -158,6 +158,13 @@ check "Built-in roles: no \`warden-reader\`" \
   'warden-reader' \
   "$docs" ${blog[@]+"${blog[@]}"} site/src/pages
 
+# Dev mode mints no root token since v0.23.0 and refuses the flag: sign in with
+# `warden login`. Scans only what ships in the binary and the security policy;
+# the docs join once their last page drops it.
+check "Dev mode: no \`-dev-root-token\` in the skills" \
+  'dev-root-token' \
+  "${skills[@]}" core/seed/skills AGENTS.md SECURITY.md
+
 # DROPPED, not pending: `jwt_role` and `user_auth_role`. The first is the vault
 # credential driver's key for Vault's own JWT auth role, which is current; the
 # second is named only in callouts telling readers it is gone. A grep cannot

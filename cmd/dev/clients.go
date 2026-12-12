@@ -55,11 +55,19 @@ type client struct {
 }
 
 // agentTab opens every launch line. The agent runs in a shell of its own,
-// never in the one that ran the setup: that shell holds the root token, and an
-// agent that inherited it could rewrite the very policies the tour shows it
-// cannot get past.
-const agentTab = "Start your agent in a new terminal tab, never in this one: this shell holds the root token, " +
+// never in the one that ran the setup: that shell holds the operator's
+// session, and an agent that inherited it could rewrite the very policies the
+// tour shows it cannot get past.
+const agentTab = "Start your agent in a new terminal tab, never in this one: this shell holds your warden-admin session, " +
 	"and an agent that inherited it could rewrite the policies the tour shows it cannot get past."
+
+// signInCommands open the setup: they give its tab a session directory of its
+// own and sign in there, with no browser against dev mode. The agent's tab
+// never runs them, and agentEnv never carries the directory, so the agent
+// holds no operator session. The directory is assigned before it is
+// exported: export would hide a failed mktemp, and the chain would sign in
+// with the user's sessions.
+var signInCommands = []string{"WARDEN_SESSION_DIR=$(mktemp -d)", "export WARDEN_SESSION_DIR", "warden login"}
 
 // agentEnv is the file, in the playground directory, that hands the agent's
 // own tab the variables a scenario exports: the setup's shell, which has
