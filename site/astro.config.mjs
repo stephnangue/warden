@@ -417,6 +417,7 @@ export default defineConfig({
                 { slug: 'tutorials/policy/mcp-tool-filtering' },
                 { slug: 'tutorials/access/mcp-role-assertion' },
                 { slug: 'tutorials/access/mcp-grade-rest-api' },
+                { slug: 'tutorials/access/keyless-aws-api' },
               ],
             },
             { label: 'Blog', link: '/blog/' },
