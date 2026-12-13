@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/vault/api"
 	"github.com/openbao/openbao/sdk/v2/helper/consts"
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/httputil"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -768,11 +769,12 @@ func (d *VaultDriver) fetchStaticKVSecret(ctx context.Context, client *api.Clien
 	if secret == nil || secret.Data == nil {
 		// A deleted revision still answers, carrying its metadata and no data. The
 		// path is fine in that case, so blaming the path would send the operator
-		// looking in the wrong place.
+		// looking in the wrong place. Either way it is a 404: the request is
+		// refused until an operator stores the secret, not retried.
 		if secretVersion > 0 {
-			return nil, nil, 0, "", fmt.Errorf("version %d of the secret at path '%s' on mount '%s' holds no data (the revision may have been deleted)", secretVersion, secretPath, kv2Mount)
+			return nil, nil, 0, "", &httputil.StatusError{Status: http.StatusNotFound, Err: fmt.Errorf("version %d of the secret at path '%s' on mount '%s' holds no data (the revision may have been deleted)", secretVersion, secretPath, kv2Mount)}
 		}
-		return nil, nil, 0, "", fmt.Errorf("no secret found at path '%s' on mount '%s'", secretPath, kv2Mount)
+		return nil, nil, 0, "", &httputil.StatusError{Status: http.StatusNotFound, Err: fmt.Errorf("no secret found at path '%s' on mount '%s'", secretPath, kv2Mount)}
 	}
 
 	if d.logger != nil {

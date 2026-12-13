@@ -4,6 +4,10 @@ All notable changes to Warden are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A gateway request whose KV secret is missing answers `403` instead of `500`**, for a spec that reads a path or a revision that holds nothing, so clients no longer retry it. It keeps being refused until the secret is stored.
+
 ## [v0.23.0] — 2026-12-12
 
 ### Breaking Changes

@@ -2,6 +2,7 @@ package credential
 
 import (
 	"errors"
+	"net/http"
 
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	vaultapi "github.com/hashicorp/vault/api"
@@ -16,7 +17,9 @@ import (
 // It recognises an error that reports the status itself (HTTPStatus, as
 // httputil.StatusError and the OAuth2 token endpoint error do) and the error
 // types of the client libraries the drivers call through: the AWS SDK's
-// response errors, Vault's, and x/oauth2's.
+// response errors, Vault's, and x/oauth2's. The KV client's helpers answer a
+// path that holds no secret with ErrSecretNotFound, which carries no status;
+// it is read as the 404 the server answered.
 func UpstreamStatus(err error) (int, bool) {
 	var reported interface{ HTTPStatus() int }
 	if errors.As(err, &reported) {
@@ -40,6 +43,9 @@ func UpstreamStatus(err error) (int, bool) {
 	var vault *vaultapi.ResponseError
 	if errors.As(err, &vault) && vault.StatusCode > 0 {
 		return vault.StatusCode, true
+	}
+	if errors.Is(err, vaultapi.ErrSecretNotFound) {
+		return http.StatusNotFound, true
 	}
 	var retrieve *oauth2.RetrieveError
 	if errors.As(err, &retrieve) && retrieve.Response != nil {
