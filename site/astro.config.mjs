@@ -447,6 +447,7 @@ export default defineConfig({
                   items: [
                     { slug: 'tutorials/llm' },
                     { slug: 'tutorials/access/keyless-claude-api' },
+                    { slug: 'tutorials/access/keyless-bedrock' },
                   ],
                 },
                 {
@@ -463,6 +464,7 @@ export default defineConfig({
                   items: [
                     { slug: 'tutorials/cloud' },
                     { slug: 'tutorials/access/keyless-aws-api' },
+                    { slug: 'tutorials/access/keyless-bedrock' },
                   ],
                 },
               ],
