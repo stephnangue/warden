@@ -1,0 +1,30 @@
+---
+title: "MCP"
+description: "Tutorials that put MCP servers behind Warden: which tools an agent sees and calls, and under which role."
+sidebar:
+  label: Overview
+tableOfContents: false
+---
+
+import TutorialCards from '../../../components/TutorialCards.astro';
+
+Put MCP servers behind Warden: decide which tools an agent sees and calls, and under which role.
+
+<TutorialCards
+  cards={[
+    {
+      title: 'MCP tools filtering',
+      href: '/tutorials/policy/mcp-tool-filtering/',
+      description:
+        "Put GitHub's MCP server behind Warden, and let a policy decide which tools an agent sees and calls.",
+      tags: [{ name: 'GitHub', logo: 'github', href: 'https://github.com/' }],
+    },
+    {
+      title: 'MCP role assertion',
+      href: '/tutorials/access/mcp-role-assertion/',
+      description:
+        'Give one agent a different role for each task, and watch Warden refuse the one it was never granted.',
+      tags: [{ name: 'GitHub', logo: 'github', href: 'https://github.com/' }],
+    },
+  ]}
+/>

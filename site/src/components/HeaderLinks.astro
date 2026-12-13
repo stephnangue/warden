@@ -8,11 +8,12 @@
 import Default from '@astrojs/starlight/components/SocialIcons.astro';
 ---
 
-<a href="/blog/" class="header-blog-link">Blog</a>
+<a href="/tutorials/" class="header-link">Tutorials</a>
+<a href="/blog/" class="header-link">Blog</a>
 <Default />
 
 <style>
-  .header-blog-link {
+  .header-link {
     display: flex;
     align-items: center;
     color: var(--sl-color-text);
@@ -22,7 +23,7 @@ import Default from '@astrojs/starlight/components/SocialIcons.astro';
     white-space: nowrap;
   }
 
-  .header-blog-link:hover {
+  .header-link:hover {
     color: var(--sl-color-text-accent);
   }
 </style>

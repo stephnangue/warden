@@ -129,6 +129,61 @@ svg {
 .nav-links a:hover {
   color: var(--ink);
 }
+/* A drop-down of the top bar: its list hangs under the button, with no gap the
+   pointer could fall through. */
+.nav-menu {
+  position: relative;
+}
+.nav-menu-button {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: #43506b;
+  cursor: pointer;
+}
+.nav-menu-button:hover,
+.nav-menu.open .nav-menu-button {
+  color: var(--ink);
+}
+.nav-caret {
+  width: 0.4rem;
+  height: 0.4rem;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+}
+.nav-menu-list {
+  display: none;
+  position: absolute;
+  top: 100%;
+  left: -0.75rem;
+  padding-top: 0.75rem;
+}
+.nav-menu:hover .nav-menu-list,
+.nav-menu.open .nav-menu-list {
+  display: block;
+}
+.nav-menu-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 10rem;
+  padding: 0.35rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 24px rgba(11, 16, 32, 0.08);
+}
+.nav-menu-panel a {
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+}
+.nav-menu-panel a:hover {
+  background: var(--bg-soft);
+}
 .nav-spacer {
   flex: 1;
 }

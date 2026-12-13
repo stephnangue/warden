@@ -409,15 +409,54 @@ export default defineConfig({
           items: [
             {
               // Listed one by one: autogenerate would add a folder per directory.
+              // One group per collection of the tutorials page, in its order:
+              // the collection's page, then its tutorials. Folded, like the other
+              // groups: the one holding the current page opens.
               label: 'Tutorials',
               collapsed: true,
               items: [
                 { slug: 'tutorials' },
-                { slug: 'tutorials/identity/govern-an-agent' },
-                { slug: 'tutorials/policy/mcp-tool-filtering' },
-                { slug: 'tutorials/access/mcp-role-assertion' },
-                { slug: 'tutorials/access/mcp-grade-rest-api' },
-                { slug: 'tutorials/access/keyless-aws-api' },
+                {
+                  label: 'Playground',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/playground' },
+                    { slug: 'tutorials/identity/govern-an-agent' },
+                  ],
+                },
+                {
+                  label: 'GitLab',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/gitlab' },
+                    { slug: 'tutorials/access/gitlab-act-for-user' },
+                  ],
+                },
+                {
+                  label: 'MCP',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/mcp' },
+                    { slug: 'tutorials/policy/mcp-tool-filtering' },
+                    { slug: 'tutorials/access/mcp-role-assertion' },
+                  ],
+                },
+                {
+                  label: 'REST API',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/rest-api' },
+                    { slug: 'tutorials/access/mcp-grade-rest-api' },
+                  ],
+                },
+                {
+                  label: 'Cloud',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/cloud' },
+                    { slug: 'tutorials/access/keyless-aws-api' },
+                  ],
+                },
               ],
             },
             { label: 'Blog', link: '/blog/' },

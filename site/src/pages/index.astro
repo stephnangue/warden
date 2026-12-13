@@ -2,10 +2,18 @@
 import '../styles/marketing.css';
 
 const github = 'https://github.com/stephnangue/warden';
-const nav = [
+// An entry with items is a drop-down. Docs stays a link of its own: the one
+// people use most. Resources holds what the docs sidebar's Resources group does.
+const nav: { label: string; href?: string; items?: { label: string; href: string }[] }[] = [
   { label: 'Use cases', href: '/use-cases/' },
   { label: 'Docs', href: '/docs/' },
-  { label: 'Blog', href: '/blog/' },
+  {
+    label: 'Resources',
+    items: [
+      { label: 'Tutorials', href: '/tutorials/' },
+      { label: 'Blog', href: '/blog/' },
+    ],
+  },
   { label: 'Install', href: '/install/' },
   { label: 'GitHub', href: github },
 ];
@@ -47,7 +55,27 @@ const nav = [
       <div class="wrap nav-inner">
         <a class="nav-logo" href="/"><img src="/logo-light.svg" alt="Warden" /></a>
         <nav class="nav-links">
-          {nav.map((l) => <a href={l.href}>{l.label}</a>)}
+          {
+            nav.map((l) =>
+              l.items ? (
+                <div class="nav-menu">
+                  <button type="button" class="nav-menu-button" aria-expanded="false">
+                    {l.label}
+                    <span class="nav-caret" aria-hidden="true" />
+                  </button>
+                  <div class="nav-menu-list">
+                    <div class="nav-menu-panel">
+                      {l.items.map((i) => (
+                        <a href={i.href}>{i.label}</a>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <a href={l.href}>{l.label}</a>
+              )
+            )
+          }
         </nav>
         <div class="nav-spacer"></div>
         <div class="nav-cta">
@@ -418,6 +446,7 @@ const nav = [
           <h4>Docs</h4>
           <ul>
             <li><a href="/getting-started/">Getting started</a></li>
+            <li><a href="/tutorials/">Tutorials</a></li>
             <li><a href="/identity/">Identity and policy</a></li>
             <li><a href="/concepts/">Concepts</a></li>
             <li><a href="/cli/">CLI reference</a></li>
@@ -439,5 +468,31 @@ const nav = [
         <span>An OpenBao integrator.</span>
       </div>
     </footer>
+
+    <script>
+      // The drop-downs of the top bar open on hover with CSS. A click, a tap, Enter
+      // or Space toggles one; Escape, a click elsewhere, or leaving it with Tab
+      // closes it.
+      for (const menu of document.querySelectorAll<HTMLElement>('.nav-menu')) {
+        const button = menu.querySelector('button')!;
+        const set = (open: boolean) => {
+          menu.classList.toggle('open', open);
+          button.setAttribute('aria-expanded', String(open));
+        };
+        button.addEventListener('click', () => set(!menu.classList.contains('open')));
+        document.addEventListener('click', (e) => {
+          if (!menu.contains(e.target as Node)) set(false);
+        });
+        menu.addEventListener('focusout', (e) => {
+          if (!menu.contains(e.relatedTarget as Node)) set(false);
+        });
+        menu.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            set(false);
+            button.focus();
+          }
+        });
+      }
+    </script>
   </body>
 </html>
