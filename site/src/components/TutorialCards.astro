@@ -1,0 +1,211 @@
+---
+// The cards of the tutorials pages: a tutorial, or a collection of them, which
+// says how many it holds (count). Each says what it shows; a tutorial also names
+// the systems it works with (tags). The title is the link, stretched over the
+// whole card.
+//
+// A tag is a name, with a logo or not: a logo is shown only as a link to its
+// project's home page, the one use the owners' trademark policies allow without
+// asking, and in its official version. The tag links sit above the card's link.
+// AWS asks for plain text. github and gitlab are Starlight's built-in icons; the
+// others are files from their projects (src/assets/logos/README.md), shown in
+// their light or dark version with the theme, and credited under the cards.
+import { Icon } from '@astrojs/starlight/components';
+import openbaoOnLight from '../assets/logos/openbao-on-light.svg';
+import openbaoOnDark from '../assets/logos/openbao-on-dark.svg';
+import opentofuOnLight from '../assets/logos/opentofu-on-light.svg';
+import opentofuOnDark from '../assets/logos/opentofu-on-dark.svg';
+
+const files = {
+  openbao: {
+    light: openbaoOnLight,
+    dark: openbaoOnDark,
+    credit: 'OpenBao logo © OpenBao a Series of LF Projects, LLC',
+    licence: { name: 'CC BY 4.0', href: 'https://creativecommons.org/licenses/by/4.0/' },
+  },
+  opentofu: {
+    light: opentofuOnLight,
+    dark: opentofuOnDark,
+    credit: 'OpenTofu logo © The OpenTofu Authors',
+    licence: { name: 'MPL 2.0', href: 'https://www.mozilla.org/MPL/2.0/' },
+  },
+};
+
+type Tag =
+  | { name: string }
+  | { name: string; logo: 'github' | 'gitlab' | keyof typeof files; href: string };
+
+interface Props {
+  cards: {
+    title: string;
+    href: string;
+    description: string;
+    tags?: Tag[];
+    count?: number;
+  }[];
+}
+
+const { cards } = Astro.props;
+
+const credited = [
+  ...new Set(
+    cards.flatMap(({ tags = [] }) =>
+      tags.flatMap((tag) => ('logo' in tag && tag.logo in files ? [tag.logo as keyof typeof files] : []))
+    )
+  ),
+];
+---
+
+<div class="tutorial-cards not-content">
+  {
+    cards.map(({ title, href, description, tags, count }) => (
+      <div class="tutorial-card">
+        {count !== undefined && (
+          <span class="count">
+            {count} {count === 1 ? 'tutorial' : 'tutorials'}
+          </span>
+        )}
+        <a class="title" href={href}>
+          {title}
+        </a>
+        <span class="description">{description}</span>
+        {tags && (
+          <span class="tags">
+            {tags.map((tag) =>
+              'logo' in tag ? (
+                <a class="tag logo" href={tag.href}>
+                  {tag.logo === 'github' || tag.logo === 'gitlab' ? (
+                    <Icon name={tag.logo} size="1rem" />
+                  ) : (
+                    <>
+                      <img class:list={[tag.logo, 'on-light']} src={files[tag.logo].light.src} alt="" />
+                      <img class:list={[tag.logo, 'on-dark']} src={files[tag.logo].dark.src} alt="" />
+                    </>
+                  )}
+                  {tag.name}
+                </a>
+              ) : (
+                <span class="tag">{tag.name}</span>
+              )
+            )}
+          </span>
+        )}
+      </div>
+    ))
+  }
+</div>
+{
+  credited.length > 0 && (
+    <p class="credits not-content">
+      {credited.map((logo, i) => (
+        <>
+          {i > 0 && '. '}
+          {files[logo].credit}, <a href={files[logo].licence.href}>{files[logo].licence.name}</a>
+        </>
+      ))}
+      .
+    </p>
+  )
+}
+
+<style>
+  .tutorial-cards {
+    display: grid;
+    gap: 1rem;
+    margin-top: 1rem;
+  }
+  @media (min-width: 50rem) {
+    .tutorial-cards {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+  .tutorial-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 1.1rem 1.3rem;
+    border: 1px solid var(--docs-nav-bar);
+    border-radius: 0.6rem;
+  }
+  .tutorial-card:hover {
+    border-color: var(--sl-color-accent);
+  }
+  .tutorial-card:has(.title:focus-visible) {
+    outline: 2px solid var(--sl-color-accent);
+    outline-offset: 2px;
+  }
+  .count {
+    font-size: var(--sl-text-xs);
+    color: var(--docs-nav-text);
+  }
+  .title {
+    font-size: var(--sl-text-lg);
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--sl-color-white);
+    text-decoration: none;
+    outline: none;
+  }
+  /* The title's link covers the card. */
+  .title::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+  }
+  .description {
+    flex: 1;
+    font-size: var(--sl-text-sm);
+    line-height: 1.55;
+    color: var(--docs-nav-text);
+  }
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    margin-top: 0.4rem;
+  }
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.1rem 0.55rem;
+    border: 1px solid var(--docs-nav-bar);
+    border-radius: 999px;
+    font-size: var(--sl-text-xs);
+    color: var(--docs-nav-text);
+  }
+  /* A logo is a link of its own, above the card's. */
+  .logo {
+    position: relative;
+    z-index: 1;
+    text-decoration: none;
+  }
+  .logo:hover {
+    border-color: var(--sl-color-accent);
+  }
+  .logo img {
+    height: 1rem;
+    width: auto;
+  }
+  /* OpenTofu's light file frames its cube with space the dark one doesn't: the
+     cube fills 61% of its height. Larger as a whole, the cube matches. */
+  .logo img.opentofu.on-light {
+    height: 1.65rem;
+    margin: -0.32rem -0.36rem;
+  }
+  :global([data-theme='light']) .on-dark,
+  :global([data-theme='dark']) .on-light {
+    display: none;
+  }
+  .credits {
+    margin-top: 0.75rem;
+    font-size: var(--sl-text-xs);
+    color: var(--docs-nav-text);
+  }
+  .credits a {
+    color: inherit;
+  }
+</style>

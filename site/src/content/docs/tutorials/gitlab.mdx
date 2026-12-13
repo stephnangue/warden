@@ -1,0 +1,27 @@
+---
+title: "GitLab"
+description: "Tutorials where an agent works in GitLab for a person, with a token of theirs made for each request."
+sidebar:
+  label: Overview
+tableOfContents: false
+---
+
+import TutorialCards from '../../../components/TutorialCards.astro';
+
+Let an agent work in GitLab for a person, with a token of theirs made for each request.
+
+<TutorialCards
+  cards={[
+    {
+      title: 'Act for a person in GitLab',
+      href: '/tutorials/access/gitlab-act-for-user/',
+      description:
+        'Let Claude work in GitLab for the person who uses it: GitLab shows them as the author, and nobody holds a GitLab token.',
+      tags: [
+        { name: 'GitLab', logo: 'gitlab', href: 'https://about.gitlab.com/' },
+        { name: 'OpenBao', logo: 'openbao', href: 'https://openbao.org/' },
+        { name: 'OpenTofu', logo: 'opentofu', href: 'https://opentofu.org/' },
+      ],
+    },
+  ]}
+/>
