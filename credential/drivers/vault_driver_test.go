@@ -1346,6 +1346,23 @@ func staticKVServer(t *testing.T, gotVersion *string) *httptest.Server {
 					"metadata": map[string]interface{}{"version": 1},
 				},
 			})
+		case "/v1/secret/data/team/missing":
+			// Nothing was ever stored at the path.
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{}})
+		case "/v1/secret/data/team/deleted":
+			// The current revision was deleted: a 404 that still carries its
+			// metadata, which the client hands back as a secret with no data.
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"data": nil,
+					"metadata": map[string]interface{}{
+						"version":       2,
+						"deletion_time": "2026-01-02T03:04:05Z",
+					},
+				},
+			})
 		case "/v1/auth/token/revoke-self":
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -1465,6 +1482,9 @@ func TestVaultDriver_StaticKVSecret_Version(t *testing.T) {
 		_, _, _, _, err := driver.MintCredentialWithExchange(context.TODO(), spec, verifiedInputs())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "version 99")
+		status, ok := credential.UpstreamStatus(err)
+		assert.True(t, ok, "a missing revision is a refusal: %v", err)
+		assert.Equal(t, http.StatusNotFound, status)
 	})
 
 	// A soft-deleted revision reads back successfully with no data, so the failure
@@ -1490,7 +1510,47 @@ func TestVaultDriver_StaticKVSecret_Version(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "version 42")
 		assert.Contains(t, err.Error(), "deleted")
+		status, ok := credential.UpstreamStatus(err)
+		assert.True(t, ok, "a revision with no data is a refusal: %v", err)
+		assert.Equal(t, http.StatusNotFound, status)
 	})
+}
+
+// A spec whose secret_path holds nothing fails as a 404, so the gateway answers
+// it as a refusal that clients do not retry: the read keeps failing until an
+// operator stores the secret.
+func TestVaultDriver_StaticKVSecret_MissingSecretIsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		path    string
+		message string
+	}{
+		{"nothing stored at the path", "team/missing", "secret not found"},
+		{"the current revision was deleted", "team/deleted", "no secret found at path 'team/deleted' on mount 'secret'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotVersion string
+			srv := staticKVServer(t, &gotVersion)
+			defer srv.Close()
+
+			driver := federationDriver(t, srv.URL)
+			spec := &credential.CredSpec{
+				Name: "kv-missing",
+				Config: credential.NewConfig(map[string]string{
+					"mint_method": "static_apikey",
+					"kv2_mount":   "secret",
+					"secret_path": tc.path,
+				}),
+			}
+
+			_, _, _, _, err := driver.MintCredentialWithExchange(context.TODO(), spec, verifiedInputs())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.message)
+			status, ok := credential.UpstreamStatus(err)
+			assert.True(t, ok, "a missing secret is a refusal: %v", err)
+			assert.Equal(t, http.StatusNotFound, status)
+		})
+	}
 }
 
 // vaultEnvRecorder is a Vault stand-in that records the headers of the last request

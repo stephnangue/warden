@@ -112,6 +112,8 @@ func TestCredentialIssueError_Status(t *testing.T) {
 		{"wrapped by driver creation",
 			fmt.Errorf("%w: azure: %w", credential.ErrDriverCreationFailed, refused(400)), http.StatusForbidden},
 		{"vault refused", fmt.Errorf("vault: %w", &vaultapi.ResponseError{StatusCode: 403}), http.StatusForbidden},
+		{"vault secret not found", fmt.Errorf("failed to fetch credential: failed to read KV secret: %w",
+			fmt.Errorf("%w: at secret/data/app", vaultapi.ErrSecretNotFound)), http.StatusForbidden},
 		{"vault failing", &vaultapi.ResponseError{StatusCode: 503}, http.StatusServiceUnavailable},
 		{"oauth2 refused", &oauth2.RetrieveError{Response: &http.Response{StatusCode: 400}}, http.StatusForbidden},
 		{"aws sdk refused", fmt.Errorf("sts: %w", &awshttp.ResponseError{
