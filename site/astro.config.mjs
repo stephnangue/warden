@@ -442,6 +442,14 @@ export default defineConfig({
                   ],
                 },
                 {
+                  label: 'LLM',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/llm' },
+                    { slug: 'tutorials/access/keyless-claude-api' },
+                  ],
+                },
+                {
                   label: 'REST API',
                   collapsed: true,
                   items: [
