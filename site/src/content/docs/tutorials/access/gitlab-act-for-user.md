@@ -96,9 +96,9 @@ The first time, this downloads GitLab (about 1.5 GB) and waits 3 to 5 minutes fo
 returns once GitLab answers. Meanwhile, `docker-compose.yml`:
 
 - creates a certificate authority, and GitLab's certificate, in `ca/`;
-- starts GitLab at https://localhost:8929. When it starts, `bootstrap.rb` creates two tokens for
+- starts GitLab at `https://localhost:8929`. When it starts, `bootstrap.rb` creates two tokens for
   `root` and writes them to `secrets/`: one for Terraform, one for Warden;
-- starts OpenBao in dev mode at http://localhost:8200, with the root token `root`.
+- starts OpenBao in dev mode at `http://localhost:8200`, with the root token `root`.
 
 ## Step 2: start Warden
 
@@ -234,7 +234,7 @@ Claude runs the same command. This time:
 {"iid": 1, "title": "The test job is stuck in pending", "author": {"username": "alice"}, ...}
 ```
 
-GitLab shows **alice** as the author: open https://localhost:8929/team/project/-/issues. Claude
+GitLab shows **alice** as the author: open `https://localhost:8929/team/project/-/issues`. Claude
 doesn't appear in GitLab at all. Warden records it (step 7).
 
 Claude picks `gitlab-as-user` or `gitlab-as-user-visible`. Ask for the other one by name to see
@@ -244,7 +244,7 @@ an impersonation token: it is listed among her own tokens until Warden deletes i
 ## Step 6: bob signs in
 
 bob works on the project too, but he is not in the group `team`. In the **first terminal**, sign
-alice out of the session, and of GitLab in the browser: open https://localhost:8929, click her
+alice out of the session, and of GitLab in the browser: open `https://localhost:8929`, click her
 avatar, then **Sign out**. Then sign bob in:
 
 ```bash
@@ -392,7 +392,7 @@ curl -s -i -H "Authorization: Bearer $JWT" \
 ## If something stops working
 
 - **`./sign-in.py` signs in the wrong person.** GitLab remembers who signed in last. Sign them out
-  at https://localhost:8929, or open the address `./sign-in.py -no-browser` prints in a private
+  at `https://localhost:8929`, or open the address `./sign-in.py -no-browser` prints in a private
   window.
 - **`The session has ended`.** Run `./sign-in.py` again.
 - **The agent is refused with a message about its token.** Its JWT lasts an hour. Leave Claude, run
