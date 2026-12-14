@@ -1,0 +1,28 @@
+---
+title: "Delegation"
+description: "Tutorials where an agent acts for a person, with their consent: the service sees that person and the app they authorized, and they can take it back at any time."
+sidebar:
+  label: Overview
+tableOfContents: false
+---
+
+import TutorialCards from '../../../components/TutorialCards.astro';
+
+Let an agent act for a person, with their consent: the service sees that person and the app they
+authorized, and they can take it back at any time.
+
+<TutorialCards
+  cards={[
+    {
+      title: 'Act for a person in GitHub, with their consent',
+      href: '/tutorials/access/github-act-with-consent/',
+      description:
+        'Let Claude work in GitHub for the person who uses it, with the access they granted once to a GitHub App: their grant stays in OpenBao, and nobody holds a GitHub token.',
+      tags: [
+        { name: 'GitHub', logo: 'github', href: 'https://github.com/' },
+        { name: 'OpenBao', logo: 'openbao', href: 'https://openbao.org/' },
+        { name: 'OpenTofu', logo: 'opentofu', href: 'https://opentofu.org/' },
+      ],
+    },
+  ]}
+/>
