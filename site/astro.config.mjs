@@ -5,6 +5,10 @@ import starlight from '@astrojs/starlight';
 // https://astro.build/config
 export default defineConfig({
   site: 'https://wardengateway.com',
+  // The Impersonation collection was published as GitLab.
+  redirects: {
+    '/tutorials/gitlab/': '/tutorials/impersonation/',
+  },
   integrations: [
     starlight({
       title: 'Warden',
@@ -425,10 +429,10 @@ export default defineConfig({
                   ],
                 },
                 {
-                  label: 'GitLab',
+                  label: 'Impersonation',
                   collapsed: true,
                   items: [
-                    { slug: 'tutorials/gitlab' },
+                    { slug: 'tutorials/impersonation' },
                     { slug: 'tutorials/access/gitlab-act-for-user' },
                   ],
                 },
