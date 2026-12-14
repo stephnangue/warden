@@ -24,17 +24,24 @@ Start here: these need only the playground from [Getting started](/getting-start
   ]}
 />
 
-## Access delegation
+## Acting for a person
 
-An agent works for a person, with a short-lived token of theirs that Warden makes for the work.
+An agent works for a person: the service sees that person, and the agent holds no token of theirs.
 
 <TutorialCards
   cards={[
     {
+      title: 'Delegation',
+      href: '/tutorials/delegation/',
+      description:
+        'Let an agent act for a person, with their consent: the service sees that person and the app they authorized, and they can take it back at any time.',
+      count: 1,
+    },
+    {
       title: 'Impersonation',
       href: '/tutorials/impersonation/',
       description:
-        'Let an agent act as a person: the service sees that person, through a short-lived token of theirs that Warden makes for the work.',
+        'Let an agent act as a person, as your organization decides: the service sees only that person, through a short-lived token of theirs that Warden makes for the work.',
       count: 1,
     },
   ]}

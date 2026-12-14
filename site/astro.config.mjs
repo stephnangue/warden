@@ -429,6 +429,14 @@ export default defineConfig({
                   ],
                 },
                 {
+                  label: 'Delegation',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/delegation' },
+                    { slug: 'tutorials/access/github-act-with-consent' },
+                  ],
+                },
+                {
                   label: 'Impersonation',
                   collapsed: true,
                   items: [
