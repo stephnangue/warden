@@ -7,7 +7,7 @@ sidebar:
 
 **Goal:** let Claude work in GitLab for the person who uses it, so that GitLab shows that person,
 not a bot, as the author of what Claude does. Claude never holds a GitLab token, and neither does
-the person: Warden creates a token of theirs for each request, as small as the work, and deletes it
+the person: Warden creates a token of theirs, as small as the work, and deletes it
 when their sign-in ends. Nobody tells Claude how to reach GitLab either: it asks Warden which roles
 it has and how to use them.
 
@@ -310,7 +310,7 @@ Warden revoked it when alice's ID token expired.
 for whom. Warden's policy reads both. The person grants nothing: Claude can't do more for alice
 than its role allows, and alice can't widen it.
 
-**A token per person, per request.** Warden holds an administrator's token, and uses it only to
+**A short-lived token per person.** Warden holds an administrator's token, and uses it only to
 create tokens of the people it acts for: the source has `user_tokens_enabled`. The spec of a role
 that acts for a person names the mount people sign in through, and how GitLab finds them:
 
