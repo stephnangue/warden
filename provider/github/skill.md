@@ -29,6 +29,14 @@ Present your identity on every call: `Authorization: Bearer <jwt>`, or an mTLS
 client certificate. A `401` means the JWT expired (typical TTL 5–60 min) —
 refresh and retry.
 
+A role that acts for a user takes two identities on each call: **the user** as
+`Authorization: Bearer <user-token>`, and **the agent** as an mTLS client
+certificate or `X-Warden-Agent-Token: <jwt>`. GitHub then sees that user. For
+Git, the user's token is the password in the clone URL. A `401` means the
+user's token is missing or expired. A `403` before GitHub answers means you
+can't act for this user: their token doesn't name you, or they never granted
+access. Retrying won't help: ask the user or the operator.
+
 ```bash
 URL pattern : $WARDEN_ADDR<gateway-url><github-api-path>
 Auth header : Authorization: Bearer <jwt>
@@ -63,6 +71,12 @@ curl -X POST -H "Authorization: Bearer <jwt>" \
   -H "Accept: application/vnd.github+json" \
   -d '{"title":"Bug","body":"..."}' \
   $WARDEN_ADDR/v1/github/role/issue-writer/gateway/repos/myorg/myrepo/issues
+```
+
+Read the user's profile, under a role that acts for a user:
+```bash
+curl -H "Authorization: Bearer $USER_TOKEN" -H "X-Warden-Agent-Token: $AGENT_JWT" \
+  $WARDEN_ADDR/v1/github/role/for-user/gateway/user
 ```
 
 ### gh CLI
