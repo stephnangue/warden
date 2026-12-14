@@ -26,5 +26,16 @@ Let an agent call a model API through Warden, with no API key of its own.
         'Run Claude Code on Amazon Bedrock with no AWS key, let it ask Amazon Nova models, and see who refuses which model.',
       tags: [{ name: 'AWS' }, { name: 'OpenTofu', logo: 'opentofu', href: 'https://opentofu.org/' }],
     },
+    {
+      title: 'LLM keys in OpenBao',
+      href: '/tutorials/access/llm-key-in-openbao/',
+      description:
+        'Run Claude Code on DeepSeek with no key on the agent: Warden reads the key of the agent, or of its team, from OpenBao.',
+      tags: [
+        { name: 'DeepSeek' },
+        { name: 'OpenBao', logo: 'openbao', href: 'https://openbao.org/' },
+        { name: 'OpenTofu', logo: 'opentofu', href: 'https://opentofu.org/' },
+      ],
+    },
   ]}
 />
