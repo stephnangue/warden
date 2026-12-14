@@ -852,7 +852,9 @@ func (d *VaultDriver) fetchDynamicAWSCreds(ctx context.Context, client *api.Clie
 	}
 
 	if secret == nil || secret.Data == nil {
-		return nil, nil, 0, "", fmt.Errorf("no credentials returned for role '%s' on mount '%s'", roleName, awsMount)
+		// Nothing to serve at this path: a 404, so the request is refused until an
+		// operator creates the role, not retried.
+		return nil, nil, 0, "", &httputil.StatusError{Status: http.StatusNotFound, Err: fmt.Errorf("no credentials returned for role '%s' on mount '%s'", roleName, awsMount)}
 	}
 
 	leaseTTL := time.Duration(secret.LeaseDuration) * time.Second
@@ -909,7 +911,7 @@ func (d *VaultDriver) fetchDynamicGCPCreds(ctx context.Context, client *api.Clie
 	}
 
 	if secret == nil || secret.Data == nil {
-		return nil, nil, 0, "", fmt.Errorf("no credentials returned for role '%s' on mount '%s'", roleName, gcpMount)
+		return nil, nil, 0, "", &httputil.StatusError{Status: http.StatusNotFound, Err: fmt.Errorf("no credentials returned for role '%s' on mount '%s'", roleName, gcpMount)}
 	}
 
 	leaseTTL := time.Duration(secret.LeaseDuration) * time.Second
@@ -971,7 +973,9 @@ func (d *VaultDriver) fetchOAuth2Creds(ctx context.Context, client *api.Client, 
 	}
 
 	if secret == nil || secret.Data == nil {
-		return nil, nil, 0, "", fmt.Errorf("no credentials returned for '%s' on mount '%s'", credentialName, oauth2Mount)
+		// No grant stored under this name, such as a person who never connected
+		// their account: a refusal, not a server error.
+		return nil, nil, 0, "", &httputil.StatusError{Status: http.StatusNotFound, Err: fmt.Errorf("no credentials returned for '%s' on mount '%s'", credentialName, oauth2Mount)}
 	}
 
 	// Compute TTL from expire_time if available (RFC3339 timestamp from oauthapp plugin)
@@ -1042,7 +1046,7 @@ func (d *VaultDriver) fetchDynamicIBMCreds(ctx context.Context, client *api.Clie
 		return nil, nil, 0, "", fmt.Errorf("failed to generate IBM credentials from Vault: %w", err)
 	}
 	if secret == nil || secret.Data == nil {
-		return nil, nil, 0, "", fmt.Errorf("no credentials returned for role '%s' on mount '%s'", roleName, ibmMount)
+		return nil, nil, 0, "", &httputil.StatusError{Status: http.StatusNotFound, Err: fmt.Errorf("no credentials returned for role '%s' on mount '%s'", roleName, ibmMount)}
 	}
 
 	// Extract API key from Vault response
