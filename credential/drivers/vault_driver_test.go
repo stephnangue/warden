@@ -1553,6 +1553,74 @@ func TestVaultDriver_StaticKVSecret_MissingSecretIsNotFound(t *testing.T) {
 	}
 }
 
+// A mint whose credentials path holds nothing, such as an OAuth grant a person never
+// gave or a role nobody created, fails as a 404: the gateway refuses the request
+// rather than answering a server error, and it keeps refusing until an operator
+// stores the grant or creates the role.
+func TestVaultDriver_DynamicMint_NoCredentialsIsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  map[string]string
+		path    string
+		message string
+	}{
+		{
+			name:    "oauth2 grant never given",
+			config:  map[string]string{"mint_method": "oauth2", "oauth2_mount": "oauth2", "credential_name": "{{user.sub}}"},
+			path:    "/v1/oauth2/creds/carol",
+			message: "no credentials returned for 'carol' on mount 'oauth2'",
+		},
+		{
+			name:    "dynamic_aws role missing",
+			config:  map[string]string{"mint_method": "dynamic_aws", "aws_mount": "aws", "role_name": "missing"},
+			path:    "/v1/aws/creds/missing",
+			message: "no credentials returned for role 'missing' on mount 'aws'",
+		},
+		{
+			name:    "dynamic_gcp roleset missing",
+			config:  map[string]string{"mint_method": "dynamic_gcp", "gcp_mount": "gcp", "role_name": "missing"},
+			path:    "/v1/gcp/roleset/missing/token",
+			message: "no credentials returned for role 'missing' on mount 'gcp'",
+		},
+		{
+			name:    "dynamic_ibm role missing",
+			config:  map[string]string{"mint_method": "dynamic_ibm", "ibm_mount": "ibm", "role_name": "missing"},
+			path:    "/v1/ibm/creds/missing",
+			message: "no credentials returned for role 'missing' on mount 'ibm'",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var readPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1/auth/jwt/login" {
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"auth": map[string]interface{}{"client_token": "hvs.child", "accessor": "acc", "lease_duration": 900},
+					})
+					return
+				}
+				readPath = r.URL.Path
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{}})
+			}))
+			defer srv.Close()
+
+			driver := federationDriver(t, srv.URL)
+			spec := &credential.CredSpec{Name: "s", Config: credential.NewConfig(tc.config)}
+			inputs := verifiedInputs()
+			inputs.UserClaims = map[string]string{"sub": "carol"}
+
+			_, _, _, _, err := driver.MintCredentialWithExchange(context.TODO(), spec, inputs)
+			require.Error(t, err)
+			assert.Equal(t, tc.path, readPath)
+			assert.Contains(t, err.Error(), tc.message)
+			status, ok := credential.UpstreamStatus(err)
+			assert.True(t, ok, "missing credentials are a refusal: %v", err)
+			assert.Equal(t, http.StatusNotFound, status)
+		})
+	}
+}
+
 // vaultEnvRecorder is a Vault stand-in that records the headers of the last request
 // and answers a JWT login and any read.
 type vaultEnvRecorder struct {

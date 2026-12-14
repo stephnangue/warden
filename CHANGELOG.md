@@ -7,6 +7,7 @@ All notable changes to Warden are documented in this file.
 ### Fixed
 
 - **A gateway request whose KV secret is missing answers `403` instead of `500`**, for a spec that reads a path or a revision that holds nothing, so clients no longer retry it. It keeps being refused until the secret is stored.
+- **A gateway request whose OAuth grant or dynamic role is missing answers `403` instead of `500`**, for an `hvault` spec with `mint_method` `oauth2`, `dynamic_aws`, `dynamic_gcp` or `dynamic_ibm` whose read returns nothing, such as a person who never connected their account. It keeps being refused until the grant is stored or the role is created.
 
 ## [v0.23.0] — 2026-12-12
 
