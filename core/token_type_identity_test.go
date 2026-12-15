@@ -16,6 +16,9 @@ import (
 
 const identityTestJWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzcGlmZmU6Ly9leGFtcGxlLm9yZy9hcGkifQ.sig"
 
+// nonSVIDTestJWT is a JWT whose subject is no SPIFFE ID ({"sub":"agent-1"}).
+const nonSVIDTestJWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZ2VudC0xIn0.sig"
+
 func TestIdentityTokenType_Metadata(t *testing.T) {
 	meta := identityTokenType.Metadata()
 	assert.Equal(t, "identity_token", meta.Name)
@@ -147,10 +150,13 @@ func TestIdentityToken_CredentialFormatDispatch(t *testing.T) {
 		req         *logical.Request
 		wantErr     string
 	}{
-		{"jwt wants a bearer JWT", "jwt-fmt/", spiffeReqWithCert(cert, ""), "requires a JWT bearer token"},
-		{"kubernetes wants a bearer JWT", "kubernetes-fmt/", spiffeReqWithCert(cert, ""), "requires a JWT bearer token"},
-		{"cert wants a client certificate", "cert-fmt/", &logical.Request{ClientToken: identityTestJWT}, "requires a TLS client certificate"},
-		{"spiffe wants an SVID", "spiffe-fmt/", &logical.Request{}, "requires an X.509-SVID (TLS/forwarded cert) or a JWT-SVID"},
+		{"jwt wants a JWT", "jwt-fmt/", spiffeReqWithCert(cert, ""), `auth method "jwt" at "auth/jwt-fmt/" requires a JWT and the request presents none`},
+		{"kubernetes wants a JWT", "kubernetes-fmt/", spiffeReqWithCert(cert, ""), `auth method "kubernetes" at "auth/kubernetes-fmt/" requires a JWT and the request presents none`},
+		{"jwt refuses a token that is no JWT", "jwt-fmt/", &logical.Request{ClientToken: "wds.not-a-jwt"}, "requires a JWT and the credential presented is not one"},
+		{"cert wants a client certificate", "cert-fmt/", &logical.Request{ClientToken: identityTestJWT}, "requires a TLS client certificate and the request presents none"},
+		{"spiffe wants an SVID", "spiffe-fmt/", &logical.Request{}, "requires a JWT-SVID or an X.509-SVID client certificate and the request presents neither"},
+		{"spiffe refuses a JWT that is no SVID", "spiffe-fmt/", &logical.Request{ClientToken: nonSVIDTestJWT},
+			"requires a JWT-SVID or an X.509-SVID client certificate; the credential presented is not a JWT-SVID and the request presents no certificate"},
 		{"no credential format", "other-fmt/", &logical.Request{ClientToken: identityTestJWT}, `auth method "other" at "auth/other-fmt/" does not support implicit auth`},
 	}
 	for _, tc := range cases {
@@ -172,4 +178,19 @@ func TestIdentityToken_CredentialFormatDispatch(t *testing.T) {
 	entry, backend = core.router.MatchingMountEntryAndBackend(ctx, "auth/never-mounted/")
 	assert.Nil(t, entry)
 	assert.Nil(t, backend)
+}
+
+// A credential passed in explicitly is the user leg's, which only a token can
+// carry: a spiffe mount takes it only as a JWT-SVID, never falling back to the
+// certificate the agent presented.
+func TestTransparentCredentialOf_ExplicitCredential(t *testing.T) {
+	cert, _ := spiffeFakeCert("explicit-cert")
+
+	_, err := transparentCredentialOf(spiffeReqWithCert(cert, ""), nonSVIDTestJWT, logical.CredentialFormatSPIFFE, "spiffe", "auth/users/")
+	require.Error(t, err)
+	assert.Equal(t, `auth method "spiffe" at "auth/users/" requires a JWT-SVID and the credential presented is not one`, err.Error())
+
+	tc, err := transparentCredentialOf(spiffeReqWithCert(cert, ""), identityTestJWT, logical.CredentialFormatSPIFFE, "spiffe", "auth/users/")
+	require.NoError(t, err)
+	assert.Equal(t, "spiffe-jwt", tc.kind)
 }
