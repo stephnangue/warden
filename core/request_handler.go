@@ -2978,12 +2978,21 @@ func (c *Core) handleTransparentAuth(ctx context.Context, req *logical.Request, 
 // response to answer with when it is not (providerImplicitAuthFailure): 400
 // with noRole (the surface's own wording) for a request that selects no role,
 // 401 for any other failure.
+//
+// A failure is logged as a warning, except git's sign-in attempt with an
+// empty password (gitEmptyPasswordAttempt), which every clone, fetch and push
+// makes before git asks its credential helper: that one is logged at debug.
+// The response is the same either way.
 func (c *Core) authenticateImplicitly(ctx context.Context, req *logical.Request, backend logical.Backend, authRole, noRole string) *logical.Response {
 	err := c.handleTransparentAuth(ctx, req, backend, authRole)
 	if err == nil {
 		return nil
 	}
-	c.logger.Warn("implicit authentication failed",
+	log, msg := c.logger.Warn, "implicit authentication failed"
+	if gitEmptyPasswordAttempt(req) {
+		log, msg = c.logger.Debug, "implicit authentication failed: git sent Basic auth with no password; expecting a retry with credentials"
+	}
+	log(msg,
 		logger.Err(err),
 		logger.String("path", req.Path),
 		logger.String("operation", string(req.Operation)),

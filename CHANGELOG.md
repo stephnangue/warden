@@ -8,6 +8,7 @@ All notable changes to Warden are documented in this file.
 
 - **A gateway request whose KV secret is missing answers `403` instead of `500`**, for a spec that reads a path or a revision that holds nothing, so clients no longer retry it. It keeps being refused until the secret is stored.
 - **A gateway request whose OAuth grant or dynamic role is missing answers `403` instead of `500`**, for an `hvault` spec with `mint_method` `oauth2`, `dynamic_aws`, `dynamic_gcp` or `dynamic_ibm` whose read returns nothing, such as a person who never connected their account. It keeps being refused until the grant is stored or the role is created.
+- **Git no longer causes an `implicit authentication failed` warning on every clone, fetch and push.** Git first signs in with an empty password, before it asks its credential helper. That refusal is now logged at debug level. The answer is the same `401` with a Basic challenge, and every other failed sign-in is still a warning.
 
 ## [v0.23.0] — 2026-12-12
 
