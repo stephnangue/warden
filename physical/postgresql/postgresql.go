@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"strconv"
 	"strings"
@@ -375,15 +376,37 @@ const parentPathIndexedQuery = `SELECT EXISTS (SELECT 1 FROM pg_index i` +
 	` JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]` +
 	` WHERE i.indrelid = $1::text::regclass AND i.indisvalid AND a.attname = 'parent_path')`
 
+// createTablesLockKey is the advisory lock key under which nodes create the
+// tables of the storage table named table, one node at a time.
+func createTablesLockKey(table string) int64 {
+	h := fnv.New64a()
+	h.Write([]byte("warden/postgresql/create-tables/" + table))
+	return int64(h.Sum64())
+}
+
+// createTables creates the tables the backend needs, those that are missing.
+//
+// Nodes started together on a new database create them at the same time, and
+// PostgreSQL refuses all but one CREATE ... IF NOT EXISTS of a name, with an
+// error that depends on the timing: a unique violation (23505), "relation
+// already exists" (42P07) or "type already exists" (42710). So a node first
+// takes an advisory lock held until its transaction ends: each node waits for
+// the one before it to commit, and its IF NOT EXISTS then finds the tables.
+// The transaction reads committed, so that its statements after the wait see
+// what that node committed.
 func (m *PostgreSQLBackend) createTables() error {
 	txn, err := m.client.BeginTx(context.TODO(), &sql.TxOptions{
-		Isolation: sql.LevelRepeatableRead,
+		Isolation: sql.LevelReadCommitted,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
 	defer txn.Rollback() //nolint:errcheck
+
+	if _, err := txn.Exec(`SELECT pg_advisory_xact_lock($1)`, createTablesLockKey(m.table)); err != nil {
+		return fmt.Errorf("failed to lock table creation: %w", err)
+	}
 
 	createTableQuery := "CREATE TABLE IF NOT EXISTS " + m.table + " (" +
 		`parent_path TEXT COLLATE "C" NOT NULL,` +
@@ -397,11 +420,6 @@ func (m *PostgreSQLBackend) createTables() error {
 			m.logger.Warn("Skipping table creation as database is marked read-only", "err", err)
 			return nil
 		}
-		if strings.Contains(err.Error(), "SQLSTATE 23505") {
-			m.logger.Warn("Skipping table creation as other processes have already created the table", "err", err)
-			return nil
-		}
-
 		return fmt.Errorf("failed to execute create query: %w", err)
 	}
 
@@ -417,10 +435,6 @@ func (m *PostgreSQLBackend) createTables() error {
 	if !indexed {
 		createIndexQuery := `CREATE INDEX IF NOT EXISTS ` + m.index + ` ON ` + m.table + ` (parent_path);`
 		if _, err := txn.Exec(createIndexQuery); err != nil {
-			if strings.Contains(err.Error(), "SQLSTATE 23505") {
-				m.logger.Warn("Skipping table creation as other processes have already created the index", "err", err)
-				return nil
-			}
 			return fmt.Errorf("failed to create index on table: %w", err)
 		}
 	}
@@ -434,19 +448,11 @@ func (m *PostgreSQLBackend) createTables() error {
 			`  CONSTRAINT ` + m.haTableConstraint + ` PRIMARY KEY (ha_key)` +
 			`);`
 		if _, err := txn.Exec(createTableQuery); err != nil {
-			if strings.Contains(err.Error(), "SQLSTATE 23505") {
-				m.logger.Warn("Skipping table creation as other processes have already created the table", "err", err)
-				return nil
-			}
 			return fmt.Errorf("failed to create ha table: %w", err)
 		}
 	}
 
 	if err := txn.Commit(); err != nil {
-		if strings.Contains(err.Error(), "SQLSTATE 23505") {
-			m.logger.Warn("Skipping table creation as other processes have already created the table", "err", err)
-			return nil
-		}
 		return fmt.Errorf("failed to apply transaction: %w", err)
 	}
 
