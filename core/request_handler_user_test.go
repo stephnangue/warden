@@ -213,12 +213,12 @@ func TestCaptureUserContext(t *testing.T) {
 		assert.Nil(t, req.User)
 	})
 
-	t.Run("cert-format user mount rejected (bearer required)", func(t *testing.T) {
+	t.Run("cert-format user mount rejected (a token required)", func(t *testing.T) {
 		mountStubAuthMethod(t, core, "user-cert/", "cert")
 		req := newReq("agent-tok", nil)
 		err := core.captureUserContext(ctx, req, "auth/user-cert/", nil, userJWT)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "bearer credential")
+		assert.Contains(t, err.Error(), `auth method "cert" at "auth/user-cert/" admits only a TLS client certificate, and a user credential cannot be one`)
 		assert.Nil(t, req.User)
 	})
 
