@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/stephnangue/warden/audit"
 	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -547,4 +549,50 @@ func TestAdmissionLogin_AuditCarriesNoRole(t *testing.T) {
 	assert.Nil(t, resp.Auth.Policies)
 	assert.Nil(t, resp.Auth.Metadata)
 	assert.Equal(t, "agent-2", fmt.Sprint(resp.Data["principal_id"]))
+}
+
+// A refusal at the auth mount names no mount to the caller, who presented no
+// verified credential. The warning in the log names it, with its method, on
+// the gateway and on transparent operations alike.
+func TestAdmissionLogin_RefusalNamesNoMount(t *testing.T) {
+	e := newJWTEnv(t, "")
+	e.mount("agents/", nil)
+	mountGateway(t, e.c, "gw/", &gwProvider{mockTransparentModeProvider{transparentMode: true, autoAuthPath: "auth/agents/"}})
+	setAutoAuthPath(t, e.c, e.ctx, "auth/agents/")
+
+	out := &lockedBuffer{}
+	quiet := e.c.logger
+	e.c.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.WarnLevel, Format: logger.JSONFormat, Outputs: []io.Writer{out}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	t.Cleanup(func() { e.c.logger = quiet })
+
+	for _, tc := range []struct{ name, path, message string }{
+		{"gateway", "gw/gateway/x", "implicit authentication failed"},
+		{"transparent operations", "sys/cred/sources", "transparent operations auth failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(out.String())
+			hr := httptest.NewRequest(http.MethodGet, "/v1/"+tc.path, nil)
+			hr.Header.Set("Authorization", "Bearer wds.not-a-jwt")
+			hr.Header.Set("X-Warden-Role", "reader")
+			resp, _, _ := e.c.handleNonLoginRequest(e.ctx, &logical.Request{Path: tc.path, Operation: logical.ReadOperation, HTTPRequest: hr})
+			require.NotNil(t, resp)
+			require.Error(t, resp.Err)
+			assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+			assert.Contains(t, resp.Err.Error(), "the auth mount requires a JWT and the credential presented is not one")
+			assert.NotContains(t, resp.Err.Error(), "agents")
+			assert.NotContains(t, resp.Err.Error(), `"jwt"`)
+
+			var logged map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(out.String()[before:]), "\n") {
+				var rec map[string]any
+				if json.Unmarshal([]byte(line), &rec) == nil && rec["message"] == tc.message {
+					logged = rec
+				}
+			}
+			require.NotNil(t, logged, "the failure is logged as a warning")
+			assert.Equal(t, "auth/agents/", logged["auth_path"])
+			assert.Equal(t, "jwt", logged["auth_method"])
+		})
+	}
 }

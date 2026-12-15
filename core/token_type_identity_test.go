@@ -150,14 +150,14 @@ func TestIdentityToken_CredentialFormatDispatch(t *testing.T) {
 		req         *logical.Request
 		wantErr     string
 	}{
-		{"jwt wants a JWT", "jwt-fmt/", spiffeReqWithCert(cert, ""), `auth method "jwt" at "auth/jwt-fmt/" requires a JWT and the request presents none`},
-		{"kubernetes wants a JWT", "kubernetes-fmt/", spiffeReqWithCert(cert, ""), `auth method "kubernetes" at "auth/kubernetes-fmt/" requires a JWT and the request presents none`},
+		{"jwt wants a JWT", "jwt-fmt/", spiffeReqWithCert(cert, ""), "the auth mount requires a JWT and the request presents none"},
+		{"kubernetes wants a JWT", "kubernetes-fmt/", spiffeReqWithCert(cert, ""), "the auth mount requires a JWT and the request presents none"},
 		{"jwt refuses a token that is no JWT", "jwt-fmt/", &logical.Request{ClientToken: "wds.not-a-jwt"}, "requires a JWT and the credential presented is not one"},
 		{"cert wants a client certificate", "cert-fmt/", &logical.Request{ClientToken: identityTestJWT}, "requires a TLS client certificate and the request presents none"},
 		{"spiffe wants an SVID", "spiffe-fmt/", &logical.Request{}, "requires a JWT-SVID or an X.509-SVID client certificate and the request presents neither"},
 		{"spiffe refuses a JWT that is no SVID", "spiffe-fmt/", &logical.Request{ClientToken: nonSVIDTestJWT},
 			"requires a JWT-SVID or an X.509-SVID client certificate; the credential presented is not a JWT-SVID and the request presents no certificate"},
-		{"no credential format", "other-fmt/", &logical.Request{ClientToken: identityTestJWT}, `auth method "other" at "auth/other-fmt/" does not support implicit auth`},
+		{"no credential format", "other-fmt/", &logical.Request{ClientToken: identityTestJWT}, "the auth mount does not support implicit auth"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,6 +165,15 @@ func TestIdentityToken_CredentialFormatDispatch(t *testing.T) {
 			err := core.handleTransparentAuth(ctx, tc.req, provider, "api")
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
+
+			// The caller is told no mount; the log names it.
+			method := strings.TrimSuffix(tc.mount, "-fmt/")
+			assert.NotContains(t, err.Error(), tc.mount)
+			assert.NotContains(t, err.Error(), `"`+method+`"`)
+			var refusal *authMountRefusal
+			require.ErrorAs(t, err, &refusal)
+			assert.Equal(t, "auth/"+tc.mount, refusal.path)
+			assert.Equal(t, method, refusal.method)
 		})
 	}
 
@@ -188,7 +197,7 @@ func TestTransparentCredentialOf_ExplicitCredential(t *testing.T) {
 
 	_, err := transparentCredentialOf(spiffeReqWithCert(cert, ""), nonSVIDTestJWT, logical.CredentialFormatSPIFFE, "spiffe", "auth/users/")
 	require.Error(t, err)
-	assert.Equal(t, `auth method "spiffe" at "auth/users/" requires a JWT-SVID and the credential presented is not one`, err.Error())
+	assert.Equal(t, "the auth mount requires a JWT-SVID and the credential presented is not one", err.Error())
 
 	tc, err := transparentCredentialOf(spiffeReqWithCert(cert, ""), identityTestJWT, logical.CredentialFormatSPIFFE, "spiffe", "auth/users/")
 	require.NoError(t, err)
