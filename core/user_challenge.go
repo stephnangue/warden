@@ -161,6 +161,28 @@ func isGitSmartHTTP(req *logical.Request) bool {
 	return githttp.IsSmartHTTPPath(req.Path)
 }
 
+// gitEmptyPasswordAttempt reports whether req is git's sign-in attempt that
+// carries no secret: Basic auth with an empty password on a git smart-HTTP
+// path, and no other agent credential. Git sends it after the
+// credential-less probe and before it asks its credential helper, whether
+// http.emptyAuth is set or not, so it fails on every clone, fetch and push
+// and is no fault of the agent's. Its 401 is what makes git retry with
+// credentials.
+//
+// The Basic username does not matter: with a role ("<role>:") or without one
+// (":", as http.emptyAuth=true sends it), no credential was presented, so
+// there is nothing for an operator to look into. Anything else stays a
+// failure worth a warning: a password that is not a JWT, a JWT that does not
+// verify, a bearer from another slot (ClientToken), or a client certificate
+// that does not log in.
+func gitEmptyPasswordAttempt(req *logical.Request) bool {
+	if req == nil || req.HTTPRequest == nil || req.ClientToken != "" || !isGitSmartHTTP(req) {
+		return false
+	}
+	_, pwd, ok := req.HTTPRequest.BasicAuth()
+	return ok && pwd == "" && extractTransparentClientCert(req) == nil
+}
+
 // exchangeInputError assigns the HTTP status for a token-exchange input
 // resolution failure.
 //
