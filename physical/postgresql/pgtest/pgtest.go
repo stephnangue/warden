@@ -28,6 +28,27 @@ const statementTimeout = "30000"
 func NewBackend(t testing.TB, conf map[string]string) *postgresql.PostgreSQLBackend {
 	t.Helper()
 
+	config := Config(t, conf)
+	backend, err := postgresql.NewPostgreSQLBackend(config, log.NewNullLogger())
+	if err != nil {
+		t.Fatalf("open the PostgreSQL storage %s names: %v", URLEnv, err)
+	}
+	pg := backend.(*postgresql.PostgreSQLBackend)
+	t.Cleanup(func() {
+		if err := pg.Close(); err != nil {
+			t.Errorf("close the PostgreSQL storage: %v", err)
+		}
+	})
+	return pg
+}
+
+// Config returns the config NewBackend opens a backend with: tables of its
+// own, dropped when the test ends, and conf added. The test is skipped when
+// URLEnv isn't set. A test that opens several backends at once opens them with
+// it, since NewBackend fails the test from the goroutine that calls it.
+func Config(t testing.TB, conf map[string]string) map[string]string {
+	t.Helper()
+
 	connURL := databaseURL(t)
 	table := TableName(t)
 	config := map[string]string{
@@ -42,18 +63,7 @@ func NewBackend(t testing.TB, conf map[string]string) *postgresql.PostgreSQLBack
 	// Registered first, so it runs after the backend is closed, and also when
 	// building it fails partway.
 	t.Cleanup(func() { dropTables(t, connURL, config["table"], config["ha_table"]) })
-
-	backend, err := postgresql.NewPostgreSQLBackend(config, log.NewNullLogger())
-	if err != nil {
-		t.Fatalf("open the PostgreSQL storage %s names: %v", URLEnv, err)
-	}
-	pg := backend.(*postgresql.PostgreSQLBackend)
-	t.Cleanup(func() {
-		if err := pg.Close(); err != nil {
-			t.Errorf("close the PostgreSQL storage: %v", err)
-		}
-	})
-	return pg
+	return config
 }
 
 func databaseURL(t testing.TB) string {

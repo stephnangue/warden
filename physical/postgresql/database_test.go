@@ -4,12 +4,18 @@ package postgresql_test
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
+	"sync"
 	"testing"
+	"time"
 
+	log "github.com/hashicorp/go-hclog"
 	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stephnangue/warden/physical/postgresql"
 	"github.com/stephnangue/warden/physical/postgresql/pgtest"
 )
 
@@ -102,4 +108,70 @@ func TestList_PrefixIsLiteral(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Nodes started together on a new database create its tables at the same
+// time. PostgreSQL refuses all but one of their CREATE ... IF NOT EXISTS, with
+// a unique violation or "relation already exists" depending on the timing.
+// Every node starts all the same, on the tables the first one created.
+//
+// The nodes start a few milliseconds apart: started at once, every one but
+// the first gets the unique violation, and the other errors need a node to
+// begin just as another commits.
+func TestCreateTables_NodesStartedTogether(t *testing.T) {
+	// Without the lock, about one round in fifteen fails.
+	const rounds, nodes = 100, 8
+	for round := range rounds {
+		t.Run(fmt.Sprint("round ", round), func(t *testing.T) {
+			conf := pgtest.Config(t, map[string]string{"ha_enabled": "true", "max_parallel": "2"})
+
+			start := make(chan struct{})
+			backends := make([]physical.Backend, nodes)
+			errs := make([]error, nodes)
+			var wg sync.WaitGroup
+			for i := range nodes {
+				wg.Go(func() {
+					<-start
+					time.Sleep(time.Duration(rand.IntN(40)) * time.Millisecond)
+					backends[i], errs[i] = postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger())
+				})
+			}
+			close(start)
+			wg.Wait()
+			for _, b := range backends {
+				if b != nil {
+					t.Cleanup(func() { _ = b.(*postgresql.PostgreSQLBackend).Close() })
+				}
+			}
+			for i, err := range errs {
+				require.NoError(t, err, "node %d", i)
+			}
+
+			// The tables are whole: storage, and the HA lock table.
+			ctx := context.Background()
+			first := backends[0].(*postgresql.PostgreSQLBackend)
+			require.NoError(t, first.Put(ctx, &physical.Entry{Key: "k", Value: []byte("v")}))
+			got, err := backends[nodes-1].Get(ctx, "k")
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			lock, err := first.LockWith("core/lock", "node-1")
+			require.NoError(t, err)
+			held, _, err := lock.Value()
+			require.NoError(t, err)
+			assert.False(t, held)
+		})
+	}
+}
+
+// A node on a read-only database starts, creating nothing: the lock nodes
+// take to create the tables is granted in a read-only transaction.
+func TestCreateTables_ReadOnlyDatabase(t *testing.T) {
+	conf := pgtest.Config(t, nil)
+	conf["connection_url"] += "&default_transaction_read_only=on"
+	backend, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = backend.(*postgresql.PostgreSQLBackend).Close() })
+
+	_, err = backend.Get(context.Background(), "k")
+	require.ErrorContains(t, err, "does not exist", "no table was created")
 }
