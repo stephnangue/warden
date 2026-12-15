@@ -3,14 +3,18 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/helper/httputil"
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -520,4 +524,104 @@ func TestAttachUpstreamUserChallenge(t *testing.T) {
 		challengeTestCore(t, true).attachUpstreamUserChallenge(ctx, req, resp, fmt.Errorf("admin consent is missing"))
 		assert.Empty(t, resp.Headers.Values("WWW-Authenticate"))
 	})
+}
+
+// gitBasicProvider is a gateway provider that reads credentials as the git
+// providers do: the agent's JWT from the Basic password or a Bearer, and the
+// role from the Basic username.
+type gitBasicProvider struct{ mockTransparentModeProvider }
+
+func (p *gitBasicProvider) ExtractTokens(r *http.Request, _ bool) (string, string) {
+	if _, pwd, ok := r.BasicAuth(); ok {
+		return pwd, ""
+	}
+	return logical.StripBearer(r.Header.Get("Authorization")), ""
+}
+
+func (p *gitBasicProvider) GetAuthRoleFromRequest(r *http.Request) string {
+	user, _, _ := r.BasicAuth()
+	return user
+}
+
+// Git's sign-in attempt with an empty Basic password, which it makes on every
+// clone, fetch and push before asking its credential helper, is logged at
+// debug. It is still answered 401 with the Basic challenge, which is what makes
+// git retry with credentials. Every other implicit-auth failure stays a
+// warning.
+func TestImplicitAuthFailure_GitEmptyPasswordLoggedAtDebug(t *testing.T) {
+	e := newJWTEnv(t, "")
+	e.mount("jwt/", nil)
+	mountGateway(t, e.c, "gl/", &gitBasicProvider{mockTransparentModeProvider{transparentMode: true, autoAuthPath: "auth/jwt/"}})
+
+	out := &lockedBuffer{}
+	quiet := e.c.logger
+	e.c.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.DebugLevel, Format: logger.JSONFormat, Outputs: []io.Writer{out}},
+		logger.GatedWriterConfig{InitialState: logger.GateOpen})
+	t.Cleanup(func() { e.c.logger = quiet })
+
+	const gitPath = "gl/gateway/team/notes.git/info/refs"
+	basic := func(user, pwd string) string {
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pwd))
+	}
+
+	// handle serves one request and returns its response and the levels the
+	// implicit-auth failure was logged at.
+	handle := func(t *testing.T, path, authorization string) (*logical.Response, []string) {
+		t.Helper()
+		before := len(out.String())
+		hr := httptest.NewRequest(http.MethodGet, "/v1/"+path, nil)
+		hr.Header.Set("Authorization", authorization)
+		if strings.HasPrefix(authorization, "Bearer ") {
+			hr.Header.Set("X-Warden-Role", "gitlab-developer")
+		}
+		resp, _, _ := e.c.handleNonLoginRequest(e.ctx,
+			&logical.Request{Path: path, Operation: logical.ReadOperation, HTTPRequest: hr, RequestID: "req-1"})
+		require.NotNil(t, resp)
+		require.Error(t, resp.Err)
+
+		var levels []string
+		for _, line := range strings.Split(strings.TrimSpace(out.String()[before:]), "\n") {
+			var entry map[string]any
+			if json.Unmarshal([]byte(line), &entry) != nil {
+				continue
+			}
+			if msg, _ := entry["message"].(string); strings.HasPrefix(msg, "implicit authentication failed") {
+				levels = append(levels, entry["level"].(string))
+				assert.Equal(t, path, entry["path"], "the fields are kept")
+				assert.Equal(t, "read", entry["operation"])
+				assert.Equal(t, "req-1", entry["request_id"])
+			}
+		}
+		return resp, levels
+	}
+
+	for _, tc := range []struct{ name, user string }{
+		{"with a role", "gitlab-developer"},
+		{"without a role", ""},
+	} {
+		t.Run("git sends Basic with an empty password, "+tc.name, func(t *testing.T) {
+			resp, levels := handle(t, gitPath, basic(tc.user, ""))
+			assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+			assert.Equal(t, `Basic realm="warden"`, resp.Headers.Get("WWW-Authenticate"))
+			assert.Equal(t, []string{"debug"}, levels)
+			assert.Contains(t, out.String(), "git sent Basic auth with no password")
+		})
+	}
+
+	warned := []struct{ name, path, authorization string }{
+		{"Basic with an empty password off a git path", "gl/gateway/user", basic("gitlab-developer", "")},
+		{"Basic with an invalid JWT on a git path", gitPath, basic("gitlab-developer", "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.bad-signature")},
+		{"Basic with a password that is no JWT on a git path", gitPath, basic("gitlab-developer", "x")},
+		{"Basic with a JWT and no role on a git path", gitPath, basic("", e.token("agent-1", ""))},
+		{"Bearer with an invalid JWT on a git path", gitPath, "Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.bad-signature"},
+		{"Bearer with an invalid JWT off a git path", "gl/gateway/user", "Bearer eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.bad-signature"},
+		{"Negotiate on a git path", gitPath, "Negotiate YIIBhgYGKwYBBQUCoIIBejCCAXag"},
+	}
+	for _, tc := range warned {
+		t.Run(tc.name+" is a warning", func(t *testing.T) {
+			resp, levels := handle(t, tc.path, tc.authorization)
+			assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+			assert.Equal(t, []string{"warn"}, levels)
+		})
+	}
 }
