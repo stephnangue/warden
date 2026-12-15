@@ -1988,7 +1988,7 @@ func TestHandleTransparentAuth(t *testing.T) {
 
 		err := core.handleTransparentAuth(ctx, req, backend, "terraform")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "requires a JWT bearer token")
+		assert.Contains(t, err.Error(), "requires a JWT and the request presents none")
 	})
 
 	t.Run("returns error for non-JWT non-cert token", func(t *testing.T) {
@@ -2002,7 +2002,7 @@ func TestHandleTransparentAuth(t *testing.T) {
 
 		err := core.handleTransparentAuth(ctx, req, backend, "terraform")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "requires a JWT bearer token")
+		assert.Contains(t, err.Error(), "requires a JWT and the credential presented is not one")
 	})
 
 	t.Run("uses existing JWT token when found in cache", func(t *testing.T) {
@@ -2768,7 +2768,7 @@ func TestTransparentOps_NonStreamingPath(t *testing.T) {
 		require.NotNil(t, resp)
 		assert.True(t, req.Transparent)
 		assert.NotNil(t, resp.Err)
-		assert.Contains(t, resp.Err.Error(), "requires a TLS client certificate")
+		assert.Contains(t, resp.Err.Error(), "requires a TLS client certificate and the request presents none")
 	})
 
 	t.Run("namespace auto_auth_path triggers transparent ops", func(t *testing.T) {

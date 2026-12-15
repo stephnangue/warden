@@ -41,6 +41,12 @@ type transparentCredential struct {
 // It is the one place the key is derived: implicit auth logs in with it, and
 // discovery names a role-less caller's identity with it, so both give one
 // credential the same identity token ID.
+//
+// A refusal names what the mount requires and what the request lacks, never
+// the slot a token rides in: the provider decides that (a Bearer, git's Basic
+// password, an API key header), so "bearer" would mislead a client that sent
+// Basic. A request with no token is told so apart from one whose token is not
+// of the required kind.
 func transparentCredentialOf(req *logical.Request, credential string, format logical.CredentialFormat, mountType, mountPath string) (transparentCredential, error) {
 	explicitCred := credential != ""
 	bearer := credential
@@ -51,17 +57,20 @@ func transparentCredentialOf(req *logical.Request, credential string, format log
 	switch format {
 	case logical.CredentialFormatCert:
 		if explicitCred {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a bearer credential, not a TLS client certificate", mountType, mountPath)
+			return transparentCredential{}, fmt.Errorf("auth method %q at %q admits only a TLS client certificate, and a user credential cannot be one", mountType, mountPath)
 		}
 		clientCert := extractTransparentClientCert(req)
 		if clientCert == nil {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a TLS client certificate", mountType, mountPath)
+			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a TLS client certificate and the request presents none", mountType, mountPath)
 		}
 		return transparentCredential{kind: "cert", key: certFingerprintHex(clientCert.Raw), cert: true}, nil
 
 	case logical.CredentialFormatJWT, logical.CredentialFormatKubernetesJWT:
+		if bearer == "" {
+			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT and the request presents none", mountType, mountPath)
+		}
 		if !strings.HasPrefix(bearer, "eyJ") {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT bearer token", mountType, mountPath)
+			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT and the credential presented is not one", mountType, mountPath)
 		}
 		return transparentCredential{kind: "jwt", key: bearer}, nil
 
@@ -79,12 +88,15 @@ func transparentCredentialOf(req *logical.Request, credential string, format log
 		if explicitCred {
 			// The secondary (user) path is bearer-only; an X.509-SVID can't ride a
 			// header, so a non-SVID credential here is a misconfigured user mount.
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID bearer credential", mountType, mountPath)
+			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID and the credential presented is not one", mountType, mountPath)
 		}
 		if clientCert := extractTransparentClientCert(req); clientCert != nil {
 			return transparentCredential{kind: "spiffe-cert", key: certFingerprintHex(clientCert.Raw), cert: true}, nil
 		}
-		return transparentCredential{}, fmt.Errorf("auth method %q at %q requires an X.509-SVID (TLS/forwarded cert) or a JWT-SVID bearer token", mountType, mountPath)
+		if bearer == "" {
+			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID or an X.509-SVID client certificate and the request presents neither", mountType, mountPath)
+		}
+		return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID or an X.509-SVID client certificate; the credential presented is not a JWT-SVID and the request presents no certificate", mountType, mountPath)
 
 	default:
 		return transparentCredential{}, fmt.Errorf("auth method %q has unsupported credential format %q for implicit auth", mountType, format)

@@ -398,7 +398,7 @@ func TestAccessPath_ImplicitAuth_JWT(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-		assert.Contains(t, resp.Err.Error(), "requires a JWT bearer token")
+		assert.Contains(t, resp.Err.Error(), "requires a JWT and the credential presented is not one")
 		assert.Zero(t, stub.logins.Load())
 	})
 }
@@ -429,7 +429,7 @@ func TestAccessPath_ImplicitAuth_Cert(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-		assert.Contains(t, resp.Err.Error(), "requires a TLS client certificate")
+		assert.Contains(t, resp.Err.Error(), "requires a TLS client certificate and the request presents none")
 	})
 }
 
