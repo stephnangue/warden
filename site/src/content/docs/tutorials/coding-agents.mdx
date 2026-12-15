@@ -1,0 +1,27 @@
+---
+title: "Coding agents"
+description: "Tutorials where a coding agent works in your repositories through Warden, as its own account, under your team's rules, with no token of its own."
+sidebar:
+  label: Overview
+tableOfContents: false
+---
+
+import TutorialCards from '../../../components/TutorialCards.astro';
+
+Let a coding agent work in your repositories through Warden, as its own account, under your team's
+rules, with no token of its own.
+
+<TutorialCards
+  cards={[
+    {
+      title: 'Ship a feature from a GitLab issue',
+      href: '/tutorials/access/gitlab-ship-a-feature/',
+      description:
+        'Let Claude ship a GitLab issue on its own, as its own GitLab account: it merges its parts once their pipelines pass, and a person merges into main.',
+      tags: [
+        { name: 'GitLab', logo: 'gitlab', href: 'https://about.gitlab.com/' },
+        { name: 'OpenTofu', logo: 'opentofu', href: 'https://opentofu.org/' },
+      ],
+    },
+  ]}
+/>

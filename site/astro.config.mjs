@@ -454,6 +454,14 @@ export default defineConfig({
                   ],
                 },
                 {
+                  label: 'Coding agents',
+                  collapsed: true,
+                  items: [
+                    { slug: 'tutorials/coding-agents' },
+                    { slug: 'tutorials/access/gitlab-ship-a-feature' },
+                  ],
+                },
+                {
                   label: 'LLM',
                   collapsed: true,
                   items: [
