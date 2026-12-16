@@ -4,6 +4,7 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -106,6 +107,53 @@ func transparentCredentialOf(req *logical.Request, credential string, format log
 	default:
 		return refuse(fmt.Sprintf("the auth mount's credential format %q is not supported for implicit auth", format))
 	}
+}
+
+// gitCertAgentReady reports whether a git smart-HTTP request that carries no
+// credential in a header, on a path backend passes through unauthenticated, is
+// one implicit auth can admit now rather than git's credential-less probe: the
+// provider's auto_auth_path mount authenticates its client certificate, and it
+// names its role in X-Warden-Role or in the path. Git's first request is then
+// authenticated, and the clone needs no password.
+//
+// Each condition keeps a probe that has to stay one, so that the upstream's
+// challenge brings git back with what the URL carries:
+//   - The role is one the request names (explicitProviderRole). The Basic
+//     username is sent only after a challenge, and it outranks default_role,
+//     so a request with default_role alone might be admitted under a role its
+//     client did not mean.
+//   - The mount has no user_auth_path (userLeg): there the challenge is what
+//     brings the user's credential in the Basic password.
+//   - The certificate is the one implicit auth reads, never a header: the
+//     cert forwarding middleware keeps a certificate from the TLS handshake or
+//     one a trusted proxy forwarded, and nothing else. A cert mount reads no
+//     other credential, so it admits either just as git's retry would. A
+//     spiffe mount prefers a JWT-SVID, which git sends only on the retry, so
+//     there only a certificate from a handshake counts: one a proxy forwards,
+//     usually a mesh sidecar's, never displaces it.
+//   - The path is a git smart-HTTP path. A provider's static unauthenticated
+//     paths are public, and stay so behind mTLS.
+//
+// The credential is derived as the login derives it (transparentCredentialOf),
+// at the path the login resolves, so the two cannot disagree. The cheap checks
+// run first: a request that is not git's, or carries no certificate, costs a
+// path match and a context read.
+func (c *Core) gitCertAgentReady(ctx context.Context, req *logical.Request, backend logical.Backend, userLeg bool) bool {
+	if userLeg || !isGitSmartHTTP(req) || extractTransparentClientCert(req) == nil {
+		return false
+	}
+	if !implicitAuthApplies(req, backend) || explicitProviderRole(req, backend) == "" {
+		return false
+	}
+	mount, ok := strings.CutPrefix(backend.(logical.TransparentModeProvider).GetAutoAuthPath(), authRoutePrefix)
+	if !ok {
+		return false
+	}
+	tc, _, err := c.transparentCredentialAt(ctx, req, mount)
+	if err != nil || !tc.cert {
+		return false
+	}
+	return tc.kind != "spiffe-cert" || certFromHandshake(req)
 }
 
 // authMountRefusal is implicit auth refused at an auth mount. Its message is

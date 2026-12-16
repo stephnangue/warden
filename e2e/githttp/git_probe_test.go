@@ -4,6 +4,7 @@ package githttp
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -22,6 +23,12 @@ func basicAuth(user, pass string) string {
 // gitURL is the full smart-HTTP probe URL for the fixture repository.
 func gitURL() string {
 	return h.NodeURL(leaderPort) + "/v1/" + h.GitSmartHTTPPath()
+}
+
+// gitRoleURL is gitURL with role in the path.
+func gitRoleURL(role string) string {
+	return fmt.Sprintf("%s/v1/%s/role/%s/gateway/%s.git/info/refs?service=git-upload-pack",
+		h.NodeURL(leaderPort), h.GitMount, role, h.GitRepo)
 }
 
 // certHeaders presents the agent as a client certificate.
@@ -53,6 +60,55 @@ func TestGitProbePassesThroughUnderCertAgent(t *testing.T) {
 	require.Len(t, reqs, 1, "the probe must reach the upstream exactly once")
 	assert.Empty(t, reqs[0].Authorization,
 		"a passthrough probe mints nothing and must inject nothing")
+
+	// The role in the path does not change that on this mount, which has a
+	// user leg: the challenge is what brings git back with the user in the
+	// Basic password, so a certificate agent is still passed through.
+	upstream.Reset()
+	status, body, respHeaders = h.DoRequestWithResponseHeaders(t, "GET",
+		gitRoleURL(h.GitAgentCertRole), certHeaders(t), "")
+	require.Equal(t, http.StatusUnauthorized, status,
+		"on a mount with a user leg the probe must still draw the upstream's challenge: %s", string(body))
+	assert.Contains(t, http.Header(respHeaders).Get("WWW-Authenticate"), "Basic")
+	reqs = upstream.Requests()
+	require.Len(t, reqs, 1)
+	assert.Empty(t, reqs[0].Authorization)
+}
+
+// TestGitCertAgentWithRoleIsAuthenticated covers a certificate agent that names
+// its role, off the user leg. Its git requests carry no Authorization, as git
+// sends none until it is challenged, and need none: Warden authenticates the
+// certificate on the first request, which reaches the upstream with the
+// minted credential. A clone then needs no password.
+func TestGitCertAgentWithRoleIsAuthenticated(t *testing.T) {
+	ensureEnv(t)
+	defer restoreEnv(t)
+
+	h.SetGitAgentPath(t, leaderPort, upstream.URL, "auth/cert/", "", "")
+
+	for _, tc := range []struct {
+		name, url string
+		headers   map[string]string
+	}{
+		{"role in the path", gitRoleURL(h.GitAgentCertRole), certHeaders(t)},
+		{"role in X-Warden-Role", gitURL(), func() map[string]string {
+			headers := certHeaders(t)
+			headers["X-Warden-Role"] = h.GitAgentCertRole
+			return headers
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream.Reset()
+			status, body := h.DoRequest(t, "GET", tc.url, tc.headers, "")
+			require.Equal(t, http.StatusOK, status,
+				"a certificate agent that names its role must be served on git's first request: %s", string(body))
+
+			reqs := upstream.Requests()
+			require.Len(t, reqs, 1, "the request must reach the upstream once, without a challenge round trip")
+			assert.Equal(t, basicAuth("x-access-token", h.GitPAT), reqs[0].Authorization,
+				"the upstream must receive the credential minted for the role")
+		})
+	}
 }
 
 // TestGitSecondPassMintsAndWithholdsUserCredential covers the retry git makes

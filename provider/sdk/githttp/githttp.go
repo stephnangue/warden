@@ -218,6 +218,14 @@ func BuildHooks(opts Options) Hooks {
 	// 401, which is the honest answer. A certificate agent presenting a user
 	// credential no longer reaches here at all — the extracted user stops it
 	// at the gate.
+	//
+	// A certificate agent that names its role, in X-Warden-Role or in the
+	// path, is not passed through either, though this hook still says true for
+	// it: core authenticates it on git's first request, which then needs no
+	// password. Core decides that case because only core knows what the hook
+	// cannot see — whether the provider's auth mount reads the certificate,
+	// and whether the mount carries a user leg, whose credential only the
+	// challenge brings.
 	isUnauthenticatedGitProbe := func(r *http.Request, path string) bool {
 		if r == nil || r.Header.Get("Authorization") != "" {
 			return false
