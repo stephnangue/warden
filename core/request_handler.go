@@ -1168,12 +1168,19 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 					if errors.Is(err, errNoImplicitCredential) || errors.Is(err, errNoRoleSelected) {
 						log = c.logger.Debug
 					}
-					log("transparent operations auth failed",
+					fields := []logger.TypedField{
 						logger.Err(err),
 						logger.String("path", req.Path),
 						logger.String("auth_namespace", ns.Path),
-						logger.String("auth_path", named),
-					)
+					}
+					// A refusal at the mount names it, with its method;
+					// anything else, the path the namespace names.
+					if mount := authMountFields(err); mount != nil {
+						fields = append(fields, mount...)
+					} else {
+						fields = append(fields, logger.String("auth_path", named))
+					}
+					log("transparent operations auth failed", fields...)
 					return implicitAuthFailure(err, noRoleOperationsMessage(req)), nil, nil
 				}
 			}
@@ -1340,11 +1347,11 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		// CheckToken, minting, and audit entirely.
 		if !req.StreamUnauthenticated {
 			if err := c.captureUserContext(ctx, req, userAuthPath, userAuthRefusal, userCred); err != nil {
-				c.logger.Warn("secondary user authentication failed",
+				c.logger.Warn("secondary user authentication failed", append([]logger.TypedField{
 					logger.Err(err),
 					logger.String("path", req.Path),
 					logger.String("request_id", req.RequestID),
-				)
+				}, authMountFields(err)...)...)
 				return c.userCaptureFailure(ctx, req, err), nil, nil
 			}
 		}
@@ -2992,12 +2999,13 @@ func (c *Core) authenticateImplicitly(ctx context.Context, req *logical.Request,
 	if gitEmptyPasswordAttempt(req) {
 		log, msg = c.logger.Debug, "implicit authentication failed: git sent Basic auth with no password; expecting a retry with credentials"
 	}
-	log(msg,
+	fields := append([]logger.TypedField{
 		logger.Err(err),
 		logger.String("path", req.Path),
 		logger.String("operation", string(req.Operation)),
 		logger.String("request_id", req.RequestID),
-	)
+	}, authMountFields(err)...)
+	log(msg, fields...)
 	return providerImplicitAuthFailure(req, err, noRole)
 }
 
@@ -3517,7 +3525,7 @@ func (c *Core) resolveTransparentIdentity(ctx context.Context, req *logical.Requ
 	// accessor folded into the cache key.
 	authMountEntry, authBackend := c.router.MatchingMountEntryAndBackend(ctx, autoAuthPath)
 	if authMountEntry == nil {
-		return nil, false, fmt.Errorf("no auth mount registered at %q for implicit auth", autoAuthPath)
+		return nil, false, refusedAt("", autoAuthPath, "no auth mount is registered where implicit auth is configured")
 	}
 	mountAccessor := authMountEntry.Accessor
 
@@ -3526,7 +3534,7 @@ func (c *Core) resolveTransparentIdentity(ctx context.Context, req *logical.Requ
 	// to credential-format sniffing.
 	formatProvider, ok := authBackend.(logical.CredentialFormatProvider)
 	if !ok {
-		return nil, false, fmt.Errorf("auth method %q at %q does not support implicit auth", authMountEntry.Type, autoAuthPath)
+		return nil, false, refusedAt(authMountEntry.Type, autoAuthPath, "the auth mount does not support implicit auth")
 	}
 	credentialFormat := formatProvider.CredentialFormat()
 

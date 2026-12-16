@@ -218,7 +218,7 @@ func TestCaptureUserContext(t *testing.T) {
 		req := newReq("agent-tok", nil)
 		err := core.captureUserContext(ctx, req, "auth/user-cert/", nil, userJWT)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), `auth method "cert" at "auth/user-cert/" admits only a TLS client certificate, and a user credential cannot be one`)
+		assert.Equal(t, "user authentication failed: the auth mount admits only a TLS client certificate, and a user credential cannot be one", err.Error())
 		assert.Nil(t, req.User)
 	})
 

@@ -6,10 +6,12 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
 	spiffelib "github.com/stephnangue/warden/auth/spiffe"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -46,31 +48,34 @@ type transparentCredential struct {
 // the slot a token rides in: the provider decides that (a Bearer, git's Basic
 // password, an API key header), so "bearer" would mislead a client that sent
 // Basic. A request with no token is told so apart from one whose token is not
-// of the required kind.
+// of the required kind. It names no mount (authMountRefusal).
 func transparentCredentialOf(req *logical.Request, credential string, format logical.CredentialFormat, mountType, mountPath string) (transparentCredential, error) {
 	explicitCred := credential != ""
 	bearer := credential
 	if bearer == "" {
 		bearer = req.ClientToken
 	}
+	refuse := func(msg string) (transparentCredential, error) {
+		return transparentCredential{}, refusedAt(mountType, mountPath, msg)
+	}
 
 	switch format {
 	case logical.CredentialFormatCert:
 		if explicitCred {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q admits only a TLS client certificate, and a user credential cannot be one", mountType, mountPath)
+			return refuse("the auth mount admits only a TLS client certificate, and a user credential cannot be one")
 		}
 		clientCert := extractTransparentClientCert(req)
 		if clientCert == nil {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a TLS client certificate and the request presents none", mountType, mountPath)
+			return refuse("the auth mount requires a TLS client certificate and the request presents none")
 		}
 		return transparentCredential{kind: "cert", key: certFingerprintHex(clientCert.Raw), cert: true}, nil
 
 	case logical.CredentialFormatJWT, logical.CredentialFormatKubernetesJWT:
 		if bearer == "" {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT and the request presents none", mountType, mountPath)
+			return refuse("the auth mount requires a JWT and the request presents none")
 		}
 		if !strings.HasPrefix(bearer, "eyJ") {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT and the credential presented is not one", mountType, mountPath)
+			return refuse("the auth mount requires a JWT and the credential presented is not one")
 		}
 		return transparentCredential{kind: "jwt", key: bearer}, nil
 
@@ -88,19 +93,49 @@ func transparentCredentialOf(req *logical.Request, credential string, format log
 		if explicitCred {
 			// The secondary (user) path is bearer-only; an X.509-SVID can't ride a
 			// header, so a non-SVID credential here is a misconfigured user mount.
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID and the credential presented is not one", mountType, mountPath)
+			return refuse("the auth mount requires a JWT-SVID and the credential presented is not one")
 		}
 		if clientCert := extractTransparentClientCert(req); clientCert != nil {
 			return transparentCredential{kind: "spiffe-cert", key: certFingerprintHex(clientCert.Raw), cert: true}, nil
 		}
 		if bearer == "" {
-			return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID or an X.509-SVID client certificate and the request presents neither", mountType, mountPath)
+			return refuse("the auth mount requires a JWT-SVID or an X.509-SVID client certificate and the request presents neither")
 		}
-		return transparentCredential{}, fmt.Errorf("auth method %q at %q requires a JWT-SVID or an X.509-SVID client certificate; the credential presented is not a JWT-SVID and the request presents no certificate", mountType, mountPath)
+		return refuse("the auth mount requires a JWT-SVID or an X.509-SVID client certificate; the credential presented is not a JWT-SVID and the request presents no certificate")
 
 	default:
-		return transparentCredential{}, fmt.Errorf("auth method %q has unsupported credential format %q for implicit auth", mountType, format)
+		return refuse(fmt.Sprintf("the auth mount's credential format %q is not supported for implicit auth", format))
 	}
+}
+
+// authMountRefusal is implicit auth refused at an auth mount. Its message is
+// what the caller is told and names no mount: the caller has presented no
+// verified credential, so the mount's method and path are for the operator,
+// who reads them in the log (authMountFields).
+type authMountRefusal struct {
+	method, path, msg string
+}
+
+func (e *authMountRefusal) Error() string { return e.msg }
+
+// refusedAt is a refusal with the message msg at the auth mount of the given
+// method ("" when there is no mount) and path.
+func refusedAt(method, path, msg string) error {
+	return &authMountRefusal{method: method, path: path, msg: msg}
+}
+
+// authMountFields returns the log fields naming the auth mount err refuses at
+// (authMountRefusal), or nil when it is no such refusal.
+func authMountFields(err error) []logger.TypedField {
+	var r *authMountRefusal
+	if !errors.As(err, &r) {
+		return nil
+	}
+	fields := []logger.TypedField{logger.String("auth_path", r.path)}
+	if r.method != "" {
+		fields = append(fields, logger.String("auth_method", r.method))
+	}
+	return fields
 }
 
 // certFingerprintHex is the hex SHA-256 of a certificate's DER bytes.

@@ -2047,9 +2047,14 @@ func TestHandleTransparentAuth(t *testing.T) {
 		}
 
 		err := core.handleTransparentAuth(ctx, req, backend, "terraform")
-		// Should fail with the new mount-existence guard
+		// Should fail with the new mount-existence guard, naming the path to
+		// the log only.
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no auth mount registered")
+		assert.Equal(t, "no auth mount is registered where implicit auth is configured", err.Error())
+		var refusal *authMountRefusal
+		require.ErrorAs(t, err, &refusal)
+		assert.Equal(t, "auth/never-mounted/", refusal.path)
+		assert.Empty(t, refusal.method, "there is no mount, so no method")
 	})
 }
 

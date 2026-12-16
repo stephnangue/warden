@@ -226,11 +226,15 @@ func TestAccessBackend_ImplicitAuth(t *testing.T) {
 			t.Fatalf("clear auto_auth_path (status %d): %s", status, body)
 		}
 		// The request falls to root's auto_auth_path, the e2e operator's
-		// cert mount, which admits no JWT.
+		// cert mount, which admits no JWT. The refusal says what that mount
+		// requires, and doesn't name it.
 		status, body := accessRequest(t, leader, "?role="+accessRole,
 			map[string]string{"Authorization": "Bearer " + jwt})
-		if status != 401 || !strings.Contains(string(body), h.OperatorMount) {
+		if status != 401 || !strings.Contains(string(body), "requires a TLS client certificate") {
 			t.Fatalf("expected 401 from root's auto_auth_path, got %d: %s", status, body)
+		}
+		if strings.Contains(string(body), h.OperatorMount) {
+			t.Fatalf("the refusal names the auth mount: %s", body)
 		}
 	})
 }
