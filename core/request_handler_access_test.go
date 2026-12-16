@@ -37,7 +37,8 @@ const accessTestJWT = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZ2VudC0x
 // (unless refuse is set) as the subject agent-1, with no role: the role is
 // granted per request by a group. A "jwt" mount logs in the bearer JWT; a
 // "cert" mount logs in the forwarded client certificate by fingerprint, as the
-// real methods key their tokens.
+// real methods key their tokens; a "spiffe" mount, a JWT-SVID when one is
+// presented and the certificate otherwise.
 type loginStub struct {
 	mountType string
 	naming    *logical.MountFacts
@@ -67,8 +68,10 @@ func (b *loginStub) HandleRequest(_ context.Context, req *logical.Request) (*log
 		},
 	}
 	auth.TokenType = TypeIdentityToken
-	switch b.mountType {
-	case "cert":
+	jwt, _ := req.Data["jwt"].(string)
+	switch {
+	// A "spiffe" mount takes the X.509-SVID when no JWT-SVID was presented.
+	case b.mountType == "cert", b.mountType == "spiffe" && jwt == "":
 		cert := listener.ForwardedClientCert(req.HTTPRequest.Context())
 		if cert == nil {
 			return logical.ErrorResponse(logical.ErrBadRequest("no client certificate")), nil
@@ -76,7 +79,7 @@ func (b *loginStub) HandleRequest(_ context.Context, req *logical.Request) (*log
 		sum := sha256.Sum256(cert.Raw)
 		auth.ClientToken = hex.EncodeToString(sum[:])
 	default:
-		auth.ClientToken, _ = req.Data["jwt"].(string)
+		auth.ClientToken = jwt
 	}
 	return &logical.Response{StatusCode: http.StatusOK, Auth: auth, Data: map[string]any{}}, nil
 }
@@ -84,8 +87,11 @@ func (b *loginStub) HandleRequest(_ context.Context, req *logical.Request) (*log
 // CredentialFormat takes the credential from the request as the real auth
 // method of the stub's type does.
 func (b *loginStub) CredentialFormat() logical.CredentialFormat {
-	if b.mountType == "cert" {
+	switch b.mountType {
+	case "cert":
 		return logical.CredentialFormatCert
+	case "spiffe":
+		return logical.CredentialFormatSPIFFE
 	}
 	return logical.CredentialFormatJWT
 }

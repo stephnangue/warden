@@ -272,8 +272,10 @@ opening request passes through and the upstream issues that challenge;
 where it arrives on X-Warden-Agent-Token, Warden issues it, since that
 request carries no Basic username to resolve a role from. Either way
 Git retries with the role in the username and the user identity in the
-password. Setting X-Warden-Role or the mount's default_role lets the
-first request succeed outright and skips the round trip.
+password. An X-Warden-Agent-Token request that already selects its role
+(X-Warden-Role, the path, or default_role) succeeds on the first
+request instead, without a user; where the role's credential needs one,
+Warden's 401 brings Git back with it.
 
 Keep credentials out of the clone URL. Git writes the remote verbatim
 into .git/config, so anything embedded there persists in plaintext in
@@ -292,10 +294,18 @@ role then shares one cache entry:
 
   git clone https://<warden-addr>/v1/gitlab/role/<agent-role>/gateway/...
 
-A cert-authenticated client with no user identity still has to put
-something in the password slot, since Git requires one for Basic
-auth. Any non-JWT value is treated as that placeholder and ignored,
-so the request proceeds with the agent alone:
+A cert-authenticated client that names its role in the path or in
+X-Warden-Role needs no credentials at all on a mount without
+user_auth_path: Warden authenticates the certificate on Git's first
+request. On a spiffe mount the X.509-SVID must come from Warden's own
+TLS handshake with a client outside trusted_proxies:
+
+  git clone https://<warden-addr>/v1/gitlab/role/<agent-role>/gateway/<group>/<repo>.git
+
+Otherwise Git is challenged, and a cert-authenticated client with no
+user identity still has to put something in the password slot, since
+Git requires one for Basic auth. Any non-JWT value is treated as that
+placeholder and ignored, so the request proceeds with the agent alone:
 
   git clone https://<agent-role>:x@<warden-addr>/v1/...
 

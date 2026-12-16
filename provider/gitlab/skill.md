@@ -212,9 +212,12 @@ headers carry through to follow-up operations automatically.
   `/role/<r>/` > Basic Auth username (Git smart-HTTP only) >
   `default_role`. Per-clone role selection via the username works even
   when a mount-level `default_role` is set.
-- **Cert-auth clients** still need a non-empty Basic Auth password
-  (Git protocol requirement). Any placeholder works; the placeholder is
-  never sent to the JWT validator when `X-SSL-Client-Cert` is present.
+- **Cert-auth clients** need no credentials in the clone URL when the
+  role is in it, as in your role's `url`:
+  `git clone "$WARDEN_ADDR<gateway-url><group>/<repo>.git"`. If Git
+  still asks for a username, put the role and any placeholder password
+  in the URL (`<role>:x@`): Git requires a non-empty Basic Auth
+  password once it is challenged.
 - **Body size**: large pushes need `git_max_body_size` raised on the
   mount (default 2 GiB, max 10 GiB), and the mount `timeout` raised to
   match. Only the operator can raise them.

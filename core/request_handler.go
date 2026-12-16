@@ -1312,6 +1312,12 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		// Authorization and needs the upstream's challenge to learn to retry
 		// with one. Providers declaring unauthenticated paths must therefore
 		// surface Authorization-borne user credentials from ExtractTokens.
+		//
+		// A client certificate is a credential too when the provider's auth
+		// mount reads it and the request names its role: git's request is then
+		// authenticated rather than passed through, and needs no password
+		// (gitCertAgentReady). A certificate alone is not: for git the role
+		// rides in the Basic username, which only a challenge brings.
 		if req.ClientToken == "" && userCred == "" {
 			if tmp, ok := matchingBackend.(logical.TransparentModeProvider); ok {
 				relativePath := req.Path
@@ -1319,10 +1325,16 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 					relativePath = strings.TrimPrefix(req.Path, req.MountPoint)
 				}
 				if tmp.IsUnauthenticatedPath(req.HTTPRequest, relativePath) {
-					req.StreamUnauthenticated = true
-					c.logger.Trace("unauthenticated streaming request",
-						logger.String("path", req.Path),
-					)
+					if c.gitCertAgentReady(ctx, req, matchingBackend, userLeg) {
+						c.logger.Trace("git request carries a certificate agent and names its role: authenticating it rather than passing it through",
+							logger.String("path", req.Path),
+						)
+					} else {
+						req.StreamUnauthenticated = true
+						c.logger.Trace("unauthenticated streaming request",
+							logger.String("path", req.Path),
+						)
+					}
 				}
 			}
 		}
@@ -2832,15 +2844,26 @@ func stripBearer(authHeader string) string {
 // has an auth config, and the path is a gateway path.
 // The role may be empty if no role is in the URL and no default role is configured.
 func (c *Core) isTransparentRequest(req *logical.Request, backend logical.Backend) (bool, string) {
+	if !implicitAuthApplies(req, backend) {
+		return false, ""
+	}
+	return true, providerRole(req, backend)
+}
+
+// implicitAuthApplies reports whether backend authenticates req implicitly:
+// the backend supports implicit auth, has an auth config, the path is on its
+// transparent surface, and the request presents no explicit X-Warden-Token.
+// It reads no role (isTransparentRequest does).
+func implicitAuthApplies(req *logical.Request, backend logical.Backend) bool {
 	// Check if backend supports implicit auth
 	tmp, ok := backend.(logical.TransparentModeProvider)
 	if !ok {
-		return false, ""
+		return false
 	}
 
 	// Check if auth config is set
 	if !tmp.IsTransparentMode() {
-		return false, ""
+		return false
 	}
 
 	// Get the path relative to the mount point for pattern matching
@@ -2854,7 +2877,7 @@ func (c *Core) isTransparentRequest(req *logical.Request, backend logical.Backen
 	// Check if this path should trigger transparent auth (delegated to the backend).
 	// Streaming backends match gateway paths; access backends match access/ paths.
 	if !tmp.IsTransparentPath(relativePath) {
-		return false, ""
+		return false
 	}
 
 	// Explicit X-Warden-Token means the client wants explicit auth — skip
@@ -2867,11 +2890,7 @@ func (c *Core) isTransparentRequest(req *logical.Request, backend logical.Backen
 	// would fail every fresh credential presented on that header. An agent
 	// holding an opaque session token has no reason to use it: X-Warden-Token
 	// already frees Authorization for the user under extraction rule 1.
-	if req.HTTPRequest != nil && req.HTTPRequest.Header.Get(logical.HeaderWardenToken) != "" {
-		return false, ""
-	}
-
-	return true, providerRole(req, backend)
+	return req.HTTPRequest == nil || req.HTTPRequest.Header.Get(logical.HeaderWardenToken) == ""
 }
 
 // providerRole returns the role a request on a provider's surface asks for.
@@ -2885,38 +2904,52 @@ func (c *Core) isTransparentRequest(req *logical.Request, backend logical.Backen
 // access backends. The provider decides what counts; a backend that is no
 // TransparentModeProvider encodes none, so only the header selects a role.
 func providerRole(req *logical.Request, backend logical.Backend) string {
-	var authRole string
-	if tmp, ok := backend.(logical.TransparentModeProvider); ok {
-		relativePath := req.Path
-		if req.MountPoint != "" {
-			relativePath = strings.TrimPrefix(req.Path, req.MountPoint)
-		}
-		authRole = tmp.GetAuthRole(relativePath, req)
+	if role := explicitProviderRole(req, backend); role != "" {
+		return role
+	}
+	tmp, ok := backend.(logical.TransparentModeProvider)
+	if !ok {
+		return ""
+	}
 
-		// Provider transparent extractor: SigV4 Authorization header (AWS,
-		// Alibaba Cloud), Basic Auth username (Git smart-HTTP), etc.
-		if authRole == "" && req.HTTPRequest != nil {
-			if ext, ok := backend.(logical.TransparentAuthRoleExtractor); ok {
-				authRole = ext.GetAuthRoleFromRequest(req.HTTPRequest)
+	// Provider transparent extractor: SigV4 Authorization header (AWS,
+	// Alibaba Cloud), Basic Auth username (Git smart-HTTP), etc.
+	if req.HTTPRequest != nil {
+		if ext, ok := backend.(logical.TransparentAuthRoleExtractor); ok {
+			if role := ext.GetAuthRoleFromRequest(req.HTTPRequest); role != "" {
+				return role
 			}
 		}
-
-		// Provider default_role.
-		if authRole == "" {
-			authRole = tmp.GetDefaultAuthRole()
-		}
 	}
 
-	// X-Warden-Role header overrides everything. HandleRequest also rewrites
-	// the role segment of req.Path to match (see applyRoleHeader), so the auth
-	// resolver and the streaming backend always agree on which role is in
-	// force.
+	// Provider default_role.
+	return tmp.GetDefaultAuthRole()
+}
+
+// explicitProviderRole returns the role a request on a provider's surface
+// names itself: X-Warden-Role, else its request-encoded role. It is
+// providerRole without the provider's fallbacks, the transparent extractor and
+// default_role, or "" when the request names none.
+//
+// X-Warden-Role overrides everything. HandleRequest also rewrites the role
+// segment of req.Path to match (see applyRoleHeader), so the auth resolver and
+// the streaming backend always agree on which role is in force; a path with no
+// role segment keeps none, so the header is read here as well.
+func explicitProviderRole(req *logical.Request, backend logical.Backend) string {
 	if req.HTTPRequest != nil {
 		if headerRole := req.HTTPRequest.Header.Get("X-Warden-Role"); headerRole != "" {
-			authRole = headerRole
+			return headerRole
 		}
 	}
-	return authRole
+	tmp, ok := backend.(logical.TransparentModeProvider)
+	if !ok {
+		return ""
+	}
+	relativePath := req.Path
+	if req.MountPoint != "" {
+		relativePath = strings.TrimPrefix(req.Path, req.MountPoint)
+	}
+	return tmp.GetAuthRole(relativePath, req)
 }
 
 // operationsRole returns the role a request off a provider's transparent
