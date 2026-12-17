@@ -777,6 +777,38 @@ func TestParseRequestBody(t *testing.T) {
 		assert.Equal(t, "from-body", req.Data["query"])
 	})
 
+	// A forwarded request's query string reaches the upstream as received, so
+	// Go must read all of it.
+	t.Run("forwarded request refuses a query string Go can't read in full", func(t *testing.T) {
+		for _, tc := range []struct{ name, method, query string }{
+			{"a semicolon", http.MethodPost, "x=1;channel=a"},
+			{"a bad escape, on a read", http.MethodGet, "channel=%zz"},
+			{"over the parameter cap", http.MethodPost, strings.Repeat("a=1&", 10000) + "channel=a"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				httpReq := httptest.NewRequest(tc.method, "/v1/slack/gateway/chat.postMessage?"+tc.query, strings.NewReader(`{"text": "hi"}`))
+				httpReq.Header.Set("Content-Type", "application/json")
+				err := core.parseRequestBodyLimit(&logical.Request{HTTPRequest: httpReq}, maxRequestBodySize, true)
+				require.ErrorIs(t, err, errQueryNotRead)
+			})
+		}
+	})
+
+	t.Run("forwarded request reads an escaped semicolon as part of a value", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodGet, "/v1/slack/gateway/conversations.history?channel=a%3Bb", nil)
+		req := &logical.Request{HTTPRequest: httpReq}
+		require.NoError(t, core.parseRequestBodyLimit(req, maxRequestBodySize, true))
+		assert.Equal(t, "a;b", req.Data["channel"])
+	})
+
+	t.Run("request to Warden itself keeps what Go reads of its query string", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/test?x=1;channel=a&page=2", strings.NewReader(`{"name": "n"}`))
+		httpReq.Header.Set("Content-Type", "application/json")
+		req := &logical.Request{HTTPRequest: httpReq}
+		require.NoError(t, core.parseRequestBody(req))
+		assert.Equal(t, map[string]any{"page": "2", "name": "n"}, req.Data)
+	})
+
 	t.Run("binary content type skips body parsing", func(t *testing.T) {
 		httpReq := httptest.NewRequest(http.MethodPost, "/v1/test", strings.NewReader("binary data"))
 		httpReq.Header.Set("Content-Type", "application/octet-stream")
@@ -2491,6 +2523,46 @@ func TestHandleNonLoginRequest_StreamingBodyParsing(t *testing.T) {
 		assert.True(t, req.Streamed)
 		// Data map is initialized (for query params) but binary body is not parsed into it
 		assert.Empty(t, req.Data)
+	})
+
+	t.Run("streaming request whose query string Go can't read in full is refused", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/vault/gateway/v1/secret/data/mykey?x=1;version=2", strings.NewReader(`{"key": "value"}`))
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("X-Vault-Token", "test-token")
+		req := &logical.Request{
+			Path:        "vault/gateway/v1/secret/data/mykey",
+			Operation:   logical.CreateOperation,
+			HTTPRequest: httpReq,
+		}
+
+		resp, _, _ := core.handleNonLoginRequest(ctx, req)
+		require.NotNil(t, resp)
+		require.Error(t, resp.Error())
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Error()))
+		assert.Contains(t, resp.Error().Error(), "query string can't be read in full")
+	})
+
+	t.Run("streaming request to a backend that parses nothing is not checked", func(t *testing.T) {
+		noParse := &MountEntry{
+			Path: "noparse/", Type: "mcp", Class: mountClassProvider,
+			UUID: "noparse-uuid", Accessor: "mcp_12345678",
+			NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace,
+		}
+		require.NoError(t, core.router.Mount("noparse/", &mockStreamBodyParserBackend{}, noParse, &mockBarrierView{prefix: "provider/noparse-uuid/"}))
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/noparse/gateway/x?x=1;version=2", strings.NewReader(`{"key": "value"}`))
+		httpReq.Header.Set("Content-Type", "application/json")
+		req := &logical.Request{
+			Path:        "noparse/gateway/x",
+			Operation:   logical.CreateOperation,
+			HTTPRequest: httpReq,
+		}
+
+		resp, _, _ := core.handleNonLoginRequest(ctx, req)
+		assert.True(t, req.Streamed)
+		assert.Empty(t, req.Data, "nothing from the URL reaches policy")
+		if resp != nil && resp.Error() != nil {
+			assert.NotContains(t, resp.Error().Error(), "query string")
+		}
 	})
 }
 
