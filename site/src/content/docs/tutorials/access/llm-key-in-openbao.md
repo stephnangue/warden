@@ -13,7 +13,7 @@ to the request. Then you try what the agent may not do, and see who refuses each
 
 DeepSeek is the example. **The same setup works for any LLM platform that only takes a key**: Mistral
 and Cohere, which Warden has providers for, and the others it reaches with its generic `rest`
-provider (Groq, Together AI, Fireworks AI, xAI, Perplexity, OpenRouter…).
+provider (Groq, Together AI, Fireworks AI, xAI, OpenRouter…).
 [Other platforms](#other-platforms) says what changes.
 
 Terraform sets up both sides, OpenBao and Warden.
@@ -466,7 +466,7 @@ segment of the paths in OpenBao.
 |---|---|---|
 | **Mistral** | `type = "mistral"`: its [provider](/provider-backends/mistral/) knows the address and the header | the same, with a path such as `llm/mistral/teams/{{agent.team}}` |
 | **Cohere** | `type = "cohere"`: its [provider](/provider-backends/cohere/) too | the same, with `llm/cohere/…` |
-| **Groq, Together AI, Fireworks AI, xAI, Perplexity, OpenRouter, …** | `type = "rest"`, with their `base_url`: see the [recipes](/provider-backends/rest/#llm-apis) | the same |
+| **Groq, Together AI, Fireworks AI, xAI, OpenRouter, …** | `type = "rest"`, with their `base_url`: see [Generic LLM](/provider-backends/generic-llm/#platforms) | the same |
 
 To move to another platform, replace `warden_provider_mount.deepseek` and the model names in the
 policy, and change `deepseek` in the `secret_path` of the specs and in the policies of

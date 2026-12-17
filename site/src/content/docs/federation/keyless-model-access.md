@@ -16,8 +16,8 @@ The agent holds only its own identity, and Warden stores no key.
 | Azure OpenAI | [`azure`](/provider-backends/azure/) | An Entra token for `https://cognitiveservices.azure.com/` | `azure` source, `auth_method=oidc_federation`, `bearer_token` |
 
 Model APIs that take a plain API key (Gemini on the generative-language endpoint, Groq,
-Together AI and others) go through a [`rest`](/provider-backends/rest/#llm-apis) mount
-instead. The key is then stored, or chained from a secret store.
+Together AI and others) go through a `rest` mount instead: see
+[Generic LLM](/provider-backends/generic-llm/). The key is then stored, or chained from a secret store.
 
 ## Before you start
 
