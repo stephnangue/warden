@@ -482,6 +482,7 @@ func TestSystemBackend_HandleCredentialSourceDelete_LiveCredentials(t *testing.T
 	storage := &sdklogical.InmemStorage{}
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	m := NewExpirationManager(c, log, storage)
+	m.Start()
 	t.Cleanup(m.Stop)
 	c.expirationManager = m
 
@@ -559,6 +560,7 @@ func TestExpirationManager_CredentialOfDeletedSource(t *testing.T) {
 	storage := &sdklogical.InmemStorage{}
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	m := NewExpirationManager(c, log, storage)
+	m.Start()
 	t.Cleanup(m.Stop)
 
 	require.NoError(t, m.RegisterCredential(ctx, "due", "key", time.Millisecond, "lease", "gone", "gitlab", "spec", true))

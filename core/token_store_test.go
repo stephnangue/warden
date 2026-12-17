@@ -799,6 +799,7 @@ func TestTokenStore_RevokeRootTokenUnregistersExpiration(t *testing.T) {
 	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	core.expirationManager = NewExpirationManager(core, log, nil)
+	core.expirationManager.Start()
 	defer core.expirationManager.Stop()
 
 	root, err := s.GenerateRootToken()

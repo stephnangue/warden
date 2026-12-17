@@ -148,7 +148,9 @@ type ExpirationManager struct {
 	onIrrevocable IrrevocableCallback
 }
 
-// NewExpirationManager creates a new global expiration manager.
+// NewExpirationManager creates a new global expiration manager, which revokes
+// nothing until Start: an entry that expires before then only queues its
+// revocation.
 // The core parameter provides access to namespace lookup for context reconstruction during revocation.
 // It can be nil for testing purposes (namespace lookup will be skipped).
 func NewExpirationManager(core *Core, log *logger.GatedLogger, storage sdklogical.Storage) *ExpirationManager {
@@ -173,17 +175,21 @@ func NewExpirationManager(core *Core, log *logger.GatedLogger, storage sdklogica
 		revocationDoneCh: make(chan struct{}, 100),
 	}
 
-	// Start the job manager
-	jobManager.Start()
+	return m
+}
 
-	// Start irrevocable retry ticker (daily)
+// Start launches the revocation workers, which run the revocations queued so
+// far, and the daily retry of irrevocable entries. Call it once. At unseal it
+// comes after the audit devices load: revoking calls drivers, which can sign
+// a JWT.
+func (m *ExpirationManager) Start() {
+	m.jobManager.Start()
+
 	m.irrevocableRetryTicker = time.NewTicker(IrrevocableRetryPeriod)
 	go m.irrevocableRetryLoop()
 
-	log.Info("expiration manager started",
-		logger.Int("workers", workerCount))
-
-	return m
+	m.log.Info("expiration manager started",
+		logger.Int("workers", DefaultWorkerCount))
 }
 
 // Stop gracefully shuts down the expiration manager

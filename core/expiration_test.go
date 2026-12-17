@@ -26,13 +26,15 @@ func createTestNamespaceContext(nsID string) context.Context {
 	return namespace.ContextWithNamespace(context.Background(), ns)
 }
 
-// createTestExpirationManager creates an ExpirationManager for testing.
+// createTestExpirationManager creates a started ExpirationManager for testing.
 // Core is nil for unit tests - revocation will be skipped but registration/expiration works.
 func createTestExpirationManager(t *testing.T) *ExpirationManager {
 	t.Helper()
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	// No Core and no storage for basic tests
-	return NewExpirationManager(nil, log, nil)
+	m := NewExpirationManager(nil, log, nil)
+	m.Start()
+	return m
 }
 
 func TestExpirationManager_NewAndStop(t *testing.T) {
@@ -138,6 +140,59 @@ func TestExpirationManager_TimerExpiration(t *testing.T) {
 		// Timer fired and job was processed
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for timer expiration")
+	}
+}
+
+// A manager revokes nothing until Start: an entry that expires before then
+// only queues its revocation, which runs once the manager starts. The unseal
+// starts it after the audit devices load, since revoking can sign a JWT.
+func TestExpirationManager_RevokesOnlyOnceStarted(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	m := NewExpirationManager(nil, log, nil)
+	defer m.Stop()
+
+	ctx := createTestNamespaceContext("ns-1")
+	require.NoError(t, m.RegisterToken(ctx, "token-expiring", 10*time.Millisecond, true))
+	select {
+	case <-m.revocationDoneCh:
+		t.Fatal("revoked before the manager started")
+	case <-time.After(200 * time.Millisecond):
+	}
+	assert.Equal(t, int64(1), m.GetPendingCount())
+
+	m.Start()
+	select {
+	case <-m.revocationDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the queued revocation did not run once the manager started")
+	}
+	assert.Equal(t, int64(0), m.GetPendingCount())
+}
+
+// An unseal that fails stops a manager it never started: Stop returns, and
+// the revocation queued meanwhile never runs.
+func TestExpirationManager_StopBeforeStart(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	m := NewExpirationManager(nil, log, nil)
+
+	ctx := createTestNamespaceContext("ns-1")
+	require.NoError(t, m.RegisterToken(ctx, "token-expiring", time.Millisecond, true))
+	time.Sleep(50 * time.Millisecond) // the timer fires and queues the revocation
+
+	stopped := make(chan struct{})
+	go func() {
+		m.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return for a manager never started")
+	}
+	select {
+	case <-m.revocationDoneCh:
+		t.Fatal("a revocation ran on a manager never started")
+	default:
 	}
 }
 

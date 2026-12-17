@@ -991,11 +991,11 @@ func (c *Core) setupRotationManager(ctx context.Context) error {
 	// Restore persisted rotation entries from storage before starting the tick
 	// loop: restore reconciles each entry against the config it rotates, and a
 	// tick running first could rotate a source that has left the schedule.
+	// The unseal starts the loop once the audit devices are loaded.
 	if err := c.rotationManager.Restore(ctx); err != nil {
 		c.logger.Warn("failed to restore rotation entries", logger.Err(err))
 		// Don't fail startup for restoration errors
 	}
-	c.rotationManager.Start()
 
 	c.logger.Info("rotation manager setup complete")
 
@@ -2227,14 +2227,6 @@ func (readonlyUnsealStrategy) unsealShared(ctx context.Context, log *logger.Gate
 	// Wire up credential config store to rotation manager for source rotation registration
 	c.credConfigStore.SetRotationManager(c.rotationManager)
 
-	// Setup the OIDC issuer (Workload Identity Federation). Disabled by default;
-	// generates/persists a signing key only on the active node. Unseal path
-	// (configWrite=false): an unreachable external signer degrades to not-ready
-	// rather than bricking startup.
-	if err := c.setupOIDCIssuer(ctx, standby, false); err != nil {
-		return err
-	}
-
 	if err := c.loadMounts(ctx); err != nil {
 		return err
 	}
@@ -2291,6 +2283,23 @@ func (readonlyUnsealStrategy) unsealShared(ctx context.Context, log *logger.Gate
 	if err != nil {
 		return err
 	}
+
+	// Work that can sign a JWT starts only now, so that the audit devices
+	// record what it signs: before they load, no device takes an entry. The
+	// subsystems were set up above; leases that expired meanwhile have only
+	// queued their revocation.
+
+	// Setup the OIDC issuer (Workload Identity Federation): it publishes and
+	// starts its key rotation at once. Disabled by default; generates/persists
+	// a signing key only on the active node. Unseal path (configWrite=false):
+	// an unreachable external signer degrades to not-ready rather than
+	// bricking startup. Only requests read the issuer, so none needs it before.
+	if err := c.setupOIDCIssuer(ctx, standby, false); err != nil {
+		return err
+	}
+
+	c.expirationManager.Start()
+	c.rotationManager.Start()
 
 	return nil
 }

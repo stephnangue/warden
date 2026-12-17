@@ -1129,6 +1129,7 @@ func TestNamespaceStore_ClearNamespaceResources(t *testing.T) {
 	// --- Set up expiration manager and rotation manager ---
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	core.expirationManager = NewExpirationManager(core, log, nil)
+	core.expirationManager.Start()
 	defer core.expirationManager.Stop()
 
 	core.rotationManager = NewRotationManager(core, log.WithSubsystem("rotation"), nil)
