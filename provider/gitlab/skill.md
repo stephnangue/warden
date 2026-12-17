@@ -125,9 +125,10 @@ allows only certain queries may refuse it: send those with an HTTP client.
   `page` yourself, on the same `<gateway-url>`.
 - **GraphQL takes one shape**: a `POST` with `Content-Type: application/json`
   whose body is one object with a string `query`, and only `variables`,
-  `operationName`, `extensions` or `remove_deprecated` beside it. Batches
-  and `/api/glql` are refused (`400`). A role may allow only certain
-  queries, word for word.
+  `operationName`, `extensions` or `remove_deprecated` beside it, and
+  nothing in the URL after `/api/graphql`: send `remove_deprecated` in the
+  body. Batches, a query string and `/api/glql` are refused (`400`). A role
+  may allow only certain queries, word for word.
 - **Label every `POST` body** with its `Content-Type`, or it is refused
   (`415`). Send the method you mean: a form's `_method` field is refused,
   and method override headers are dropped.

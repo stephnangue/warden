@@ -20,6 +20,7 @@ var (
 	errGraphQLPath   = errors.New("GraphQL is served at /api/graphql only")
 	errGraphQLMethod = errors.New("GraphQL requests are POST")
 	errGraphQLType   = errors.New("GraphQL requests are JSON")
+	errGraphQLURL    = errors.New("a GraphQL request carries its fields in its body, not its URL")
 	errGraphQLQuery  = errors.New("a GraphQL request is a JSON object with a string query")
 	errGraphQLField  = errors.New("a GraphQL request carries query, variables, operationName, extensions and remove_deprecated only")
 )
@@ -55,12 +56,13 @@ func refuseRequest(req *logical.Request, _ string, state map[string]any) (int, e
 }
 
 // refuseGraphQL gives requests to GitLab's GraphQL endpoint one shape: a POST
-// of a JSON object with a string query and known fields only. Which documents
-// a role may send is then a policy condition on request.data.query, except
-// those that manage the injected token's user's credentials, which none may.
+// with no query string, of a JSON object with a string query and known fields
+// only. Which documents a role may send is then a policy condition on
+// request.data.query, except those that manage the injected token's user's
+// credentials, which none may.
 //
-// It reads req.Data, which core filled from the URL and the body before
-// policy, and never the body itself; it allocates nothing.
+// It reads req.Data, which core filled from the body before policy, and never
+// the body itself; it allocates nothing.
 func refuseGraphQL(req *logical.Request, api string) (int, error) {
 	if api != graphQLPath {
 		return http.StatusBadRequest, errGraphQLPath
@@ -70,6 +72,11 @@ func refuseGraphQL(req *logical.Request, api string) (int, error) {
 	}
 	if !logical.IsJSONMediaType(logical.BodyMediaType(req.HTTPRequest.Header.Get("Content-Type"))) {
 		return http.StatusUnsupportedMediaType, errGraphQLType
+	}
+	// GitLab reads a URL's query string by its own rules, and a field there
+	// overrides the body's: the fields come from the body alone.
+	if req.HTTPRequest.URL.RawQuery != "" {
+		return http.StatusBadRequest, errGraphQLURL
 	}
 	// A JSON array body (a batch) puts nothing in req.Data, so it has no query.
 	query, ok := req.Data["query"].(string)
