@@ -1753,21 +1753,22 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarde
 	}
 
 	// Parse body based on Content-Type (overwrites query params with same keys)
-	return c.parseBody(req, limit, urlFields)
+	return c.parseBody(req, limit, forwarded, urlFields)
 }
 
 // parseBody dispatches to the appropriate body parser based on Content-Type.
 // Supports JSON (see logical.IsJSONMediaType) and application/x-www-form-urlencoded.
 // Unknown content types are silently skipped (body left untouched). A body
-// field also in urlFields refuses the request; nil checks nothing.
-func (c *Core) parseBody(req *logical.Request, limit int64, urlFields url.Values) error {
+// field also in urlFields refuses the request; nil checks nothing. forwarded
+// marks a request whose body goes on to an upstream.
+func (c *Core) parseBody(req *logical.Request, limit int64, forwarded bool, urlFields url.Values) error {
 	mediaType := logical.BodyMediaType(req.HTTPRequest.Header.Get("Content-Type"))
 
 	switch {
 	case logical.IsJSONMediaType(mediaType):
 		return c.parseJSONBody(req, limit, urlFields)
 	case mediaType == "application/x-www-form-urlencoded":
-		return c.parseFormBody(req, limit, urlFields)
+		return c.parseFormBody(req, limit, forwarded, urlFields)
 	default:
 		return nil
 	}
@@ -1839,6 +1840,12 @@ func (c *Core) parseJSONBody(req *logical.Request, limit int64, urlFields url.Va
 		return err
 	}
 
+	return c.mergeJSONBody(req, body, urlFields)
+}
+
+// mergeJSONBody puts the fields of a buffered JSON body's top-level object in
+// req.Data, as parseJSONBody describes.
+func (c *Core) mergeJSONBody(req *logical.Request, body []byte, urlFields url.Values) error {
 	if len(body) == 0 {
 		return nil
 	}
@@ -1880,7 +1887,12 @@ func (c *Core) parseJSONBody(req *logical.Request, limit int64, urlFields url.Va
 
 // parseFormBody parses application/x-www-form-urlencoded body into req.Data.
 // Like parseJSONBody, it reads the body with a size limit and restores it for re-reading.
-func (c *Core) parseFormBody(req *logical.Request, limit int64, urlFields url.Values) error {
+//
+// A form encoder escapes '{' and '[', so a body labelled a form that starts with
+// either is JSON under the wrong label, as curl -d sends it. An upstream reads
+// such a body by its own rules, as JSON or as a form, so a forwarded request is
+// refused; Warden's own handlers read it as JSON.
+func (c *Core) parseFormBody(req *logical.Request, limit int64, forwarded bool, urlFields url.Values) error {
 	if req.HTTPRequest.Body == nil {
 		return nil
 	}
@@ -1892,6 +1904,16 @@ func (c *Core) parseFormBody(req *logical.Request, limit int64, urlFields url.Va
 
 	if len(body) == 0 {
 		return nil
+	}
+
+	if startsLikeJSON(body) {
+		if forwarded {
+			c.logger.Debug("request body is JSON but its Content-Type is a form",
+				logger.String("path", req.Path),
+			)
+			return errFormBodyIsJSON
+		}
+		return c.mergeJSONBody(req, body, urlFields)
 	}
 
 	values, err := url.ParseQuery(string(body))
@@ -1915,6 +1937,26 @@ func (c *Core) parseFormBody(req *logical.Request, limit int64, urlFields url.Va
 	}
 
 	return nil
+}
+
+// errFormBodyIsJSON answers a forwarded request whose body is labelled a form
+// but is JSON.
+var errFormBodyIsJSON = logical.ErrBadRequest("request body is JSON but its Content-Type is a form: send it as application/json")
+
+// startsLikeJSON reports whether body's first byte after JSON whitespace opens
+// an object or an array. Allocates nothing.
+func startsLikeJSON(body []byte) bool {
+	for _, b := range body {
+		switch b {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // checkBodyLabel refuses a body whose Content-Type core and an upstream could read

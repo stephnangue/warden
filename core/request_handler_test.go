@@ -754,6 +754,63 @@ func TestParseRequestBody(t *testing.T) {
 		assert.Equal(t, "from-body", req.Data["name"])
 	})
 
+	// curl -d sends JSON labelled a form. An upstream reads such a body by its
+	// own rules, so a forwarded request must label it; Warden reads it as JSON.
+	t.Run("forwarded request refuses JSON labelled a form", func(t *testing.T) {
+		for _, tc := range []struct{ name, body string }{
+			{"an object", `{"model": "x"}`},
+			{"an array after JSON whitespace", "\r\n \t[{\"a\": 1}]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				httpReq := httptest.NewRequest(http.MethodPost, "/v1/rest/gateway/chat", strings.NewReader(tc.body))
+				httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				err := core.parseRequestBodyLimit(&logical.Request{HTTPRequest: httpReq}, maxRequestBodySize, true)
+				require.ErrorIs(t, err, errFormBodyIsJSON)
+			})
+		}
+	})
+
+	t.Run("forwarded request reads a form whose values hold braces", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/rest/gateway/chat", strings.NewReader(`a={x}&b=[y]`))
+		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req := &logical.Request{HTTPRequest: httpReq}
+		require.NoError(t, core.parseRequestBodyLimit(req, maxRequestBodySize, true))
+		assert.Equal(t, "{x}", req.Data["a"])
+		assert.Equal(t, "[y]", req.Data["b"])
+	})
+
+	t.Run("request to Warden itself reads JSON labelled a form as JSON", func(t *testing.T) {
+		body := `{"type": "file", "config": {"file_path": "/x"}}`
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/sys/audit/file?page=2", strings.NewReader(body))
+		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req := &logical.Request{HTTPRequest: httpReq}
+		require.NoError(t, core.parseRequestBody(req))
+		assert.Equal(t, map[string]any{
+			"page":   "2",
+			"type":   "file",
+			"config": map[string]any{"file_path": "/x"},
+		}, req.Data)
+		restored, err := io.ReadAll(req.HTTPRequest.Body)
+		require.NoError(t, err)
+		assert.Equal(t, body, string(restored))
+	})
+
+	t.Run("request to Warden itself refuses JSON labelled a form that it can't read", func(t *testing.T) {
+		for _, tc := range []struct{ name, body, msg string }{
+			{"invalid JSON", `{oops`, "request body is not valid JSON"},
+			{"a repeated key", `{"a": 1, "a": 2}`, "request body repeats a key"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				httpReq := httptest.NewRequest(http.MethodPost, "/v1/sys/audit/file", strings.NewReader(tc.body))
+				httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				err := core.parseRequestBody(&logical.Request{HTTPRequest: httpReq})
+				require.Error(t, err)
+				assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(err))
+				assert.Equal(t, tc.msg, err.Error())
+			})
+		}
+	})
+
 	// A forwarded request is read by policy and by the upstream, which may not
 	// agree on which spelling of a field wins: there it may have only one.
 	t.Run("forwarded request refuses a field in its URL and its body", func(t *testing.T) {
@@ -2458,6 +2515,23 @@ func TestHandleNonLoginRequest_StreamingBodyParsing(t *testing.T) {
 		assert.True(t, req.Streamed)
 		assert.Equal(t, "test", req.Data["name"])
 		assert.Equal(t, "2h", req.Data["ttl"])
+	})
+
+	t.Run("streaming request with JSON labelled a form is refused", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/vault/gateway/v1/secret/data/mykey", strings.NewReader(`{"data": {"k": "v"}}`))
+		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		httpReq.Header.Set("X-Vault-Token", "test-token")
+		req := &logical.Request{
+			Path:        "vault/gateway/v1/secret/data/mykey",
+			Operation:   logical.CreateOperation,
+			HTTPRequest: httpReq,
+		}
+
+		resp, _, _ := core.handleNonLoginRequest(ctx, req)
+		require.NotNil(t, resp)
+		require.Error(t, resp.Error())
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Error()))
+		assert.Contains(t, resp.Error().Error(), "send it as application/json")
 	})
 
 	t.Run("streaming request body is restored after parsing", func(t *testing.T) {
