@@ -255,8 +255,9 @@ func TestSpec_Settings(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestRefuseRequest_GraphQLShape: GraphQL is one POST of a JSON object with a
-// string query and known fields only. Read from req.Data, as core parsed it.
+// TestRefuseRequest_GraphQLShape: GraphQL is one POST, with no query string, of
+// a JSON object with a string query and known fields only. Read from req.Data,
+// as core parsed it.
 func TestRefuseRequest_GraphQLShape(t *testing.T) {
 	const gql = "/v1/gitlab/role/r/gateway/api/graphql"
 	query := map[string]any{"query": "query { currentUser { id } }"}
@@ -274,7 +275,12 @@ func TestRefuseRequest_GraphQLShape(t *testing.T) {
 		{"an array body leaves no query", "POST", gql, "application/json", map[string]any{}, 400},
 		{"a query that is not a string", "POST", gql, "application/json", map[string]any{"query": []any{"q"}}, 400},
 		{"a _json batch", "POST", gql, "application/json", map[string]any{"query": "q", "_json": []any{}}, 400},
-		{"an unknown field from the URL", "POST", gql, "application/json", map[string]any{"query": "q", "private_token": "x"}, 400},
+		{"an unknown field", "POST", gql, "application/json", map[string]any{"query": "q", "private_token": "x"}, 400},
+		{"a query string beside a batch", "POST", gql + "?query=q", "application/json", map[string]any{"query": "q"}, 400},
+		{"a query string with a semicolon", "POST", gql + "?x=1;query=q", "application/json", query, 400},
+		{"remove_deprecated in the URL", "POST", gql + "?remove_deprecated=true", "application/json", map[string]any{"query": "q", "remove_deprecated": "true"}, 400},
+		{"remove_deprecated in the body", "POST", gql, "application/json", map[string]any{"query": "q", "remove_deprecated": true}, 0},
+		{"an empty query string", "POST", gql + "?", "application/json", query, 0},
 		{"the GLQL endpoint", "POST", "/v1/gitlab/role/r/gateway/api/glql", "application/json", query, 400},
 		{"the GLQL endpoint, GET", "GET", "/v1/gitlab/role/r/gateway/api/glql", "", query, 400},
 		{"reading tokens", "POST", gql, "application/json", map[string]any{"query": "{ currentUser { personalAccessTokens { nodes { id } } } }"}, 0},
@@ -293,6 +299,14 @@ func TestRefuseRequest_GraphQLShape(t *testing.T) {
 			assert.Equal(t, tc.status != 0, err != nil)
 		})
 	}
+	t.Run("allocates nothing", func(t *testing.T) {
+		for _, path := range []string{gql, gql + "?query=q"} {
+			r := httptest.NewRequest("POST", path, nil)
+			r.Header.Set("Content-Type", "application/json")
+			req := &logical.Request{HTTPRequest: r, Data: query}
+			assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = Spec.RefuseRequest(req, "", nil) }), path)
+		}
+	})
 }
 
 // TestRefuseRequest_OwnCredentials: a request that creates, rotates or revokes
