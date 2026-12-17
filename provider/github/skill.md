@@ -69,6 +69,7 @@ Open an issue (operator must grant a write-capable role):
 ```bash
 curl -X POST -H "Authorization: Bearer <jwt>" \
   -H "Accept: application/vnd.github+json" \
+  -H "Content-Type: application/json" \
   -d '{"title":"Bug","body":"..."}' \
   $WARDEN_ADDR/v1/github/role/issue-writer/gateway/repos/myorg/myrepo/issues
 ```
