@@ -514,57 +514,10 @@ The same provider fronts many APIs by varying three fields. Common upstreams:
 
 ### LLM APIs
 
-Most model APIs are single-token REST APIs, so a `rest` mount fronts them the same way —
-which is how you put policy and audit in front of a provider Warden ships no dedicated
-backend for.
-
-| Upstream | `base_url` | `token_header` | `token_prefix` | `headers` |
-|---|---|---|---|---|
-| Google Gemini | `https://generativelanguage.googleapis.com` | `x-goog-api-key` | `""` | — |
-| Azure OpenAI (stored key; for keyless, use the [`azure` provider](/federation/keyless-model-access/#azure-openai)) | `https://<resource>.openai.azure.com` | `api-key` | `""` | — |
-| Groq | `https://api.groq.com/openai/v1` | `Authorization` | `Bearer ` | — |
-| Together AI | `https://api.together.xyz/v1` | `Authorization` | `Bearer ` | — |
-| Fireworks AI | `https://api.fireworks.ai/inference/v1` | `Authorization` | `Bearer ` | — |
-| DeepSeek | `https://api.deepseek.com` | `Authorization` | `Bearer ` | — |
-| xAI (Grok) | `https://api.x.ai/v1` | `Authorization` | `Bearer ` | — |
-| Perplexity | `https://api.perplexity.ai` | `Authorization` | `Bearer ` | — |
-| OpenRouter | `https://openrouter.ai/api/v1` | `Authorization` | `Bearer ` | `HTTP-Referer=<url>`, `X-Title=<app>` |
-
-:::caution[Raise `timeout` for model calls]
-This provider defaults to **30 seconds**, which is fine for ordinary REST calls and too
-short for generation. The dedicated LLM providers default to **120 seconds** — match that
-or higher on a `rest` mount fronting a model API, or long completions are cut off
-mid-stream:
-
-```bash
-warden write llm/config <<EOF
-{
-  "base_url": "https://api.groq.com/openai/v1",
-  "auto_auth_path": "auth/jwt/",
-  "timeout": "120s"
-}
-EOF
-```
-:::
-
-**Use the dedicated provider where one exists.** Warden ships
-[`anthropic`](/provider-backends/anthropic/), [`openai`](/provider-backends/openai/),
-[`mistral`](/provider-backends/mistral/) and [`cohere`](/provider-backends/cohere/), which
-already know their upstream's header convention and timeout. Reach for `rest` for the
-model APIs above, which have no dedicated backend.
-
-**Two model APIs this provider cannot front:**
-
-- **AWS Bedrock** signs with SigV4 rather than presenting a token, so it needs the
-  [`aws` provider](/provider-backends/aws/), which verifies and re-signs.
-- **Google Vertex AI** wants an OAuth2 access token minted from a service account — a
-  `gcp_access_token` credential. This provider accepts only `api_key` and
-  `oauth_bearer_token`, and rejects anything else, so use the
-  [`gcp` provider](/provider-backends/gcp/). (Gemini on the *generative-language* endpoint
-  above is a different API and works fine here, because it takes a plain key.)
-
-Both, and Azure OpenAI through the [`azure` provider](/provider-backends/azure/), need no
-stored key at all: see [Keyless model access](/federation/keyless-model-access/).
+Most model APIs are single-token REST APIs, so a `rest` mount fronts them too: Gemini,
+Groq, DeepSeek, OpenRouter, a vLLM server of your own. [Generic LLM](/provider-backends/generic-llm/)
+has the settings for each platform, the longer `timeout` model calls need, and a policy that
+allows only some models.
 
 ## Token Management
 

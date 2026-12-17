@@ -266,6 +266,7 @@ export default defineConfig({
                     { slug: 'provider-backends/openai' },
                     { slug: 'provider-backends/mistral' },
                     { slug: 'provider-backends/cohere' },
+                    { slug: 'provider-backends/generic-llm' },
                   ],
                 },
                 {

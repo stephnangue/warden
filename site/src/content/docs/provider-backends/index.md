@@ -36,6 +36,7 @@ per request, to the callers whose verified facts match its rules.
 | [OpenAI](/provider-backends/openai/) | GPT models — chat, embeddings, and moderation |
 | [Mistral](/provider-backends/mistral/) | Mistral chat and embeddings models |
 | [Cohere](/provider-backends/cohere/) | Cohere generation, embeddings, and rerank models |
+| [Generic](/provider-backends/generic-llm/) | Any other model API that takes a key or a bearer token: Gemini, Groq, DeepSeek, OpenRouter, a vLLM server, … |
 
 ## Cloud
 
