@@ -1715,7 +1715,7 @@ func streamBodyParseLimit(backend logical.Backend, r *http.Request) int64 {
 // parseRequestBodyLimit is parseRequestBody with the body cap supplied.
 // forwarded marks a request whose body goes on to an upstream after policy has
 // read it: such a request may carry a field in its URL or in its body, not in
-// both.
+// both, and Go must read its query string in full.
 func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarded bool) error {
 	if req.HTTPRequest == nil {
 		return nil
@@ -1726,8 +1726,19 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarde
 		req.Data = make(map[string]any)
 	}
 
-	// Parse query params first
-	query := req.HTTPRequest.URL.Query()
+	// Parse query params first. A forwarded request's query string goes on to
+	// the upstream as received, so Go must read all of it: a pair it skips (one
+	// with a ";", or a bad "%" escape) or a query over its parameter cap would
+	// reach the upstream without reaching req.Data. Warden's own handlers act on
+	// req.Data itself, so they keep what Go read, as URL.Query does.
+	query, err := url.ParseQuery(req.HTTPRequest.URL.RawQuery)
+	if err != nil && forwarded {
+		c.logger.Debug("request's query string can't be read in full",
+			logger.Err(err),
+			logger.String("path", req.Path),
+		)
+		return errQueryNotRead
+	}
 	for k, v := range query {
 		if len(v) == 1 {
 			req.Data[k] = v[0]
@@ -1776,6 +1787,10 @@ func (c *Core) parseBody(req *logical.Request, limit int64, urlFields url.Values
 // errFieldInURLAndBody answers a forwarded request that carries a field in
 // both its URL and its body.
 var errFieldInURLAndBody = logical.ErrBadRequest("request carries the same field in its URL and its body")
+
+// errQueryNotRead answers a forwarded request whose query string Go can't read
+// in full.
+var errQueryNotRead = logical.ErrBadRequest("request's query string can't be read in full: separate its parameters with & and escape ; and % in them")
 
 // refuseURLField reports whether key is one of the URL's fields, logging it.
 func (c *Core) refuseURLField(req *logical.Request, urlFields url.Values, key string) bool {
