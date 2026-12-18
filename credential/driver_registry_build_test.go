@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
@@ -366,4 +367,156 @@ func TestCreateDriver_BuildAcrossNamespaceDeletionIsNotInstalled(t *testing.T) {
 	defer e.factory.mu.Unlock()
 	require.Len(t, e.factory.built, 1)
 	assert.EqualValues(t, 1, e.factory.built[0].cleanups.Load(), "the refused driver was cleaned up")
+}
+
+// gatedFactory builds drivers that sign: it keeps the context and the gate
+// each build hands it.
+type gatedFactory struct {
+	recordingFactory
+
+	seenMu sync.Mutex
+	ctxs   []context.Context
+	gates  []*BoundGate
+}
+
+func (f *gatedFactory) Type() string { return "gated" }
+func (f *gatedFactory) Create(Config, *logger.GatedLogger) (SourceDriver, error) {
+	return nil, errors.New("a factory whose drivers sign was built without its gate")
+}
+func (f *gatedFactory) CreateWithGate(ctx context.Context, config Config, _ *logger.GatedLogger, gate *BoundGate) (SourceDriver, error) {
+	f.seenMu.Lock()
+	f.ctxs = append(f.ctxs, ctx)
+	f.gates = append(f.gates, gate)
+	f.seenMu.Unlock()
+	return &recordingDriver{config: config}, nil
+}
+
+// built returns the context and the gate of the only build.
+func (f *gatedFactory) built(t *testing.T) (context.Context, *BoundGate) {
+	t.Helper()
+	f.seenMu.Lock()
+	defer f.seenMu.Unlock()
+	require.Len(t, f.ctxs, 1, "builds")
+	return f.ctxs[0], f.gates[0]
+}
+
+// newGatedRegistry returns a registry that builds "gated" drivers and gives
+// them a gate to rec, or no gate when rec is nil.
+func newGatedRegistry(t *testing.T, rec AssertionRecorder) (*DriverRegistry, *gatedFactory) {
+	t.Helper()
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	registry := NewDriverRegistry(log)
+	if rec != nil {
+		registry.SetAssertionGate(NewAssertionGate(rec, log))
+	}
+	factory := &gatedFactory{}
+	require.NoError(t, registry.RegisterFactory(factory))
+	return registry, factory
+}
+
+// A driver built on demand serves every mint after it, not the one that asked
+// for it: what its build signs is recorded as signed for its source, under
+// driver_build and for no request, and is not listed on the asking mint's
+// credential. The build outlives the asking request.
+func TestCreateDriver_DriverThatSignsIsBuiltForNoRequest(t *testing.T) {
+	type request struct{ id string }
+	rec := &assertionRecorder{}
+	registry, factory := newGatedRegistry(t, rec)
+
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	ctx = WithAssertionOrigin(ctx, &request{"req-1"})
+	ctx, asking := WithAssertionScope(ctx, "consumer-spec")
+	ctx, cancel := context.WithCancel(ctx)
+	gen, err := registry.Generation(ctx, "signer")
+	require.NoError(t, err)
+
+	_, created, err := registry.CreateDriver(ctx, "signer",
+		&CredSource{Name: "signer", Type: "gated", Config: NewConfig(nil)}, gen)
+	require.NoError(t, err)
+	assert.True(t, created)
+
+	buildCtx, gate := factory.built(t)
+	cancel()
+	assert.NoError(t, buildCtx.Err(), "the build was canceled with the request that asked for it")
+	_, err = namespace.FromContext(buildCtx)
+	assert.NoError(t, err, "the build lost the namespace")
+	assert.NotSame(t, asking, AssertionScopeFrom(buildCtx), "the build writes the asking mint's scope")
+
+	jwt, err := gate.Release(buildCtx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("probe.jwt")})
+	require.NoError(t, err)
+	assert.Equal(t, "probe.jwt", jwt)
+	require.Len(t, rec.got, 1)
+	assert.Nil(t, rec.got[0].Origin, "recorded as signed for the request that asked for the driver")
+	assert.Equal(t, TriggerDriverBuild, rec.got[0].Trigger)
+	assert.Equal(t, "signer", rec.got[0].SourceName)
+	assert.Empty(t, rec.got[0].SpecName, "recorded as signed for the asking mint's spec")
+	assert.Empty(t, asking.IDs(), "the build's JWT is listed on the asking mint's credential")
+}
+
+// A driver built to check a source being written signs for that write: what
+// it signs is recorded under the write's request, for the source. It is not
+// installed.
+func TestBuildDriver_SignsForTheWrite(t *testing.T) {
+	type request struct{ id string }
+	write := &request{"write-1"}
+	rec := &assertionRecorder{}
+	registry, factory := newGatedRegistry(t, rec)
+
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	ctx = WithAssertionOrigin(ctx, write)
+	ctx, writing := WithAssertionScope(ctx, "")
+	ctx, cancel := context.WithCancel(ctx)
+
+	driver, err := registry.BuildDriver(ctx, "signer",
+		&CredSource{Name: "signer", Type: "gated", Config: NewConfig(nil)}, registry.log)
+	require.NoError(t, err)
+	require.NotNil(t, driver)
+	_, installed := registry.GetDriver(ctx, "signer")
+	assert.False(t, installed, "a driver built to check a write was installed")
+
+	buildCtx, gate := factory.built(t)
+	cancel()
+	assert.NoError(t, buildCtx.Err(), "the check was canceled with the write")
+	assert.NotSame(t, writing, AssertionScopeFrom(buildCtx))
+
+	_, err = gate.Release(buildCtx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("probe.jwt")})
+	require.NoError(t, err)
+	require.Len(t, rec.got, 1)
+	assert.Same(t, write, rec.got[0].Origin, "not recorded as signed for the write")
+	assert.Empty(t, rec.got[0].Trigger)
+	assert.Equal(t, "signer", rec.got[0].SourceName)
+
+	t.Run("with no request", func(t *testing.T) {
+		rec := &assertionRecorder{}
+		registry, factory := newGatedRegistry(t, rec)
+		ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+
+		_, err := registry.BuildDriver(ctx, "signer",
+			&CredSource{Name: "signer", Type: "gated", Config: NewConfig(nil)}, registry.log)
+		require.NoError(t, err)
+		buildCtx, gate := factory.built(t)
+		_, err = gate.Release(buildCtx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("probe.jwt")})
+		require.NoError(t, err)
+		require.Len(t, rec.got, 1)
+		assert.Nil(t, rec.got[0].Origin)
+		assert.Equal(t, TriggerDriverBuild, rec.got[0].Trigger)
+	})
+}
+
+// A factory with no gate to hand builds drivers that sign nothing.
+func TestCreateDriver_NoGateSignsNothing(t *testing.T) {
+	registry, factory := newGatedRegistry(t, nil)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	gen, err := registry.Generation(ctx, "signer")
+	require.NoError(t, err)
+
+	_, _, err = registry.CreateDriver(ctx, "signer",
+		&CredSource{Name: "signer", Type: "gated", Config: NewConfig(nil)}, gen)
+	require.NoError(t, err)
+
+	buildCtx, gate := factory.built(t)
+	assert.Nil(t, gate)
+	jwt, err := gate.Release(buildCtx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("probe.jwt")})
+	assert.ErrorIs(t, err, ErrAssertionNotRecorded)
+	assert.Empty(t, jwt)
 }

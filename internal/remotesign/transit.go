@@ -210,7 +210,13 @@ func (b *TransitBackend) MountPath() string { return b.mountPath }
 // Namespace is the namespace transit is reached in, as transit's audit log
 // writes it: no leading slash, one trailing slash, and "" for the root.
 func (b *TransitBackend) Namespace() string {
-	ns := path.Clean(strings.TrimPrefix(b.client.Namespace(), "/"))
+	return transitAuditNamespace(b.client.Namespace())
+}
+
+// transitAuditNamespace writes namespace as transit's audit log writes it: no
+// leading slash, one trailing slash, and "" for the root.
+func transitAuditNamespace(namespace string) string {
+	ns := path.Clean(strings.TrimPrefix(namespace, "/"))
 	if ns == "." || ns == "root" {
 		return ""
 	}

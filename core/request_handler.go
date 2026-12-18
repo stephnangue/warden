@@ -1585,8 +1585,17 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		forcedWarnings = ws
 	}
 
+	// A JWT a control-plane request signs (a spec's verification mint, a connect
+	// callback's code exchange) is recorded with this request's entry. A streamed
+	// request signs only in its mint, whose caller carries the entry instead, so
+	// the gateway path attaches nothing.
+	routeCtx := ctx
+	if !req.Streamed && auditEntry != nil {
+		routeCtx = credential.WithAssertionOrigin(ctx, auditEntry)
+	}
+
 	// Route the request
-	resp, routeErr := c.doRouting(ctx, req)
+	resp, routeErr := c.doRouting(routeCtx, req)
 
 	// A forced guard says so on the write's response, when the write went
 	// through.

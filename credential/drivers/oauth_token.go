@@ -36,8 +36,15 @@ func postOAuthTokenFormFunc(ctx context.Context, httpClient *http.Client, tokenU
 // carries its OAuth2 error bodies on more statuses than RFC 6749 names: readable
 // lists every status whose body is parsed rather than discarded. attempts is how many
 // times the request is tried before a retryable failure is given up on.
+//
+// What an attempt signed obtained nothing once another follows it: each attempt
+// rewinds the scope ctx carries to where the first began, so the credential names the
+// JWTs of the attempt that was answered. Their audit entries remain.
 func postOAuthTokenFormFuncReading(ctx context.Context, httpClient *http.Client, tokenURL string, build func() (url.Values, error), extraHeaders map[string]string, readable []int, attempts int) (*oauth2TokenResponse, error) {
+	scope := credential.AssertionScopeFrom(ctx)
+	mark := scope.Mark()
 	bodyFunc := func(int) ([]byte, error) {
+		scope.Rewind(mark)
 		form, err := build()
 		if err != nil {
 			return nil, err

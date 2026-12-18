@@ -606,7 +606,9 @@ func createTestCore(t testing.TB) *Core {
 
 	// Initialize global credential type and driver registries
 	core.credentialTypeRegistry = credential.NewTypeRegistry()
+	core.assertionGate = credential.NewAssertionGate(core, log)
 	core.credentialDriverRegistry = credential.NewDriverRegistry(log.WithSystem("credential.driver"))
+	core.credentialDriverRegistry.SetAssertionGate(core.assertionGate)
 
 	// Register builtin credential types and drivers
 	_ = types.RegisterBuiltinTypes(core.credentialTypeRegistry)

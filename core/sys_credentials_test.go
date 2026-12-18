@@ -28,6 +28,7 @@ import (
 	oidcmethod "github.com/stephnangue/warden/auth/method/oidc"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -1957,5 +1958,228 @@ func TestSystemBackend_CredentialSpec_ActingUserRefusals(t *testing.T) {
 			map[string]any{"config": map[string]any{credential.ConfigSecretSpec: "secret"}})
 		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 		assert.ErrorContains(t, resp.Err, `spec "as-user": 'delegated_user_auth_mount' does not combine with 'secret_spec'`)
+	})
+}
+
+// signingDriver signs a client assertion through its gate on every mint, as a
+// driver that authenticates with private_key_jwt does.
+type signingDriver struct {
+	typ  string
+	gate *credential.BoundGate
+}
+
+func (d *signingDriver) Type() string { return d.typ }
+func (d *signingDriver) MintCredential(ctx context.Context, _ *credential.CredSpec) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
+	if _, err := signClientAssertionFor(ctx, d.gate); err != nil {
+		return nil, nil, 0, "", err
+	}
+	return map[string]interface{}{"api_key": "k"}, nil, time.Hour, "", nil
+}
+func (d *signingDriver) Revoke(context.Context, string) error { return nil }
+func (d *signingDriver) Cleanup(context.Context) error        { return nil }
+
+func signClientAssertionFor(ctx context.Context, gate *credential.BoundGate) (string, error) {
+	return gate.Release(ctx, &credential.SignedAssertion{
+		Kind:   credential.AssertionKindClient,
+		Signer: credential.SignerRef{Backend: credential.SignerLocal},
+		Alg:    "RS256",
+		Typ:    "JWT",
+		JWT:    opaque.New("header.claims.signature"),
+		Claims: opaque.New(map[string]any{"jti": "assertion-1"}),
+	})
+}
+
+// verifyingDriver signs only when it verifies a spec, as a driver whose
+// verification calls its upstream does.
+type verifyingDriver struct{ signingDriver }
+
+func (d *verifyingDriver) MintCredential(context.Context, *credential.CredSpec) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
+	return map[string]interface{}{"api_key": "k"}, nil, time.Hour, "", nil
+}
+func (d *verifyingDriver) VerifySpec(ctx context.Context, _ *credential.CredSpec) error {
+	_, err := signClientAssertionFor(ctx, d.gate)
+	return err
+}
+
+// signingFactory builds signingDrivers with the gate the registry hands it. With
+// probe set, building one signs a client assertion too, as a driver that logs
+// in when it is built does. With verifies set, it builds verifyingDrivers.
+type signingFactory struct {
+	entityChainFactory
+	probe, verifies bool
+}
+
+func newSigningFactory(typ string, probe, verifies bool) signingFactory {
+	return signingFactory{entityChainFactory{&signingDriver{typ: typ}}, probe, verifies}
+}
+
+func (f signingFactory) CreateWithGate(ctx context.Context, _ credential.Config, _ *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
+	if f.probe {
+		if _, err := signClientAssertionFor(ctx, gate); err != nil {
+			return nil, err
+		}
+	}
+	if f.verifies {
+		return &verifyingDriver{signingDriver{typ: f.Type(), gate: gate}}, nil
+	}
+	return &signingDriver{typ: f.Type(), gate: gate}, nil
+}
+
+// A JWT that checking a source or spec write signs is recorded as signed for
+// that write, under the name being written. One no audit device took refuses
+// the write as an internal error, and nothing is stored.
+func TestSystemBackend_CredentialWrite_CheckSignsForTheWrite(t *testing.T) {
+	writes := []struct {
+		name   string
+		path   string
+		body   map[string]any
+		source string
+		spec   string
+		stored func(c *Core) bool
+	}{
+		{
+			name: "a source whose build signs", path: "sys/cred/sources/idp",
+			body:   map[string]any{"type": "probing"},
+			source: "idp",
+			stored: func(c *Core) bool {
+				s, err := c.credConfigStore.GetSource(rootCtx(), "idp")
+				return err == nil && s != nil
+			},
+		},
+		{
+			name: "a spec whose test mint signs", path: "sys/cred/specs/api",
+			body:   map[string]any{"type": "signing_test", "source": "signer"},
+			source: "signer", spec: "api",
+			stored: func(c *Core) bool {
+				s, err := c.credConfigStore.GetSpec(rootCtx(), "api")
+				return err == nil && s != nil
+			},
+		},
+		{
+			name: "a spec whose verification signs", path: "sys/cred/specs/checked",
+			body:   map[string]any{"type": "signing_test", "source": "verifier"},
+			source: "verifier", spec: "checked",
+			stored: func(c *Core) bool {
+				s, err := c.credConfigStore.GetSpec(rootCtx(), "checked")
+				return err == nil && s != nil
+			},
+		},
+	}
+	setup := func(t *testing.T, rec *assertionAudit) *Core {
+		t.Helper()
+		c := createTestCore(t)
+		c.credConfigStore.config.SkipSpecVerification = false
+		require.NoError(t, c.credentialDriverRegistry.RegisterFactory(newSigningFactory("probing", true, false)))
+		require.NoError(t, c.credentialDriverRegistry.RegisterFactory(newSigningFactory("signing", false, false)))
+		require.NoError(t, c.credentialDriverRegistry.RegisterFactory(newSigningFactory("verifying", false, true)))
+		require.NoError(t, c.credentialTypeRegistry.Register(&testCredentialType{typeName: "signing_test"}))
+		require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "signer", Type: "signing"}))
+		require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "verifier", Type: "verifying"}))
+		c.auditManager = rec
+		return c
+	}
+
+	for _, w := range writes {
+		t.Run(w.name, func(t *testing.T) {
+			rec := &assertionAudit{ok: true}
+			c := setup(t, rec)
+			resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/"+w.path, w.body)
+			require.NoError(t, resp.Err)
+
+			entries := rec.recorded()
+			require.Len(t, entries, 1)
+			own := rec.requestEntry(t, w.path)
+			assert.Same(t, own.Request, entries[0].Request, "the write's own request")
+			assert.Same(t, own.Auth, entries[0].Auth, "the write's own auth")
+			assert.Empty(t, entries[0].Assertion.Trigger)
+			assert.Equal(t, w.source, entries[0].Assertion.SourceName)
+			assert.Equal(t, w.spec, entries[0].Assertion.SpecName, "named for the stand-in it is minted as")
+			assert.True(t, w.stored(c))
+		})
+
+		t.Run(w.name+", no device took it", func(t *testing.T) {
+			rec := &assertionAudit{ok: true, err: errors.New("device down")}
+			c := setup(t, rec)
+			resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/"+w.path, w.body)
+			require.Error(t, resp.Err)
+			assert.Equal(t, http.StatusInternalServerError, logical.GetErrorCode(resp.Err))
+			assert.Len(t, rec.recorded(), 1)
+			assert.False(t, w.stored(c), "a write refused for its audit was stored")
+		})
+	}
+}
+
+// The client assertion a connect callback's code exchange signs is recorded
+// with the callback's request, for the spec being connected. One no audit
+// device took answers 500: nothing reaches the token endpoint, and the spec
+// stays unconnected.
+func TestSystemBackend_CredentialSpecConnect_RecordsItsClientAssertion(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	const connectPath = "sys/cred/specs/gh/connect"
+	connect := map[string]any{"code": "the-code", "redirect_uri": "http://127.0.0.1:8765/callback", "code_verifier": "the-verifier"}
+
+	// setup returns a core with an authorization_code spec "gh" whose client
+	// authenticates with a key, then audits through rec, and the count of codes
+	// its token endpoint received.
+	setup := func(t *testing.T, rec *assertionAudit) (*Core, *atomic.Int32) {
+		t.Helper()
+		var exchanges atomic.Int32
+		idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ParseForm() == nil && r.Form.Get("grant_type") == "authorization_code" {
+				exchanges.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "at", "refresh_token": "rt-sealed", "expires_in": 3600})
+		}))
+		t.Cleanup(idp.Close)
+
+		_, _, c := setupTestSystemBackend(t)
+		resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/sys/cred/sources/idp", map[string]any{
+			"type": "oauth2",
+			"config": map[string]any{
+				"auth_url": "https://idp.example.com/authorize", "token_url": idp.URL,
+				"tls_skip_verify": "true", "client_auth": "private_key_jwt",
+			},
+		})
+		require.NoError(t, resp.Err)
+		resp = roleHTTP(t, c, asRoot, http.MethodPost, "/v1/sys/cred/specs/gh", map[string]any{
+			"type": "oauth_bearer_token", "source": "idp",
+			"config": map[string]any{"auth_method": "authorization_code", "client_id": "cid", "private_key": keyPEM},
+		})
+		require.NoError(t, resp.Err)
+		c.auditManager = rec
+		return c, &exchanges
+	}
+	refreshToken := func(t *testing.T, c *Core) string {
+		t.Helper()
+		spec, err := c.credConfigStore.GetSpec(rootCtx(), "gh")
+		require.NoError(t, err)
+		return spec.Config.Get("refresh_token")
+	}
+
+	rec := &assertionAudit{ok: true}
+	c, exchanges := setup(t, rec)
+	resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/"+connectPath, connect)
+	require.NoError(t, resp.Err)
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	own := rec.requestEntry(t, connectPath)
+	assert.Same(t, own.Request, entries[0].Request, "the callback's own request")
+	assert.Equal(t, "gh", entries[0].Assertion.SpecName)
+	assert.Equal(t, "idp", entries[0].Assertion.SourceName)
+	assert.EqualValues(t, 1, exchanges.Load())
+	assert.Equal(t, "rt-sealed", refreshToken(t, c))
+
+	t.Run("no device took it", func(t *testing.T) {
+		rec := &assertionAudit{ok: true, err: errors.New("device down")}
+		c, exchanges := setup(t, rec)
+		resp := roleHTTP(t, c, asRoot, http.MethodPost, "/v1/"+connectPath, connect)
+		require.Error(t, resp.Err)
+		assert.Equal(t, http.StatusInternalServerError, logical.GetErrorCode(resp.Err))
+		assert.Len(t, rec.recorded(), 1)
+		assert.Zero(t, exchanges.Load(), "the token endpoint received a code with an unrecorded assertion")
+		assert.Empty(t, refreshToken(t, c), "the spec was connected")
 	})
 }

@@ -61,6 +61,20 @@ type SourceDriverFactory interface {
 	InferCredentialType(specConfig Config) (string, error)
 }
 
+// GatedDriverFactory is a SourceDriverFactory whose drivers sign JWTs. The
+// registry builds its drivers with CreateWithGate, never Create: each is handed
+// the gate it releases every JWT it signs through, bound to its source, and
+// keeps it for its life. A driver built by Create has no gate, and signs
+// nothing.
+//
+// ctx says whose build it is, for what the build itself signs: the request
+// that wrote the source, or with none the trigger TriggerDriverBuild. It
+// carries no deadline or cancellation; the driver bounds its own calls as
+// Create does.
+type GatedDriverFactory interface {
+	CreateWithGate(ctx context.Context, config Config, log *logger.GatedLogger, gate *BoundGate) (SourceDriver, error)
+}
+
 // SourceDriver defines the interface for credential source drivers.
 // Each driver encapsulates the logic for communicating with a specific credential
 // backend (e.g., Vault, AWS IAM/STS, Azure AD, GCP IAM) to mint short-lived
