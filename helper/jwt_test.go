@@ -74,3 +74,33 @@ func TestParseJWTClaimsUnverified(t *testing.T) {
 		}
 	})
 }
+
+// ParseJWTUnverified reads a signed JWT's header and claims, and refuses
+// anything that is not one rather than describe it in part.
+func TestParseJWTUnverified(t *testing.T) {
+	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	payload := enc(`{"iss":"a","sub":"b"}`)
+
+	header, claims, err := ParseJWTUnverified(enc(`{"alg":"RS256","kid":"k1","typ":"JWT"}`) + "." + payload + ".sig")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := (JWSHeader{Alg: "RS256", Kid: "k1", Typ: "JWT"}); header != want {
+		t.Fatalf("header: got %+v, want %+v", header, want)
+	}
+	if claims["iss"] != "a" || claims["sub"] != "b" || len(claims) != 2 {
+		t.Fatalf("claims: got %v", claims)
+	}
+
+	for name, token := range map[string]string{
+		"not a JWT":              "SIGNED-JWT",
+		"header not base64url":   "%%%." + payload + ".sig",
+		"header not JSON":        enc("nope") + "." + payload + ".sig",
+		"header with no alg":     enc(`{"typ":"JWT"}`) + "." + payload + ".sig",
+		"payload not a claimset": enc(`{"alg":"RS256"}`) + "." + enc("[1]") + ".sig",
+	} {
+		if _, _, err := ParseJWTUnverified(token); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

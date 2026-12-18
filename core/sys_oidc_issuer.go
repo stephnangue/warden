@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -336,7 +337,7 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 		// Validate the publisher builds BEFORE persisting, so an invalid config can
 		// never be stored (a persisted-but-invalid publisher would otherwise degrade
 		// every subsequent unseal to endpoint-only with a warning).
-		if _, err := newJWKSPublisher(cfg.Publisher, ""); err != nil {
+		if _, err := newJWKSPublisher(cfg.Publisher, "", b.core.assertionGate); err != nil {
 			return logical.ErrorResponse(logical.ErrBadRequestf("invalid publisher config: %v", err)), true
 		}
 
@@ -380,7 +381,16 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 	}
 	// Surface a publish failure at config time (unseal only warns).
 	if !b.core.Standby() {
-		if err := b.core.publishOIDC(ctx); err != nil {
+		err := b.core.publishOIDC(ctx)
+		if errors.Is(err, credential.ErrAssertionNotRecorded) {
+			// The publisher signed a JWT for its token that no audit device
+			// recorded, and did not send it: the write is refused as a request no
+			// device records.
+			b.logger.Error("oidc issuer configured but not published: no audit device recorded a JWT the publisher signed",
+				logger.Err(err))
+			return logical.ErrorResponse(ErrInternalError), nil
+		}
+		if err != nil {
 			return logical.ErrorResponse(logical.ErrBadRequestf("issuer configured but publishing failed: %v", err)), nil
 		}
 	}

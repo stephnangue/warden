@@ -2,7 +2,6 @@ package drivers
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -201,9 +200,9 @@ func (s gcpJWTSigner) SignJWT(ctx context.Context, claims map[string]interface{}
 	if err != nil {
 		return "", &dwdSignError{err: err}
 	}
-	header, signedClaims, err := decodeSignedJWT(signed)
+	header, signedClaims, err := helper.ParseJWTUnverified(signed)
 	if err != nil {
-		return "", &dwdSignError{err: err}
+		return "", &dwdSignError{err: fmt.Errorf("the signed JWT does not decode: %w", err)}
 	}
 	return s.d.gate.Release(ctx, &credential.SignedAssertion{
 		Kind:   credential.AssertionKindGrant,
@@ -250,34 +249,6 @@ func (s gcpJWTSigner) sign(ctx context.Context, claims map[string]interface{}) (
 		return "", "", errors.New("signJwt response missing signedJwt")
 	}
 	return resp.SignedJWT, resp.KeyID, nil
-}
-
-// jwsHeader is the part of a JWS header a signed JWT's audit entry names.
-type jwsHeader struct {
-	Alg string `json:"alg"`
-	Kid string `json:"kid"`
-	Typ string `json:"typ"`
-}
-
-// decodeSignedJWT reads the header and claims of a JWT a remote signer wrote, so
-// that its audit entry describes it as it was signed rather than as it was asked
-// for. Nothing is verified: the JWT comes from the signer itself.
-func decodeSignedJWT(token string) (jwsHeader, map[string]any, error) {
-	claims, err := helper.ParseJWTClaimsUnverified(token)
-	if err != nil {
-		return jwsHeader{}, nil, fmt.Errorf("the signed JWT does not decode: %w", err)
-	}
-	// Three segments, by the parse above.
-	segment, _, _ := strings.Cut(token, ".")
-	raw, err := base64.RawURLEncoding.DecodeString(segment)
-	if err != nil {
-		return jwsHeader{}, nil, errors.New("the signed JWT's header is not valid base64url")
-	}
-	var header jwsHeader
-	if err := json.Unmarshal(raw, &header); err != nil || header.Alg == "" {
-		return jwsHeader{}, nil, errors.New("the signed JWT's header names no alg")
-	}
-	return header, claims, nil
 }
 
 // mintDelegatedAccessToken mints a token acting as the verified user: the user is

@@ -1162,7 +1162,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 	// serves. It is validated up front on the config-write path instead, so a
 	// persisted-but-invalid publisher (e.g. a directory that later disappears)
 	// degrades to endpoint-only rather than bricking the node.
-	publisher, perr := newJWKSPublisher(cfg.Publisher, cacheControl)
+	publisher, perr := newJWKSPublisher(cfg.Publisher, cacheControl, c.assertionGate)
 	if perr != nil {
 		c.logger.Warn("oidc issuer: publisher config invalid; serving from the built-in endpoint only", logger.Err(perr))
 		publisher = nil
@@ -1317,11 +1317,13 @@ func (c *Core) publishOIDC(ctx context.Context) error {
 // publishOIDCFor publishes a specific issuer's documents. It is a no-op when no
 // publisher is configured or the issuer is not ready. Taking explicit arguments
 // lets the rotation loop publish the issuer it was started with, never a
-// concurrently-swapped one.
+// concurrently-swapped one. A JWT the publisher signs to obtain its token is
+// recorded for ctx's request, a config write's, or else under the publish trigger.
 func (c *Core) publishOIDCFor(ctx context.Context, issuer *OIDCIssuer, publisher JWKSPublisher) error {
 	if publisher == nil || issuer == nil || !issuer.Ready() {
 		return nil
 	}
+	ctx = credential.WithAssertionTrigger(ctx, credential.TriggerPublish)
 	discovery, err := issuer.DiscoveryDocument(issuer.IssuerURL() + "/" + oidcJWKSObjectPath)
 	if err != nil {
 		return err

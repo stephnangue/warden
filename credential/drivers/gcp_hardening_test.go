@@ -173,7 +173,7 @@ func TestGCPDriverFactory_EndpointOverrides(t *testing.T) {
 }
 
 // newStaticGCPDriver builds a static-auth driver whose token grant and IAM calls both
-// reach the given server.
+// reach the given server, and whose gate records every grant it signs.
 func newStaticGCPDriver(t *testing.T, srvURL, keyJSON string) *GCPDriver {
 	t.Helper()
 	return &GCPDriver{
@@ -186,6 +186,7 @@ func newStaticGCPDriver(t *testing.T, srvURL, keyJSON string) *GCPDriver {
 		stsHost:            srvURL,
 		iamCredentialsHost: srvURL,
 		iamHost:            srvURL,
+		gate:               testGate(&gateRecorder{}),
 	}
 }
 
