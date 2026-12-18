@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -122,6 +123,12 @@ type BackendConfig struct {
 	// this mount alone. Set for auth mounts; nil for backends mounted outside
 	// core, so a backend that needs it checks at setup.
 	Sealer Sealer
+
+	// AssertionGate hands back each JWT the backend signs once an audit device
+	// has recorded it, for the request the context it is released with carries.
+	// Set for auth mounts; nil for backends mounted outside core, whose gate
+	// then refuses every JWT.
+	AssertionGate *credential.AssertionGate
 }
 
 // Sealer seals values a backend hands out and takes back later (a pending
