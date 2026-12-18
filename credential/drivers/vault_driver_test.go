@@ -849,6 +849,10 @@ type expiringTokenVault struct {
 	current   atomic.Value // string: the only token still alive
 	generated atomic.Int32
 	destroyed atomic.Int32
+
+	// refuseLogins refuses every login as the upstream refuses a secret_id it
+	// no longer holds, such as one past its secret_id_ttl: 400.
+	refuseLogins atomic.Bool
 }
 
 func (v *expiringTokenVault) expire() { v.current.Store("") }
@@ -857,6 +861,11 @@ func (v *expiringTokenVault) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/login") {
+			if v.refuseLogins.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errors":["invalid role or secret ID"]}`))
+				return
+			}
 			token := "s.login-" + strconv.Itoa(int(v.logins.Add(1)))
 			v.current.Store(token)
 			_, _ = w.Write([]byte(`{"auth":{"client_token":"` + token + `","accessor":"acc","lease_duration":900}}`))
@@ -941,6 +950,24 @@ func TestVaultDriver_PrepareRotation_ReusesALiveToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, upstream.logins.Load())
 	assert.EqualValues(t, 1, upstream.generated.Load())
+}
+
+// A source whose own secret_id has expired cannot log in again. The rotation
+// stops at the login and names it, rather than sending the secret-id request on
+// a dead token and reporting a 403 that hides the cause.
+func TestVaultDriver_PrepareRotation_FailsWhenTheLoginIsRefused(t *testing.T) {
+	driver, upstream := newExpiringTokenDriver(t)
+
+	upstream.expire()
+	upstream.refuseLogins.Store(true)
+	driver.tokenExpireAt = time.Now().Add(-time.Minute)
+
+	newConfig, cleanupConfig, _, err := driver.PrepareRotation(context.TODO())
+	require.ErrorContains(t, err, "failed to authenticate before generating a new secret_id")
+	assert.ErrorContains(t, err, "invalid role or secret ID")
+	assert.Nil(t, newConfig)
+	assert.Nil(t, cleanupConfig)
+	assert.Zero(t, upstream.generated.Load(), "a secret_id was generated without a login")
 }
 
 // Cleanup that failed inline is persisted and retried a day later, by then on a
