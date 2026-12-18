@@ -341,6 +341,12 @@ type Credential struct {
 	// token's subject). Logged in clear by default; salt-able per key via
 	// salt_fields (response.credential.metadata[.key]).
 	Metadata map[string]string `json:"metadata,omitempty"`
+
+	// AssertionIDs are the ids of the assertion entries of the JWTs Warden
+	// signed to obtain the credential, or what the exchange that produced it
+	// reused, in the order the mint used them. Every response the credential
+	// serves names them, a cache hit's included.
+	AssertionIDs []string `json:"assertion_ids,omitempty"`
 }
 
 // Assertion records a JWT Warden signed: what it is for, the key that signed

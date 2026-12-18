@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,15 +36,21 @@ func (d *plainMintDriver) Cleanup(ctx context.Context) error { return nil }
 // exchangeDriver implements SourceDriver and ExchangeMinter.
 type exchangeDriver struct {
 	plainMintDriver
+	exchangeCount atomic.Int32
+
+	// mu orders the writes of mints run at once; a test reads the fields once
+	// its mints have returned.
+	mu             sync.Mutex
 	exchangeCalled bool
-	exchangeCount  atomic.Int32
 	gotInputs      *ExchangeInputs
 }
 
 func (d *exchangeDriver) MintCredentialWithExchange(ctx context.Context, spec *CredSpec, inputs *ExchangeInputs) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
+	d.mu.Lock()
 	d.exchangeCalled = true
-	d.exchangeCount.Add(1)
 	d.gotInputs = inputs
+	d.mu.Unlock()
+	d.exchangeCount.Add(1)
 	// Return a value derived from the subject token so distinct inputs yield
 	// distinguishable credential data.
 	return map[string]interface{}{"username": inputs.SubjectToken, "password": "x"}, nil, time.Hour, "", nil

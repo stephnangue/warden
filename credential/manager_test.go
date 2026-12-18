@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stephnangue/warden/helper/opaque"
@@ -455,8 +456,12 @@ func TestCredentialCost(t *testing.T) {
 	acting.ActingFor = &ActingUser{Claim: "sub", Value: "alice", MountAccessor: "auth_jwt_users"}
 	assert.Equal(t, credentialCost(cred)+actingUserBytes+3+5+14, credentialCost(&acting), "so does the user it acts for")
 
+	signed := acting
+	signed.AssertionIDs = []string{"jti-1", "jti-22"}
+	assert.Equal(t, credentialCost(&acting)+2*stringHeaderBytes+5+6, credentialCost(&signed), "and the ids of the JWTs signed for it")
+
 	// It runs once per mint, inside the coalesced issue: it allocates nothing.
-	assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = credentialCost(&acting) }))
+	assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = credentialCost(&signed) }))
 }
 
 // A full cache may reject or evict the credentials it is handed. Every mint
@@ -1250,6 +1255,8 @@ func TestManager_InvalidGrant_RetriesOnceWithReloadedSpec(t *testing.T) {
 	var attempts int32
 	factory.driver.mintFunc = func(ctx context.Context, spec *CredSpec) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
 		n := atomic.AddInt32(&attempts, 1)
+		// Each attempt authenticates with a JWT of its own, as Release notes it.
+		NoteAssertions(ctx, fmt.Sprintf("client-assertion-%d", n))
 		if n == 1 {
 			assert.Equal(t, "rt-stale", spec.Config.Get("refresh_token"))
 			configStore.rotateOnOtherNode("gh", "rt-fresh") // storage advances; cache stays stale
@@ -1263,6 +1270,7 @@ func TestManager_InvalidGrant_RetriesOnceWithReloadedSpec(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "at-ok", cred.Data["api_key"])
 	assert.Equal(t, int32(2), atomic.LoadInt32(&attempts), "must mint exactly twice (one retry)")
+	assert.Equal(t, []string{"client-assertion-2"}, cred.AssertionIDs, "the rejected attempt's JWT obtained nothing")
 }
 
 func TestManager_InvalidGrant_RetryFailsOnce_SurfacesError(t *testing.T) {
@@ -1825,14 +1833,126 @@ func TestManager_IssueCredential_MintCarriesTheStartersOrigin(t *testing.T) {
 	assert.Nil(t, within(t, seen, "the mint's origin"), "a caller with no origin signs for no request")
 }
 
-// assertionRecorder records what it is handed, or refuses it with err.
+// A credential names the JWTs signed to obtain it, and every caller it serves
+// reads the same names: the request that started the mint, those that joined
+// it, and the cache hits after. Mints for different callers, run at once, name
+// their own JWTs only, and a mint that failed leaves nothing to the next.
+func TestManager_IssueCredential_NamesTheAssertionsItSigned(t *testing.T) {
+	manager, _ := createExchangeTestManager(t)
+	defer manager.Stop()
+	ctx := createNamespaceContext()
+
+	// signs signs a JWT whose id is id, noted as Release notes it.
+	signs := func(id string) func(context.Context) (string, error) {
+		return func(ctx context.Context) (string, error) {
+			NoteAssertions(ctx, id)
+			return "jwt-" + id, nil
+		}
+	}
+
+	t.Run("the starter, the callers that joined and the cache hits", func(t *testing.T) {
+		// In a bubble, synctest.Wait returns only once the other caller waits on
+		// the mint: it joined, rather than arriving after and hitting the cache.
+		synctest.Test(t, func(t *testing.T) {
+			manager, _ := createExchangeTestManager(t)
+			defer manager.Stop()
+			var mints atomic.Int32
+			release := make(chan struct{})
+			inputs := func() *ExchangeInputs {
+				return &ExchangeInputs{
+					SubjectTokenType:     TokenTypeJWT,
+					SubjectCacheIdentity: "id-shared",
+					ResolveSubjectToken: func(ctx context.Context) (string, error) {
+						mints.Add(1)
+						<-release
+						return signs("jti-shared")(ctx)
+					},
+				}
+			}
+			caller := Caller{TokenID: "tok-shared", TokenTTL: time.Hour}
+			served := make(chan *Credential, 2)
+			for range 2 {
+				go func() {
+					cred, err := manager.IssueCredential(ctx, caller, "ex-spec", inputs())
+					assert.NoError(t, err)
+					served <- cred
+				}()
+			}
+			synctest.Wait()
+			require.Equal(t, int32(1), mints.Load(), "precondition: one mint, the other caller joined it")
+			close(release)
+
+			starter, joined := <-served, <-served
+			require.NotNil(t, starter)
+			require.NotNil(t, joined)
+			require.Equal(t, []string{"jti-shared"}, starter.AssertionIDs)
+			assert.Same(t, &starter.AssertionIDs[0], &joined.AssertionIDs[0], "one list, shared")
+
+			hit, err := manager.IssueCredential(ctx, caller, "ex-spec", inputs())
+			require.NoError(t, err)
+			require.Equal(t, int32(1), mints.Load(), "precondition: the cache served it")
+			require.Equal(t, []string{"jti-shared"}, hit.AssertionIDs)
+			assert.Same(t, &starter.AssertionIDs[0], &hit.AssertionIDs[0], "a cache hit reads the same list")
+		})
+	})
+
+	t.Run("mints run at once", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id := fmt.Sprintf("jti-%d", i)
+				cred, err := manager.IssueCredential(ctx, Caller{TokenID: "tok-" + id, TokenTTL: time.Hour}, "ex-spec",
+					&ExchangeInputs{SubjectTokenType: TokenTypeJWT, SubjectCacheIdentity: id, ResolveSubjectToken: signs(id)})
+				if assert.NoError(t, err) {
+					assert.Equal(t, []string{id}, cred.AssertionIDs)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("a failed mint", func(t *testing.T) {
+		var actors atomic.Int32
+		inputs := func(id string) *ExchangeInputs {
+			return &ExchangeInputs{
+				SubjectTokenType:     TokenTypeJWT,
+				SubjectCacheIdentity: "id-retried",
+				ResolveSubjectToken:  signs(id),
+				ActorTokenType:       TokenTypeJWT,
+				ActorCacheIdentity:   "actor-retried",
+				ResolveActorToken: func(context.Context) (string, error) {
+					if actors.Add(1) == 1 {
+						return "", errors.New("actor unavailable")
+					}
+					return "actor", nil
+				},
+			}
+		}
+		caller := Caller{TokenID: "tok-retried", TokenTTL: time.Hour}
+		_, err := manager.IssueCredential(ctx, caller, "ex-spec", inputs("jti-lost"))
+		require.Error(t, err)
+		cred, err := manager.IssueCredential(ctx, caller, "ex-spec", inputs("jti-kept"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"jti-kept"}, cred.AssertionIDs)
+	})
+}
+
+// assertionRecorder records what it is handed, or refuses it with err. With
+// unbuilt, it refuses it as a recorder that could not build the entry: with
+// no id.
 type assertionRecorder struct {
-	err error
-	got []*SignedAssertion
+	err     error
+	unbuilt bool
+	got     []*SignedAssertion
 }
 
 func (r *assertionRecorder) RecordAssertion(_ context.Context, a *SignedAssertion) (string, error) {
 	r.got = append(r.got, a)
+	if r.unbuilt {
+		return "", r.err
+	}
 	return "assertion-id", r.err
 }
 
@@ -1876,14 +1996,17 @@ func TestAssertionGate_Release(t *testing.T) {
 
 			a := &SignedAssertion{Kind: AssertionKindClient, SourceName: "idp", JWT: opaque.New("signed.jwt.value")}
 			ctx := WithAssertionTrigger(WithAssertionOrigin(context.Background(), tc.origin), tc.trigger)
+			ctx, scope := WithAssertionScope(ctx)
 			jwt, err := gate.Release(ctx, a)
 
 			assert.Equal(t, tc.wantJWT, jwt)
 			if tc.wantErr {
 				assert.ErrorIs(t, err, ErrAssertionNotRecorded)
 				assert.ErrorIs(t, err, deviceDown)
+				assert.Nil(t, scope.IDs(), "a JWT withheld is noted nowhere")
 			} else {
 				assert.NoError(t, err)
+				assert.Equal(t, []string{"assertion-id"}, scope.IDs(), "a JWT handed out is noted on its scope")
 			}
 			require.Len(t, rec.got, 1)
 			assert.Equal(t, tc.origin, rec.got[0].Origin, "the recorder sees the request the JWT is signed for")
@@ -1899,6 +2022,16 @@ func TestAssertionGate_Release(t *testing.T) {
 		})
 	}
 
+	t.Run("an entry that could not be built", func(t *testing.T) {
+		gate := NewAssertionGate(&assertionRecorder{err: errors.New("bad claims"), unbuilt: true}, nil)
+		gate.countUnrecorded = func(string) {}
+		ctx, scope := WithAssertionScope(WithAssertionTrigger(context.Background(), TriggerRotation))
+		jwt, err := gate.Release(ctx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("signed.jwt.value")})
+		require.NoError(t, err)
+		assert.Equal(t, "signed.jwt.value", jwt, "sent all the same: it was signed with no request")
+		assert.Nil(t, scope.IDs(), "no id to name")
+	})
+
 	t.Run("no gate", func(t *testing.T) {
 		for _, gate := range []*AssertionGate{nil, NewAssertionGate(nil, nil)} {
 			jwt, err := gate.Release(context.Background(), &SignedAssertion{JWT: opaque.New("signed.jwt.value")})
@@ -1906,6 +2039,40 @@ func TestAssertionGate_Release(t *testing.T) {
 			assert.ErrorIs(t, err, ErrAssertionNotRecorded)
 		}
 	})
+}
+
+// A scope collects the ids noted under its context, in order. A scope opened
+// under it takes what is noted there instead. What IDs returned never changes
+// after, whatever is noted or rewound. With no scope, nothing is collected.
+func TestAssertionScope(t *testing.T) {
+	NoteAssertions(context.Background(), "nowhere") // no scope: nothing to note on
+
+	ctx, outer := WithAssertionScope(context.Background())
+	assert.Nil(t, outer.IDs(), "no id yet")
+	NoteAssertions(ctx, "a")
+	NoteAssertions(ctx) // nothing to note
+
+	inner, scope := WithAssertionScope(ctx)
+	NoteAssertions(inner, "inner")
+	assert.Equal(t, []string{"inner"}, scope.IDs())
+
+	mark := outer.Mark()
+	NoteAssertions(ctx, "b", "c")
+	published := outer.IDs()
+	assert.Equal(t, []string{"a", "b", "c"}, published)
+
+	outer.Rewind(mark)
+	NoteAssertions(ctx, "d")
+	assert.Equal(t, []string{"a", "d"}, outer.IDs(), "a retried attempt's ids are forgotten")
+	assert.Equal(t, []string{"a", "b", "c"}, published, "ids returned before are left as they were")
+
+	outer.Rewind(10) // past the end: nothing to forget
+	assert.Equal(t, []string{"a", "d"}, outer.IDs())
+
+	var none *AssertionScope
+	assert.Nil(t, none.IDs())
+	assert.Zero(t, none.Mark())
+	none.Rewind(0)
 }
 
 // A signed assertion, printed or encoded any way a log line or a failing test

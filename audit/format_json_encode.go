@@ -333,6 +333,7 @@ func (e *jsonEncoder) credential(c *Credential) {
 	e.flagField(fCredentialRevocable, c.Revocable)
 	e.strMapOmit("data", c.Data, &e.red.credentialData)
 	e.strMapOmit("metadata", c.Metadata, &e.red.credentialMetadata)
+	e.strsFieldOmit(fCredentialAssertionIDs, c.AssertionIDs)
 	e.end()
 }
 

@@ -993,6 +993,9 @@ func gatewayResponseEntry() *LogEntry {
 				SpecName:     "research-readonly",
 				Data:         map[string]string{"token": "ghs_16C7e42F292c6912E7710c838347Ae178B4a"},
 				Metadata:     map[string]string{"subject": "alice@example.com"},
+				// The identity assertion of gatewayAssertionEntry, then a
+				// client assertion the exchange authenticated with.
+				AssertionIDs: []string{"mJ3qT0vXbW9aLr2kYc8sNg", "9f2c4a7e1b3d5f60a8c2e4b6d8f0a1c3"},
 			},
 			UpstreamURL: "https://api.githubcopilot.com/mcp/",
 		},

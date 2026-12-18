@@ -5243,6 +5243,24 @@ func TestMintSpecForRequest_StarterGoneIsStillRecorded(t *testing.T) {
 	assert.Len(t, driver.exchanged(), 1)
 }
 
+// The credential a JWT obtained names it, on the request it was signed for
+// and on every request the cache serves it to after.
+func TestMintSpecForRequest_CredentialNamesTheAssertionsItWasObtainedWith(t *testing.T) {
+	rec := &assertionAudit{ok: true}
+	c, ctx, _ := assertionMintEnv(t, rec)
+
+	first := requestWith("s.x", nil)
+	require.NoError(t, c.mintSpecForRequest(ctx, first, assertionAgent(), "as-agent", &audit.LogEntry{Request: &audit.Request{ID: "req-1"}}))
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Equal(t, []string{entries[0].Assertion.ID}, first.Credential.AssertionIDs)
+
+	hit := requestWith("s.x", nil)
+	require.NoError(t, c.mintSpecForRequest(ctx, hit, assertionAgent(), "as-agent", &audit.LogEntry{Request: &audit.Request{ID: "req-2"}}))
+	require.Len(t, rec.recorded(), 1, "precondition: the cache served the second request")
+	assert.Equal(t, []string{entries[0].Assertion.ID}, hit.Credential.AssertionIDs)
+}
+
 // answeringGateway is a transparent gateway that answers every request it
 // handles, and counts them.
 type answeringGateway struct {
