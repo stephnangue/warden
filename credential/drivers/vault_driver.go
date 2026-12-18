@@ -401,15 +401,7 @@ func (d *VaultDriver) authenticate(ctx context.Context) error {
 	case vaultAuthMethodApprole:
 		d.authMu.Lock()
 		defer d.authMu.Unlock()
-
-		// Check if token is still valid (not expired and actually works)
-		if time.Now().Add(30 * time.Second).Before(d.tokenExpireAt) {
-			// Token not expired, but verify it's still valid with Vault
-			if d.isTokenValid(ctx) {
-				return nil
-			}
-		}
-		return d.loginViaApprole(ctx)
+		return d.ensureApproleTokenLocked(ctx)
 	case vaultAuthMethodOIDCFederation:
 		// Keyless: there is no shared source session to establish. Each request
 		// logs in with its own caller assertion via MintCredentialWithExchange, so
@@ -421,6 +413,16 @@ func (d *VaultDriver) authenticate(ctx context.Context) error {
 	default:
 		return fmt.Errorf("unsupported auth method: %s", d.getAuthMethod())
 	}
+}
+
+// ensureApproleTokenLocked keeps the current AppRole token while it is neither near
+// its recorded expiry nor refused by lookup-self, and logs in again otherwise. The
+// caller holds authMu.
+func (d *VaultDriver) ensureApproleTokenLocked(ctx context.Context) error {
+	if time.Now().Add(30*time.Second).Before(d.tokenExpireAt) && d.isTokenValid(ctx) {
+		return nil
+	}
+	return d.loginViaApprole(ctx)
 }
 
 // isTokenValid checks if the current token is still valid with Vault
@@ -1345,6 +1347,14 @@ func (d *VaultDriver) PrepareRotation(ctx context.Context) (map[string]string, m
 		return nil, nil, 0, fmt.Errorf("role_name is required for AppRole rotation")
 	}
 
+	// Only a mint renews the session, and a source's AppRole token commonly lives
+	// minutes without renewal. Rotation runs on its own schedule, so a driver last
+	// used by a mint hours ago would present an expired token: 403 on every attempt
+	// until a mint happens to land just before one. Log in again first if needed.
+	if err := d.ensureApproleTokenLocked(ctx); err != nil {
+		return nil, nil, 0, fmt.Errorf("failed to authenticate before generating a new secret_id: %w", err)
+	}
+
 	// Generate new secret_id (old one still valid - no disruption). Sent once: the
 	// client retries a 5xx or a lost answer, either of which can follow a secret_id
 	// already generated, and a replay would leave a second one that nothing tracks.
@@ -1453,6 +1463,14 @@ func (d *VaultDriver) CleanupRotation(ctx context.Context, cleanupConfig map[str
 
 	d.authMu.Lock()
 	defer d.authMu.Unlock()
+
+	// A cleanup that failed inline is retried later, by then on an expired token
+	// too (see PrepareRotation). The login uses the committed, current secret_id.
+	if d.getAuthMethod() == vaultAuthMethodApprole {
+		if err := d.ensureApproleTokenLocked(ctx); err != nil {
+			return fmt.Errorf("failed to authenticate before destroying the old secret_id: %w", err)
+		}
+	}
 
 	approleMount := cleanupConfig["approle_mount"]
 	roleName := cleanupConfig["role_name"]

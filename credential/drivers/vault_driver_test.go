@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -837,6 +838,127 @@ func TestVaultDriver_PrepareRotation_RewritesOnlyDeclaredKeys(t *testing.T) {
 	assert.Equal(t, "accessor-next", newConfig["secret_id_accessor"])
 	assert.Equal(t, "accessor", cleanupConfig["secret_id_accessor"])
 	assert.Zero(t, activateAfter)
+}
+
+// expiringTokenVault is an AppRole upstream whose login tokens die on demand, as a
+// short non-renewable token_ttl makes them die between a source's mints. Login
+// issues a fresh token; every other call is refused 403 unless it presents the
+// latest one, as Vault and OpenBao refuse an expired token.
+type expiringTokenVault struct {
+	logins    atomic.Int32
+	current   atomic.Value // string: the only token still alive
+	generated atomic.Int32
+	destroyed atomic.Int32
+}
+
+func (v *expiringTokenVault) expire() { v.current.Store("") }
+
+func (v *expiringTokenVault) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/login") {
+			token := "s.login-" + strconv.Itoa(int(v.logins.Add(1)))
+			v.current.Store(token)
+			_, _ = w.Write([]byte(`{"auth":{"client_token":"` + token + `","accessor":"acc","lease_duration":900}}`))
+			return
+		}
+		if live, _ := v.current.Load().(string); live == "" || r.Header.Get("X-Vault-Token") != live {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errors":["permission denied"]}`))
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/secret-id"):
+			v.generated.Add(1)
+			_, _ = w.Write([]byte(`{"data":{"secret_id":"new-secret-id","secret_id_accessor":"new-accessor"}}`))
+		case strings.HasSuffix(r.URL.Path, "/secret-id-accessor/destroy"):
+			v.destroyed.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default: // lookup-self and the role read of Create
+			_, _ = w.Write([]byte(`{"data":{"token_ttl":900}}`))
+		}
+	})
+}
+
+func newExpiringTokenDriver(t *testing.T) (*VaultDriver, *expiringTokenVault) {
+	t.Helper()
+	upstream := &expiringTokenVault{}
+	srv := httptest.NewServer(upstream.handler())
+	t.Cleanup(srv.Close)
+
+	raw, err := (&VaultDriverFactory{}).Create(credential.NewConfig(map[string]string{
+		"vault_address":      srv.URL,
+		"tls_skip_verify":    "true",
+		"auth_method":        "approle",
+		"role_id":            "role-id",
+		"secret_id":          "secret-id",
+		"secret_id_accessor": "old-accessor",
+		"approle_mount":      "approle",
+		"role_name":          "warden-source-role",
+	}), testGatedLogger())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, upstream.logins.Load())
+	return raw.(*VaultDriver), upstream
+}
+
+// A driver built by a mint keeps that mint's login token, and nothing renews it
+// until the next mint. A rotation runs on its own schedule — a day later for the
+// default period — so it must log in again rather than present a token the
+// upstream has already expired (403 on every attempt until a mint happens to
+// land just before one).
+func TestVaultDriver_PrepareRotation_ReauthenticatesAnExpiredToken(t *testing.T) {
+	driver, upstream := newExpiringTokenDriver(t)
+
+	upstream.expire()
+	driver.tokenExpireAt = time.Now().Add(-time.Minute)
+
+	newConfig, cleanupConfig, _, err := driver.PrepareRotation(context.TODO())
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, upstream.logins.Load(), "rotation did not log in again")
+	assert.EqualValues(t, 1, upstream.generated.Load())
+	assert.Equal(t, "new-secret-id", newConfig["secret_id"])
+	assert.Equal(t, "old-accessor", cleanupConfig["secret_id_accessor"])
+}
+
+// The token can also die before its recorded expiry (revoked, or the clock
+// estimate was generous): lookup-self decides, as for a mint.
+func TestVaultDriver_PrepareRotation_ReauthenticatesARevokedToken(t *testing.T) {
+	driver, upstream := newExpiringTokenDriver(t)
+
+	upstream.expire() // tokenExpireAt still in the future
+
+	_, _, _, err := driver.PrepareRotation(context.TODO())
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, upstream.logins.Load())
+	assert.EqualValues(t, 1, upstream.generated.Load())
+}
+
+// A live token is reused: rotation adds no login when the driver's session holds.
+func TestVaultDriver_PrepareRotation_ReusesALiveToken(t *testing.T) {
+	driver, upstream := newExpiringTokenDriver(t)
+
+	_, _, _, err := driver.PrepareRotation(context.TODO())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, upstream.logins.Load())
+	assert.EqualValues(t, 1, upstream.generated.Load())
+}
+
+// Cleanup that failed inline is persisted and retried a day later, by then on a
+// dead token too.
+func TestVaultDriver_CleanupRotation_ReauthenticatesAnExpiredToken(t *testing.T) {
+	driver, upstream := newExpiringTokenDriver(t)
+
+	upstream.expire()
+	driver.tokenExpireAt = time.Now().Add(-time.Minute)
+
+	err := driver.CleanupRotation(context.TODO(), map[string]string{
+		"secret_id_accessor": "old-accessor",
+		"approle_mount":      "approle",
+		"role_name":          "warden-source-role",
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, upstream.logins.Load())
+	assert.EqualValues(t, 1, upstream.destroyed.Load())
 }
 
 func TestVaultDriver_CleanupRotation_EmptyAccessor(t *testing.T) {
