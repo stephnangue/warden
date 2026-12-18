@@ -393,6 +393,10 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 			return cred, nil
 		}
 
+		// Every JWT this mint signs is recorded as signed for the request that
+		// started it, including once that request has stopped waiting.
+		ctx = WithAssertionOrigin(ctx, caller.Origin)
+
 		// Materialize a lazily-resolved subject token (e.g. a Warden-minted
 		// identity assertion) only now — after both cache checks have confirmed a
 		// real miss — so cache hits never pay for the mint. Concurrent requests for

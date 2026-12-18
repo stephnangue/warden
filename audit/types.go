@@ -2,18 +2,21 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 )
 
 // LogEntry represents a single audit log entry
 type LogEntry struct {
-	Type      string    `json:"type"` // "request" or "response"
+	Type      string    `json:"type"` // "request", "response" or "assertion"
 	Timestamp time.Time `json:"timestamp"`
 
-	// Request information (always present)
+	// Request information. Null on an assertion entry for a JWT signed with
+	// no request, its Assertion.Trigger saying why it was.
 	Request *Request `json:"request"`
 
 	// Response information (only for response entries)
@@ -21,6 +24,10 @@ type LogEntry struct {
 
 	// Authentication context
 	Auth *Auth `json:"auth,omitempty"`
+
+	// Assertion is the JWT an assertion entry records; nil on every other
+	// entry.
+	Assertion *Assertion `json:"assertion,omitempty"`
 
 	// Error from the operation (if any)
 	Error string `json:"error,omitempty"`
@@ -336,12 +343,117 @@ type Credential struct {
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
+// Assertion records a JWT Warden signed: what it is for, the key that signed
+// it, its header and its claims. The JWT itself is never written: Token is
+// written as token_hmac, its salted form under the device's key, by which a
+// token found elsewhere is matched with sys/audit-hash.
+//
+// An assertion entry carries the request and the auth of the request that
+// started the signing, or none, for a JWT signed with no request.
+type Assertion struct {
+	// ID identifies the JWT: its jti, or one Warden made for a JWT with none.
+	ID string `json:"id"`
+
+	// Kind is what the JWT is: an identity assertion, a grant, or a client
+	// assertion.
+	Kind string `json:"kind"`
+
+	// SpecName and SourceName are the credential spec and source the JWT was
+	// signed for, when it was signed for one.
+	SpecName   string `json:"spec_name,omitempty"`
+	SourceName string `json:"source_name,omitempty"`
+
+	// Slot is the token-exchange slot an identity assertion fills: subject
+	// or actor.
+	Slot string `json:"slot,omitempty"`
+
+	// Profile is the assertion profile that shaped an identity assertion's
+	// claims.
+	Profile string `json:"profile,omitempty"`
+
+	// Trigger is what signed a JWT with no request: a rotation, a
+	// revocation, a publish, a driver being built.
+	Trigger string `json:"trigger,omitempty"`
+
+	// Signer is the key that signed, as the signer names it.
+	Signer Signer `json:"signer"`
+
+	// The header.
+	Alg     string `json:"alg"`
+	Kid     string `json:"kid,omitempty"`
+	X5tS256 string `json:"x5t_s256,omitempty"`
+	Typ     string `json:"typ,omitempty"`
+
+	// The registered claims.
+	Iss string   `json:"iss,omitempty"`
+	Sub string   `json:"sub,omitempty"`
+	Aud Audience `json:"aud,omitempty"`
+	JTI string   `json:"jti,omitempty"`
+	Iat int64    `json:"iat,omitempty"`
+	Nbf int64    `json:"nbf,omitempty"`
+	Exp int64    `json:"exp,omitempty"`
+
+	// WardenRole is the JWT's warden_role claim: the top level's, else the
+	// first actor's that has one. A profile that renders the role under
+	// another claim (the aws profile's session tags) leaves it empty; the
+	// entry's auth names the role all the same. WardenResource is the one
+	// downstream resource the JWT is for.
+	WardenRole     string `json:"warden_role,omitempty"`
+	WardenResource string `json:"warden_resource,omitempty"`
+
+	// Act is the RFC 8693 act chain the JWT asserts, outermost first.
+	Act []ActorRef `json:"act,omitempty"`
+
+	// Claims are the claims no field above holds, flattened: an object's
+	// members under dotted keys. Every device salts them.
+	Claims map[string]string `json:"claims,omitempty"`
+
+	// SubOf and ActOf name the field of the entry that Sub and the first
+	// actor of Act repeat, as a salt or omit path names it
+	// (credential.RepeatsPrincipal and the others); empty when they repeat
+	// none. The actors after the first repeat the user's own chain, under
+	// auth.user. A device salts and omits each value as it does the field it
+	// repeats, since one left in clear beside the other salted would undo it.
+	SubOf string `json:"-"`
+	ActOf string `json:"-"`
+
+	// Token is the compact JWT. It is written only as token_hmac, and only
+	// by a device with an HMAC key.
+	Token opaque.Value[string] `json:"-"`
+}
+
+// Signer names the key that signed a JWT, as the signer does: a transit
+// namespace, mount and key with its version, a cloud KMS key, Google's IAM
+// for a service account, or "local" for a key Warden holds itself.
+type Signer struct {
+	Backend   string `json:"backend,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Mount     string `json:"mount,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// Audience is a JWT's aud claim: written as a string when it holds one value,
+// as a JWT writes it, and as a list otherwise.
+type Audience []string
+
+// MarshalJSON implements json.Marshaler.
+func (a Audience) MarshalJSON() ([]byte, error) {
+	if len(a) == 1 {
+		return json.Marshal(a[0])
+	}
+	return json.Marshal([]string(a))
+}
+
 // EntryType defines the type of audit entry
 type EntryType string
 
 const (
 	EntryTypeRequest  EntryType = "request"
 	EntryTypeResponse EntryType = "response"
+	// EntryTypeAssertion is the entry of a JWT Warden signed, written before
+	// the JWT leaves Warden.
+	EntryTypeAssertion EntryType = "assertion"
 )
 
 // Format defines the serialization format for audit logs.
@@ -357,6 +469,10 @@ type Format interface {
 	// AppendResponse appends entry, formatted as a response, to dst and
 	// returns the extended buffer.
 	AppendResponse(ctx context.Context, dst []byte, entry *LogEntry) ([]byte, error)
+
+	// AppendAssertion appends entry, formatted as an assertion, to dst and
+	// returns the extended buffer.
+	AppendAssertion(ctx context.Context, dst []byte, entry *LogEntry) ([]byte, error)
 
 	// Name returns the format name
 	Name() string
@@ -386,6 +502,9 @@ type Device interface {
 
 	// LogResponse logs a response
 	LogResponse(ctx context.Context, entry *LogEntry) error
+
+	// LogAssertion logs the entry of a signed JWT
+	LogAssertion(ctx context.Context, entry *LogEntry) error
 
 	// LogTestRequest logs a test request to verify the device is working correctly
 	LogTestRequest(ctx context.Context) error
@@ -467,6 +586,11 @@ type AuditManager interface {
 	// LogResponse logs a response to all enabled devices, and returns what
 	// LogRequest does.
 	LogResponse(ctx context.Context, entry *LogEntry) (bool, error)
+
+	// LogAssertion logs the entry of a signed JWT to all enabled devices, and
+	// returns what LogRequest does. A JWT signed for a request is not sent
+	// unless a device took its entry.
+	LogAssertion(ctx context.Context, entry *LogEntry) (bool, error)
 
 	// Reset closes and unregisters every device: the teardown before a seal.
 	// If it closed any, the manager refuses every entry from then on, until

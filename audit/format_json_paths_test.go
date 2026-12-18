@@ -28,6 +28,8 @@ var acceptedSaltPaths = []string{
 	"auth.policy_results.condition.inputs.agent.metadata.env",
 	"auth.policy_results.condition.inputs.request.data.model",
 	"request.client_ip",
+	"assertion.sub", "assertion.act",
+	"assertion.claims", "assertion.claims.warden_metadata.team",
 }
 
 // Every salt path can also be omitted: a device without an HMAC key omits
@@ -55,6 +57,8 @@ func TestCheckFieldPath_Accepted(t *testing.T) {
 		"response.credential", "response.credential.data", "response.credential.data.secret_key",
 		"response.credential.metadata.email", "response.auth_result", "response.auth_result.policies",
 		"response.status_message", "response.upstream_url", "response.warnings",
+		"assertion", "assertion.signer", "assertion.sub", "assertion.act", "assertion.token_hmac",
+		"assertion.claims", "assertion.claims.warden_metadata.team",
 		// Retired: no entry records these any more, so omitting them does nothing.
 		"request.data", "request.headers", "response.data", "response.headers",
 		"request.data.password", "request.headers.Authorization",
@@ -122,6 +126,17 @@ func TestCheckFieldPath_Refused(t *testing.T) {
 		{true, "response.status_code", errUnknownFieldPath},
 		{true, "response.credential.type", errUnknownFieldPath},
 		{true, "response.auth_result.token_type", errUnknownFieldPath},
+		// An assertion salts its subjects and claims only. The token is
+		// written salted or not at all, whatever the paths say.
+		{true, "assertion", errNotSaltable},
+		{true, "assertion.token_hmac", errUnknownFieldPath},
+		{true, "assertion.iss", errUnknownFieldPath},
+		{true, "assertion.signer", errUnknownFieldPath},
+		{true, "assertion.claims.", errUnknownFieldPath},
+		{false, "assertion.signer.key", errUnknownFieldPath},
+		{false, "assertion.sub.x", errUnknownFieldPath},
+		{false, "assertion.claims..team", errUnknownFieldPath},
+		{false, "assertion.bogus", errUnknownFieldPath},
 	} {
 		if err := checkFieldPath(tc.salt, tc.path); !errors.Is(err, tc.want) {
 			t.Errorf("salt=%v %q: got %v, want %v", tc.salt, tc.path, err, tc.want)
@@ -135,6 +150,7 @@ var omittedWhole = map[reflect.Type]bool{
 	reflect.TypeOf(UserAttribution{}): true,
 	reflect.TypeOf(DiscoveryAuth{}):   true,
 	reflect.TypeOf(MCPClientInfo{}):   true,
+	reflect.TypeOf(Signer{}):          true,
 }
 
 // notOmittable are the entry fields no omit path removes: they identify the
@@ -167,7 +183,9 @@ func TestRedaction_EveryFieldIsHonoured(t *testing.T) {
 		}
 		return string(enc.buf)
 	}
-	unredacted := format(redaction{})
+	// Under a key, as every device that writes a token's hash has one.
+	key := NewHMACer(goldenKey)
+	unredacted := format(redaction{hmac: key})
 
 	const marker = "SALTED-BY-THE-TEST"
 	for f := field(0); f < numFields; f++ {
@@ -176,7 +194,7 @@ func TestRedaction_EveryFieldIsHonoured(t *testing.T) {
 			continue
 		}
 
-		var omitting redaction
+		omitting := redaction{hmac: key}
 		omitting.omit.add(f)
 		if format(omitting) == unredacted {
 			t.Errorf("omitting %s (field %d) changes nothing", fieldNames[f], f)
@@ -220,7 +238,7 @@ func TestRedaction_SaltPathsReachOnlySaltableFields(t *testing.T) {
 // two fields of one structure under the same name would make one of them
 // unreachable.
 func TestRedaction_FieldNamesAreUniqueInTheirStructure(t *testing.T) {
-	for _, group := range []fieldGroup{requestFields, responseFields, credentialFields, authResultFields, authFields, policyFields} {
+	for _, group := range []fieldGroup{requestFields, responseFields, credentialFields, authResultFields, authFields, policyFields, assertionFields} {
 		seen := map[string]field{}
 		for f := group.first; f <= group.last; f++ {
 			if other, dup := seen[fieldNames[f]]; dup {

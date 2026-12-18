@@ -479,7 +479,7 @@ func TestRoleGrant_ProjectionReachesEveryConsumer(t *testing.T) {
 			assert.Equal(t, []string{"deployers"}, entry.Auth.Groups)
 		}},
 		{"credential spec at mint", func(t *testing.T) {
-			err := e.c.mintCredentialForRequest(e.ctx, req, te)
+			err := e.c.mintCredentialForRequest(e.ctx, req, te, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), `credential spec "deploy-spec" not found or disabled`,
 				"the mint reads the role's spec")

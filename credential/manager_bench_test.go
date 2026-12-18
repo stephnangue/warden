@@ -17,6 +17,12 @@ func BenchmarkIssueCredentialHitEntity(b *testing.B) {
 	benchmarkIssueCredentialHit(b, Caller{TokenID: "token-bench", TokenTTL: time.Hour, EntityID: "7c1e2f4a-5b6d-4e8f-9a0b-1c2d3e4f5a6b"})
 }
 
+// BenchmarkIssueCredentialHitOrigin is the hit path for a request whose audit
+// entry rides on the caller: a hit signs nothing, so it costs nothing.
+func BenchmarkIssueCredentialHitOrigin(b *testing.B) {
+	benchmarkIssueCredentialHit(b, Caller{TokenID: "token-bench", TokenTTL: time.Hour, Origin: &struct{ id string }{"req-1"}})
+}
+
 // BenchmarkIssueCredentialHitUser is the hit path for a caller with a user, on a
 // spec that acts for no one; BenchmarkIssueCredentialHitActsForUser is the same
 // caller on one that acts for that user.

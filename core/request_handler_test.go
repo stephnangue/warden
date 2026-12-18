@@ -16,13 +16,16 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
 	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/profiles"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logger"
@@ -1608,7 +1611,7 @@ func TestMintCredentialForRequest(t *testing.T) {
 
 	t.Run("nil token entry returns 500", func(t *testing.T) {
 		req := &logical.Request{}
-		err := core.mintCredentialForRequest(ctx, req, nil)
+		err := core.mintCredentialForRequest(ctx, req, nil, nil)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusInternalServerError, logical.GetErrorCode(err))
 		assert.Nil(t, req.Credential)
@@ -1620,7 +1623,7 @@ func TestMintCredentialForRequest(t *testing.T) {
 			ID:             "test-token",
 			CredentialSpec: "",
 		}
-		err := core.mintCredentialForRequest(ctx, req, te)
+		err := core.mintCredentialForRequest(ctx, req, te, nil)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(err))
 		assert.Nil(t, req.Credential)
@@ -3604,6 +3607,40 @@ func TestResolveExchangeInputs_ActorWardenIdentity_MintDeferred(t *testing.T) {
 	assert.Equal(t, wardenSubject(te), decodeAssertionClaims(t, tok)["sub"])
 }
 
+// The actor assertion of a delegation is recorded as signed for the actor slot
+// of its spec and source. It names the agent: its sub repeats the principal,
+// and it asserts no act chain.
+func TestResolveExchangeInputs_ActorAssertionIsRecordedForItsSlot(t *testing.T) {
+	c, ctx := exchangeResolveEnv(t)
+	gate, log := testGate()
+	c.oidcIssuer = newReadyIssuerWithGate(t, "https://warden-oidc.example", gate)
+	seedExchangeSpec(t, c, ctx, "obo-spec", map[string]string{
+		credential.ConfigSubjectTokenSource: credential.SourceUserIdentity,
+		credential.ConfigActorTokenSource:   credential.SourceWardenIdentity,
+		credential.ConfigAssertionAudience:  "https://sts.example/aud",
+	})
+	te := &logical.TokenEntry{CredentialSpec: "obo-spec", PrincipalID: "spiffe://acme/agent/bot", NamespaceID: "ns1", MountAccessor: "auth_cert_1"}
+	req := requestWith("s.opaque-session", nil)
+	req.User = &logical.UserPrincipal{TokenEntry: &logical.TokenEntry{PrincipalID: "alice"}, RawToken: "eyJ.user"}
+
+	inputs, err := resolveExchangeInputsForTest(c, ctx, req, te)
+	require.NoError(t, err)
+	require.NotNil(t, inputs)
+	jwt, err := inputs.ResolveActorToken(ctx)
+	require.NoError(t, err)
+
+	got := log.recorded()
+	require.Len(t, got, 1)
+	a := got[0]
+	assert.Equal(t, credential.AssertionKindIdentity, a.Kind)
+	assert.Equal(t, "obo-spec", a.SpecName)
+	assert.Equal(t, "sts-src", a.SourceName)
+	assert.Equal(t, "actor", a.Slot)
+	assert.Equal(t, credential.RepeatsPrincipal, a.SubOf)
+	assert.Empty(t, a.ActOf)
+	assert.Equal(t, jwt, opaque.Reveal(a.JWT))
+}
+
 // TestResolveExchangeInputs_WardenIdentity_ResourceDerived proves the resource is
 // auto-derived from the federation source/spec config, folded into the cache
 // identity, and emitted as the warden_resource claim — all without building a live
@@ -4995,7 +5032,7 @@ func TestMintSpecForRequest_ChainedWardenEntity(t *testing.T) {
 	}))
 	mint := func(te *logical.TokenEntry) (*logical.Request, error) {
 		req := requestWith("s.x", nil)
-		return req, c.mintSpecForRequest(ctx, req, te, "consumer")
+		return req, c.mintSpecForRequest(ctx, req, te, "consumer", nil)
 	}
 	caller := func(tokenID, role string) *logical.TokenEntry {
 		te := entityCaller("consumer", "auth_jwt_8f3a", "repo:corp/billing-agent:ref:refs/heads/main")
@@ -5052,8 +5089,262 @@ func TestMintSpecForRequest_ChainedWardenEntity(t *testing.T) {
 			credential.ConfigAssertionUserClaims: "sub",
 		}),
 	}))
-	require.NoError(t, c.mintSpecForRequest(ctx, req, te, "consumer"))
+	require.NoError(t, c.mintSpecForRequest(ctx, req, te, "consumer", nil))
 	assert.Equal(t, 3, fetched())
+}
+
+// subjectDriver exchanges the subject token it is handed, and keeps it.
+type subjectDriver struct {
+	mu  sync.Mutex
+	got []string
+}
+
+func (d *subjectDriver) MintCredential(context.Context, *credential.CredSpec) (map[string]any, map[string]any, time.Duration, string, error) {
+	return nil, nil, 0, "", errors.New("subjectx: exchange required")
+}
+func (d *subjectDriver) MintCredentialWithExchange(_ context.Context, _ *credential.CredSpec, in *credential.ExchangeInputs) (map[string]any, map[string]any, time.Duration, string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.got = append(d.got, in.SubjectToken)
+	return map[string]any{"token": "exchanged"}, nil, 0, "", nil
+}
+func (d *subjectDriver) Revoke(context.Context, string) error { return nil }
+func (d *subjectDriver) Type() string                         { return "subjectx" }
+func (d *subjectDriver) Cleanup(context.Context) error        { return nil }
+
+// exchanged returns the subject tokens the driver was handed.
+func (d *subjectDriver) exchanged() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.got...)
+}
+
+// assertionMintEnv is a core whose audit manager is rec, signing assertions
+// for a spec "as-agent" as signsAssertions wires it.
+func assertionMintEnv(t *testing.T, rec *assertionAudit) (*Core, context.Context, *subjectDriver) {
+	t.Helper()
+	c := createTestCore(t)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	c.auditManager = rec
+	return c, ctx, signsAssertions(t, c, ctx, "as-agent")
+}
+
+// signsAssertions gives c an issuer that records what it signs through c's
+// audit manager, as the server wires it, and a spec of the given name that
+// exchanges the agent's warden_identity assertion through the returned driver.
+func signsAssertions(t *testing.T, c *Core, ctx context.Context, spec string) *subjectDriver {
+	t.Helper()
+	c.oidcIssuer = newReadyIssuerWithGate(t, "https://warden-oidc.example", credential.NewAssertionGate(c, c.logger))
+	driver := &subjectDriver{}
+	require.NoError(t, c.credentialDriverRegistry.RegisterFactory(entityChainFactory{driver}))
+	require.NoError(t, c.credentialTypeRegistry.Register(&testCredentialType{typeName: "subject_test"}))
+	require.NoError(t, c.credConfigStore.CreateSource(ctx, &credential.CredSource{Name: "sts-src", Type: "subjectx"}))
+	require.NoError(t, c.credConfigStore.CreateSpec(ctx, &credential.CredSpec{
+		Name: spec, Type: "subject_test", Source: "sts-src",
+		Config: credential.NewConfig(map[string]string{
+			credential.ConfigSubjectTokenSource: credential.SourceWardenIdentity,
+			credential.ConfigAssertionAudience:  "https://sts.example",
+		}),
+	}))
+	return driver
+}
+
+// assertionAgent is the token entry of an agent whose assertion is signed.
+func assertionAgent() *logical.TokenEntry {
+	return &logical.TokenEntry{ID: "tok-1", PrincipalID: "agent-7", RoleName: "reader", NamespaceID: "root", MountAccessor: "auth_jwt_1"}
+}
+
+// A JWT signed for a request is recorded as signed for it: its entry carries
+// the request's own entry's request and auth, and names the spec, source and
+// slot it is signed for; the upstream receives the JWT recorded. One no audit
+// device took answers the request with an internal error, reaches no
+// upstream, and leaves nothing cached.
+func TestMintSpecForRequest_RecordsTheAssertionsItSigns(t *testing.T) {
+	origin := &audit.LogEntry{Request: &audit.Request{ID: "req-1"}, Auth: &audit.Auth{PrincipalID: "agent-7"}}
+
+	rec := &assertionAudit{ok: true}
+	c, ctx, driver := assertionMintEnv(t, rec)
+	require.NoError(t, c.mintSpecForRequest(ctx, requestWith("s.x", nil), assertionAgent(), "as-agent", origin))
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	e := entries[0]
+	assert.Same(t, origin.Request, e.Request)
+	assert.Same(t, origin.Auth, e.Auth)
+	assert.Equal(t, "identity", e.Assertion.Kind)
+	assert.Equal(t, "as-agent", e.Assertion.SpecName)
+	assert.Equal(t, "sts-src", e.Assertion.SourceName)
+	assert.Equal(t, "subject", e.Assertion.Slot)
+	assert.Equal(t, credential.RepeatsPrincipal, e.Assertion.SubOf)
+	sent := driver.exchanged()
+	require.Len(t, sent, 1)
+	assert.Equal(t, sent[0], opaque.Reveal(e.Assertion.Token), "the upstream receives the JWT recorded")
+	assert.Equal(t, decodeAssertionClaims(t, sent[0])["jti"], e.Assertion.ID)
+
+	for name, refusal := range map[string]*assertionAudit{
+		"no device enabled": {ok: false},
+		"no device took it": {ok: true, err: errors.New("device down")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, ctx, driver := assertionMintEnv(t, refusal)
+			for range 2 {
+				req := requestWith("s.x", nil)
+				err := c.mintSpecForRequest(ctx, req, assertionAgent(), "as-agent", origin)
+				assert.ErrorIs(t, err, ErrInternalError)
+				assert.Equal(t, http.StatusInternalServerError, logical.GetErrorCode(err))
+				assert.Nil(t, req.Credential)
+			}
+			assert.Empty(t, driver.exchanged(), "no upstream receives a JWT no device recorded")
+			assert.Len(t, refusal.recorded(), 2, "nothing was cached: the next request signs again")
+		})
+	}
+}
+
+// A request that stops waiting while a JWT is signed for it still has the JWT
+// recorded as signed for it, and the credential the JWT obtained serves the
+// next request without signing another.
+func TestMintSpecForRequest_StarterGoneIsStillRecorded(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	closeRelease := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(closeRelease)
+	rec := &assertionAudit{ok: true, entered: make(chan struct{}, 2), release: release}
+	c, ctx, driver := assertionMintEnv(t, rec)
+	origin := &audit.LogEntry{Request: &audit.Request{ID: "req-1"}, Auth: &audit.Auth{PrincipalID: "agent-7"}}
+
+	starterCtx, starterGone := context.WithCancel(ctx)
+	starter := make(chan error, 1)
+	go func() {
+		starter <- c.mintSpecForRequest(starterCtx, requestWith("s.x", nil), assertionAgent(), "as-agent", origin)
+	}()
+	select {
+	case <-rec.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the assertion entry")
+	}
+	starterGone()
+	select {
+	case err := <-starter:
+		assert.ErrorIs(t, err, context.Canceled, "the starter stops waiting")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the starter to stop")
+	}
+	closeRelease()
+
+	require.Eventually(t, func() bool { return len(driver.exchanged()) == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the mint goes on without the starter")
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Same(t, origin.Request, entries[0].Request, "recorded as signed for the request that stopped waiting")
+
+	req := requestWith("s.x", nil)
+	require.NoError(t, c.mintSpecForRequest(ctx, req, assertionAgent(), "as-agent", &audit.LogEntry{}))
+	assert.Equal(t, "exchanged", req.Credential.Data["token"])
+	assert.Len(t, rec.recorded(), 1, "the next request signs nothing")
+	assert.Len(t, driver.exchanged(), 1)
+}
+
+// answeringGateway is a transparent gateway that answers every request it
+// handles, and counts them.
+type answeringGateway struct {
+	gwProvider
+	handled atomic.Int32
+}
+
+func (g *answeringGateway) HandleRequest(context.Context, *logical.Request) (*logical.Response, error) {
+	g.handled.Add(1)
+	return &logical.Response{StatusCode: http.StatusOK}, nil
+}
+
+// signedThroughPipeline is a request that had a JWT signed for it, sent
+// through the whole request pipeline. Its request entry records path.
+type signedThroughPipeline struct {
+	path   string
+	req    *logical.Request
+	resp   *logical.Response
+	driver *subjectDriver
+	// gateway is the gateway the request was for; nil for an access backend,
+	// which answers before its grant's spec is minted.
+	gateway *answeringGateway
+}
+
+// A JWT signed for a request sent through the whole pipeline is recorded with
+// that request's own entry: on a gateway request, which streams, and on an
+// access backend's, which mints its grant's spec. One no audit device took
+// answers the request with an internal error: no upstream receives it, and the
+// gateway never handles the request.
+func TestHandleRequest_RecordsTheAssertionsItSigns(t *testing.T) {
+	surfaces := map[string]func(t *testing.T, rec *assertionAudit) signedThroughPipeline{
+		"gateway": func(t *testing.T, rec *assertionAudit) signedThroughPipeline {
+			e := newJWTEnv(t, "")
+			e.mount("jwt/", nil)
+			e.c.auditManager = rec
+			driver := signsAssertions(t, e.c, e.ctx, "as-agent")
+			p, err := ParseCBPPolicy(e.ns, `path "gw/*" { capabilities = ["read"] }`)
+			require.NoError(t, err)
+			p.Name, p.Type = "gw-read", PolicyTypeCBP
+			require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
+			grantRole(t, e.c, e.ctx, testGrant{Role: "reader", Policies: []string{"gw-read"}, Spec: "as-agent", Mount: "auth/jwt/"})
+			gw := &answeringGateway{gwProvider: gwProvider{mockTransparentModeProvider{transparentMode: true, autoAuthPath: "auth/jwt/"}}}
+			mountGateway(t, e.c, "gw/", gw)
+
+			hr := httptest.NewRequest(http.MethodGet, "/v1/gw/gateway/x", nil)
+			hr.Header.Set("Authorization", "Bearer "+e.token("agent-1", ""))
+			hr.Header.Set("X-Warden-Role", "reader")
+			req := &logical.Request{Path: "gw/gateway/x", Operation: logical.ReadOperation, HTTPRequest: hr, RequestID: "req-gw"}
+			resp, err := e.c.handleCancelableRequest(e.ctx, req)
+			require.NoError(t, err)
+			// A streamed request's entry records the path within its mount.
+			return signedThroughPipeline{path: "gateway/x", req: req, resp: resp, driver: driver, gateway: gw}
+		},
+		"access backend": func(t *testing.T, rec *assertionAudit) signedThroughPipeline {
+			env := newAccessEnv(t, "auth/jwt/")
+			env.c.auditManager = rec
+			ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+			require.NoError(t, env.c.credConfigStore.DeleteSpec(ctx, "access-ro"))
+			driver := signsAssertions(t, env.c, ctx, "access-ro")
+			te, err := env.c.tokenStore.GenerateToken(ctx, TypeServiceToken, &AuthData{
+				PrincipalID: "operator", ExpireAt: time.Now().Add(time.Hour), Policies: []string{"access-reader"},
+			})
+			require.NoError(t, err)
+
+			resp, req, err := env.get(t, "db/access/ro", map[string]string{"X-Warden-Token": te.Data["token"]})
+			require.NoError(t, err)
+			return signedThroughPipeline{path: "db/access/ro", req: req, resp: resp, driver: driver}
+		},
+	}
+
+	for name, surface := range surfaces {
+		t.Run(name, func(t *testing.T) {
+			rec := &assertionAudit{ok: true}
+			r := surface(t, rec)
+			require.NotNil(t, r.resp)
+			require.NoError(t, r.resp.Err)
+			entries := rec.recorded()
+			require.Len(t, entries, 1)
+			own := rec.requestEntry(t, r.path)
+			assert.Same(t, own.Request, entries[0].Request, "the request entry's own request")
+			assert.Same(t, own.Auth, entries[0].Auth, "the request entry's own auth")
+			sent := r.driver.exchanged()
+			require.Len(t, sent, 1)
+			assert.Equal(t, sent[0], opaque.Reveal(entries[0].Assertion.Token), "the upstream receives the JWT recorded")
+			if r.gateway != nil {
+				assert.EqualValues(t, 1, r.gateway.handled.Load())
+			}
+		})
+
+		t.Run(name+", no device took it", func(t *testing.T) {
+			rec := &assertionAudit{ok: true, err: errors.New("device down")}
+			r := surface(t, rec)
+			require.NotNil(t, r.resp)
+			require.Error(t, r.resp.Err)
+			assert.Equal(t, http.StatusInternalServerError, logical.GetErrorCode(r.resp.Err))
+			assert.Len(t, rec.recorded(), 1)
+			assert.Empty(t, r.driver.exchanged(), "no upstream receives a JWT no device recorded")
+			if r.gateway != nil {
+				assert.Zero(t, r.gateway.handled.Load(), "the gateway never handles the request")
+			}
+		})
+	}
 }
 
 // A spec that acts for a user is minted for the verified user of the request. A
@@ -5071,7 +5362,7 @@ func TestMintSpecForRequest_ActsForUser(t *testing.T) {
 		if user != nil {
 			req.User = &logical.UserPrincipal{TokenEntry: user}
 		}
-		return req, c.mintSpecForRequest(rootCtx(), req, &logical.TokenEntry{ID: "agent-tok", PrincipalID: "agent"}, "as-user")
+		return req, c.mintSpecForRequest(rootCtx(), req, &logical.TokenEntry{ID: "agent-tok", PrincipalID: "agent"}, "as-user", nil)
 	}
 	user := func(id, principal, mount, uid string) *logical.TokenEntry {
 		return &logical.TokenEntry{ID: id, PrincipalID: principal, MountAccessor: mount, Metadata: map[string]string{"uid": uid}}
@@ -5140,7 +5431,7 @@ func TestMintSpecForRequest_ActsForUser_UserLeg(t *testing.T) {
 				req := requestWith("s.x", nil)
 				req.MountPoint = nsPath + "upstream/"
 				require.NoError(t, c.captureUserContext(e.ctx, req, userAuthPath, nil, jwt))
-				return req, c.mintSpecForRequest(e.ctx, req, &logical.TokenEntry{ID: "agent-tok", PrincipalID: "agent"}, "as-user")
+				return req, c.mintSpecForRequest(e.ctx, req, &logical.TokenEntry{ID: "agent-tok", PrincipalID: "agent"}, "as-user", nil)
 			}
 
 			first, err := mint("auth/jwt-users/")

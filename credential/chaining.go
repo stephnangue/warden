@@ -88,6 +88,12 @@ type Caller struct {
 	// for (ResolveActingUser). It never authorizes: whether this agent may act for
 	// this user is policy's decision, made before the mint. Built by core.
 	User *UserContext
+
+	// Origin is the request that starts a mint, as the audit entry of a JWT
+	// signed for it records it (see WithAssertionOrigin), or nil. It rides here
+	// rather than on the request's context so that a cache hit attaches
+	// nothing: the manager attaches it inside the mint.
+	Origin any
 }
 
 // UserContext is the verified secondary (user) principal, as the mint pipeline
