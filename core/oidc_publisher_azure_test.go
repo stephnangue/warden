@@ -150,7 +150,7 @@ func TestAzureBlobPublisher(t *testing.T) {
 	p, err := newJWKSPublisher(publisherConfig{
 		Type: "azure_blob", AccountName: "wardenoidc", Container: "jwks", Prefix: "prod",
 		TenantID: "tenant", ClientID: "client", ClientSecret: "secret", Endpoint: srv.URL,
-	}, "public, max-age=60")
+	}, "public, max-age=60", nil)
 	require.NoError(t, err)
 	require.NoError(t, p.Publish(context.Background(), []byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`)))
 

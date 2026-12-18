@@ -8,9 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -348,10 +351,13 @@ func newTestGCPSAKeyWithID(t *testing.T, tokenURI, clientEmail, keyID string) st
 // getSourceToken. The scope key carries nothing about which SA key minted the token, so
 // the generation is the sole barrier: without the guard, a token whose exchange was in
 // flight when CommitRotation landed is stamped with the new generation and served for
-// its full lifetime, defeating the rotation it outlived.
+// its full lifetime, defeating the rotation it outlived. The dropped token's grant
+// was recorded, as every grant signed is, but obtained nothing served, so the mint
+// does not name it.
 func TestGCPDriver_RotationDuringMintDiscardsStaleToken(t *testing.T) {
 	var d *GCPDriver
 	var callCount int32
+	rec := &gateRecorder{}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&callCount, 1)
@@ -375,13 +381,17 @@ func TestGCPDriver_RotationDuringMintDiscardsStaleToken(t *testing.T) {
 		},
 		tokenCache: NewTokenCache(),
 		httpClient: &http.Client{Timeout: 5 * time.Second},
+		gate:       testGate(rec),
 	}
 
-	token, _, err := d.getSourceToken(context.TODO(), []string{"https://www.googleapis.com/auth/cloud-platform"})
+	ctx, scope := credential.WithAssertionScope(context.Background(), "")
+	token, _, err := d.getSourceToken(ctx, []string{"https://www.googleapis.com/auth/cloud-platform"})
 	require.NoError(t, err)
 
 	assert.Equal(t, int32(2), atomic.LoadInt32(&callCount), "the in-flight token belonged to the retired SA key, so it must be minted again")
 	assert.Equal(t, "token-call-2", token, "the retired SA key's token must not be returned")
+	assert.Len(t, rec.recorded(), 2, "both grants were signed, so both were recorded")
+	assert.Equal(t, []string{"generated-2"}, scope.IDs(), "the dropped token's grant obtained nothing served")
 }
 
 // TestGCPDriver_ConcurrentRotationAndMintIsRaceFree covers the other half: CommitRotation
@@ -409,6 +419,7 @@ func TestGCPDriver_ConcurrentRotationAndMintIsRaceFree(t *testing.T) {
 		},
 		tokenCache: NewTokenCache(),
 		httpClient: &http.Client{Timeout: 5 * time.Second},
+		gate:       testGate(&gateRecorder{}),
 	}
 	rotatedKey := newTestGCPSAKey(t, srv.URL, "sa@test-project.iam.gserviceaccount.com")
 
@@ -492,6 +503,7 @@ func TestGCPDriver_TokenFromRetiredKeyIsNeverServed(t *testing.T) {
 		},
 		tokenCache: NewTokenCache(),
 		httpClient: &http.Client{Timeout: 5 * time.Second},
+		gate:       testGate(&gateRecorder{}),
 	}
 	rotatedKey := newTestGCPSAKey(t, srv.URL, newSA)
 	scopes := []string{"https://www.googleapis.com/auth/cloud-platform"}
@@ -513,4 +525,137 @@ func TestGCPDriver_TokenFromRetiredKeyIsNeverServed(t *testing.T) {
 	require.NoError(t, mintErr)
 	assert.Equal(t, "token-from-"+newSA, token,
 		"the exchange completed against the retired SA key; its token must be discarded, not served")
+}
+
+// grantEndpoint is a token endpoint for the static path. It keeps every grant it
+// receives, and counts those the audit devices had not been offered first.
+type grantEndpoint struct {
+	*httptest.Server
+	mu     sync.Mutex
+	grants []string
+	unseen int
+}
+
+func newGrantEndpoint(t *testing.T, rec *gateRecorder) *grantEndpoint {
+	t.Helper()
+	e := &grantEndpoint{}
+	e.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		grant := r.PostFormValue("assertion")
+		offered := rec.offered(grant)
+		e.mu.Lock()
+		e.grants = append(e.grants, grant)
+		if !offered {
+			e.unseen++
+		}
+		n := len(e.grants)
+		e.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": fmt.Sprintf("token-%d", n),
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	t.Cleanup(e.Close)
+	return e
+}
+
+// received returns the grants received so far, and how many of them left before
+// their entry was offered.
+func (e *grantEndpoint) received() ([]string, int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.grants), e.unseen
+}
+
+// The grant a service-account key signs is recorded before it is sent: at build,
+// the probe's, signed under driver_build for no request; at mint, the request's.
+// x/oauth2 writes no jti, so the id is the recorder's, and the mint's scope names
+// its own grant, not the probe's.
+func TestGCPDriver_StaticKeyGrantIsRecordedBeforeItIsSent(t *testing.T) {
+	const sa = "sa@test-project.iam.gserviceaccount.com"
+	rec := &gateRecorder{}
+	srv := newGrantEndpoint(t, rec)
+	cfg := credential.NewConfig(map[string]string{"service_account_key": newTestGCPSAKeyWithID(t, srv.URL, sa, "key-1")})
+
+	built, err := (&GCPDriverFactory{}).CreateWithGate(buildContext(), cfg, testGatedLogger(), testGate(rec))
+	require.NoError(t, err)
+	d := built.(*GCPDriver)
+
+	req := &mintFor{"req-1"}
+	ctx, scope := credential.WithAssertionScope(credential.WithAssertionOrigin(context.Background(), req), "spec-1")
+	_, _, err = d.getSourceToken(ctx, []string{gcpCloudPlatformScope})
+	require.NoError(t, err)
+
+	grants, unseen := srv.received()
+	require.Len(t, grants, 2, "the probe's grant, then the mint's")
+	assert.Zero(t, unseen, "no grant leaves before its entry is offered")
+
+	entries := rec.recorded()
+	require.Len(t, entries, 2)
+	for i, a := range entries {
+		assert.Equal(t, credential.AssertionKindGrant, a.Kind, "entry %d", i)
+		assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, a.Signer, "entry %d", i)
+		assert.Equal(t, "RS256", a.Alg, "entry %d", i)
+		assert.Equal(t, "key-1", a.Kid, "entry %d: the key's private_key_id", i)
+		assert.Equal(t, "JWT", a.Typ, "entry %d", i)
+		assert.Equal(t, "test-source", a.SourceName, "entry %d", i)
+		assert.Equal(t, grants[i], opaque.Reveal(a.JWT), "entry %d is the grant sent", i)
+		claims := opaque.Reveal(a.Claims)
+		assert.Equal(t, sa, claims["iss"], "entry %d", i)
+		assert.NotContains(t, claims, "jti", "entry %d: no jti is added to a Google grant", i)
+	}
+	assert.Equal(t, credential.TriggerDriverBuild, entries[0].Trigger)
+	assert.Nil(t, entries[0].Origin, "the probe signs for no request")
+	assert.Same(t, req, entries[1].Origin)
+	assert.Equal(t, "spec-1", entries[1].SpecName)
+	assert.Equal(t, []string{"generated-2"}, scope.IDs())
+}
+
+// A token served from the cache names the grant that obtained it, so a response
+// it serves links to that grant's entry as the first one did. Nothing is signed.
+func TestGCPDriver_CachedTokenNamesItsGrant(t *testing.T) {
+	rec := &gateRecorder{}
+	srv := newGrantEndpoint(t, rec)
+	d := newStaticGCPDriver(t, srv.URL, newTestGCPSAKey(t, srv.URL, "sa@test-project.iam.gserviceaccount.com"))
+	d.gate = testGate(rec)
+
+	for i := range 2 {
+		origin := credential.WithAssertionOrigin(context.Background(), &mintFor{fmt.Sprintf("req-%d", i)})
+		ctx, scope := credential.WithAssertionScope(origin, "spec-1")
+		_, _, err := d.getSourceToken(ctx, []string{gcpCloudPlatformScope})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"generated-1"}, scope.IDs(), "mint %d", i)
+	}
+
+	grants, _ := srv.received()
+	assert.Len(t, grants, 1, "the second mint is served from the cache")
+	assert.Len(t, rec.recorded(), 1)
+}
+
+// A grant signed for a request that no audit device records is never sent, and
+// the mint fails with ErrAssertionNotRecorded through every wrap, so the request
+// is answered 500. Nothing is cached: once a device takes entries again, the next
+// mint signs a new grant.
+func TestGCPDriver_StaticKeyGrantNoDeviceRecordsIsNotSent(t *testing.T) {
+	rec := &gateRecorder{}
+	srv := newGrantEndpoint(t, rec)
+	d := newStaticGCPDriver(t, srv.URL, newTestGCPSAKey(t, srv.URL, "sa@test-project.iam.gserviceaccount.com"))
+	d.gate = testGate(rec)
+	spec := &credential.CredSpec{Name: "s", Config: credential.NewConfig(map[string]string{"scopes": gcpCloudPlatformScope})}
+	ctx := credential.WithAssertionOrigin(context.Background(), &mintFor{"req-1"})
+
+	rec.refuse(errors.New("device down"))
+	_, _, _, _, err := d.mintAccessToken(ctx, spec)
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	grants, _ := srv.received()
+	assert.Empty(t, grants, "a grant no device recorded never leaves")
+
+	rec.refuse(nil)
+	_, _, _, _, err = d.mintAccessToken(ctx, spec)
+	require.NoError(t, err)
+	grants, unseen := srv.received()
+	assert.Len(t, grants, 1)
+	assert.Zero(t, unseen)
+	assert.Len(t, rec.recorded(), 2, "the refused grant was offered, then a new one signed")
 }

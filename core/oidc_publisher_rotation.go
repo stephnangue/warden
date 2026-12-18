@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/logger"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
@@ -106,7 +107,8 @@ func (c *Core) startPublisherCredRotation(standby bool, period time.Duration, pu
 		firstTick = period
 	}
 
-	ctx, cancel := context.WithCancel(c.activeContext)
+	// What the rotation signs to obtain its tokens is signed for no request.
+	ctx, cancel := context.WithCancel(credential.WithAssertionTrigger(c.activeContext, credential.TriggerRotation))
 	done := make(chan struct{})
 	c.oidcMu.Lock()
 	c.oidcPubRotationCancel = cancel

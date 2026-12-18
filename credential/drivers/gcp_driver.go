@@ -15,12 +15,10 @@ import (
 	"time"
 	"unicode"
 
-	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
-
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/types"
 	"github.com/stephnangue/warden/helper/httputil"
+	"github.com/stephnangue/warden/internal/googlesa"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -166,10 +164,11 @@ type GCPDriver struct {
 	// names Google's endpoint whatever this is.
 	oauthTokenURL string
 
-	// gate releases every domain-wide delegation assertion Google signs for the
-	// driver, once an audit device has recorded it. Nil for a driver built without
-	// one, which mints no delegated token. Set when the driver is built and never
-	// written after.
+	// gate releases every JWT signed for the driver, once an audit device has
+	// recorded it: the grants signed with its service-account key, and the
+	// domain-wide delegation assertions Google signs. Nil for a driver built
+	// without one, which then signs nothing and mints only from federation. Set
+	// when the driver is built and never written after.
 	gate *credential.BoundGate
 }
 
@@ -408,15 +407,17 @@ func (f *GCPDriverFactory) InferCredentialType(specConfig credential.Config) (st
 }
 
 // Create instantiates a new GCPDriver with no gate to the audit devices: it fails
-// every domain-wide delegation mint, which signs. The registry builds drivers with
-// CreateWithGate.
+// everything that signs, a service-account key's token grant included, so a source
+// holding a key fails to build. The registry builds drivers with CreateWithGate.
 func (f *GCPDriverFactory) Create(config credential.Config, log *logger.GatedLogger) (credential.SourceDriver, error) {
 	return f.CreateWithGate(context.Background(), config, log, nil)
 }
 
-// CreateWithGate instantiates a new GCPDriver that releases the domain-wide
-// delegation assertions Google signs for it through gate.
-func (f *GCPDriverFactory) CreateWithGate(_ context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
+// CreateWithGate instantiates a new GCPDriver that releases through gate the JWTs
+// it obtains tokens with: the grants its service-account key signs, the probe's
+// at build included, under ctx, and the domain-wide delegation assertions Google
+// signs for it.
+func (f *GCPDriverFactory) CreateWithGate(ctx context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
 	driver := &GCPDriver{
 		credSource: &credential.CredSource{
 			Type:   credential.SourceTypeGCP,
@@ -448,8 +449,8 @@ func (f *GCPDriverFactory) CreateWithGate(_ context.Context, config credential.C
 		return driver, nil
 	}
 
-	// Validate source credentials by acquiring a token
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Validate source credentials by acquiring a token, signed as the build is.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	if _, _, err := driver.acquireToken(ctx, []string{gcpCloudPlatformScope}); err != nil {
@@ -1386,8 +1387,9 @@ func (d *GCPDriver) CleanupRotation(ctx context.Context, cleanupConfig map[strin
 // Token Acquisition
 // ============================================================================
 
-// getSourceToken returns a cached or freshly acquired token for the given scopes.
-// Thread-safe.
+// getSourceToken returns a cached or freshly acquired token for the given scopes,
+// and notes on ctx the grant that obtained it, a cached token's included. A token
+// dropped for a rotation does not name its grant. Thread-safe.
 func (d *GCPDriver) getSourceToken(ctx context.Context, scopes []string) (string, time.Time, error) {
 	scopeKey := strings.Join(scopes, ",")
 
@@ -1406,19 +1408,23 @@ func (d *GCPDriver) getSourceToken(ctx context.Context, scopes []string) (string
 		gen := d.tokenCache.GetGeneration()
 
 		// Check cache (with 60s refresh buffer)
-		if token, expiry, ok := d.tokenCache.Get(scopeKey, 60*time.Second); ok {
-			return token, expiry, nil
+		if entry, ok := d.tokenCache.Lookup(scopeKey, 60*time.Second); ok {
+			credential.NoteAssertions(ctx, entry.AssertionIDs...)
+			return entry.Token, entry.ExpiresAt, nil
 		}
 
 		// Acquire fresh token
-		token, expiry, err := d.acquireToken(ctx, scopes)
+		mintCtx, signed := credential.WithChildScope(ctx)
+		token, expiry, err := d.acquireToken(mintCtx, scopes)
 		if err != nil {
 			return "", time.Time{}, err
 		}
 
 		// A refused store means the SA key rotated during the mint, so this token may
 		// have come from the retired key. Drop it and mint against the current one.
-		if d.tokenCache.SetIfGeneration(scopeKey, token, expiry, gen) {
+		ids := signed.IDs()
+		if d.tokenCache.SetIfGeneration(scopeKey, token, expiry, gen, ids...) {
+			credential.NoteAssertions(ctx, ids...)
 			return token, expiry, nil
 		}
 	}
@@ -1439,38 +1445,17 @@ func (d *GCPDriver) acquireToken(ctx context.Context, scopes []string) (string, 
 // the cache. Rotation needs that: it must prove a newly created key works before
 // publishing it, and must delete the retired key while still authenticating as it.
 //
-// The credential type is pinned rather than inferred. The untyped constructor
-// dispatches on the JSON's own "type" field, so a key declaring external_account or
-// impersonated_service_account would turn this into a fetch of whatever file or URL
-// that document names — reading host files and calling arbitrary endpoints as this
-// process, from nothing but source config. Only a service-account key is ever valid
-// here, so say so.
-//
-// oauthClientCtx carries the driver's HTTP client: without it the token exchange
-// silently runs on http.DefaultClient, ignoring ca_data, tls_skip_verify and the
-// client timeout that the operator configured for exactly these calls.
+// googlesa pins the credential type rather than inferring it: a key declaring
+// external_account or impersonated_service_account would otherwise turn this into a
+// fetch of whatever file or URL that document names. It posts over the driver's
+// HTTP client, so ca_data, tls_skip_verify and the client timeout apply, and the
+// grant it signs is released through the driver's gate as signed for ctx.
 func (d *GCPDriver) tokenFromKeyJSON(ctx context.Context, keyJSON string, scopes []string) (string, time.Time, error) {
-	creds, err := google.CredentialsFromJSONWithType(
-		d.oauthClientCtx(ctx), []byte(keyJSON), google.ServiceAccount, scopes...)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("failed to create GCP credentials: %w", err)
-	}
-
-	token, err := creds.TokenSource.Token()
+	token, err := googlesa.Token(ctx, d.httpClient, d.gate, keyJSON, scopes...)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("failed to acquire GCP token: %w", err)
 	}
-
 	return token.AccessToken, token.Expiry, nil
-}
-
-// oauthClientCtx returns ctx carrying the driver's HTTP client, which is what
-// x/oauth2 looks for when it builds its transport.
-func (d *GCPDriver) oauthClientCtx(ctx context.Context) context.Context {
-	if d.httpClient == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, oauth2.HTTPClient, d.httpClient)
 }
 
 // ============================================================================

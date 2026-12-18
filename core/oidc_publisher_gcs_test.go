@@ -8,17 +8,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 )
 
 // --- test helpers -----------------------------------------------------------
@@ -102,13 +105,14 @@ func withVerifyTimeout(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { gcsRotationVerifyTimeout = prev })
 }
 
+// newTestGCSPublisher is a publisher for credJSON whose gate records into a fresh
+// log.
 func newTestGCSPublisher(t *testing.T, credJSON, endpoint string, client *http.Client) *gcsPublisher {
 	t.Helper()
-	creds, err := google.CredentialsFromJSONWithType(context.Background(), []byte(credJSON), google.ServiceAccount, gcsScope)
-	require.NoError(t, err)
+	gate, _ := testGate()
 	return &gcsPublisher{
-		tokenSource:     creds.TokenSource,
 		credentialsJSON: credJSON,
+		gate:            gate,
 		endpoint:        endpoint,
 		bucket:          "b",
 		client:          client,
@@ -129,8 +133,11 @@ func TestGCSPublisher_RotateFullCycle(t *testing.T) {
 	withIAMEndpoint(t, iamSrv.URL)
 
 	p := newTestGCSPublisher(t, oldKey, "https://storage.invalid", &http.Client{})
+	gate, log := testGate()
+	p.gate = gate
+	ctx := credential.WithAssertionTrigger(context.Background(), credential.TriggerRotation)
 
-	newFields, prevFields, cleanup, err := p.PrepareRotation(context.Background())
+	newFields, prevFields, cleanup, err := p.PrepareRotation(ctx)
 	require.NoError(t, err)
 	nk, err := parseGCSServiceAccountKey(newFields["credentials_json"])
 	require.NoError(t, err)
@@ -144,9 +151,21 @@ func TestGCSPublisher_RotateFullCycle(t *testing.T) {
 	assert.Equal(t, newFields["credentials_json"], p.credentialsJSON)
 	p.mu.RUnlock()
 
-	require.NoError(t, p.CleanupRotation(context.Background(), cleanup))
+	require.NoError(t, p.CleanupRotation(ctx, cleanup))
 	require.Len(t, deletes, 1)
 	assert.Contains(t, deletes[0], "OLDKEY")
+
+	// Each step signs a grant of its own, with the key it authenticates as.
+	var kids []string
+	for _, a := range log.recorded() {
+		assert.Equal(t, credential.TriggerRotation, a.Trigger)
+		kids = append(kids, a.Kid)
+	}
+	assert.Equal(t, []string{
+		"OLDKEY", // the IAM token that creates the new key
+		"NEWKEY", // the new key's verification
+		"OLDKEY", // the IAM token that deletes the old key
+	}, kids)
 }
 
 func TestGCSPublisher_RotateVerifyRetry(t *testing.T) {
@@ -222,7 +241,7 @@ func TestGCSPublisher_RollbackRotation(t *testing.T) {
 }
 
 // TestGCSPublisher_ConcurrentPublishAndCommit exercises the gcsPublisher mutex: a Publish
-// reading the live token source must not race a CommitRotation swapping it. Run with -race.
+// reading the live key must not race a CommitRotation swapping it. Run with -race.
 func TestGCSPublisher_ConcurrentPublishAndCommit(t *testing.T) {
 	tokenSrv := fakeTokenServer(t, 0)
 	defer tokenSrv.Close()
@@ -271,27 +290,134 @@ func TestGCSPublisher(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Inject a static token source and point the endpoint at the fake server, so the
-	// upload path is exercised without a real Google token exchange.
-	p := &gcsPublisher{
-		tokenSource:  oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}),
-		endpoint:     srv.URL,
-		bucket:       "warden-oidc",
-		prefix:       "prod",
-		cacheControl: "public, max-age=60",
-		client:       srv.Client(),
-	}
+	// Point the key's token_uri and the endpoint at fake servers, so the upload path
+	// is exercised without a real Google token exchange.
+	tokenSrv := fakeTokenServer(t, 0)
+	defer tokenSrv.Close()
+	p := newTestGCSPublisher(t, genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "K1"), srv.URL, srv.Client())
+	p.bucket, p.prefix, p.cacheControl = "warden-oidc", "prod", "public, max-age=60"
 
 	require.NoError(t, p.Publish(context.Background(), []byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`)))
 
 	disc, ok := seen["/warden-oidc/prod/.well-known/openid-configuration"]
 	require.True(t, ok, "discovery object must be PUT")
 	assert.Equal(t, http.MethodPut, disc.method)
-	assert.Equal(t, "Bearer test-token", disc.auth)
+	assert.Equal(t, "Bearer tok", disc.auth)
 	assert.Equal(t, "application/json", disc.contentType)
 	assert.Equal(t, "public, max-age=60", disc.cacheControl)
 
 	jwks, ok := seen["/warden-oidc/prod/oidc/jwks"]
 	require.True(t, ok, "jwks object must be PUT")
 	assert.Equal(t, "application/json", jwks.contentType)
+}
+
+// grantTokenServer is a token endpoint that keeps every grant it receives, and
+// counts those log had not taken before they arrived.
+func grantTokenServer(t *testing.T, log *assertionLog) (*httptest.Server, func() (grants []string, early int)) {
+	t.Helper()
+	var mu sync.Mutex
+	var grants []string
+	early := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		grant := r.PostFormValue("assertion")
+		taken := slices.ContainsFunc(log.recorded(), func(a *credential.SignedAssertion) bool {
+			return opaque.Reveal(a.JWT) == grant
+		})
+		mu.Lock()
+		grants = append(grants, grant)
+		if !taken {
+			early++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() ([]string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(grants), early
+	}
+}
+
+// countingStorage is a storage endpoint that counts the objects it is sent.
+func countingStorage(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var puts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPut {
+			puts.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &puts
+}
+
+// Each publish signs one grant, for the token both objects are uploaded with, and
+// records it before it is sent, as signed by the key file. No token is kept
+// between publishes, so the next publish signs anew instead of the publisher
+// signing whenever a cached token runs out.
+func TestGCSPublisher_RecordsEachPublishGrantBeforeItIsSent(t *testing.T) {
+	gate, log := testGate()
+	tokenSrv, received := grantTokenServer(t, log)
+	stg, puts := countingStorage(t)
+	p := newTestGCSPublisher(t, genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "K1"), stg.URL, stg.Client())
+	p.gate = gate
+
+	ctx := credential.WithAssertionTrigger(context.Background(), credential.TriggerPublish)
+	for range 2 {
+		require.NoError(t, p.Publish(ctx, []byte(`{}`), []byte(`{}`)))
+	}
+
+	grants, early := received()
+	require.Len(t, grants, 2, "one grant per publish, for both objects")
+	assert.Zero(t, early, "no grant leaves before its entry is taken")
+	assert.Equal(t, int32(4), puts.Load())
+	entries := log.recorded()
+	require.Len(t, entries, 2)
+	for i, a := range entries {
+		assert.Equal(t, credential.AssertionKindGrant, a.Kind, "entry %d", i)
+		assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, a.Signer, "entry %d", i)
+		assert.Equal(t, "K1", a.Kid, "entry %d", i)
+		assert.Equal(t, credential.TriggerPublish, a.Trigger, "entry %d", i)
+		assert.Nil(t, a.Origin, "entry %d", i)
+		assert.Equal(t, grants[i], opaque.Reveal(a.JWT), "entry %d is the grant sent", i)
+	}
+}
+
+// A publish for a request, an issuer config write's, whose grant no audit device
+// records sends nothing: neither the grant nor an object. The refusal reaches the
+// caller unwrapped by x/oauth2.
+func TestGCSPublisher_UnrecordedGrantForARequestSendsNothing(t *testing.T) {
+	gate, log := testGate()
+	log.err = errors.New("device down")
+	tokenSrv, received := grantTokenServer(t, log)
+	stg, puts := countingStorage(t)
+	p := newTestGCSPublisher(t, genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "K1"), stg.URL, stg.Client())
+	p.gate = gate
+
+	err := p.Publish(requestCtx(), []byte(`{}`), []byte(`{}`))
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	grants, _ := received()
+	assert.Empty(t, grants, "a grant no device recorded never leaves")
+	assert.Zero(t, puts.Load())
+}
+
+// With no request, a grant no audit device records is sent all the same: the
+// publish keeps verifiers' JWKS current through an audit outage.
+func TestGCSPublisher_UnrecordedGrantWithNoRequestIsSent(t *testing.T) {
+	gate, log := testGate()
+	log.err = errors.New("device down")
+	tokenSrv, received := grantTokenServer(t, log)
+	stg, puts := countingStorage(t)
+	p := newTestGCSPublisher(t, genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "K1"), stg.URL, stg.Client())
+	p.gate = gate
+
+	ctx := credential.WithAssertionTrigger(context.Background(), credential.TriggerPublish)
+	require.NoError(t, p.Publish(ctx, []byte(`{}`), []byte(`{}`)))
+	grants, _ := received()
+	assert.Len(t, grants, 1)
+	assert.Equal(t, int32(2), puts.Load())
 }

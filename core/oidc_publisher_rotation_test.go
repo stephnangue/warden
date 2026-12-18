@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/credential"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -222,6 +223,53 @@ func TestSetupOIDCIssuer_PublisherRotationLifecycle(t *testing.T) {
 	assert.Nil(t, st2, "disabling rotation must clear the schedule anchor")
 
 	require.NoError(t, core.stopOIDCIssuer())
+}
+
+// The issuer's publish and the publisher's credential rotation run for no request:
+// what the GCS publisher signs for them is recorded under the publish trigger and
+// the rotation trigger, so no audit outage stops them.
+func TestSetupOIDCIssuer_GCSGrantsAreSignedUnderTheirTriggers(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	gate, log := testGate()
+	core.assertionGate = gate
+	ctx := context.Background()
+	storage := NewBarrierView(core.barrier, oidcIssuerStorePrefix)
+
+	tokenSrv := fakeTokenServer(t, 0)
+	defer tokenSrv.Close()
+	stg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer stg.Close()
+	oldKey := genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "OLDKEY")
+	newKey := genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "NEWKEY")
+	var deletes []string
+	iamSrv := fakeIAMServer(t, newKey, &deletes)
+	defer iamSrv.Close()
+	withIAMEndpoint(t, iamSrv.URL)
+
+	require.NoError(t, saveIssuerConfig(ctx, storage, &issuerConfig{
+		Enabled:   true,
+		IssuerURL: "https://iss.example",
+		Publisher: publisherConfig{Type: "gcs", Bucket: "b", CredentialsJSON: oldKey, Endpoint: stg.URL, RotationPeriod: "24h"},
+	}))
+	// A rotation overdue, so the loop rotates as soon as it starts.
+	require.NoError(t, savePublisherRotationState(ctx, storage, &publisherRotationState{LastRotatedAt: time.Now().Add(-48 * time.Hour)}))
+	require.NoError(t, core.setupOIDCIssuer(ctx, false, false))
+	defer func() { require.NoError(t, core.stopOIDCIssuer()) }()
+
+	// The publish's grant, then the rotation's three.
+	require.Eventually(t, func() bool { return len(log.recorded()) == 4 }, 10*time.Second, 10*time.Millisecond)
+	var triggers []string
+	for _, a := range log.recorded() {
+		assert.Nil(t, a.Origin)
+		triggers = append(triggers, a.Trigger)
+	}
+	assert.Equal(t, []string{
+		credential.TriggerPublish,
+		credential.TriggerRotation, credential.TriggerRotation, credential.TriggerRotation,
+	}, triggers)
 }
 
 // --- loop-level test: generic persist with s3 (two-field) credentials -------
