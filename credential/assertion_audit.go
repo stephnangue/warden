@@ -156,8 +156,9 @@ func NewAssertionGate(rec AssertionRecorder, log *logger.GatedLogger) *Assertion
 
 // Release records a's entry, then returns the JWT. ctx says whose JWT it is:
 // the request WithAssertionOrigin attached, or, with none, the trigger
-// WithAssertionTrigger named. The id of a JWT it returns is noted on the
-// scope ctx carries.
+// WithAssertionTrigger named. A JWT whose signer names no spec is recorded as
+// signed for the spec of the scope ctx carries, and the id of a JWT it returns
+// is noted on that scope.
 //
 // A JWT is returned only if a device took its entry; otherwise Release returns
 // ErrAssertionNotRecorded and no JWT. The one exception is a JWT signed with no
@@ -179,6 +180,9 @@ func (g *AssertionGate) Release(ctx context.Context, a *SignedAssertion) (string
 	a.Trigger = ""
 	if a.Origin == nil {
 		a.Trigger = AssertionTrigger(ctx)
+	}
+	if a.SpecName == "" {
+		a.SpecName = AssertionScopeFrom(ctx).Spec()
 	}
 
 	id, err := g.rec.RecordAssertion(ctx, a)
@@ -203,6 +207,37 @@ func (g *AssertionGate) Release(ctx context.Context, a *SignedAssertion) (string
 	return opaque.Reveal(a.JWT), nil
 }
 
+// BoundGate is a gate bound to the source a driver is built for: a driver that
+// signs JWTs is handed one where it is built, and releases every JWT it signs
+// through it, recorded as signed for that source. Whose JWT it is comes from
+// the context of each signing, as for the gate itself.
+type BoundGate struct {
+	gate   *AssertionGate
+	source string
+}
+
+// Bind returns a gate that records every JWT released through it as signed
+// for source. A nil gate binds to a nil BoundGate, which releases nothing.
+func (g *AssertionGate) Bind(source string) *BoundGate {
+	if g == nil {
+		return nil
+	}
+	return &BoundGate{gate: g, source: source}
+}
+
+// Release is AssertionGate.Release, for a JWT signed for the bound source
+// unless a names another. A nil BoundGate records nothing and returns no JWT:
+// a driver built without a gate fails loudly.
+func (b *BoundGate) Release(ctx context.Context, a *SignedAssertion) (string, error) {
+	if b == nil {
+		return "", fmt.Errorf("%w: the driver was built without a gate to the audit devices", ErrAssertionNotRecorded)
+	}
+	if a.SourceName == "" {
+		a.SourceName = b.source
+	}
+	return b.gate.Release(ctx, a)
+}
+
 // assertionOriginKey is the context key of the request a JWT is signed for.
 type assertionOriginKey struct{}
 
@@ -220,6 +255,15 @@ func WithAssertionOrigin(ctx context.Context, origin any) context.Context {
 // ctx are signed for none.
 func AssertionOrigin(ctx context.Context) any {
 	return ctx.Value(assertionOriginKey{})
+}
+
+// withoutAssertionOrigin returns ctx carrying no request, whatever it carried:
+// for work that started under a request but is not done for it.
+func withoutAssertionOrigin(ctx context.Context) context.Context {
+	if AssertionOrigin(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, assertionOriginKey{}, nil)
 }
 
 // assertionTriggerKey is the context key of what signs JWTs with no request.
@@ -251,6 +295,10 @@ func AssertionTrigger(ctx context.Context) string {
 // result notes them on its own scope: a flight's goroutine never writes into
 // the scope of a request that joined it.
 type AssertionScope struct {
+	// spec is the credential spec the result is for, "" when it is for none.
+	// Set when the scope is opened and only read after.
+	spec string
+
 	mu  sync.Mutex
 	ids []string
 }
@@ -258,17 +306,30 @@ type AssertionScope struct {
 // assertionScopeKey is the context key of the scope signed JWTs are noted on.
 type assertionScopeKey struct{}
 
-// WithAssertionScope returns ctx carrying a new scope, on which the JWTs signed
-// under ctx are noted in place of any scope ctx carried before.
-func WithAssertionScope(ctx context.Context) (context.Context, *AssertionScope) {
-	s := &AssertionScope{}
+// WithAssertionScope returns ctx carrying a new scope for a result of spec, ""
+// for a result of no spec. The JWTs signed under ctx are noted on it in place
+// of any scope ctx carried before, and are recorded as signed for spec when
+// their signer does not name one: a driver whose client is shared by every
+// spec of its source signs without knowing which spec it signs for.
+func WithAssertionScope(ctx context.Context, spec string) (context.Context, *AssertionScope) {
+	s := &AssertionScope{spec: spec}
 	return context.WithValue(ctx, assertionScopeKey{}, s), s
 }
 
-// assertionScope returns the scope ctx carries, or nil.
-func assertionScope(ctx context.Context) *AssertionScope {
+// AssertionScopeFrom returns the scope ctx carries, or nil. A unit of work that
+// is retried within the call chain that opened the scope marks and rewinds it.
+func AssertionScopeFrom(ctx context.Context) *AssertionScope {
 	s, _ := ctx.Value(assertionScopeKey{}).(*AssertionScope)
 	return s
+}
+
+// Spec returns the credential spec the scope's result is for, "" for none or
+// a nil scope.
+func (s *AssertionScope) Spec() string {
+	if s == nil {
+		return ""
+	}
+	return s.spec
 }
 
 // NoteAssertions notes ids on the scope ctx carries. With no scope, they are
@@ -277,7 +338,7 @@ func NoteAssertions(ctx context.Context, ids ...string) {
 	if len(ids) == 0 {
 		return
 	}
-	s := assertionScope(ctx)
+	s := AssertionScopeFrom(ctx)
 	if s == nil {
 		return
 	}

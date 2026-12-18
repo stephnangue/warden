@@ -2054,87 +2054,100 @@ func (s *CredentialConfigStore) validateSpecWithSource(ctx context.Context, spec
 	// Skipped for local sources where MintCredential just echoes config values.
 	// Skip credential verification in test mode (when SkipSpecVerification is true)
 	if !skipVerification && !s.config.SkipSpecVerification && s.core.credentialDriverRegistry != nil && source.Type != credential.SourceTypeLocal {
-		factory, err := s.core.credentialDriverRegistry.GetFactory(source.Type)
+		// A driver that cannot be built skips the check, as a type with no
+		// factory does: the source's own write tested it. One whose build signed
+		// a JWT no audit device recorded refuses the write.
+		driver, err := s.core.credentialDriverRegistry.BuildDriver(ctx, spec.Source, source, s.logger)
+		if refused := s.refuseUnrecorded(err, "spec", spec.Name); refused != nil {
+			return refused
+		}
 		if err == nil {
-			driver, err := factory.Create(source.Config, s.logger)
-			if err == nil {
-				defer driver.Cleanup(ctx)
-				testSpec := &credential.CredSpec{
-					Name:   "_validation",
-					Type:   spec.Type,
-					Source: spec.Source,
-					Config: spec.Config,
-				}
+			defer driver.Cleanup(ctx)
+			testSpec := &credential.CredSpec{
+				Name:   "_validation",
+				Type:   spec.Type,
+				Source: spec.Source,
+				Config: spec.Config,
+			}
 
-				// Skip the test-mint for a connect-gated spec (e.g. OAuth2
-				// authorization_code) that isn't connected yet — it cannot mint
-				// until `cred spec connect` seals a token.
-				runTestMint := true
-				if cg, ok := credType.(credential.ConnectGated); ok &&
-					cg.RequiresConnect(spec.Config) && !cg.IsConnected(spec.Config) {
-					runTestMint = false
-				}
+			// Skip the test-mint for a connect-gated spec (e.g. OAuth2
+			// authorization_code) that isn't connected yet — it cannot mint
+			// until `cred spec connect` seals a token.
+			runTestMint := true
+			if cg, ok := credType.(credential.ConnectGated); ok &&
+				cg.RequiresConnect(spec.Config) && !cg.IsConnected(spec.Config) {
+				runTestMint = false
+			}
 
-				// A token-exchange spec has no caller subject token at creation
-				// time, so it cannot be test-minted here — it mints only on a live
-				// request that carries the exchange inputs.
+			// A token-exchange spec has no caller subject token at creation
+			// time, so it cannot be test-minted here — it mints only on a live
+			// request that carries the exchange inputs.
+			if credential.SpecRequestsExchange(spec.Config) {
+				runTestMint = false
+			}
+
+			// Nor is there a user for a spec that acts for one. Its driver must be
+			// able to mint for them: reject here rather than at first use.
+			if actsForUser {
+				if _, ok := driver.(credential.UserMinter); !ok {
+					return logical.ErrBadRequestf("source type %q does not mint credentials that act for a user", source.Type)
+				}
+				runTestMint = false
+			}
+
+			// A chained spec (secret_spec) fetches its secret material from a
+			// referenced spec at request time as the caller, so it cannot be
+			// test-minted at create. Its consuming driver must also be able to mint
+			// from that material — reject at create rather than at first use. An
+			// exchange consumer (token_exchange) needs ChainedExchangeMinter (exchange
+			// + fetched secret); a plain consumer needs ChainedSecretMinter.
+			if chainedRef != "" {
 				if credential.SpecRequestsExchange(spec.Config) {
-					runTestMint = false
-				}
-
-				// Nor is there a user for a spec that acts for one. Its driver must be
-				// able to mint for them: reject here rather than at first use.
-				if actsForUser {
-					if _, ok := driver.(credential.UserMinter); !ok {
-						return logical.ErrBadRequestf("source type %q does not mint credentials that act for a user", source.Type)
+					if _, ok := driver.(credential.ChainedExchangeMinter); !ok {
+						return logical.ErrBadRequestf("source type %q does not support secret_spec chaining with token exchange", source.Type)
 					}
-					runTestMint = false
+				} else if _, ok := driver.(credential.ChainedSecretMinter); !ok {
+					return logical.ErrBadRequestf("source type %q does not support secret_spec chaining", source.Type)
+				}
+				runTestMint = false
+			}
+
+			if runTestMint {
+				// What the mint signs is signed for the spec being written, not for
+				// the stand-in it is minted as.
+				mintCtx, _ := credential.WithAssertionScope(ctx, spec.Name)
+				_, _, _, leaseID, mintErr := driver.MintCredential(mintCtx, testSpec)
+				// A test-mint that reaches the source creates a real credential
+				// there. Nothing downstream registers this lease with the expiration
+				// manager — it is not cached, not leased, never revoked — so without
+				// this release it is abandoned at the source. Where the source's
+				// credentials carry no expiry of their own, that is a permanent,
+				// fully privileged credential nobody tracks, one per spec write.
+				//
+				// Deferred rather than released inline: verification below can fail
+				// too, and this lease must go back either way. Registered after the
+				// Cleanup above so it runs first, while the client still has
+				// connections to use.
+				if leaseID != "" {
+					defer s.revokeValidationLease(driver, leaseID, spec.Source)
+				}
+				if refused := s.refuseUnrecorded(mintErr, "spec", spec.Name); refused != nil {
+					return refused
+				}
+				if mintErr != nil {
+					return logical.ErrBadRequestf("credential test failed for spec type '%s': %s", spec.Type, mintErr.Error())
 				}
 
-				// A chained spec (secret_spec) fetches its secret material from a
-				// referenced spec at request time as the caller, so it cannot be
-				// test-minted at create. Its consuming driver must also be able to mint
-				// from that material — reject at create rather than at first use. An
-				// exchange consumer (token_exchange) needs ChainedExchangeMinter (exchange
-				// + fetched secret); a plain consumer needs ChainedSecretMinter.
-				if chainedRef != "" {
-					if credential.SpecRequestsExchange(spec.Config) {
-						if _, ok := driver.(credential.ChainedExchangeMinter); !ok {
-							return logical.ErrBadRequestf("source type %q does not support secret_spec chaining with token exchange", source.Type)
+				// Run additional verification if the driver supports it.
+				// This catches cases where MintCredential doesn't call the upstream
+				// API (e.g., GitHub PAT mode just returns the token). A verifier
+				// may mint again, and what it signs is the spec's too.
+				if verifier, ok := driver.(credential.SpecVerifier); ok {
+					if err := verifier.VerifySpec(mintCtx, testSpec); err != nil {
+						if refused := s.refuseUnrecorded(err, "spec", spec.Name); refused != nil {
+							return refused
 						}
-					} else if _, ok := driver.(credential.ChainedSecretMinter); !ok {
-						return logical.ErrBadRequestf("source type %q does not support secret_spec chaining", source.Type)
-					}
-					runTestMint = false
-				}
-
-				if runTestMint {
-					_, _, _, leaseID, mintErr := driver.MintCredential(ctx, testSpec)
-					// A test-mint that reaches the source creates a real credential
-					// there. Nothing downstream registers this lease with the expiration
-					// manager — it is not cached, not leased, never revoked — so without
-					// this release it is abandoned at the source. Where the source's
-					// credentials carry no expiry of their own, that is a permanent,
-					// fully privileged credential nobody tracks, one per spec write.
-					//
-					// Deferred rather than released inline: verification below can fail
-					// too, and this lease must go back either way. Registered after the
-					// Cleanup above so it runs first, while the client still has
-					// connections to use.
-					if leaseID != "" {
-						defer s.revokeValidationLease(driver, leaseID, spec.Source)
-					}
-					if mintErr != nil {
-						return logical.ErrBadRequestf("credential test failed for spec type '%s': %s", spec.Type, mintErr.Error())
-					}
-
-					// Run additional verification if the driver supports it.
-					// This catches cases where MintCredential doesn't call the upstream
-					// API (e.g., GitHub PAT mode just returns the token).
-					if verifier, ok := driver.(credential.SpecVerifier); ok {
-						if err := verifier.VerifySpec(ctx, testSpec); err != nil {
-							return logical.ErrBadRequestf("credential verification failed for spec type '%s': %s", spec.Type, err.Error())
-						}
+						return logical.ErrBadRequestf("credential verification failed for spec type '%s': %s", spec.Type, err.Error())
 					}
 				}
 			}
@@ -2189,6 +2202,19 @@ func (s *CredentialConfigStore) ValidateSource(ctx context.Context, source *cred
 // validateSource validates a source with optional connection test skip.
 // skipConnectionTest is used during rotation where credentials are known-good
 // but may not yet be propagated at the provider (e.g., AWS IAM key propagation delay).
+// refuseUnrecorded returns ErrInternalError when err says that the check of a
+// write signed a JWT no audit device recorded, and so did not send it: the
+// write is refused as a request no device records. kind and name say what was
+// being written, for the log. Any other err, nil included, returns nil.
+func (s *CredentialConfigStore) refuseUnrecorded(err error, kind, name string) error {
+	if !errors.Is(err, credential.ErrAssertionNotRecorded) {
+		return nil
+	}
+	s.logger.Error(kind+" not written: no audit device recorded a JWT its check signed",
+		logger.String(kind+"_name", name), logger.Err(err))
+	return ErrInternalError
+}
+
 func (s *CredentialConfigStore) validateSource(ctx context.Context, source *credential.CredSource, skipConnectionTest bool) error {
 	if source.Name == "" {
 		return logical.ErrBadRequest("source name cannot be empty")
@@ -2279,7 +2305,10 @@ func (s *CredentialConfigStore) validateSource(ctx context.Context, source *cred
 			// This validates credentials and connectivity (e.g., Vault authentication)
 			// Skipped during rotation where new credentials may not yet be propagated
 			if !skipConnectionTest {
-				driver, err := factory.Create(source.Config, s.logger)
+				driver, err := s.core.credentialDriverRegistry.BuildDriver(ctx, source.Name, source, s.logger)
+				if refused := s.refuseUnrecorded(err, "source", source.Name); refused != nil {
+					return refused
+				}
 				if err != nil {
 					return logical.ErrBadRequestf("connection test failed for source type '%s': %s", source.Type, err.Error())
 				}

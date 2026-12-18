@@ -34,8 +34,9 @@ func makeUnsignedJWT(claims map[string]interface{}) string {
 	return header + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 }
 
+// newExchangeDriver builds a driver whose gate takes every client assertion it signs.
 func newExchangeDriver(config map[string]string, client *http.Client) *TokenExchangeDriver {
-	return newTokenExchangeDriver(credential.NewConfig(config), client, nil)
+	return newTokenExchangeDriver(credential.NewConfig(config), client, nil, testGate(&gateRecorder{}))
 }
 
 // subjectInputs builds exchange inputs carrying only a subject token. Every
@@ -2146,7 +2147,7 @@ func TestTokenExchangeDriver_IDJAG_StoredTokenParamsWarn(t *testing.T) {
 		config.Format = logger.JSONFormat
 		config.Environment = "production"
 		log, _ := logger.NewGatedLogger(config, logger.GatedWriterConfig{Underlying: &buf, InitialState: logger.GateOpen})
-		newTokenExchangeDriver(credential.NewConfig(cfg), &http.Client{}, log)
+		newTokenExchangeDriver(credential.NewConfig(cfg), &http.Client{}, log, nil)
 		return buf.String()
 	}
 

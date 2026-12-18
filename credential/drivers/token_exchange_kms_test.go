@@ -548,7 +548,7 @@ func TestKMSAssertion_CleanupClosesSigningConnections(t *testing.T) {
 	}))
 	defer sts.Close()
 
-	sd, err := (&TokenExchangeDriverFactory{}).Create(credential.NewConfig(kmsSourceConfig(sts.URL)), testDriverLogger())
+	sd, err := (&TokenExchangeDriverFactory{}).CreateWithGate(context.Background(), credential.NewConfig(kmsSourceConfig(sts.URL)), testDriverLogger(), testGate(&gateRecorder{}))
 	require.NoError(t, err)
 	d := sd.(*TokenExchangeDriver)
 	d.httpClient = sts.Client()

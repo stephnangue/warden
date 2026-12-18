@@ -243,6 +243,11 @@ type Core struct {
 	// It uses namespace-aware cache keys and storage paths for isolation
 	credentialManager *credential.Manager
 
+	// assertionGate releases every JWT Warden signs once an audit device took its
+	// entry: the issuer's, and through the driver registry every driver's. Set in
+	// NewCore, read-only thereafter.
+	assertionGate *credential.AssertionGate
+
 	// Global registries shared across all namespaces
 	credentialTypeRegistry   *credential.TypeRegistry
 	credentialDriverRegistry *credential.DriverRegistry
@@ -794,7 +799,9 @@ func NewCore(conf *CoreConfig) (*Core, error) {
 
 	// Initialize global credential type, driver and assertion-profile registries
 	c.credentialTypeRegistry = credential.NewTypeRegistry()
+	c.assertionGate = credential.NewAssertionGate(c, c.logger)
 	c.credentialDriverRegistry = credential.NewDriverRegistry(c.logger.WithSystem("credential.driver"))
+	c.credentialDriverRegistry.SetAssertionGate(c.assertionGate)
 	c.assertionProfileRegistry = credential.NewAssertionProfileRegistry()
 
 	// Register builtin credential types, drivers and assertion profiles
@@ -1161,7 +1168,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 		publisher = nil
 	}
 
-	issuer := NewOIDCIssuer(cfg.IssuerURL, credential.NewAssertionGate(c, c.logger))
+	issuer := NewOIDCIssuer(cfg.IssuerURL, c.assertionGate)
 	issuer.SetAssertionTTL(cfg.assertionTTL())
 	issuer.SetCacheControl(cfg.jwksCacheTTL())
 

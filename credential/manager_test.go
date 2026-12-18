@@ -1996,7 +1996,7 @@ func TestAssertionGate_Release(t *testing.T) {
 
 			a := &SignedAssertion{Kind: AssertionKindClient, SourceName: "idp", JWT: opaque.New("signed.jwt.value")}
 			ctx := WithAssertionTrigger(WithAssertionOrigin(context.Background(), tc.origin), tc.trigger)
-			ctx, scope := WithAssertionScope(ctx)
+			ctx, scope := WithAssertionScope(ctx, "idp-spec")
 			jwt, err := gate.Release(ctx, a)
 
 			assert.Equal(t, tc.wantJWT, jwt)
@@ -2011,6 +2011,7 @@ func TestAssertionGate_Release(t *testing.T) {
 			require.Len(t, rec.got, 1)
 			assert.Equal(t, tc.origin, rec.got[0].Origin, "the recorder sees the request the JWT is signed for")
 			assert.Equal(t, tc.wantTrig, rec.got[0].Trigger)
+			assert.Equal(t, "idp-spec", rec.got[0].SpecName, "signed for the spec of its scope")
 			assert.Equal(t, tc.wantCounts, counts)
 			if tc.wantCounts != nil {
 				assert.Contains(t, logs.String(), "no audit device recorded it")
@@ -2025,7 +2026,7 @@ func TestAssertionGate_Release(t *testing.T) {
 	t.Run("an entry that could not be built", func(t *testing.T) {
 		gate := NewAssertionGate(&assertionRecorder{err: errors.New("bad claims"), unbuilt: true}, nil)
 		gate.countUnrecorded = func(string) {}
-		ctx, scope := WithAssertionScope(WithAssertionTrigger(context.Background(), TriggerRotation))
+		ctx, scope := WithAssertionScope(WithAssertionTrigger(context.Background(), TriggerRotation), "")
 		jwt, err := gate.Release(ctx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("signed.jwt.value")})
 		require.NoError(t, err)
 		assert.Equal(t, "signed.jwt.value", jwt, "sent all the same: it was signed with no request")
@@ -2041,19 +2042,51 @@ func TestAssertionGate_Release(t *testing.T) {
 	})
 }
 
+// A gate bound to a source records what a driver of that source signs as signed
+// for it, and for the spec of the scope it is signed in, unless the signer named
+// others. A driver built with no gate signs nothing.
+func TestBoundGate_Release(t *testing.T) {
+	rec := &assertionRecorder{}
+	gate := NewAssertionGate(rec, nil).Bind("idp")
+	ctx, scope := WithAssertionScope(WithAssertionOrigin(context.Background(), "req-1"), "as-agent")
+
+	jwt, err := gate.Release(ctx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("client.jwt")})
+	require.NoError(t, err)
+	assert.Equal(t, "client.jwt", jwt)
+	_, err = gate.Release(ctx, &SignedAssertion{Kind: AssertionKindClient, SpecName: "own-spec", SourceName: "own-source", JWT: opaque.New("other.jwt")})
+	require.NoError(t, err)
+
+	require.Len(t, rec.got, 2)
+	assert.Equal(t, "idp", rec.got[0].SourceName)
+	assert.Equal(t, "as-agent", rec.got[0].SpecName)
+	assert.Equal(t, "req-1", rec.got[0].Origin)
+	assert.Equal(t, "own-source", rec.got[1].SourceName, "the signer's own names stand")
+	assert.Equal(t, "own-spec", rec.got[1].SpecName)
+	assert.Equal(t, []string{"assertion-id", "assertion-id"}, scope.IDs())
+
+	var unbound *BoundGate
+	jwt, err = unbound.Release(ctx, &SignedAssertion{JWT: opaque.New("client.jwt")})
+	assert.Empty(t, jwt)
+	assert.ErrorIs(t, err, ErrAssertionNotRecorded)
+	assert.Nil(t, (*AssertionGate)(nil).Bind("idp"), "a registry with no gate binds none")
+}
+
 // A scope collects the ids noted under its context, in order. A scope opened
 // under it takes what is noted there instead. What IDs returned never changes
 // after, whatever is noted or rewound. With no scope, nothing is collected.
 func TestAssertionScope(t *testing.T) {
 	NoteAssertions(context.Background(), "nowhere") // no scope: nothing to note on
 
-	ctx, outer := WithAssertionScope(context.Background())
+	ctx, outer := WithAssertionScope(context.Background(), "consumer")
 	assert.Nil(t, outer.IDs(), "no id yet")
 	NoteAssertions(ctx, "a")
 	NoteAssertions(ctx) // nothing to note
 
-	inner, scope := WithAssertionScope(ctx)
+	inner, scope := WithAssertionScope(ctx, "secret")
 	NoteAssertions(inner, "inner")
+	assert.Same(t, scope, AssertionScopeFrom(inner))
+	assert.Equal(t, "secret", scope.Spec())
+	assert.Equal(t, "consumer", AssertionScopeFrom(ctx).Spec(), "the scope a context carries is left as it was")
 	assert.Equal(t, []string{"inner"}, scope.IDs())
 
 	mark := outer.Mark()
@@ -2072,7 +2105,9 @@ func TestAssertionScope(t *testing.T) {
 	var none *AssertionScope
 	assert.Nil(t, none.IDs())
 	assert.Zero(t, none.Mark())
+	assert.Empty(t, none.Spec())
 	none.Rewind(0)
+	assert.Nil(t, AssertionScopeFrom(context.Background()))
 }
 
 // A signed assertion, printed or encoded any way a log line or a failing test

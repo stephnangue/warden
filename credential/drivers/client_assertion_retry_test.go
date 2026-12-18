@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -509,6 +512,175 @@ func TestTokenExchange_AssertionFailureIsNotATokenEndpointError(t *testing.T) {
 	assert.True(t, strings.HasPrefix(err.Error(), "token_exchange: the fetched signing capability expired"),
 		"the failure reads as itself, not as a rejected exchange: %v", err)
 	assert.Empty(t, as.received(), "nothing is sent for a capability known to be spent")
+}
+
+// mintFor is the request a mint runs for, as the gate sees it.
+type mintFor struct{ id string }
+
+// noteFirst is what a mint has noted on its scope before a driver signs: the
+// identity assertion it exchanges and the assertions its chained secret was
+// fetched with. No retry may drop them.
+var noteFirst = []string{"identity-assertion", "chained-secret-assertion"}
+
+// mintContext is the context a mint for req runs in, under a scope for spec
+// that holds noteFirst.
+func mintContext(req *mintFor, spec string) (context.Context, *credential.AssertionScope) {
+	ctx, scope := credential.WithAssertionScope(credential.WithAssertionOrigin(context.Background(), req), spec)
+	credential.NoteAssertions(ctx, noteFirst...)
+	return ctx, scope
+}
+
+// afterNotedFirst is noteFirst followed by ids.
+func afterNotedFirst(ids ...string) []string {
+	return append(slices.Clone(noteFirst), ids...)
+}
+
+// recordedJTIs is the jti of each assertion rec took, in the order it took them.
+func recordedJTIs(rec *gateRecorder) []string {
+	var jtis []string
+	for _, a := range rec.recorded() {
+		jti, _ := opaque.Reveal(a.Claims)["jti"].(string)
+		jtis = append(jtis, jti)
+	}
+	return jtis
+}
+
+// TestTokenExchange_EveryAttemptIsRecorded: every client assertion a mint signs has an
+// entry before it is sent, the lost attempt's included: recorded for the mint's
+// request, spec and source, with its header and the key that signed it. The credential
+// names only the attempt that was answered.
+func TestTokenExchange_EveryAttemptIsRecorded(t *testing.T) {
+	subject := subjectInputs(makeUnsignedJWT(map[string]interface{}{"sub": "u"}))
+	check := func(t *testing.T, as *singleUseAS, rec *gateRecorder, req *mintFor, scope *credential.AssertionScope, signer credential.SignerRef, kid string) {
+		t.Helper()
+		sent := as.received()
+		assertTwoDistinctJTIs(t, sent)
+		assert.Equal(t, sent, recordedJTIs(rec), "an assertion was sent without its entry")
+		for i, a := range rec.recorded() {
+			assert.Equal(t, sent[i], assertionJTI(opaque.Reveal(a.JWT)), "the entry describes another JWT")
+			assert.Equal(t, credential.AssertionKindClient, a.Kind)
+			assert.Same(t, req, a.Origin)
+			assert.Equal(t, "api-as-agent", a.SpecName)
+			assert.Equal(t, "test-source", a.SourceName)
+			assert.Equal(t, signer, a.Signer)
+			assert.Equal(t, "RS256", a.Alg)
+			assert.Equal(t, kid, a.Kid)
+			assert.Equal(t, "JWT", a.Typ)
+		}
+		assert.Equal(t, afterNotedFirst(sent[1]), scope.IDs(), "the credential names the lost attempt, or lost what was noted first")
+	}
+
+	t.Run("local key", func(t *testing.T) {
+		as := newSingleUseAS(t, loseAnswerTo500, bearerAnswer)
+		rec := &gateRecorder{}
+		d := newTokenExchangeDriver(credential.NewConfig(map[string]string{
+			"token_url":            as.srv.URL,
+			"client_auth":          clientAuthPrivateKeyJWT,
+			"client_id":            "warden-gateway",
+			"private_key":          testRSAPrivateKeyPEM(t),
+			"client_assertion_kid": "k1",
+		}), as.srv.Client(), nil, testGate(rec))
+		req := &mintFor{"req-1"}
+		ctx, scope := mintContext(req, "api-as-agent")
+
+		_, _, _, _, err := d.MintCredentialWithExchange(ctx, &credential.CredSpec{}, subject)
+		require.NoError(t, err)
+		check(t, as, rec, req, scope, credential.SignerRef{Backend: credential.SignerLocal}, "k1")
+	})
+
+	t.Run("KMS key", func(t *testing.T) {
+		_, kmsURL := newFakeSigningBackend(t)
+		as := newSingleUseAS(t, loseAnswerTo500, bearerAnswer)
+		rec := &gateRecorder{}
+		d := newTokenExchangeDriver(credential.NewConfig(kmsSourceConfig(as.srv.URL)), as.srv.Client(), nil, testGate(rec))
+		req := &mintFor{"req-1"}
+		ctx, scope := mintContext(req, "api-as-agent")
+
+		_, _, _, _, err := d.MintCredentialWithExchangeFromSecret(ctx,
+			&credential.CredSpec{Name: "s", Config: credential.NewConfig(map[string]string{})}, subject,
+			capabilityMaterial(kmsURL, map[string]string{"vault_namespace": "team-a"}))
+		require.NoError(t, err)
+		check(t, as, rec, req, scope, credential.SignerRef{
+			Backend: "transit", Namespace: "team-a/", Mount: "transit", Key: "client-assertion", Version: "2",
+		}, "client-assertion-v2")
+	})
+}
+
+// TestTokenExchange_IDJAGCredentialNamesTheLegsRedeemed: a retried redemption that asks
+// the IdP for a new ID-JAG drops what was signed for the spent one, so the credential
+// names the leg-1 assertion whose ID-JAG was redeemed and the redemption that was
+// answered. Every assertion keeps its entry.
+func TestTokenExchange_IDJAGCredentialNamesTheLegsRedeemed(t *testing.T) {
+	_, kmsURL := newFakeSigningBackend(t)
+	idp := newSingleUseAS(t, loseAnswerTo500, nil)
+	idp.issueIDJAGs()
+	res := newSingleUseAS(t, loseAnswerTo500, map[string]interface{}{"access_token": "final", "expires_in": 600})
+	res.spendGrants()
+	rec := &gateRecorder{}
+	d := newTokenExchangeDriver(credential.NewConfig(map[string]string{
+		"token_url":          idp.srv.URL,
+		"resource_token_url": res.srv.URL,
+		"grant":              tokenExchangeGrantIDJAG,
+		"client_auth":        clientAuthKMSPrivateKeyJWT,
+		"secret_spec":        "idp-client-signer",
+	}), &http.Client{}, nil, testGate(rec))
+	spec := &credential.CredSpec{Config: credential.NewConfig(map[string]string{"audience": "https://resource-as.example.com"})}
+	ctx, scope := mintContext(&mintFor{"req-1"}, "api-as-agent")
+
+	_, _, _, _, err := d.MintCredentialWithExchangeFromSecret(ctx, spec,
+		subjectInputs(makeUnsignedJWT(map[string]interface{}{"sub": "u"})), capabilityMaterial(kmsURL, nil))
+	require.NoError(t, err)
+
+	// Leg 1 lost and retried, leg 2 lost, then leg 1 asked again and leg 2 retried.
+	idpJTIs, resJTIs := idp.received(), res.received()
+	require.Len(t, idpJTIs, 3)
+	require.Len(t, resJTIs, 2)
+	assert.Equal(t, []string{idpJTIs[0], idpJTIs[1], resJTIs[0], idpJTIs[2], resJTIs[1]}, recordedJTIs(rec),
+		"an assertion was sent without its entry")
+	assert.Equal(t, afterNotedFirst(idpJTIs[2], resJTIs[1]), scope.IDs())
+}
+
+// TestTokenExchange_UnrecordedAssertionIsNotSent: a client assertion no audit device
+// took is not sent for a request, and the refusal is not retried: the mint fails before
+// anything reaches the token endpoint.
+func TestTokenExchange_UnrecordedAssertionIsNotSent(t *testing.T) {
+	subject := subjectInputs(makeUnsignedJWT(map[string]interface{}{"sub": "u"}))
+	deviceDown := errors.New("device down")
+
+	t.Run("local key", func(t *testing.T) {
+		as := newSingleUseAS(t, "", bearerAnswer)
+		rec := &gateRecorder{err: deviceDown}
+		d := newTokenExchangeDriver(credential.NewConfig(map[string]string{
+			"token_url":   as.srv.URL,
+			"client_auth": clientAuthPrivateKeyJWT,
+			"client_id":   "warden-gateway",
+			"private_key": testRSAPrivateKeyPEM(t),
+		}), as.srv.Client(), nil, testGate(rec))
+		ctx, scope := mintContext(&mintFor{"req-1"}, "api-as-agent")
+
+		_, _, _, _, err := d.MintCredentialWithExchange(ctx, &credential.CredSpec{}, subject)
+		assert.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+		assert.ErrorIs(t, err, deviceDown)
+		assert.Empty(t, as.received(), "an unrecorded assertion was sent")
+		assert.Len(t, rec.recorded(), 1, "the refusal was retried")
+		assert.Equal(t, noteFirst, scope.IDs(), "the refused assertion is named")
+	})
+
+	t.Run("KMS key", func(t *testing.T) {
+		_, kmsURL := newFakeSigningBackend(t)
+		as := newSingleUseAS(t, "", bearerAnswer)
+		rec := &gateRecorder{err: deviceDown}
+		d := newTokenExchangeDriver(credential.NewConfig(kmsSourceConfig(as.srv.URL)), as.srv.Client(), nil, testGate(rec))
+		ctx, _ := mintContext(&mintFor{"req-1"}, "api-as-agent")
+
+		_, _, _, _, err := d.MintCredentialWithExchangeFromSecret(ctx,
+			&credential.CredSpec{Name: "s", Config: credential.NewConfig(map[string]string{})}, subject,
+			capabilityMaterial(kmsURL, nil))
+		assert.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+		assert.NotErrorIs(t, err, credential.ErrChainedSecretRejected, "an audit refusal would refetch a good capability")
+		assert.Empty(t, as.received(), "an unrecorded assertion was sent")
+		assert.Len(t, rec.recorded(), 1, "the refusal was retried")
+	})
 }
 
 func assertTwoDistinctJTIs(t *testing.T, jtis []string) {
