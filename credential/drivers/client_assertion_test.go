@@ -3,6 +3,7 @@ package drivers
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -164,9 +165,10 @@ func TestChainedClientAuthFromMaterial(t *testing.T) {
 }
 
 // gateRecorder takes the entries of the JWTs a driver releases, as an audit device
-// would, and names each by its jti, as core's recorder does. It keeps the namespace
-// each was signed in, from which core's recorder takes an entry's namespace_id.
-// With err set it takes none.
+// would, and names each by its jti, as core's recorder does, or for a JWT with none
+// (a GitHub App JWT, a Google grant) by an id of its own: "generated-<n>", n the
+// entry's place in the order taken. It keeps the namespace each was signed in, from
+// which core's recorder takes an entry's namespace_id. With err set it takes none.
 type gateRecorder struct {
 	mu         sync.Mutex
 	err        error
@@ -180,8 +182,11 @@ func (r *gateRecorder) RecordAssertion(ctx context.Context, a *credential.Signed
 	r.got = append(r.got, a)
 	ns, _ := namespace.FromContext(ctx)
 	r.namespaces = append(r.namespaces, ns)
-	jti, _ := opaque.Reveal(a.Claims)["jti"].(string)
-	return jti, r.err
+	id, _ := opaque.Reveal(a.Claims)["jti"].(string)
+	if id == "" {
+		id = fmt.Sprintf("generated-%d", len(r.got))
+	}
+	return id, r.err
 }
 
 // recorded returns the entries taken so far.

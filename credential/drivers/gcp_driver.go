@@ -110,6 +110,7 @@ var _ credential.Rotatable = (*GCPDriver)(nil)
 var _ credential.RotationManagedConfig = (*GCPDriverFactory)(nil)
 var _ credential.StagedRotationDiscarder = (*GCPDriver)(nil)
 var _ credential.ExchangeMinter = (*GCPDriver)(nil)
+var _ credential.GatedDriverFactory = (*GCPDriverFactory)(nil)
 
 // serviceAccountKey represents the parsed structure of a GCP service account JSON key file
 type serviceAccountKey struct {
@@ -164,6 +165,12 @@ type GCPDriver struct {
 	// settable from a federation source's config for tests; the assertion's aud
 	// names Google's endpoint whatever this is.
 	oauthTokenURL string
+
+	// gate releases every domain-wide delegation assertion Google signs for the
+	// driver, once an audit device has recorded it. Nil for a driver built without
+	// one, which mints no delegated token. Set when the driver is built and never
+	// written after.
+	gate *credential.BoundGate
 }
 
 // Config accessors — single source of truth is credSource.Config. Each takes authMu,
@@ -400,8 +407,16 @@ func (f *GCPDriverFactory) InferCredentialType(specConfig credential.Config) (st
 	}
 }
 
-// Create instantiates a new GCPDriver
+// Create instantiates a new GCPDriver with no gate to the audit devices: it fails
+// every domain-wide delegation mint, which signs. The registry builds drivers with
+// CreateWithGate.
 func (f *GCPDriverFactory) Create(config credential.Config, log *logger.GatedLogger) (credential.SourceDriver, error) {
+	return f.CreateWithGate(context.Background(), config, log, nil)
+}
+
+// CreateWithGate instantiates a new GCPDriver that releases the domain-wide
+// delegation assertions Google signs for it through gate.
+func (f *GCPDriverFactory) CreateWithGate(_ context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
 	driver := &GCPDriver{
 		credSource: &credential.CredSource{
 			Type:   credential.SourceTypeGCP,
@@ -417,6 +432,7 @@ func (f *GCPDriverFactory) Create(config credential.Config, log *logger.GatedLog
 		secretManagerHost: strings.TrimRight(
 			credential.GetString(config, "secretmanager_endpoint", defaultGCPSecretManagerHost), "/"),
 		oauthTokenURL: credential.GetString(config, "oauth_token_endpoint", defaultGCPOAuthTokenURL),
+		gate:          gate,
 	}
 
 	httpClient, err := BuildHTTPClient(config, 30*time.Second)

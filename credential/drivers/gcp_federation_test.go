@@ -2,6 +2,7 @@ package drivers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,6 +90,13 @@ func TestGCPDriverFactory_ValidateConfig_Federation(t *testing.T) {
 		d, err := f.Create(credential.NewConfig(federated), log)
 		require.NoError(t, err)
 		assert.Equal(t, "https://token.example.test/token", d.(*GCPDriver).oauthTokenURL)
+		assert.Nil(t, d.(*GCPDriver).gate, "Create builds a driver that signs nothing")
+
+		// The registry builds it with a gate, which every delegation grant goes through.
+		gate := testGate(&gateRecorder{})
+		d, err = f.CreateWithGate(context.Background(), credential.NewConfig(federated), log, gate)
+		require.NoError(t, err)
+		assert.Same(t, gate, d.(*GCPDriver).gate)
 
 		// Only domain-wide delegation trades there, and a static source cannot serve it.
 		err = f.ValidateConfig(credential.NewConfig(map[string]string{
@@ -538,21 +547,31 @@ func TestGCPAssertionAudience(t *testing.T) {
 
 // delegationFakes stands in for the three Google endpoints a domain-wide
 // delegation mint calls: STS, the IAM Credentials signJwt API, and the OAuth2
-// token endpoint, which answers with tokenStatus and tokenBody.
+// token endpoint, which answers with tokenStatus and tokenBody. signJwt answers
+// as Google does: a compact JWT over the payload it was given, under a header it
+// writes, and the id of the key it signed with. rec takes the driver's entries.
 type delegationFakes struct {
 	sts, iam, token *httptest.Server
 	hits            atomic.Int32 // calls to any of the three
+	rec             *gateRecorder
 
-	mu           sync.Mutex
+	mu sync.Mutex
+	// headerKid is the kid signJwt writes in the header, testDWDKeyID unless a
+	// test sets another to tell it apart from the keyId of the answer.
+	headerKid    string
 	signAuth     string
 	signPath     string
 	signedClaims map[string]interface{}
+	signedJWT    string
 	tokenForm    url.Values
 }
 
+// testDWDKeyID is the id of the key the fake signJwt signs with.
+const testDWDKeyID = "2b6f0e8d41c9a7e35f1d0b8c6a4e2f9d1c3b5a7e"
+
 func newDelegationFakes(t *testing.T, signStatus, tokenStatus int, tokenBody string) *delegationFakes {
 	t.Helper()
-	f := &delegationFakes{}
+	f := &delegationFakes{rec: &gateRecorder{}, headerKid: testDWDKeyID}
 	f.sts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
 		_, _ = w.Write([]byte(`{"access_token":"FED-TOKEN","expires_in":3600}`))
@@ -566,7 +585,13 @@ func newDelegationFakes(t *testing.T, signStatus, tokenStatus int, tokenBody str
 		var claims map[string]interface{}
 		require.NoError(t, json.Unmarshal([]byte(req.Payload), &claims))
 		f.mu.Lock()
+		signed := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"`+f.headerKid+`","typ":"JWT"}`)) + "." +
+			base64.RawURLEncoding.EncodeToString([]byte(req.Payload)) + "." +
+			base64.RawURLEncoding.EncodeToString([]byte("signature"))
 		f.signAuth, f.signPath, f.signedClaims = r.Header.Get("Authorization"), r.URL.Path, claims
+		if signStatus == http.StatusOK {
+			f.signedJWT = signed
+		}
 		f.mu.Unlock()
 		w.WriteHeader(signStatus)
 		if signStatus != http.StatusOK {
@@ -574,7 +599,7 @@ func newDelegationFakes(t *testing.T, signStatus, tokenStatus int, tokenBody str
 			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"Permission 'iam.serviceAccounts.signJwt' denied on resource 'projects/-/serviceAccounts/` + testDWDAccount + `' (or it may not exist).","status":"PERMISSION_DENIED"}}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"keyId":"k1","signedJwt":"SIGNED-JWT"}`))
+		_ = json.NewEncoder(w).Encode(map[string]string{"keyId": testDWDKeyID, "signedJwt": signed})
 	}))
 	f.token = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
@@ -597,6 +622,7 @@ func newDelegationFakes(t *testing.T, signStatus, tokenStatus int, tokenBody str
 func (f *delegationFakes) driver() *GCPDriver {
 	d := newFederationDriver(testWIFProvider, f.sts.URL, f.iam.URL)
 	d.oauthTokenURL = f.token.URL
+	d.gate = testGate(f.rec)
 	return d
 }
 
@@ -661,7 +687,7 @@ func TestGCPDriver_DelegatedAccessToken_MintsAsTheUser(t *testing.T) {
 		"a five-minute assertion, iat backdated ten seconds")
 
 	assert.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", f.tokenForm.Get("grant_type"))
-	assert.Equal(t, "SIGNED-JWT", f.tokenForm.Get("assertion"))
+	assert.Equal(t, f.signedJWT, f.tokenForm.Get("assertion"))
 
 	d.tokenCache.mu.Lock()
 	defer d.tokenCache.mu.Unlock()
@@ -851,6 +877,100 @@ func TestGCPDriver_DelegatedAccessToken_SigningRefused(t *testing.T) {
 		var netErr net.Error
 		assert.True(t, errors.As(err, &netErr), "still a network failure underneath, answered as an outage")
 	})
+}
+
+// The delegation grant Google signs is recorded as signed: a grant, by the key
+// Google names for the account, under the header Google wrote. It carries no jti,
+// so its id is the recorder's, and its sub repeats the metadata key the
+// credential names the user under.
+func TestGCPDriver_DelegatedAccessToken_RecordsTheGrant(t *testing.T) {
+	f := newDelegationFakes(t, http.StatusOK, http.StatusOK, `{"access_token":"USER-TOKEN","expires_in":3600}`)
+	// Unlike Google's, so the test tells which value the entry takes from where:
+	// the key's version from the answer's keyId, the kid from the header.
+	f.mu.Lock()
+	f.headerKid = "header-kid"
+	f.mu.Unlock()
+	spec := delegationSpec(0)
+	req := &mintFor{"req-1"}
+	ctx, scope := credential.WithAssertionScope(credential.WithAssertionOrigin(context.Background(), req), spec.Name)
+
+	_, meta, _, _, err := f.driver().MintCredentialWithExchange(ctx, spec, delegationInputs("alice@example.com"))
+	require.NoError(t, err)
+
+	entries := f.rec.recorded()
+	require.Len(t, entries, 1)
+	a := entries[0]
+	assert.Equal(t, credential.AssertionKindGrant, a.Kind)
+	assert.Equal(t, credential.SignerRef{Backend: "gcp_iam", Key: testDWDAccount, Version: testDWDKeyID}, a.Signer)
+	assert.Equal(t, "RS256", a.Alg)
+	assert.Equal(t, "header-kid", a.Kid)
+	assert.Equal(t, "JWT", a.Typ)
+	assert.Same(t, req, a.Origin)
+	assert.Equal(t, "workspace-user", a.SpecName)
+	assert.Equal(t, "test-source", a.SourceName)
+
+	claims := opaque.Reveal(a.Claims)
+	assert.NotContains(t, claims, "jti", "no jti is added to a Google grant")
+	assert.Equal(t, []string{"generated-1"}, scope.IDs())
+	key, ok := strings.CutPrefix(a.SubOf, credential.RepeatsMetadata)
+	require.True(t, ok, "sub repeats a metadata key, not %q", a.SubOf)
+	assert.Equal(t, meta[key], claims["sub"], "the key the credential names the user under")
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Equal(t, f.signedJWT, opaque.Reveal(a.JWT))
+	assert.Equal(t, f.tokenForm.Get("assertion"), opaque.Reveal(a.JWT), "the grant traded is the one recorded")
+}
+
+// A grant no audit device recorded is never traded, and the caller is told so:
+// not that Google refused to sign, nor that its token endpoint failed.
+func TestGCPDriver_DelegatedAccessToken_GrantNoDeviceRecordsIsNotSent(t *testing.T) {
+	f := newDelegationFakes(t, http.StatusOK, http.StatusOK, `{"access_token":"USER-TOKEN","expires_in":3600}`)
+	f.rec.refuse(errors.New("device down"))
+	ctx := credential.WithAssertionOrigin(context.Background(), &mintFor{"req-1"})
+
+	_, _, _, _, err := f.driver().MintCredentialWithExchange(ctx, delegationSpec(0), delegationInputs("alice@example.com"))
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	var signErr *dwdSignError
+	assert.False(t, errors.As(err, &signErr), "Google signed")
+	assert.NotContains(t, err.Error(), "no usable answer")
+	assert.NotContains(t, err.Error(), testDWDAccount)
+	f.mu.Lock()
+	assert.NotEmpty(t, f.signedJWT, "Google signed")
+	assert.Nil(t, f.tokenForm, "the grant was never traded")
+	f.mu.Unlock()
+
+	// Nor is one signed for a driver built without a gate.
+	d := f.driver()
+	d.gate = nil
+	_, _, _, _, err = d.MintCredentialWithExchange(ctx, delegationSpec(0), delegationInputs("alice@example.com"))
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	f.mu.Lock()
+	assert.Nil(t, f.tokenForm)
+	f.mu.Unlock()
+}
+
+// decodeSignedJWT reads the header and claims of the JWT Google returned, and
+// refuses anything that is not one rather than record it in part.
+func TestDecodeSignedJWT(t *testing.T) {
+	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	payload := enc(`{"iss":"a","sub":"b"}`)
+
+	header, claims, err := decodeSignedJWT(enc(`{"alg":"RS256","kid":"k1","typ":"JWT"}`) + "." + payload + ".sig")
+	require.NoError(t, err)
+	assert.Equal(t, jwsHeader{Alg: "RS256", Kid: "k1", Typ: "JWT"}, header)
+	assert.Equal(t, map[string]any{"iss": "a", "sub": "b"}, claims)
+
+	for name, token := range map[string]string{
+		"not a JWT":              "SIGNED-JWT",
+		"header not base64url":   "%%%." + payload + ".sig",
+		"header not JSON":        enc("nope") + "." + payload + ".sig",
+		"header with no alg":     enc(`{"typ":"JWT"}`) + "." + payload + ".sig",
+		"payload not a claimset": enc(`{"alg":"RS256"}`) + "." + enc("[1]") + ".sig",
+	} {
+		_, _, err := decodeSignedJWT(token)
+		assert.Error(t, err, name)
+	}
 }
 
 // A static source holds the key Google's guidance says not to have, and cannot
