@@ -243,7 +243,11 @@ export default defineConfig({
                 {
                   label: 'OIDC',
                   collapsed: true,
-                  items: [{ slug: 'auth-methods/oidc' }, { slug: 'auth-methods/oidc/entra' }],
+                  items: [
+                    { slug: 'auth-methods/oidc' },
+                    { slug: 'auth-methods/oidc/entra' },
+                    { slug: 'auth-methods/oidc/keycloak' },
+                  ],
                 },
               ],
             },
