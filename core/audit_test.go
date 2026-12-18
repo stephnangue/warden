@@ -2165,19 +2165,23 @@ func TestRecordAssertion(t *testing.T) {
 		assert.Equal(t, credential.RepeatsPrincipal, e.Assertion.SubOf)
 		assert.Empty(t, e.Assertion.Trigger)
 		assert.Equal(t, "signed.jwt.value", opaque.Reveal(e.Assertion.Token))
+		assert.Empty(t, e.Assertion.NamespaceID, "the request's entry names the namespace")
 	})
 
+	// With no request, the entry names the namespace it was signed in itself.
 	t.Run("signed with no request", func(t *testing.T) {
 		m := &assertionAudit{ok: true}
 		a := signed(nil)
 		a.Trigger = credential.TriggerRotation
-		_, err := (&Core{auditManager: m}).RecordAssertion(ctx, a)
+		ns := &namespace.Namespace{ID: "ns-team-a", Path: "team-a/"}
+		_, err := (&Core{auditManager: m}).RecordAssertion(namespace.ContextWithNamespace(ctx, ns), a)
 		require.NoError(t, err)
 		got := m.recorded()
 		require.Len(t, got, 1)
 		assert.Nil(t, got[0].Request)
 		assert.Nil(t, got[0].Auth)
 		assert.Equal(t, credential.TriggerRotation, got[0].Assertion.Trigger)
+		assert.Equal(t, "ns-team-a", got[0].Assertion.NamespaceID)
 	})
 
 	for _, tc := range []struct {

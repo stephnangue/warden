@@ -451,6 +451,14 @@ func TestCreateDriver_DriverThatSignsIsBuiltForNoRequest(t *testing.T) {
 	assert.Equal(t, "signer", rec.got[0].SourceName)
 	assert.Empty(t, rec.got[0].SpecName, "recorded as signed for the asking mint's spec")
 	assert.Empty(t, asking.IDs(), "the build's JWT is listed on the asking mint's credential")
+
+	// Later, a check the driver runs with no context signs in the source's
+	// namespace all the same.
+	_, err = gate.Release(WithAssertionTrigger(context.Background(), TriggerRotation),
+		&SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("check.jwt")})
+	require.NoError(t, err)
+	require.Len(t, rec.namespaces, 2)
+	assert.Same(t, namespace.RootNamespace, rec.namespaces[1], "signed in no namespace")
 }
 
 // A driver built to check a source being written signs for that write: what

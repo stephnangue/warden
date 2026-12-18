@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/remotesign"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,8 +201,20 @@ func TestSignCertClientAssertionLocal(t *testing.T) {
 
 	claims, err := certClientAssertionClaims("client-1", "https://login.example/tenant/oauth2/v2.0/token")
 	require.NoError(t, err)
-	assertion, err := signCertClientAssertionLocal(c.key, parsed.x5tS256, claims)
+	rec := &gateRecorder{}
+	assertion, err := signCertClientAssertionLocal(context.Background(), testGate(rec), c.key, parsed.x5tS256, claims)
 	require.NoError(t, err)
+
+	// Its entry names the certificate by thumbprint, as its header does.
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Equal(t, assertion, opaque.Reveal(entries[0].JWT))
+	assert.Equal(t, credential.AssertionKindClient, entries[0].Kind)
+	assert.Equal(t, "PS256", entries[0].Alg)
+	assert.Equal(t, parsed.x5tS256, entries[0].X5tS256)
+	assert.Empty(t, entries[0].Kid)
+	assert.Equal(t, "JWT", entries[0].Typ)
+	assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, entries[0].Signer)
 
 	got := verifyCertAssertion(t, assertion, c.leaf)
 	assert.Equal(t, "client-1", got["iss"])
@@ -230,7 +243,7 @@ func TestSignCertClientAssertionWithCapability_RefusesOtherAlgs(t *testing.T) {
 	require.NoError(t, err)
 
 	// No signer is needed: the alg is refused before the store is asked.
-	_, err = signCertClientAssertionWithCapability(context.Background(), nil, c, "x5t", map[string]interface{}{})
+	_, err = signCertClientAssertionWithCapability(context.Background(), nil, nil, c, "x5t", map[string]interface{}{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "signing_alg=PS256")
 	assert.NotErrorIs(t, err, credential.ErrChainedSecretRejected, "a misconfigured signer spec is not cured by a refetch")

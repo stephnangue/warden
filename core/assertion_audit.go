@@ -14,6 +14,7 @@ import (
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/helper/opaque"
+	"github.com/stephnangue/warden/internal/namespace"
 )
 
 var _ credential.AssertionRecorder = (*Core)(nil)
@@ -44,6 +45,11 @@ func (c *Core) RecordAssertion(ctx context.Context, a *credential.SignedAssertio
 	case nil:
 		if a.Trigger == "" {
 			return assertion.ID, errors.New("an assertion is signed for neither a request nor a trigger")
+		}
+		// With no request to say where, the entry names the namespace itself:
+		// one source name can be in use in several.
+		if ns, err := namespace.FromContext(ctx); err == nil && ns != nil {
+			assertion.NamespaceID = ns.ID
 		}
 	case *audit.LogEntry:
 		if origin == nil || origin.Request == nil {

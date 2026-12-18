@@ -144,6 +144,7 @@ func (r *DriverRegistry) CreateDriver(ctx context.Context, sourceName string, so
 	if err != nil {
 		return nil, false, err
 	}
+	ns, _ := namespace.FromContext(ctx) // qualifiedKey has checked it is there
 
 	r.mu.Lock()
 
@@ -177,7 +178,7 @@ func (r *DriverRegistry) CreateDriver(ctx context.Context, sourceName string, so
 
 	build := &driverBuild{done: make(chan struct{})}
 	r.building[qualifiedName] = build
-	gate := r.gate.Bind(sourceName)
+	gate := r.gate.Bind(sourceName, ns)
 	r.mu.Unlock()
 
 	// The driver serves every mint after it, not the request that asked for it
@@ -195,9 +196,10 @@ func (r *DriverRegistry) CreateDriver(ctx context.Context, sourceName string, so
 // it up. What the build signs is signed for the request ctx carries, the
 // write's, or with none under TriggerDriverBuild.
 func (r *DriverRegistry) BuildDriver(ctx context.Context, sourceName string, source *CredSource, log *logger.GatedLogger) (SourceDriver, error) {
+	ns, _ := namespace.FromContext(ctx) // the namespace being written, if any
 	r.mu.RLock()
 	factory, ok := r.factories[source.Type]
-	gate := r.gate.Bind(sourceName)
+	gate := r.gate.Bind(sourceName, ns)
 	r.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrDriverNotFound, source.Type)

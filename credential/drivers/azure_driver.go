@@ -234,6 +234,7 @@ var _ credential.StagedSpecRotationDiscarder = (*AzureDriver)(nil)
 var _ credential.SpecRotatable = (*AzureDriver)(nil)
 var _ credential.ExchangeMinter = (*AzureDriver)(nil)
 var _ credential.RotationConfigValidator = (*AzureDriverFactory)(nil)
+var _ credential.GatedDriverFactory = (*AzureDriverFactory)(nil)
 
 // AzureDriver mints credentials from Azure services.
 // It exchanges pre-provisioned service principal credentials (stored in specs)
@@ -313,6 +314,11 @@ type AzureDriver struct {
 	// signer can name one key per caller).
 	kmsKeysChecked     sync.Map
 	kmsKeysCheckedSize atomic.Int32
+
+	// gate releases every certificate client assertion the driver signs, once an
+	// audit device has recorded it. Nil for a driver built without one, which
+	// signs nothing. Set when the driver is built and never written after.
+	gate *credential.BoundGate
 }
 
 // maxKMSKeysChecked bounds kmsKeysChecked.
@@ -340,9 +346,12 @@ type graphPermsEntry struct {
 // sourceTokenResult is what a coalesced source-token fetch hands its callers.
 // stored reports whether the token was filed under the generation it was requested
 // for; a token that was not was minted by credentials a rotation has since retired.
+// assertionIDs names the JWTs signed to obtain the token, for each caller to note:
+// the fetch runs on a scope of its own, and is shared, so never written.
 type sourceTokenResult struct {
-	token  string
-	stored bool
+	token        string
+	stored       bool
+	assertionIDs []string
 }
 
 // Config accessors — single source of truth is credSource.Config.
@@ -664,8 +673,19 @@ func (f *AzureDriverFactory) InferCredentialType(specConfig credential.Config) (
 // token to any host.
 var errKeyVaultSecretRemoved = errors.New("mint_method 'key_vault_secret' is no longer supported for the azure driver; read Key Vault secrets with type key_value and mint_method secret_read")
 
-// Create instantiates a new AzureDriver
+// Create instantiates a new AzureDriver with no gate to the audit devices: a
+// certificate source's driver built this way signs nothing. One whose key it
+// holds fails to build, since building it signs; one whose key is held in a KMS
+// builds, and fails at its first mint.
 func (f *AzureDriverFactory) Create(config credential.Config, log *logger.GatedLogger) (credential.SourceDriver, error) {
+	return f.CreateWithGate(context.Background(), config, log, nil)
+}
+
+// CreateWithGate instantiates a new AzureDriver that releases the certificate client
+// assertions it signs through gate. A source that authenticates with a client secret
+// or a certificate is verified by fetching a token as it is built: a certificate's
+// assertion is signed then, for the request or trigger ctx names.
+func (f *AzureDriverFactory) CreateWithGate(ctx context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
 	driver := &AzureDriver{
 		credSource: &credential.CredSource{
 			Type:   credential.SourceTypeAzure,
@@ -676,6 +696,7 @@ func (f *AzureDriverFactory) Create(config credential.Config, log *logger.GatedL
 		// Trailing slashes trimmed so the paths appended to them join cleanly.
 		loginHost:        strings.TrimRight(credential.GetString(config, "login_endpoint", ""), "/"),
 		keyVaultEndpoint: strings.TrimRight(credential.GetString(config, "key_vault_endpoint", ""), "/"),
+		gate:             gate,
 	}
 
 	httpClient, err := BuildHTTPClient(config, 30*time.Second)
@@ -711,7 +732,7 @@ func (f *AzureDriverFactory) Create(config credential.Config, log *logger.GatedL
 	}
 
 	// Validate source credentials by acquiring a token
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	if _, err := driver.getSourceToken(ctx, armResource); err != nil {
@@ -1348,24 +1369,36 @@ func (d *AzureDriver) getSourceToken(ctx context.Context, resourceURI string) (s
 // caller that started it; the others' capabilities go unused for this token, which is
 // the app's, not theirs. If that capability is spent, every caller sharing the request
 // sees the refusal and refetches its own once.
+//
+// A certificate's client assertion obtains the token: every caller that receives the
+// token, from the fetch or from the cache, notes the assertion on the scope its ctx
+// carries, since what it obtains with the token was obtained with that assertion
+// too. The assertion is recorded for the caller that started the fetch.
 func (d *AzureDriver) getSourceTokenWith(ctx context.Context, resourceURI string, kms *remotesign.Capability) (string, error) {
 	for attempt := 0; attempt < azureSourceTokenAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if token, _, ok := d.tokenCache.Get(resourceURI, azureSourceTokenRefreshBuffer); ok {
-			return token, nil
+		if entry, ok := d.tokenCache.Lookup(resourceURI, azureSourceTokenRefreshBuffer); ok {
+			credential.NoteAssertions(ctx, entry.AssertionIDs...)
+			return entry.Token, nil
 		}
 
 		gen := d.tokenCache.GetGeneration()
 		// The fetch runs detached from the request that started it and is bounded by
-		// the group's default timeout; each caller waits on its own ctx.
-		r, err := d.tokenFlight.Do(ctx, fmt.Sprintf("%d|%s", gen, resourceURI), func(ctx context.Context) (sourceTokenResult, error) {
+		// the group's default timeout; each caller waits on its own ctx. It signs for
+		// its starter, so it is shared only among callers whose signing is audited
+		// alike.
+		key := fmt.Sprintf("%d|%s|%s", gen, credential.SigningClass(ctx), resourceURI)
+		r, err := d.tokenFlight.Do(ctx, key, func(ctx context.Context) (sourceTokenResult, error) {
 			// A fetch that finished between this caller's miss and this flight has
 			// already stored the token: take it rather than fetch (and sign) again.
-			if token, _, ok := d.tokenCache.Get(resourceURI, azureSourceTokenRefreshBuffer); ok {
-				return sourceTokenResult{token: token, stored: true}, nil
+			if entry, ok := d.tokenCache.Lookup(resourceURI, azureSourceTokenRefreshBuffer); ok {
+				return sourceTokenResult{token: entry.Token, stored: true, assertionIDs: entry.AssertionIDs}, nil
 			}
+			// Callers that joined the fetch share its result, so what it signs is
+			// noted on a scope of its own and handed to each in the result.
+			ctx, signed := credential.WithChildScope(ctx)
 			tenantID, clientID, clientSecret := d.sourceCreds()
 			var token string
 			var expiresIn int
@@ -1381,13 +1414,15 @@ func (d *AzureDriver) getSourceTokenWith(ctx context.Context, resourceURI string
 				return sourceTokenResult{}, err
 			}
 			expiresAt := ExpiryFromExpiresIn(expiresIn, 0, MaxTokenLifetime)
-			stored := d.tokenCache.SetIfGeneration(resourceURI, token, expiresAt, gen)
-			return sourceTokenResult{token: token, stored: stored}, nil
+			ids := signed.IDs()
+			stored := d.tokenCache.SetIfGeneration(resourceURI, token, expiresAt, gen, ids...)
+			return sourceTokenResult{token: token, stored: stored, assertionIDs: ids}, nil
 		})
 		if err != nil {
 			return "", err
 		}
 		if r.stored {
+			credential.NoteAssertions(ctx, r.assertionIDs...)
 			return r.token, nil
 		}
 		// Minted by credentials a rotation retired mid-flight; fetch again.
@@ -1430,7 +1465,9 @@ func (d *AzureDriver) hasGraphPermissions() bool {
 		return e.ok
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Only the rotation manager asks, before it rotates: a certificate's assertion
+	// signed for the probe is signed for that rotation, with no request.
+	ctx, cancel := context.WithTimeout(credential.WithAssertionTrigger(context.Background(), credential.TriggerRotation), 10*time.Second)
 	defer cancel()
 
 	_, err := d.getSourceToken(ctx, graphResource)
