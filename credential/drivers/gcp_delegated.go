@@ -2,6 +2,7 @@ package drivers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/types"
+	"github.com/stephnangue/warden/helper"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -57,6 +60,15 @@ const (
 
 	// gcpMaxDelegatedUserLen is the longest address a sub may carry (RFC 5321).
 	gcpMaxDelegatedUserLen = 254
+
+	// gcpDelegatedUserKey is the credential metadata key naming the user a
+	// delegated token acts as. The delegation assertion's sub repeats it, so an
+	// audit device hides the sub wherever it hides the key.
+	gcpDelegatedUserKey = "delegated_user"
+
+	// gcpIAMSigner is the signer backend of a JWT the IAM Credentials API signs
+	// with a key Google holds for a service account.
+	gcpIAMSigner = "gcp_iam"
 )
 
 // gcpDelegatedUserPattern is an address Workspace can name: a username of the
@@ -179,24 +191,41 @@ type gcpJWTSigner struct {
 
 var _ assertionSigner = gcpJWTSigner{}
 
-// SignJWT has Google sign claims as the service account. Every failure is a
-// *dwdSignError.
+// SignJWT has Google sign claims as the service account, and returns the JWT once
+// the driver's gate has recorded it, as Google signed it: the header Google wrote,
+// and the key it names by keyId. Every failure to obtain a JWT from Google is a
+// *dwdSignError. A JWT no audit device recorded is refused with the gate's error
+// as is: Google signed it, and it is not sent.
 func (s gcpJWTSigner) SignJWT(ctx context.Context, claims map[string]interface{}) (string, error) {
-	signed, err := s.sign(ctx, claims)
+	signed, keyID, err := s.sign(ctx, claims)
 	if err != nil {
 		return "", &dwdSignError{err: err}
 	}
-	return signed, nil
+	header, signedClaims, err := decodeSignedJWT(signed)
+	if err != nil {
+		return "", &dwdSignError{err: err}
+	}
+	return s.d.gate.Release(ctx, &credential.SignedAssertion{
+		Kind:   credential.AssertionKindGrant,
+		Signer: credential.SignerRef{Backend: gcpIAMSigner, Key: s.account, Version: keyID},
+		Alg:    header.Alg,
+		Kid:    header.Kid,
+		Typ:    header.Typ,
+		SubOf:  credential.RepeatsMetadata + gcpDelegatedUserKey,
+		JWT:    opaque.New(signed),
+		Claims: opaque.New(signedClaims),
+	})
 }
 
-func (s gcpJWTSigner) sign(ctx context.Context, claims map[string]interface{}) (string, error) {
+// sign returns the JWT Google signed, and the id of the key it signed with.
+func (s gcpJWTSigner) sign(ctx context.Context, claims map[string]interface{}) (string, string, error) {
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		return "", fmt.Errorf("failed to encode the assertion claims: %w", err)
+		return "", "", fmt.Errorf("failed to encode the assertion claims: %w", err)
 	}
 	body, err := json.Marshal(map[string]string{"payload": string(payload)})
 	if err != nil {
-		return "", fmt.Errorf("failed to encode the signJwt request: %w", err)
+		return "", "", fmt.Errorf("failed to encode the signJwt request: %w", err)
 	}
 	respBody, err := s.d.doGCPRequest(ctx, gcpAPIRequest{
 		method:      http.MethodPost,
@@ -208,19 +237,47 @@ func (s gcpJWTSigner) sign(ctx context.Context, claims map[string]interface{}) (
 		operation:   "signJwt",
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var resp struct {
 		KeyID     string `json:"keyId"`
 		SignedJWT string `json:"signedJwt"`
 	}
 	if err := json.Unmarshal(respBody, &resp); err != nil {
-		return "", fmt.Errorf("failed to decode the signJwt response: %w", err)
+		return "", "", fmt.Errorf("failed to decode the signJwt response: %w", err)
 	}
 	if resp.SignedJWT == "" {
-		return "", errors.New("signJwt response missing signedJwt")
+		return "", "", errors.New("signJwt response missing signedJwt")
 	}
-	return resp.SignedJWT, nil
+	return resp.SignedJWT, resp.KeyID, nil
+}
+
+// jwsHeader is the part of a JWS header a signed JWT's audit entry names.
+type jwsHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+	Typ string `json:"typ"`
+}
+
+// decodeSignedJWT reads the header and claims of a JWT a remote signer wrote, so
+// that its audit entry describes it as it was signed rather than as it was asked
+// for. Nothing is verified: the JWT comes from the signer itself.
+func decodeSignedJWT(token string) (jwsHeader, map[string]any, error) {
+	claims, err := helper.ParseJWTClaimsUnverified(token)
+	if err != nil {
+		return jwsHeader{}, nil, fmt.Errorf("the signed JWT does not decode: %w", err)
+	}
+	// Three segments, by the parse above.
+	segment, _, _ := strings.Cut(token, ".")
+	raw, err := base64.RawURLEncoding.DecodeString(segment)
+	if err != nil {
+		return jwsHeader{}, nil, errors.New("the signed JWT's header is not valid base64url")
+	}
+	var header jwsHeader
+	if err := json.Unmarshal(raw, &header); err != nil || header.Alg == "" {
+		return jwsHeader{}, nil, errors.New("the signed JWT's header names no alg")
+	}
+	return header, claims, nil
 }
 
 // mintDelegatedAccessToken mints a token acting as the verified user: the user is
@@ -282,10 +339,10 @@ func (d *GCPDriver) mintDelegatedAccessToken(ctx context.Context, spec *credenti
 	})
 	rawData := map[string]interface{}{"access_token": tok.AccessToken}
 	metadata := map[string]interface{}{
-		"delegated_user":  user,
-		"service_account": account,
-		"scopes":          scope,
-		"provider":        d.getWorkloadIdentityProvider(),
+		gcpDelegatedUserKey: user,
+		"service_account":   account,
+		"scopes":            scope,
+		"provider":          d.getWorkloadIdentityProvider(),
 	}
 	// The assertion's subject (the user) and actor (the agent), as Google saw them.
 	for k, v := range assertionSubjectMetadata(inputs.SubjectToken) {
@@ -307,6 +364,11 @@ func (d *GCPDriver) mintDelegatedAccessToken(ctx context.Context, spec *credenti
 // failure keeps its cause underneath, so a refusal is answered as a 403 and an
 // outage as a 503.
 func (d *GCPDriver) delegationError(spec *credential.CredSpec, account string, err error) error {
+	// Google signed, but no audit device recorded the assertion, so it was not
+	// sent: nothing for the account, the Admin console or the pool to fix.
+	if errors.Is(err, credential.ErrAssertionNotRecorded) {
+		return fmt.Errorf("gcp: %w", err)
+	}
 	var signErr *dwdSignError
 	if errors.As(err, &signErr) {
 		// Nothing was traded. The cause quotes the signJwt URL, and Google's answer

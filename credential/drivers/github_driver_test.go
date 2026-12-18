@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/helper/httputil"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,12 +100,20 @@ func TestGitHubDriverFactory_ValidateConfig(t *testing.T) {
 func TestGitHubDriverFactory_Create(t *testing.T) {
 	factory := &GitHubDriverFactory{}
 	log, _ := logger.NewGatedLogger(nil, logger.GatedWriterConfig{})
-	driver, err := factory.Create(credential.NewConfig(map[string]string{
+	config := credential.NewConfig(map[string]string{
 		"github_url": "https://api.github.com",
-	}), log)
+	})
+	driver, err := factory.Create(config, log)
 	require.NoError(t, err)
 	assert.NotNil(t, driver)
 	assert.Equal(t, credential.SourceTypeGitHub, driver.Type())
+	assert.Nil(t, driver.(*GitHubDriver).gate, "Create builds a driver that signs nothing")
+
+	// The registry builds it with a gate, which every App JWT it signs goes through.
+	gate := testGate(&gateRecorder{})
+	gated, err := factory.CreateWithGate(context.Background(), config, log, gate)
+	require.NoError(t, err)
+	assert.Same(t, gate, gated.(*GitHubDriver).gate)
 }
 
 func TestGitHubDriver_Type(t *testing.T) {
@@ -208,6 +218,7 @@ func TestGitHubDriver_MintCredential_FailsClosedWhenChained(t *testing.T) {
 	driver := &GitHubDriver{
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": "https://api.github.com"})},
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 	spec := &credential.CredSpec{
 		Name: "chained",
@@ -226,6 +237,7 @@ func TestGitHubDriver_MintFromSecret_PAT(t *testing.T) {
 	driver := &GitHubDriver{
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": "https://api.github.com"})},
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 	spec := &credential.CredSpec{
 		Name:   "chained-pat",
@@ -247,6 +259,7 @@ func TestGitHubDriver_MintFromSecret_MisconfiguredFieldFailsClosed(t *testing.T)
 	driver := &GitHubDriver{
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": "https://api.github.com"})},
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 	spec := &credential.CredSpec{
 		Name:   "chained-pat",
@@ -280,6 +293,7 @@ func TestGitHubDriver_MintFromSecret_App(t *testing.T) {
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": server.URL})},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 	// App identifiers inline (non-secret); private key comes from fetched material.
 	spec := &credential.CredSpec{
@@ -329,6 +343,7 @@ func TestGitHubDriver_MintPaths_RejectLegacyAuthMethod(t *testing.T) {
 	driver := &GitHubDriver{
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": "https://api.github.com"})},
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 	spec := &credential.CredSpec{
 		Name:   "legacy",
@@ -365,6 +380,7 @@ func TestGitHubDriver_VerifySpec_Dispatch(t *testing.T) {
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": server.URL})},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	// pat mode → hits GET /user
@@ -406,6 +422,7 @@ func TestGitHubDriver_MintAppCredential(t *testing.T) {
 		},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	spec := &credential.CredSpec{
@@ -448,6 +465,7 @@ func TestGitHubDriver_MintAppCredential_Cached(t *testing.T) {
 		},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	spec := &credential.CredSpec{
@@ -496,6 +514,7 @@ func TestGitHubDriver_MintAppCredential_PerSpecCache(t *testing.T) {
 		},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	specA := &credential.CredSpec{
@@ -551,6 +570,7 @@ func TestGitHubDriver_MintInstallationToken_APIError(t *testing.T) {
 		},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	spec := &credential.CredSpec{
@@ -588,6 +608,7 @@ func TestGitHubDriver_MintInstallationToken_EmptyToken(t *testing.T) {
 		},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	spec := &credential.CredSpec{
@@ -698,7 +719,8 @@ func TestGenerateAppJWT(t *testing.T) {
 	key, err := parseRSAPrivateKey(testKey)
 	require.NoError(t, err)
 
-	jwt, err := generateAppJWT(key, "12345")
+	rec := &gateRecorder{}
+	jwt, err := generateAppJWT(context.Background(), testGate(rec), key, "12345")
 	require.NoError(t, err)
 	assert.NotEmpty(t, jwt)
 
@@ -712,12 +734,49 @@ func TestGenerateAppJWT(t *testing.T) {
 	var hdr map[string]string
 	require.NoError(t, json.Unmarshal(headerJSON, &hdr))
 	assert.Equal(t, map[string]string{"alg": "RS256", "typ": "JWT"}, hdr)
+
+	// Its entry describes it as signed: a client assertion, by a key Warden
+	// holds, with no jti added for the entry's sake.
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	a := entries[0]
+	assert.Equal(t, credential.AssertionKindClient, a.Kind)
+	assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, a.Signer)
+	assert.Equal(t, "RS256", a.Alg)
+	assert.Equal(t, "JWT", a.Typ)
+	assert.Empty(t, a.Kid)
+	assert.Empty(t, a.SubOf, "the App's own id repeats no field of the request")
+	assert.Equal(t, "test-source", a.SourceName)
+	assert.Equal(t, jwt, opaque.Reveal(a.JWT))
+	claims := opaque.Reveal(a.Claims)
+	assert.Equal(t, "12345", claims["iss"])
+	assert.NotContains(t, claims, "jti")
 }
 
 func TestGenerateAppJWT_NilKey(t *testing.T) {
-	_, err := generateAppJWT(nil, "12345")
+	rec := &gateRecorder{}
+	_, err := generateAppJWT(context.Background(), testGate(rec), nil, "12345")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "private key not configured")
+	assert.Empty(t, rec.recorded(), "nothing was signed")
+}
+
+// TestGenerateAppJWT_NotRecorded: an App JWT no audit device took is not handed
+// out, nor is one signed by a driver built without a gate.
+func TestGenerateAppJWT_NotRecorded(t *testing.T) {
+	key, err := parseRSAPrivateKey(generateTestRSAKey(t))
+	require.NoError(t, err)
+
+	rec := &gateRecorder{}
+	rec.refuse(errors.New("audit down"))
+	ctx := credential.WithAssertionOrigin(context.Background(), &mintFor{"req-1"})
+	jwt, err := generateAppJWT(ctx, testGate(rec), key, "12345")
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	assert.Empty(t, jwt)
+
+	jwt, err = generateAppJWT(ctx, nil, key, "12345")
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	assert.Empty(t, jwt)
 }
 
 func TestValidatePEMBlock(t *testing.T) {
@@ -791,6 +850,7 @@ func newCachingGitHubDriver(t *testing.T, tokenFor func(jwtAssertion string) (st
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": server.URL})},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}, &calls
 }
 
@@ -868,6 +928,7 @@ func TestGitHubDriver_AppTokenCacheFollowsSpecConfig(t *testing.T) {
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": server.URL})},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 
 	spec := &credential.CredSpec{
@@ -1153,6 +1214,7 @@ func newGitHubDriverWithHandler(t *testing.T, h http.HandlerFunc) *GitHubDriver 
 		credSource: &credential.CredSource{Type: credential.SourceTypeGitHub, Config: credential.NewConfig(map[string]string{"github_url": server.URL})},
 		httpClient: server.Client(),
 		appTokens:  make(map[string]*appTokenCache),
+		gate:       testGate(&gateRecorder{}),
 	}
 }
 
@@ -1201,6 +1263,9 @@ func waitFor[T any](t *testing.T, ch <-chan T, d time.Duration, what string) T {
 // driver as N misses. They must cost one installation token, not N. This guards
 // the outcome, not the mechanism: a driver that serializes every mint behind one
 // lock passes too. DistinctKeysRunInParallel is what rules that driver out.
+//
+// They cost one App JWT too, and every caller, whether it joined the mint or was
+// served the token it cached, names that JWT.
 func TestGitHubDriver_AppMint_CoalescesConcurrentMisses(t *testing.T) {
 	key := generateTestRSAKey(t)
 	var calls atomic.Int32
@@ -1216,18 +1281,22 @@ func TestGitHubDriver_AppMint_CoalescesConcurrentMisses(t *testing.T) {
 		writeInstallationToken(w, "ghs_shared")
 	})
 	t.Cleanup(openGate)
+	rec := &gateRecorder{}
+	driver.gate = testGate(rec)
 
 	spec := inlineAppSpec("shared", "67890", key)
 	type result struct {
 		token interface{}
+		ids   []string
 		err   error
 	}
 	const n = 16
 	results := make(chan result, n)
 	for i := 0; i < n; i++ {
 		go func() {
-			rawData, _, _, _, err := driver.MintCredential(context.Background(), spec)
-			results <- result{rawData["token"], err}
+			ctx, scope := credential.WithAssertionScope(context.Background(), spec.Name)
+			rawData, _, _, _, err := driver.MintCredential(ctx, spec)
+			results <- result{rawData["token"], scope.IDs(), err}
 		}()
 	}
 
@@ -1237,8 +1306,10 @@ func TestGitHubDriver_AppMint_CoalescesConcurrentMisses(t *testing.T) {
 		res := waitFor(t, results, 5*time.Second, "a mint to return")
 		require.NoError(t, res.err)
 		assert.Equal(t, "ghs_shared", res.token)
+		assert.Equal(t, []string{"generated-1"}, res.ids, "every caller names the App JWT that obtained its token")
 	}
 	assert.Equal(t, int32(1), calls.Load(), "concurrent misses for the same inputs must share one upstream call")
+	assert.Len(t, rec.recorded(), 1, "one App JWT for the one upstream call")
 }
 
 // Mints for unrelated inputs must not wait on each other. Each request here is
@@ -1399,4 +1470,114 @@ func TestGitHubDriver_AppMint_RefusesATokenAlreadyExpired(t *testing.T) {
 	_, _, _, _, err := driver.MintCredential(context.Background(), inlineAppSpec("stale", "67890", key))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already expired")
+}
+
+// --- App JWT audit entries ---
+
+// The App JWT is recorded for the request that started the mint, for its spec
+// and source, and is the JWT GitHub received. A later caller served the cached
+// token signs nothing and names the JWT that obtained it.
+func TestGitHubDriver_CachedAppTokenNamesItsAssertion(t *testing.T) {
+	key := generateTestRSAKey(t)
+	var mu sync.Mutex
+	var sent []string
+	driver, calls := newCachingGitHubDriver(t, func(jwt string) (string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		sent = append(sent, jwt)
+		return "ghs_token", http.StatusCreated
+	})
+	rec := &gateRecorder{}
+	driver.gate = testGate(rec)
+	spec := inlineAppSpec("app-spec", "67890", key)
+
+	req := &mintFor{"req-1"}
+	ctx, first := credential.WithAssertionScope(credential.WithAssertionOrigin(context.Background(), req), spec.Name)
+	_, _, _, _, err := driver.MintCredential(ctx, spec)
+	require.NoError(t, err)
+
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Same(t, req, entries[0].Origin)
+	assert.Equal(t, "app-spec", entries[0].SpecName)
+	assert.Equal(t, "test-source", entries[0].SourceName)
+	mu.Lock()
+	require.Len(t, sent, 1)
+	assert.Equal(t, sent[0], opaque.Reveal(entries[0].JWT), "the JWT GitHub received is the one recorded")
+	mu.Unlock()
+	assert.Equal(t, []string{"generated-1"}, first.IDs())
+
+	ctx, second := credential.WithAssertionScope(credential.WithAssertionOrigin(context.Background(), &mintFor{"req-2"}), spec.Name)
+	_, _, _, _, err = driver.MintCredential(ctx, spec)
+	require.NoError(t, err)
+	assert.Equal(t, 1, *calls, "served from the cache")
+	assert.Len(t, rec.recorded(), 1, "nothing signed for a cached token")
+	assert.Equal(t, []string{"generated-1"}, second.IDs(), "the cached token names the JWT that obtained it")
+}
+
+// An App JWT no audit device recorded is never sent for a request, and no token
+// is cached for it: once a device takes entries again, the next mint signs anew.
+func TestGitHubDriver_AppJWTNoDeviceRecordsIsNotSent(t *testing.T) {
+	key := generateTestRSAKey(t)
+	driver, calls := newCachingGitHubDriver(t, func(string) (string, int) { return "ghs_token", http.StatusCreated })
+	rec := &gateRecorder{}
+	driver.gate = testGate(rec)
+	spec := inlineAppSpec("app-spec", "67890", key)
+	ctx := credential.WithAssertionOrigin(context.Background(), &mintFor{"req-1"})
+
+	rec.refuse(errors.New("device down"))
+	_, _, _, _, err := driver.MintCredential(ctx, spec)
+	require.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	assert.Equal(t, 0, *calls, "GitHub never received the JWT")
+
+	rec.refuse(nil)
+	_, _, _, _, err = driver.MintCredential(ctx, spec)
+	require.NoError(t, err)
+	assert.Equal(t, 1, *calls)
+	assert.Len(t, rec.recorded(), 2)
+}
+
+// A mint for a request and one with no request never share a flight: the JWT is
+// signed for whoever starts the mint, and the other would be served a token its
+// own signing did not obtain. Each signs its own, recorded for its own caller.
+func TestGitHubDriver_AppMint_RequestAndBackgroundMintApart(t *testing.T) {
+	key := generateTestRSAKey(t)
+	var calls atomic.Int32
+	release, openGate := newGate()
+	driver := newGitHubDriverWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		<-release
+		writeInstallationToken(w, "ghs_token")
+	})
+	t.Cleanup(openGate)
+	rec := &gateRecorder{}
+	driver.gate = testGate(rec)
+	spec := inlineAppSpec("app-spec", "67890", key)
+
+	req := &mintFor{"req-1"}
+	var wg sync.WaitGroup
+	for _, ctx := range []context.Context{credential.WithAssertionOrigin(context.Background(), req), backgroundContext()} {
+		wg.Add(1)
+		go func(ctx context.Context) {
+			defer wg.Done()
+			_, _, _, _, err := driver.MintCredential(ctx, spec)
+			assert.NoError(t, err)
+		}(ctx)
+	}
+	require.Eventually(t, func() bool { return calls.Load() == 2 }, 5*time.Second, 5*time.Millisecond,
+		"a request and a rotation shared one mint")
+	openGate()
+	wg.Wait()
+
+	var forRequest, forRotation int
+	for _, e := range rec.recorded() {
+		switch {
+		case e.Origin == req:
+			forRequest++
+		case e.Origin == nil && e.Trigger == credential.TriggerRotation:
+			forRotation++
+		}
+	}
+	assert.Equal(t, 1, forRequest, "the request's mint")
+	assert.Equal(t, 1, forRotation, "the rotation's mint")
 }
