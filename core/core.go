@@ -1161,7 +1161,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 		publisher = nil
 	}
 
-	issuer := NewOIDCIssuer(cfg.IssuerURL)
+	issuer := NewOIDCIssuer(cfg.IssuerURL, credential.NewAssertionGate(c, c.logger))
 	issuer.SetAssertionTTL(cfg.assertionTTL())
 	issuer.SetCacheControl(cfg.jwksCacheTTL())
 

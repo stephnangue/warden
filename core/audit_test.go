@@ -21,6 +21,8 @@ import (
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/credential/profiles"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/locking"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -1089,6 +1091,67 @@ func TestTeardownAudits_WritesBufferedEntries(t *testing.T) {
 	assert.True(t, before >= 0 && after > before, "want both entries, in the order they were accepted: %s", content)
 }
 
+// A JWT the issuer signs for a request reaches a file device's log only as
+// its token_hmac, which is what sys/audit-hash computes for the JWT under the
+// device's key, and its metadata only salted.
+func TestAssertionEntry_TokenHMACIsTheAuditHash(t *testing.T) {
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	core := newCoreForLoadAuditsTest(t)
+	core.auditManager = audit.NewAuditManager(core.logger)
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	core.audit.Entries = append(core.audit.Entries, &MountEntry{
+		Class:       mountClassAudit,
+		Type:        "file",
+		Path:        "siem/",
+		Accessor:    "audit_file_test",
+		NamespaceID: namespace.RootNamespaceID,
+		namespace:   namespace.RootNamespace,
+		Config:      map[string]any{"file_path": auditPath, "hmac_key": "k"},
+	})
+	require.NoError(t, core.persistAudits(ctx))
+	core.audit = NewMountTable()
+	require.NoError(t, core.loadAudits(ctx))
+
+	iss := newReadyIssuerWithGate(t, "https://warden-oidc.example", credential.NewAssertionGate(core, core.logger))
+	te := &logical.TokenEntry{PrincipalID: "agent-7", RoleName: "reader", NamespaceID: "root", MountAccessor: "auth_jwt_1"}
+	origin := &audit.LogEntry{Request: &audit.Request{ID: "req-1"}}
+	jwt, err := iss.MintIdentityAssertion(credential.WithAssertionOrigin(ctx, origin), te, AssertionClaims{
+		Audience: "https://sts.example", TTL: time.Minute, Alg: oidcAlgRS256,
+		Metadata: map[string]string{"team": "payments-team"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, core.teardownAudits(ctx))
+
+	content, err := os.ReadFile(auditPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(content), jwt)
+	assert.NotContains(t, string(content), "payments-team")
+	var entry struct {
+		Type      string
+		Request   struct{ ID string }
+		Assertion struct {
+			TokenHMAC string `json:"token_hmac"`
+			Claims    map[string]string
+		}
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(content)), "\n") {
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		if entry.Type == string(audit.EntryTypeAssertion) {
+			break
+		}
+	}
+	require.Equal(t, string(audit.EntryTypeAssertion), entry.Type, "no assertion entry in: %s", content)
+	assert.Equal(t, "req-1", entry.Request.ID)
+
+	// What handleAuditHash computes for the device at siem/.
+	hash, err := audit.NewHMACer("k").Salt(ctx, jwt)
+	require.NoError(t, err)
+	assert.Equal(t, hash, entry.Assertion.TokenHMAC)
+	team, err := audit.NewHMACer("k").Salt(ctx, "payments-team")
+	require.NoError(t, err)
+	assert.Equal(t, team, entry.Assertion.Claims["warden_metadata.team"])
+}
+
 // A request is answered when one audit device records it, whatever the other
 // device does: that is what a second device is for. It is refused when no
 // device records it. Before, a request was refused as soon as any device
@@ -2003,5 +2066,327 @@ func TestAuditEntries_CarryMCPClient(t *testing.T) {
 		require.NotNil(t, entry.Auth)
 		require.NotNil(t, entry.Auth.PolicyResults.MCPClient)
 		assert.Equal(t, "2.1.0", entry.Auth.PolicyResults.MCPClient.Version)
+	})
+}
+
+// assertionAudit is an audit manager that keeps the assertion entries it is
+// handed and answers each with ok and err. With entered and release set, it
+// says when an entry arrives and holds it until release is closed. It takes
+// every request entry, and keeps it.
+type assertionAudit struct {
+	mockAuditManager
+	ok      bool
+	err     error
+	entered chan struct{}
+	release chan struct{}
+
+	mu       sync.Mutex
+	entries  []*audit.LogEntry
+	requests []*audit.LogEntry
+}
+
+func (m *assertionAudit) LogRequest(_ context.Context, e *audit.LogEntry) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requests = append(m.requests, e)
+	return true, nil
+}
+
+// requestEntry returns the request entry of the request to path.
+func (m *assertionAudit) requestEntry(t *testing.T, path string) *audit.LogEntry {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.requests {
+		if e.Request != nil && e.Request.Path == path {
+			return e
+		}
+	}
+	t.Fatalf("no request entry for %q", path)
+	return nil
+}
+
+func (m *assertionAudit) LogAssertion(_ context.Context, e *audit.LogEntry) (bool, error) {
+	if m.entered != nil {
+		m.entered <- struct{}{}
+		<-m.release
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.entries = append(m.entries, e)
+	return m.ok, m.err
+}
+
+// recorded returns the assertion entries the manager was handed.
+func (m *assertionAudit) recorded() []*audit.LogEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]*audit.LogEntry(nil), m.entries...)
+}
+
+// A signed JWT's entry carries the request it was signed for, as that
+// request's own entry holds it, or none for one signed with no request.
+// Anything else given as its request refuses it unrecorded, and so does an
+// entry no enabled device took.
+func TestRecordAssertion(t *testing.T) {
+	ctx := context.Background()
+	origin := &audit.LogEntry{Request: &audit.Request{ID: "req-1"}, Auth: &audit.Auth{PrincipalID: "agent-7"}}
+	signed := func(origin any) *credential.SignedAssertion {
+		return &credential.SignedAssertion{
+			Kind: credential.AssertionKindIdentity, SpecName: "api-as-agent", SourceName: "idp-exchange",
+			Slot: "subject", Profile: "default", Signer: credential.SignerRef{Backend: credential.SignerLocal},
+			Alg: "RS256", Kid: "k1", Typ: "JWT", SubOf: credential.RepeatsPrincipal,
+			JWT:    opaque.New("signed.jwt.value"),
+			Claims: opaque.New(map[string]any{"jti": "j-1", "sub": "wid:root:auth_jwt_1:agent-7"}),
+			Origin: origin,
+		}
+	}
+
+	t.Run("signed for a request", func(t *testing.T) {
+		m := &assertionAudit{ok: true}
+		id, err := (&Core{auditManager: m}).RecordAssertion(ctx, signed(origin))
+		require.NoError(t, err)
+		assert.Equal(t, "j-1", id)
+		got := m.recorded()
+		require.Len(t, got, 1)
+		e := got[0]
+		assert.Equal(t, string(audit.EntryTypeAssertion), e.Type)
+		assert.False(t, e.Timestamp.IsZero())
+		assert.Same(t, origin.Request, e.Request, "the request's own entry's request")
+		assert.Same(t, origin.Auth, e.Auth, "the request's own entry's auth")
+		require.NotNil(t, e.Assertion)
+		assert.Equal(t, "j-1", e.Assertion.ID)
+		assert.Equal(t, "identity", e.Assertion.Kind)
+		assert.Equal(t, audit.Signer{Backend: credential.SignerLocal}, e.Assertion.Signer)
+		assert.Equal(t, "wid:root:auth_jwt_1:agent-7", e.Assertion.Sub)
+		assert.Equal(t, credential.RepeatsPrincipal, e.Assertion.SubOf)
+		assert.Empty(t, e.Assertion.Trigger)
+		assert.Equal(t, "signed.jwt.value", opaque.Reveal(e.Assertion.Token))
+	})
+
+	t.Run("signed with no request", func(t *testing.T) {
+		m := &assertionAudit{ok: true}
+		a := signed(nil)
+		a.Trigger = credential.TriggerRotation
+		_, err := (&Core{auditManager: m}).RecordAssertion(ctx, a)
+		require.NoError(t, err)
+		got := m.recorded()
+		require.Len(t, got, 1)
+		assert.Nil(t, got[0].Request)
+		assert.Nil(t, got[0].Auth)
+		assert.Equal(t, credential.TriggerRotation, got[0].Assertion.Trigger)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		origin   any
+		ok       bool
+		err      error
+		recorded int
+	}{
+		{name: "a request that is not an audit entry", origin: "req-1", ok: true},
+		{name: "a request with no audit entry", origin: (*audit.LogEntry)(nil), ok: true},
+		{name: "a request entry with no request", origin: &audit.LogEntry{}, ok: true},
+		{name: "neither a request nor a trigger", ok: true},
+		{name: "no device enabled", origin: origin, recorded: 1},
+		{name: "no device took it", origin: origin, err: errors.New("device down"), recorded: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &assertionAudit{ok: tc.ok, err: tc.err}
+			id, err := (&Core{auditManager: m}).RecordAssertion(ctx, signed(tc.origin))
+			assert.Error(t, err)
+			if tc.err != nil {
+				assert.ErrorIs(t, err, tc.err)
+			}
+			assert.Equal(t, "j-1", id, "the warning names the JWT")
+			assert.Len(t, m.recorded(), tc.recorded)
+		})
+	}
+}
+
+// A claim goes to the field of the entry that holds it when it has the type a
+// JWT gives it. Every other claim goes, flattened to text, among the claims
+// every device salts. The act chain becomes the actors, outermost first.
+func TestBuildAuditAssertion_Claims(t *testing.T) {
+	cases := []struct {
+		name   string
+		claims map[string]any
+		want   audit.Assertion
+	}{
+		{
+			name: "registered claims",
+			claims: map[string]any{
+				"iss": "https://warden", "sub": "wid:root:auth_jwt_1:agent-7", "aud": "https://sts", "jti": "j-1",
+				"iat": int64(100), "nbf": float64(40), "exp": json.Number("400"),
+				"warden_role": "root/reader", "warden_resource": "https://api",
+			},
+			want: audit.Assertion{
+				ID: "j-1", Iss: "https://warden", Sub: "wid:root:auth_jwt_1:agent-7", Aud: audit.Audience{"https://sts"},
+				JTI: "j-1", Iat: 100, Nbf: 40, Exp: 400, WardenRole: "root/reader", WardenResource: "https://api",
+			},
+		},
+		{
+			name:   "audience lists",
+			claims: map[string]any{"jti": "j-1", "aud": []any{"https://a", "https://b"}},
+			want:   audit.Assertion{ID: "j-1", JTI: "j-1", Aud: audit.Audience{"https://a", "https://b"}},
+		},
+		{
+			name: "claims of another type",
+			claims: map[string]any{
+				"jti": "j-1", "sub": 42, "aud": []any{"https://a", 1}, "iat": 1.5, "nbf": json.Number("1e3"),
+				"exp": "soon", "warden_role": true, "iss": nil,
+			},
+			want: audit.Assertion{ID: "j-1", JTI: "j-1", Claims: map[string]string{
+				"sub": "42", "aud": `["https://a",1]`, "iat": "1.5", "nbf": "1e3",
+				"exp": "soon", "warden_role": "true", "iss": "null",
+			}},
+		},
+		{
+			name: "nested claims",
+			claims: map[string]any{
+				"jti":             "j-1",
+				"warden_metadata": map[string]string{"team": "eng", "env": "prod"},
+				"ctx":             map[string]any{"a": map[string]any{"b": "c"}, "n": 3},
+				"dotted":          map[string]any{"x.y": "z", "w": 1},
+				"empty":           map[string]any{},
+				"list":            []any{"x", true, map[string]any{"k": "v"}},
+				"flag":            false,
+			},
+			want: audit.Assertion{ID: "j-1", JTI: "j-1", Claims: map[string]string{
+				"warden_metadata.team": "eng", "warden_metadata.env": "prod",
+				"ctx.a.b": "c", "ctx.n": "3",
+				"dotted.w": "1", "dotted.x.y": "z", "empty": "{}", "list": `["x",true,{"k":"v"}]`, "flag": "false",
+			}},
+		},
+		{
+			name: "maps of any value type",
+			claims: map[string]any{
+				"jti":  "j-1",
+				"tags": map[string]any{"principal_tags": map[string][]string{"team": {"payments"}, "env": {"prod", "eu"}}},
+				"n":    map[string]int{"a": 1},
+			},
+			want: audit.Assertion{ID: "j-1", JTI: "j-1", Claims: map[string]string{
+				"tags.principal_tags.team": `["payments"]`, "tags.principal_tags.env": `["prod","eu"]`, "n.a": "1",
+			}},
+		},
+		{
+			name:   "JSON without HTML escaping",
+			claims: map[string]any{"jti": "j-1", "list": []any{"R&D", "<x>"}},
+			want:   audit.Assertion{ID: "j-1", JTI: "j-1", Claims: map[string]string{"list": `["R&D","<x>"]`}},
+		},
+		{
+			name: "a dotted key beside its siblings",
+			claims: map[string]any{
+				"jti": "j-1",
+				"act": map[string]any{"sub": "a", "warden_metadata": map[string]string{"team": "payments", "a.b": "x"}},
+			},
+			want: audit.Assertion{
+				ID: "j-1", JTI: "j-1", Act: []audit.ActorRef{{Subject: "a"}},
+				Claims: map[string]string{"act.warden_metadata.team": "payments", "act.warden_metadata.a.b": "x"},
+			},
+		},
+		{
+			name: "claims whose keys collide",
+			claims: map[string]any{
+				"jti": "j-1",
+				"a.b": "top", "a": map[string]any{"b": "nested", "c": "kept"},
+				"m":                        map[string]any{"b.c": 1, "b": map[string]any{"c": 2}},
+				"act.warden_metadata.team": "top",
+				"act":                      map[string]any{"sub": "x", "warden_metadata": map[string]string{"team": "eng"}},
+				"n":                        map[string]any{"k": "v"},
+			},
+			want: audit.Assertion{
+				ID: "j-1", JTI: "j-1", Act: []audit.ActorRef{{Subject: "x"}},
+				Claims: map[string]string{
+					"a.b": "top", "a": `{"b":"nested","c":"kept"}`,
+					"m":                        `{"b":{"c":2},"b.c":1}`,
+					"act.warden_metadata.team": "top", "act": `{"warden_metadata":{"team":"eng"}}`,
+					"n.k": "v",
+				},
+			},
+		},
+		{
+			name: "an act chain",
+			claims: map[string]any{
+				"jti": "j-1", "sub": "alice", "warden_namespace": "",
+				"act": map[string]any{
+					"iss": "https://warden", "sub": "wid:root:auth_jwt_1:agent-7", "warden_role": "root/reader",
+					"warden_metadata": map[string]string{"team": "eng"},
+					"act": map[string]any{
+						"sub": "broker", "iss": "https://idp",
+						"act": map[string]any{"sub": "first"},
+					},
+				},
+			},
+			want: audit.Assertion{
+				ID: "j-1", JTI: "j-1", Sub: "alice", WardenRole: "root/reader",
+				Act: []audit.ActorRef{
+					{Subject: "wid:root:auth_jwt_1:agent-7", Issuer: "https://warden"},
+					{Subject: "broker", Issuer: "https://idp"},
+					{Subject: "first"},
+				},
+				Claims: map[string]string{"warden_namespace": "", "act.warden_metadata.team": "eng"},
+			},
+		},
+		{
+			name: "an actor's role beside the top level's",
+			claims: map[string]any{
+				"jti": "j-1", "warden_role": "root/top",
+				"act": map[string]any{"sub": 5, "warden_role": "root/inner", "act": "nested"},
+			},
+			want: audit.Assertion{
+				ID: "j-1", JTI: "j-1", WardenRole: "root/top", Act: []audit.ActorRef{{}},
+				Claims: map[string]string{"act.sub": "5", "act.warden_role": "root/inner", "act.act": "nested"},
+			},
+		},
+		{
+			name:   "an act that is not an object",
+			claims: map[string]any{"jti": "j-1", "act": "someone"},
+			want:   audit.Assertion{ID: "j-1", JTI: "j-1", Claims: map[string]string{"act": "someone"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Many times over: maps iterate in a random order, and the entry
+			// must not depend on it.
+			for range 50 {
+				got, err := buildAuditAssertion(&credential.SignedAssertion{}, tc.claims)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, *got)
+			}
+		})
+	}
+
+	// The aws profile's session tags are a map of string lists: each tag is a
+	// key of its own, salted and omitted alone.
+	t.Run("the aws profile", func(t *testing.T) {
+		now := time.Unix(1797516127, 0)
+		claims, err := (&profiles.AWSProfile{}).Claims(credential.AssertionRequest{
+			Issuer:    "https://warden",
+			Identity:  credential.AssertionIdentity{PrincipalID: "agent-7", RoleName: "reader", NamespaceID: "root", MountAccessor: "auth_jwt_1"},
+			Audience:  "sts.amazonaws.com",
+			IssuedAt:  now,
+			NotBefore: now,
+			ExpiresAt: now.Add(time.Minute),
+			JTI:       "j-1",
+			Metadata:  map[string]string{"team": "payments"},
+		})
+		require.NoError(t, err)
+		got, err := buildAuditAssertion(&credential.SignedAssertion{}, claims)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"https://aws.amazon.com/tags.principal_tags.team":        `["payments"]`,
+			"https://aws.amazon.com/tags.principal_tags.warden_role": `["root/reader"]`,
+		}, got.Claims)
+	})
+
+	t.Run("no jti", func(t *testing.T) {
+		first, err := buildAuditAssertion(&credential.SignedAssertion{}, map[string]any{"sub": "x"})
+		require.NoError(t, err)
+		second, err := buildAuditAssertion(&credential.SignedAssertion{}, map[string]any{"sub": "x"})
+		require.NoError(t, err)
+		assert.Empty(t, first.JTI)
+		assert.Len(t, first.ID, 22, "16 random bytes, base64url")
+		assert.NotEqual(t, first.ID, second.ID)
 	})
 }

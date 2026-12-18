@@ -356,8 +356,14 @@ func TestDevice_AuditsWithoutAllocating(t *testing.T) {
 
 	ctx := context.Background()
 	request, response := gatewayRequestEntry(), gatewayResponseEntry()
+	// The JWT signed for it too: its subjects salted with the principal, its
+	// claims by the floor, its token hashed.
+	assertion := gatewayAssertionEntry()
 	got := testing.AllocsPerRun(200, func() {
 		if err := device.LogRequest(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if err := device.LogAssertion(ctx, assertion); err != nil {
 			t.Fatal(err)
 		}
 		if err := device.LogResponse(ctx, response); err != nil {
@@ -461,4 +467,61 @@ func TestDevicePathFilters(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 	})
+}
+
+// An assertion entry is written as one, and goes through what every entry
+// goes through: a disabled device takes none, and the path filters judge it
+// by its request. One with no request is kept by exclude_paths and dropped by
+// include_paths, and a dropped entry is still taken: the JWT it records is
+// sent.
+func TestDevice_LogAssertion(t *testing.T) {
+	ctx := context.Background()
+	bound, background := gatewayAssertionEntry(), backgroundAssertionEntry()
+
+	for _, tc := range []struct {
+		name    string
+		config  DeviceConfig
+		entry   *LogEntry
+		written bool
+	}{
+		{"for a request", DeviceConfig{Enabled: true}, bound, true},
+		{"with no request", DeviceConfig{Enabled: true}, background, true},
+		{"disabled", DeviceConfig{}, bound, false},
+		{"its path included", DeviceConfig{Enabled: true, IncludePaths: []string{"github/"}}, bound, true},
+		{"its path excluded", DeviceConfig{Enabled: true, ExcludePaths: []string{"github/"}}, bound, false},
+		{"no request, paths included", DeviceConfig{Enabled: true, IncludePaths: []string{"github/"}}, background, false},
+		{"no request, paths excluded", DeviceConfig{Enabled: true, ExcludePaths: []string{"github/"}}, background, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &keepingSink{}
+			config := tc.config
+			config.Name = "file/"
+			dev := NewDevice("file/", NewJSONFormat(WithHMACer(NewHMACer(goldenKey))), sink, &config)
+			if err := dev.LogAssertion(ctx, tc.entry); err != nil {
+				t.Fatalf("LogAssertion: %v", err)
+			}
+			if got := len(sink.entries); got != map[bool]int{true: 1, false: 0}[tc.written] {
+				t.Fatalf("%d entries written, want written=%v", got, tc.written)
+			}
+			if !tc.written {
+				return
+			}
+			var written struct {
+				Type      string `json:"type"`
+				Assertion struct {
+					ID        string `json:"id"`
+					TokenHMAC string `json:"token_hmac"`
+				} `json:"assertion"`
+			}
+			if err := json.Unmarshal([]byte(sink.entries[0]), &written); err != nil {
+				t.Fatal(err)
+			}
+			if written.Type != string(EntryTypeAssertion) || written.Assertion.ID != tc.entry.Assertion.ID {
+				t.Errorf("written %s", sink.entries[0])
+			}
+			if want, _ := NewHMACer(goldenKey).Salt(ctx, goldenJWT); written.Assertion.TokenHMAC != want {
+				t.Errorf("token_hmac %q, want the hash audit-hash computes, %q", written.Assertion.TokenHMAC, want)
+			}
+		})
+	}
 }

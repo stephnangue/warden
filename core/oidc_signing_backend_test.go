@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/cap/jwt"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/config"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/remotesign"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -173,6 +174,54 @@ func TestStorageV4_RemoteRoundTrip(t *testing.T) {
 	_, err = fromStored(bad, fake, time.Second)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "kid mismatch")
+}
+
+// mountedSignBackend is the fake transit backend, mounted at "transit" in the
+// namespace "team-a/".
+type mountedSignBackend struct{ *fakeSignBackend }
+
+func (mountedSignBackend) MountPath() string { return "transit" }
+func (mountedSignBackend) Namespace() string { return "team-a/" }
+
+// An assertion signed by a key in transit records the key as transit names
+// it: its namespace, its mount, its name and the version that signed, which a
+// rotation moves.
+func TestMintIdentityAssertion_RecordsTheTransitKeyThatSigned(t *testing.T) {
+	ctx := context.Background()
+	fake := mountedSignBackend{newFakeSignBackend(t)}
+	remote := func(info remotesign.KeyInfo) *signingKey {
+		kid, err := signingKeyID(info.Public)
+		require.NoError(t, err)
+		return &signingKey{key: remotesign.NewSigner(fake, info.Ref, info.Public, time.Second), alg: oidcAlgRS256, kid: kid, createdAt: info.CreatedAt}
+	}
+	v1, err := fake.EnsureKey(ctx, oidcAlgRS256)
+	require.NoError(t, err)
+	v2, err := fake.NewVersion(ctx, oidcAlgRS256)
+	require.NoError(t, err)
+
+	gate, log := testGate()
+	iss := NewOIDCIssuer("https://warden-oidc.example", gate)
+	te := &logical.TokenEntry{PrincipalID: "agent-7", RoleName: "reader", NamespaceID: "root", MountAccessor: "auth_jwt_1"}
+	c := AssertionClaims{Audience: "https://sts.example", TTL: time.Minute, Alg: oidcAlgRS256}
+	for _, info := range []remotesign.KeyInfo{v1, v2} {
+		active := remote(info)
+		iss.RestoreKeys(map[string]*algKeyset{
+			oidcAlgRS256: {active: active},
+			oidcAlgES256: {active: mustGen(t, oidcAlgES256)},
+		})
+		_, err := iss.MintIdentityAssertion(ctx, te, c)
+		require.NoError(t, err)
+		got := log.recorded()
+		a := got[len(got)-1]
+		assert.Equal(t, credential.SignerRef{
+			Backend:   remotesign.BackendTypeTransit,
+			Namespace: "team-a/",
+			Mount:     "transit",
+			Key:       info.Ref.KeyName,
+			Version:   info.Ref.Version,
+		}, a.Signer)
+		assert.Equal(t, active.kid, a.Kid)
+	}
 }
 
 // TestStoredKeyVersion_ReleasedFormat: releases before the version became a string
@@ -352,7 +401,7 @@ func TestCore_setupOIDCIssuer_Remote(t *testing.T) {
 
 	// A minted assertion verifies against the served JWKS (public keys from the KMS).
 	jwks := serveJWKS(t, iss)
-	tok, err := iss.MintIdentityAssertion(context.Background(),
+	tok, err := iss.MintIdentityAssertion(requestCtx(),
 		&logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"},
 		AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgRS256})
 	require.NoError(t, err)
@@ -369,7 +418,7 @@ func TestCore_setupOIDCIssuer_Remote(t *testing.T) {
 
 	// ES256 through the remote path too: transit returns ASN.1, SignCompactJWS
 	// converts to R‖S, and the assertion must verify — the combination no other test exercises.
-	tokES, err := iss.MintIdentityAssertion(ctx,
+	tokES, err := iss.MintIdentityAssertion(requestCtx(),
 		&logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"},
 		AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgES256})
 	require.NoError(t, err)
@@ -399,7 +448,7 @@ func TestCore_setupOIDCIssuer_RemoteDegrade(t *testing.T) {
 	iss := core.OIDCIssuer()
 	require.NotNil(t, iss)
 	require.False(t, iss.Ready(), "issuer must be not-ready when the KMS is unreachable at enable")
-	_, err := iss.MintIdentityAssertion(ctx,
+	_, err := iss.MintIdentityAssertion(requestCtx(),
 		&logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"},
 		AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgRS256})
 	require.Error(t, err, "mint must fail closed while not ready")
@@ -592,7 +641,7 @@ func TestCore_setupOIDCIssuer_RemoteToLocalCutover(t *testing.T) {
 	assert.True(t, foundOld, "the old remote active key must be retained as retired")
 
 	// The new local key mints and verifies.
-	tok, err := iss.MintIdentityAssertion(ctx,
+	tok, err := iss.MintIdentityAssertion(requestCtx(),
 		&logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"},
 		AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgRS256})
 	require.NoError(t, err)

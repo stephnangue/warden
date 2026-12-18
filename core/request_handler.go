@@ -21,6 +21,7 @@ import (
 	"github.com/hashicorp/go-multierror"
 	"github.com/openbao/openbao/sdk/v2/helper/pathmanager"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/drivers"
 	"github.com/stephnangue/warden/credential/profiles"
@@ -1509,8 +1510,12 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 	// 1. No authentication context exists - no token, principal, or policies to audit
 	// 2. These paths are explicitly marked as public by the backend
 	// 3. High-volume public requests would create audit log noise without security value
+	//
+	// A JWT signed for the request is recorded with this entry's request and
+	// auth.
+	var auditEntry *audit.LogEntry
 	if !req.StreamUnauthenticated {
-		auditEntry := c.buildRequestAuditEntry(ctx, req, auth, te, nil)
+		auditEntry = c.buildRequestAuditEntry(ctx, req, auth, te, nil)
 		if auditOK, auditErr := c.auditManager.LogRequest(ctx, auditEntry); auditErr != nil {
 			c.logger.Error("failed to audit request",
 				logger.String("path", req.Path),
@@ -1552,7 +1557,7 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 	// An identity path never mints: it takes no role, so there is nothing to
 	// mint for.
 	if req.Streamed && !req.StreamUnauthenticated && !identityPath {
-		if err := c.mintCredentialForRequest(ctx, req, te); err != nil {
+		if err := c.mintCredentialForRequest(ctx, req, te, auditEntry); err != nil {
 			c.logger.Error("failed to mint credential for streaming request",
 				logger.Err(err),
 				logger.String("path", req.Path),
@@ -1621,7 +1626,7 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 			retErr = multierror.Append(retErr, ErrInternalError)
 			return nil, auth, retErr
 		}
-		if err := c.mintSpecForRequest(ctx, req, te, ad.CredentialSpec); err != nil {
+		if err := c.mintSpecForRequest(ctx, req, te, ad.CredentialSpec, auditEntry); err != nil {
 			c.logger.Error("failed to mint credential for access request",
 				logger.Err(err), logger.String("path", req.Path))
 			return logical.ErrorResponse(accessPathMintError(err)), auth, nil
@@ -2349,6 +2354,14 @@ func (s assertionSlot) configKey() string {
 	return credential.ConfigSubjectTokenSource
 }
 
+// String is the slot as an assertion's audit entry names it.
+func (s assertionSlot) String() string {
+	if s == assertionActorSlot {
+		return "actor"
+	}
+	return "subject"
+}
+
 // entityAssertionError returns why a warden_entity slot cannot be minted for te,
 // wrapping credential.ErrEntityRequired, or nil when te carries a governed, active
 // entity to assert. The caller is told about itself only: the native identity it
@@ -2706,6 +2719,7 @@ func (c *Core) buildAssertionSetup(ctx context.Context, specName string, spec *c
 	// primary cache key already carries the spec name, and the chained key hashes
 	// the spec config, so an edit to this value refills chained entries as it should.
 	requestedTTL := credential.RequestedAssertionTTL(spec.Config)
+	sourceName := spec.Source
 	return &assertionSetup{
 		cacheIdentity: cacheIdentity,
 		userClaims:    userClaims,
@@ -2725,6 +2739,9 @@ func (c *Core) buildAssertionSetup(ctx context.Context, specName string, spec *c
 				User:       userIdentity,
 				Profile:    profile,
 				EntityID:   agent.EntityID,
+				SpecName:   specName,
+				SourceName: sourceName,
+				Slot:       slot.String(),
 			})
 		},
 	}, nil
@@ -2757,11 +2774,11 @@ func (c *Core) callerFor(req *logical.Request, te *logical.TokenEntry, tokenTTL 
 	}
 }
 
-func (c *Core) mintCredentialForRequest(ctx context.Context, req *logical.Request, te *logical.TokenEntry) error {
+func (c *Core) mintCredentialForRequest(ctx context.Context, req *logical.Request, te *logical.TokenEntry, origin *audit.LogEntry) error {
 	if te == nil {
 		return logical.ErrInternal("cannot mint credential since token entry is nil")
 	}
-	return c.mintSpecForRequest(ctx, req, te, te.CredentialSpec)
+	return c.mintSpecForRequest(ctx, req, te, te.CredentialSpec, origin)
 }
 
 // mintSpecForRequest mints specName for the request, as the caller te
@@ -2770,7 +2787,10 @@ func (c *Core) mintCredentialForRequest(ctx context.Context, req *logical.Reques
 // every request that waited on it, so a request-specific spec stored there (an
 // access grant's, say) would race with the others and could mint one request's
 // grant for another.
-func (c *Core) mintSpecForRequest(ctx context.Context, req *logical.Request, te *logical.TokenEntry, specName string) error {
+//
+// origin is the request's audit entry, which the entry of every JWT the mint
+// signs carries; nil for a request that has none.
+func (c *Core) mintSpecForRequest(ctx context.Context, req *logical.Request, te *logical.TokenEntry, specName string, origin *audit.LogEntry) error {
 	if te == nil {
 		return logical.ErrInternal("cannot mint credential since token entry is nil")
 	}
@@ -2837,6 +2857,9 @@ func (c *Core) mintSpecForRequest(ctx context.Context, req *logical.Request, te 
 	}
 
 	caller := c.callerFor(req, te, tokenTTL, userCtx)
+	if origin != nil {
+		caller.Origin = origin
+	}
 
 	// Resolve any caller-supplied token-exchange inputs the spec opts into.
 	// Returns nil for non-exchange specs, leaving the mint path unchanged.
@@ -2849,6 +2872,16 @@ func (c *Core) mintSpecForRequest(ctx context.Context, req *logical.Request, te 
 	// Credentials are cache-only (not persisted) - ExpirationEntry handles lease revocation
 	cred, err := c.credentialManager.IssueCredential(ctx, caller, specName, inputs)
 	if err != nil {
+		// A JWT signed for the request whose audit entry no device took was not
+		// sent: the request is refused as one no device records is.
+		if errors.Is(err, credential.ErrAssertionNotRecorded) {
+			c.logger.Error("credential not issued: no audit device recorded a JWT signed for it",
+				logger.String("path", req.Path),
+				logger.String("spec_name", specName),
+				logger.Err(err),
+			)
+			return ErrInternalError
+		}
 		// A chained secret_spec resolves its own inputs inside the manager, so a
 		// principal it refuses for what it is surfaces here. Nothing was issued
 		// or asked of an upstream: it is answered as the request's own spec

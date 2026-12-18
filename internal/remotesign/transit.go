@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -202,6 +203,19 @@ func (b *TransitBackend) startRenewal(disable bool) {
 }
 
 func (b *TransitBackend) Type() string { return BackendTypeTransit }
+
+// MountPath is the path transit is mounted at, without slashes at either end.
+func (b *TransitBackend) MountPath() string { return b.mountPath }
+
+// Namespace is the namespace transit is reached in, as transit's audit log
+// writes it: no leading slash, one trailing slash, and "" for the root.
+func (b *TransitBackend) Namespace() string {
+	ns := path.Clean(strings.TrimPrefix(b.client.Namespace(), "/"))
+	if ns == "." || ns == "root" {
+		return ""
+	}
+	return strings.TrimSuffix(ns, "/") + "/"
+}
 
 // Close stops token renewal.
 func (b *TransitBackend) Close() {

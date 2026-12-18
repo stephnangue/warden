@@ -139,6 +139,25 @@ func (s *Signer) Ref() KeyRef { return s.ref }
 // verification-only signer so it round-trips through storage as a remote key.
 func (s *Signer) BackendType() string { return s.backendType }
 
+// Mount is the path the backend's engine is mounted at, as the backend names
+// it, or "" for a backend with no mount or a verification-only signer.
+func (s *Signer) Mount() string {
+	if m, ok := s.backend.(interface{ MountPath() string }); ok {
+		return m.MountPath()
+	}
+	return ""
+}
+
+// Namespace is the namespace the backend's engine is reached in, as the
+// backend names it, or "" for the root, a backend with no namespaces or a
+// verification-only signer.
+func (s *Signer) Namespace() string {
+	if n, ok := s.backend.(interface{ Namespace() string }); ok {
+		return n.Namespace()
+	}
+	return ""
+}
+
 // CanSign reports whether this signer has a live backend (vs verification-only).
 func (s *Signer) CanSign() bool { return s.backend != nil }
 

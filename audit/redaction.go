@@ -16,6 +16,7 @@ const (
 	fRequest field = iota
 	fResponse
 	fAuth
+	fAssertion
 	fError
 
 	// Request.
@@ -101,6 +102,32 @@ const (
 	fPolicyMCPClient
 	fPolicyCondition
 
+	// Assertion. Its claims are a map, and its token is written only as
+	// token_hmac, which follows the fields the structure declares.
+	fAssertionID
+	fAssertionKind
+	fAssertionSpecName
+	fAssertionSourceName
+	fAssertionSlot
+	fAssertionProfile
+	fAssertionTrigger
+	fAssertionSigner
+	fAssertionAlg
+	fAssertionKid
+	fAssertionX5tS256
+	fAssertionTyp
+	fAssertionIss
+	fAssertionSub
+	fAssertionAud
+	fAssertionJTI
+	fAssertionIat
+	fAssertionNbf
+	fAssertionExp
+	fAssertionWardenRole
+	fAssertionWardenResource
+	fAssertionAct
+	fAssertionTokenHMAC
+
 	numFields
 )
 
@@ -108,10 +135,11 @@ const (
 // names it in a salt or omit path. The encoder and the paths read it here, so
 // a path cannot name one field and redact another.
 var fieldNames = [numFields]string{
-	fRequest:  "request",
-	fResponse: "response",
-	fAuth:     "auth",
-	fError:    "error",
+	fRequest:   "request",
+	fResponse:  "response",
+	fAuth:      "auth",
+	fAssertion: "assertion",
+	fError:     "error",
 
 	fRequestID:              "id",
 	fRequestOperation:       "operation",
@@ -189,6 +217,30 @@ var fieldNames = [numFields]string{
 	fPolicyMCPDecision:      "mcp_decision",
 	fPolicyMCPClient:        "mcp_client",
 	fPolicyCondition:        "condition",
+
+	fAssertionID:             "id",
+	fAssertionKind:           "kind",
+	fAssertionSpecName:       "spec_name",
+	fAssertionSourceName:     "source_name",
+	fAssertionSlot:           "slot",
+	fAssertionProfile:        "profile",
+	fAssertionTrigger:        "trigger",
+	fAssertionSigner:         "signer",
+	fAssertionAlg:            "alg",
+	fAssertionKid:            "kid",
+	fAssertionX5tS256:        "x5t_s256",
+	fAssertionTyp:            "typ",
+	fAssertionIss:            "iss",
+	fAssertionSub:            "sub",
+	fAssertionAud:            "aud",
+	fAssertionJTI:            "jti",
+	fAssertionIat:            "iat",
+	fAssertionNbf:            "nbf",
+	fAssertionExp:            "exp",
+	fAssertionWardenRole:     "warden_role",
+	fAssertionWardenResource: "warden_resource",
+	fAssertionAct:            "act",
+	fAssertionTokenHMAC:      "token_hmac",
 }
 
 // fieldGroup is the fields of one structure: first to last, both included.
@@ -201,6 +253,7 @@ var (
 	authResultFields = fieldGroup{fAuthResultTokenType, fAuthResultTokenTTL}
 	authFields       = fieldGroup{fAuthTokenID, fAuthDiscovery}
 	policyFields     = fieldGroup{fPolicyAllowed, fPolicyCondition}
+	assertionFields  = fieldGroup{fAssertionID, fAssertionTokenHMAC}
 )
 
 // named returns the field of the group that name names.
@@ -229,6 +282,7 @@ var saltable = func() (s fieldSet) {
 		fAuthResultPrincipalID,
 		fAuthTokenID, fAuthTokenAccessor, fAuthPrincipalID, fAuthAliasName, fAuthCreatedByIP,
 		fPolicyGrantingPolicies, fPolicyDenyingPolicy,
+		fAssertionSub, fAssertionAct,
 	} {
 		s.add(f)
 	}
@@ -281,6 +335,7 @@ type redaction struct {
 	credentialData     mapRule
 	credentialMetadata mapRule
 	conditionInputs    mapRule
+	assertionClaims    mapRule
 
 	// How a value is salted: under the device's key, or by a function of the
 	// caller's. With neither, no path salts anything.
@@ -324,14 +379,33 @@ func (r *redaction) leafOf(group fieldGroup, salt bool, parts []string) error {
 }
 
 // inputsOf records a path into the inputs of a condition, rest being what
-// follows "condition". The input keys are themselves dotted
-// (agent.metadata.env), so the segments after "inputs" are one key.
+// follows "condition".
 func (r *redaction) inputsOf(salt bool, rest []string) error {
-	if rest[0] != "inputs" || slices.Contains(rest[1:], "") {
+	if rest[0] != "inputs" {
 		return errUnknownFieldPath
 	}
-	r.conditionInputs.add(salt, strings.Join(rest[1:], "."), len(rest) == 1)
+	return dottedKeyOf(&r.conditionInputs, salt, rest[1:])
+}
+
+// dottedKeyOf records in rule a path into a map whose keys are themselves
+// dotted (agent.metadata.env, warden_metadata.team), rest being the segments
+// after the map's name: none names the whole map, the others one key.
+func dottedKeyOf(rule *mapRule, salt bool, rest []string) error {
+	if slices.Contains(rest, "") {
+		return errUnknownFieldPath
+	}
+	rule.add(salt, strings.Join(rest, "."), len(rest) == 0)
 	return nil
+}
+
+// assertionOf records a salt or omit path within the Assertion structure:
+// one of its fields, its claims, or one claim. A salt path may name only the
+// claims and the fields saltable says.
+func (r *redaction) assertionOf(salt bool, parts []string) error {
+	if parts[0] == "claims" {
+		return dottedKeyOf(&r.assertionClaims, salt, parts[1:])
+	}
+	return r.leafOf(assertionFields, salt, parts)
 }
 
 // mapOf records a path into the data or the metadata of a credential, rest
@@ -375,6 +449,12 @@ func (r *redaction) compileOmit(parts []string) error {
 			return nil
 		}
 		return r.omitResponse(rest)
+	case "assertion":
+		if len(rest) == 0 {
+			r.omit.add(fAssertion)
+			return nil
+		}
+		return r.assertionOf(false, rest)
 	case "error":
 		if err := leaf(rest); err != nil {
 			return err
@@ -432,7 +512,7 @@ func (r *redaction) omitResponse(parts []string) error {
 func (r *redaction) compileSalt(parts []string) error {
 	name, rest := parts[0], parts[1:]
 	switch name {
-	case "auth", "request", "response":
+	case "auth", "request", "response", "assertion":
 		if len(rest) == 0 {
 			return errNotSaltable
 		}
@@ -447,6 +527,8 @@ func (r *redaction) compileSalt(parts []string) error {
 			return errNeverLogged
 		}
 		return r.leafOf(requestFields, true, rest)
+	case "assertion":
+		return r.assertionOf(true, rest)
 	default:
 		return r.saltResponse(rest)
 	}

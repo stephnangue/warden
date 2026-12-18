@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -596,6 +597,58 @@ func TestChaining_MaterializesSubjectAndActor(t *testing.T) {
 	assert.Equal(t, "resolved-subject", env.exchangeDriver.gotSubject, "subject token materialized before referenced mint")
 	assert.Equal(t, "resolved-actor", env.exchangeDriver.gotActor, "actor token materialized before referenced mint")
 	assert.Equal(t, "SECRET-resolved-subject", env.consumerDriver.lastMaterial.Secret())
+}
+
+// A JWT signed for a chained fetch is signed for the request that started the
+// consumer's mint: the fetch runs in a flight of its own, and the starter's
+// origin reaches it. One no audit device took fails the consumer's mint, and
+// the referenced spec is not minted with it.
+func TestChaining_SignedAssertionCarriesTheStartersOrigin(t *testing.T) {
+	type request struct{ id string }
+	origin := &request{"req-1"}
+
+	for _, tc := range []struct {
+		name      string
+		recordErr error
+	}{
+		{name: "recorded"},
+		{name: "no device took it", recordErr: errors.New("device down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newChainingEnv(t)
+			env.store.AddSpec(&CredSpec{Name: "exchange-secret", Type: TypeVaultToken, Source: "exchangesource", Config: NewConfig(map[string]string{})})
+			env.store.AddSpec(&CredSpec{Name: "consumer", Type: TypeVaultToken, Source: "consumersource",
+				Config: NewConfig(map[string]string{ConfigSecretSpec: "exchange-secret"})})
+
+			rec := &assertionRecorder{err: tc.recordErr}
+			gate := NewAssertionGate(rec, nil)
+			caller := Caller{
+				TokenID:  "tokA",
+				TokenTTL: time.Hour,
+				Origin:   origin,
+				ResolveInputs: func(_ context.Context, specName string) (*ExchangeInputs, error) {
+					return &ExchangeInputs{
+						SubjectCacheIdentity: "id:" + specName,
+						ResolveSubjectToken: func(ctx context.Context) (string, error) {
+							return gate.Release(ctx, &SignedAssertion{Kind: AssertionKindIdentity, JWT: opaque.New("signed-jwt")})
+						},
+					}, nil
+				},
+			}
+
+			_, err := env.manager.IssueCredential(createNamespaceContext(), caller, "consumer", nil)
+			require.Len(t, rec.got, 1)
+			assert.Same(t, origin, rec.got[0].Origin, "signed for the request that started the consumer's mint")
+			if tc.recordErr == nil {
+				require.NoError(t, err)
+				assert.Equal(t, "signed-jwt", env.exchangeDriver.gotSubject)
+				return
+			}
+			assert.ErrorIs(t, err, ErrAssertionNotRecorded)
+			assert.ErrorIs(t, err, tc.recordErr)
+			assert.Zero(t, env.exchangeDriver.mintCalls.Load(), "the referenced spec is not minted with an unrecorded JWT")
+		})
+	}
 }
 
 // TestChaining_RefusedInputsNeverReachSharedCache pins the ordering an assertion

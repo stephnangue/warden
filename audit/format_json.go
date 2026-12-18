@@ -94,6 +94,11 @@ func (f *JSONFormat) AppendResponse(ctx context.Context, dst []byte, entry *LogE
 	return f.append(ctx, dst, entry, EntryTypeResponse)
 }
 
+// AppendAssertion appends entry, formatted as an assertion, to dst.
+func (f *JSONFormat) AppendAssertion(ctx context.Context, dst []byte, entry *LogEntry) ([]byte, error) {
+	return f.append(ctx, dst, entry, EntryTypeAssertion)
+}
+
 // FormatRequest formats a request entry as JSON
 func (f *JSONFormat) FormatRequest(ctx context.Context, entry *LogEntry) ([]byte, error) {
 	return f.AppendRequest(ctx, nil, entry)
@@ -102,6 +107,11 @@ func (f *JSONFormat) FormatRequest(ctx context.Context, entry *LogEntry) ([]byte
 // FormatResponse formats a response entry as JSON
 func (f *JSONFormat) FormatResponse(ctx context.Context, entry *LogEntry) ([]byte, error) {
 	return f.AppendResponse(ctx, nil, entry)
+}
+
+// FormatAssertion formats an assertion entry as JSON
+func (f *JSONFormat) FormatAssertion(ctx context.Context, entry *LogEntry) ([]byte, error) {
+	return f.AppendAssertion(ctx, nil, entry)
 }
 
 // append appends entry to dst after the prefix, as an entry of the given

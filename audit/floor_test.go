@@ -2,33 +2,50 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logical"
 )
 
+// theFloor is what every device salts: the secrets Warden issues, and the
+// claims of the JWTs it signs.
+var theFloor = []string{"response.credential.data", "assertion.claims"}
+
+// floorAnd is the floor followed by paths.
+func floorAnd(paths ...string) []string {
+	return append(slices.Clone(theFloor), paths...)
+}
+
 // An operator's salt_fields adds to the default, never replaces it: listing
-// one path, an empty list or null all leave response.credential.data salted.
+// one path, an empty list or null all leave the credential data and the
+// claims of signed JWTs salted.
 func TestMapToFileDeviceConfig_SaltFloor(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		salt any
 		want []string
 	}{
-		{"absent", nil, []string{"response.credential.data"}},
-		{"null", "null", []string{"response.credential.data"}},
-		{"empty", []any{}, []string{"response.credential.data"}},
-		{"one path", []any{"auth.token_id"}, []string{"response.credential.data", "auth.token_id"}},
-		{"the floor again", []any{"response.credential.data", "auth.token_id", "auth.token_id"}, []string{"response.credential.data", "auth.token_id"}},
+		{"absent", nil, floorAnd()},
+		{"null", "null", floorAnd()},
+		{"empty", []any{}, floorAnd()},
+		{"one path", []any{"auth.token_id"}, floorAnd("auth.token_id")},
+		{"the floor again", []any{"assertion.claims", "response.credential.data", "auth.token_id", "auth.token_id"}, floorAnd("auth.token_id")},
 		// A path below another is kept: a value is salted once whatever
 		// reaches it, and what looks like a path below another may be a key
 		// of its own.
-		{"a key under the floor", []any{"response.credential.data.secret_key"}, []string{"response.credential.data", "response.credential.data.secret_key"}},
-		{"a key, then its parent", []any{"auth.policy_results.condition.inputs.agent.metadata.env", "auth.policy_results.condition.inputs"}, []string{"response.credential.data", "auth.policy_results.condition.inputs.agent.metadata.env", "auth.policy_results.condition.inputs"}},
-		{"empty strings dropped", []any{"", "auth.principal_id"}, []string{"response.credential.data", "auth.principal_id"}},
+		{"a key under the floor", []any{"response.credential.data.secret_key"}, floorAnd("response.credential.data.secret_key")},
+		{"a claim under the floor", []any{"assertion.claims.warden_metadata.team"}, floorAnd("assertion.claims.warden_metadata.team")},
+		{"a key, then its parent", []any{"auth.policy_results.condition.inputs.agent.metadata.env", "auth.policy_results.condition.inputs"}, floorAnd("auth.policy_results.condition.inputs.agent.metadata.env", "auth.policy_results.condition.inputs")},
+		{"empty strings dropped", []any{"", "auth.principal_id"}, floorAnd("auth.principal_id")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := map[string]any{}
@@ -61,10 +78,10 @@ func TestMapToFileDeviceConfig_FloorNotShared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.SaltFields[1] != "auth.token_id" || b.SaltFields[1] != "auth.principal_id" {
+	if n := len(theFloor); a.SaltFields[n] != "auth.token_id" || b.SaltFields[n] != "auth.principal_id" {
 		t.Fatalf("devices share a salt list: %q, %q", a.SaltFields, b.SaltFields)
 	}
-	if !reflect.DeepEqual(defaultSaltFields, []string{"response.credential.data"}) {
+	if !reflect.DeepEqual(defaultSaltFields, theFloor) {
 		t.Fatalf("the floor was written: %q", defaultSaltFields)
 	}
 }
@@ -116,6 +133,15 @@ func secretEntry() *LogEntry {
 			},
 			AuthResult: &AuthResult{PrincipalID: "S-AUTH-RESULT"},
 		},
+		Assertion: &Assertion{
+			ID:     "jti-1",
+			Kind:   string(credential.AssertionKindIdentity),
+			Alg:    "RS256",
+			Sub:    "S-ASSERTION-SUB",
+			Act:    []ActorRef{{Subject: "S-ASSERTION-ACT"}},
+			Claims: map[string]string{"warden_metadata.team": "S-CLAIM"},
+			Token:  opaque.New("S-SIGNED-JWT"),
+		},
 	}
 }
 
@@ -129,9 +155,11 @@ var everySaltPath = []string{
 	"response.credential.credential_id", "response.credential.lease_id", "response.credential.token_id",
 	"response.credential.metadata",
 	"response.auth_result.principal_id",
+	"assertion.sub", "assertion.act",
 }
 
-// formatBoth formats entry as a request and as a response with format.
+// formatBoth formats entry as a request, as a response and as an assertion
+// with format.
 func formatBoth(t *testing.T, format *JSONFormat, entry *LogEntry) string {
 	t.Helper()
 	req, err := format.FormatRequest(context.Background(), entry)
@@ -142,7 +170,11 @@ func formatBoth(t *testing.T, format *JSONFormat, entry *LogEntry) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(req) + string(resp)
+	assertion, err := format.FormatAssertion(context.Background(), entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(req) + string(resp) + string(assertion)
 }
 
 // A custom salt_fields still salts the credential data a device would have
@@ -157,7 +189,7 @@ func TestJSONFormatFor_CustomSaltKeepsFloor(t *testing.T) {
 		t.Fatalf("unexpected warnings: %q", warnings)
 	}
 	out := formatBoth(t, format, secretEntry())
-	for _, secret := range []string{"S-CRED-DATA", "S-TOKEN-ID"} {
+	for _, secret := range []string{"S-CRED-DATA", "S-TOKEN-ID", "S-CLAIM", "S-SIGNED-JWT"} {
 		if strings.Contains(out, secret) {
 			t.Errorf("%s written in clear: %s", secret, out)
 		}
@@ -242,5 +274,80 @@ func TestJSONFormatFor_NoKeyOmitsOneConditionInput(t *testing.T) {
 	out := formatBoth(t, format, entry)
 	if strings.Contains(out, "S-INPUT") || !strings.Contains(out, "visible") {
 		t.Errorf("want only agent.metadata.env omitted: %s", out)
+	}
+}
+
+// A signed JWT is never written in clear, whatever a device's paths say: a
+// device with a key writes its hash, the one audit-hash computes, and one
+// without a key writes nothing of it. No salt path, omit path or salt function
+// of a caller's changes that, and nothing else that prints an entry prints the
+// JWT either.
+func TestAssertionToken_NeverInClear(t *testing.T) {
+	ctx := context.Background()
+	const jwt = "eyJhbGciOiJSUzI1NiJ9.S-NEVER-IN-CLEAR.c2ln"
+	entry := gatewayAssertionEntry()
+	entry.Assertion.Token = opaque.New(jwt)
+	hash, _ := NewHMACer(goldenKey).Salt(ctx, jwt)
+
+	var out strings.Builder
+	for _, key := range []string{goldenKey, ""} {
+		for _, salt := range [][]string{nil, acceptedSaltPaths, {"assertion.token_hmac"}} {
+			for _, omit := range [][]string{nil, {"assertion.claims"}, {"assertion.token_hmac"}, {"assertion"}} {
+				config := map[string]any{"salt_fields": salt, "omit_fields": omit}
+				if key != "" {
+					config["hmac_key"] = key
+				}
+				conf, err := mapToFileDeviceConfig(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				format, _ := jsonFormatFor(conf)
+				line, err := format.FormatAssertion(ctx, entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out.Write(line)
+
+				omitted := slices.Contains(omit, "assertion") || slices.Contains(omit, "assertion.token_hmac")
+				if got, want := strings.Contains(string(line), hash), key != "" && !omitted; got != want {
+					t.Errorf("key %v, salt %q, omit %q: hash written %v, want %v: %s", key != "", salt, omit, got, want, line)
+				}
+			}
+		}
+	}
+
+	// Formats the factory never builds: with no way to salt, and with a salt
+	// function of the caller's, which is never handed the JWT.
+	var handed []string
+	saltFn := func(_ context.Context, v string) (string, error) {
+		handed = append(handed, v)
+		return "salted", nil
+	}
+	for _, format := range []*JSONFormat{
+		NewJSONFormat(),
+		NewJSONFormat(WithSaltFunc(saltFn), WithSaltFields(acceptedSaltPaths)),
+	} {
+		line, err := format.FormatAssertion(ctx, entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(line)
+	}
+	if slices.Contains(handed, jwt) {
+		t.Error("a salt function was handed the JWT")
+	}
+
+	// Everything else that prints an entry.
+	fmt.Fprintf(&out, "%v %+v %#v %v %+v %#v %s", entry, entry, entry, *entry.Assertion, *entry.Assertion, *entry.Assertion, entry.Assertion.Token)
+	b, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Write(b)
+	slog.New(slog.NewJSONHandler(&out, nil)).Info("entry", "entry", entry, "assertion", *entry.Assertion)
+	slog.New(slog.NewTextHandler(&out, nil)).Info("entry", "assertion", *entry.Assertion)
+
+	if strings.Contains(out.String(), "S-NEVER-IN-CLEAR") {
+		t.Errorf("the JWT was written in clear:\n%s", out.String())
 	}
 }
