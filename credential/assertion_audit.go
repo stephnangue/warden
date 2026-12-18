@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 
 	metrics "github.com/hashicorp/go-metrics/compat"
 
@@ -154,7 +156,8 @@ func NewAssertionGate(rec AssertionRecorder, log *logger.GatedLogger) *Assertion
 
 // Release records a's entry, then returns the JWT. ctx says whose JWT it is:
 // the request WithAssertionOrigin attached, or, with none, the trigger
-// WithAssertionTrigger named.
+// WithAssertionTrigger named. The id of a JWT it returns is noted on the
+// scope ctx carries.
 //
 // A JWT is returned only if a device took its entry; otherwise Release returns
 // ErrAssertionNotRecorded and no JWT. The one exception is a JWT signed with no
@@ -192,6 +195,10 @@ func (g *AssertionGate) Release(ctx context.Context, a *SignedAssertion) (string
 			)
 		}
 		g.countUnrecorded(a.Trigger)
+	}
+	// An entry that could not be built has no id to name.
+	if id != "" {
+		NoteAssertions(ctx, id)
 	}
 	return opaque.Reveal(a.JWT), nil
 }
@@ -233,4 +240,86 @@ func WithAssertionTrigger(ctx context.Context, trigger string) context.Context {
 func AssertionTrigger(ctx context.Context) string {
 	t, _ := ctx.Value(assertionTriggerKey{}).(string)
 	return t
+}
+
+// AssertionScope collects the ids of the JWTs signed to obtain one result, a
+// credential or a chained secret, in the order the work used them. Release notes
+// each JWT it hands out on the scope its context carries.
+//
+// A scope is written only by the call chain that opened it. A result that
+// crosses a flight or a cache carries its ids with it, and whoever reads the
+// result notes them on its own scope: a flight's goroutine never writes into
+// the scope of a request that joined it.
+type AssertionScope struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+// assertionScopeKey is the context key of the scope signed JWTs are noted on.
+type assertionScopeKey struct{}
+
+// WithAssertionScope returns ctx carrying a new scope, on which the JWTs signed
+// under ctx are noted in place of any scope ctx carried before.
+func WithAssertionScope(ctx context.Context) (context.Context, *AssertionScope) {
+	s := &AssertionScope{}
+	return context.WithValue(ctx, assertionScopeKey{}, s), s
+}
+
+// assertionScope returns the scope ctx carries, or nil.
+func assertionScope(ctx context.Context) *AssertionScope {
+	s, _ := ctx.Value(assertionScopeKey{}).(*AssertionScope)
+	return s
+}
+
+// NoteAssertions notes ids on the scope ctx carries. With no scope, they are
+// noted nowhere: nothing collects what is signed there.
+func NoteAssertions(ctx context.Context, ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
+	s := assertionScope(ctx)
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.ids = append(s.ids, ids...)
+	s.mu.Unlock()
+}
+
+// IDs returns the ids noted so far, nil for none. The slice is the caller's: a
+// later note or Rewind leaves it as it is.
+func (s *AssertionScope) IDs() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ids) == 0 {
+		return nil
+	}
+	return slices.Clone(s.ids)
+}
+
+// Mark returns how many ids the scope holds, for Rewind. A nil scope holds none.
+func (s *AssertionScope) Mark() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.ids)
+}
+
+// Rewind forgets the ids noted since mark. A unit of work that is retried
+// takes a mark before its first attempt and rewinds to it before each retry:
+// what an attempt signed obtained nothing the result holds.
+func (s *AssertionScope) Rewind(mark int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mark >= 0 && mark < len(s.ids) {
+		s.ids = s.ids[:mark]
+	}
 }

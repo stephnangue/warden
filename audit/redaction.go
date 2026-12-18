@@ -55,6 +55,7 @@ const (
 	fCredentialSourceType
 	fCredentialSpecName
 	fCredentialRevocable
+	fCredentialAssertionIDs
 
 	// AuthResult.
 	fAuthResultTokenType
@@ -164,16 +165,17 @@ var fieldNames = [numFields]string{
 	fResponseAuthResult:    "auth_result",
 	fResponseUpstreamURL:   "upstream_url",
 
-	fCredentialID:         "credential_id",
-	fCredentialType:       "type",
-	fCredentialCategory:   "category",
-	fCredentialLeaseTTL:   "lease_ttl",
-	fCredentialLeaseID:    "lease_id",
-	fCredentialTokenID:    "token_id",
-	fCredentialSourceName: "source_name",
-	fCredentialSourceType: "source_type",
-	fCredentialSpecName:   "spec_name",
-	fCredentialRevocable:  "revocable",
+	fCredentialID:           "credential_id",
+	fCredentialType:         "type",
+	fCredentialCategory:     "category",
+	fCredentialLeaseTTL:     "lease_ttl",
+	fCredentialLeaseID:      "lease_id",
+	fCredentialTokenID:      "token_id",
+	fCredentialSourceName:   "source_name",
+	fCredentialSourceType:   "source_type",
+	fCredentialSpecName:     "spec_name",
+	fCredentialRevocable:    "revocable",
+	fCredentialAssertionIDs: "assertion_ids",
 
 	fAuthResultTokenType:   "token_type",
 	fAuthResultPrincipalID: "principal_id",
@@ -249,7 +251,7 @@ type fieldGroup struct{ first, last field }
 var (
 	requestFields    = fieldGroup{fRequestID, fRequestTransparent}
 	responseFields   = fieldGroup{fResponseStatusCode, fResponseUpstreamURL}
-	credentialFields = fieldGroup{fCredentialID, fCredentialRevocable}
+	credentialFields = fieldGroup{fCredentialID, fCredentialAssertionIDs}
 	authResultFields = fieldGroup{fAuthResultTokenType, fAuthResultTokenTTL}
 	authFields       = fieldGroup{fAuthTokenID, fAuthDiscovery}
 	policyFields     = fieldGroup{fPolicyAllowed, fPolicyCondition}

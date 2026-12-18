@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stephnangue/warden/helper/opaque"
@@ -20,19 +21,30 @@ import (
 type mockChainedDriver struct {
 	driverType    string
 	mintFromCalls atomic.Int32
-	lastMaterial  SecretMaterial
+	// mu guards the write of lastMaterial by consumers minting at once; tests
+	// read it once their mints have returned.
+	mu           sync.Mutex
+	lastMaterial SecretMaterial
 	// rejectIf, when set and returning true for the handed material, makes MintFromSecret
 	// fail with ErrChainedSecretRejected (simulating a downstream rejecting a stale secret).
 	rejectIf func(SecretMaterial) bool
+	// signs, when set, runs at the start of each MintFromSecret, as a driver that
+	// signs a JWT for its exchange would.
+	signs func(ctx context.Context)
 }
 
 func (d *mockChainedDriver) MintCredential(_ context.Context, _ *CredSpec) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
 	return nil, nil, 0, "", fmt.Errorf("mockChainedDriver: direct mint not supported")
 }
 
-func (d *mockChainedDriver) MintFromSecret(_ context.Context, _ *CredSpec, material SecretMaterial) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
+func (d *mockChainedDriver) MintFromSecret(ctx context.Context, _ *CredSpec, material SecretMaterial) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
 	d.mintFromCalls.Add(1)
+	d.mu.Lock()
 	d.lastMaterial = material
+	d.mu.Unlock()
+	if d.signs != nil {
+		d.signs(ctx)
+	}
 	if d.rejectIf != nil && d.rejectIf(material) {
 		return nil, nil, 0, "", fmt.Errorf("downstream rejected the secret: %w", ErrChainedSecretRejected)
 	}
@@ -649,6 +661,147 @@ func TestChaining_SignedAssertionCarriesTheStartersOrigin(t *testing.T) {
 			assert.Zero(t, env.exchangeDriver.mintCalls.Load(), "the referenced spec is not minted with an unrecorded JWT")
 		})
 	}
+}
+
+// signingAgent is a caller whose referenced spec is minted with a JWT signed
+// for it: each fetch of the secret signs one more, noted as inner-1, inner-2…,
+// and the secret it obtains names that JWT. Every session of the agent shares
+// one cached secret.
+func signingAgent(tokenID string, signed *atomic.Int32) Caller {
+	return Caller{
+		TokenID:  tokenID,
+		TokenTTL: time.Hour,
+		ResolveInputs: func(_ context.Context, _ string) (*ExchangeInputs, error) {
+			return &ExchangeInputs{
+				SubjectCacheIdentity: "wid:ns1:auth_jwt_1:agent-7",
+				ResolveSubjectToken: func(ctx context.Context) (string, error) {
+					id := fmt.Sprintf("inner-%d", signed.Add(1))
+					NoteAssertions(ctx, id)
+					return id, nil
+				},
+			}, nil
+		},
+	}
+}
+
+// A consumer's credential names the JWTs signed to fetch its secret: fetched
+// for it with no secret cache, fetched for another consumer and served from
+// the secret cache, or fetched by another consumer whose fetch it joined.
+func TestChaining_CredentialNamesTheAssertionsItsSecretWasFetchedWith(t *testing.T) {
+	// withConsumers adds the referenced spec and two consumers of it with cfg.
+	withConsumers := func(env *chainingEnv, cfg map[string]string) {
+		cfg[ConfigSecretSpec] = "exchange-secret"
+		env.store.AddSpec(&CredSpec{Name: "exchange-secret", Type: TypeVaultToken, Source: "exchangesource", Config: NewConfig(map[string]string{})})
+		env.store.AddSpec(&CredSpec{Name: "consumer1", Type: TypeVaultToken, Source: "consumersource", Config: NewConfig(cfg)})
+		env.store.AddSpec(&CredSpec{Name: "consumer2", Type: TypeVaultToken, Source: "consumersource", Config: NewConfig(cfg)})
+	}
+	ctx := createNamespaceContext()
+
+	t.Run("no secret cache", func(t *testing.T) {
+		env := newChainingEnv(t)
+		withConsumers(env, map[string]string{})
+		var signed atomic.Int32
+		for i, consumer := range []string{"consumer1", "consumer2"} {
+			cred, err := env.manager.IssueCredential(ctx, signingAgent("session-a", &signed), consumer, nil)
+			require.NoError(t, err)
+			assert.Equal(t, []string{fmt.Sprintf("inner-%d", i+1)}, cred.AssertionIDs, "fetched for this mint alone")
+		}
+	})
+
+	t.Run("served from the secret cache", func(t *testing.T) {
+		env := newChainingEnv(t)
+		withConsumers(env, map[string]string{ConfigSecretCacheTTL: "30m"})
+		var signed atomic.Int32
+		fresh, err := env.manager.IssueCredential(ctx, signingAgent("session-a", &signed), "consumer1", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"inner-1"}, fresh.AssertionIDs, "fetched for this mint")
+		env.manager.secretCache.Wait()
+
+		cached, err := env.manager.IssueCredential(ctx, signingAgent("session-b", &signed), "consumer2", nil)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), env.exchangeDriver.mintCalls.Load(), "precondition: the secret cache served the second consumer")
+		assert.Equal(t, int32(1), signed.Load(), "nothing signed for a cached secret")
+		assert.Equal(t, []string{"inner-1"}, cached.AssertionIDs, "the cached secret names the JWT it was fetched with")
+	})
+
+	t.Run("joined another consumer's fetch", func(t *testing.T) {
+		// In a bubble, synctest.Wait returns only once the second consumer waits
+		// on the first one's fetch: it joined, rather than arriving after and
+		// reading the secret cache.
+		synctest.Test(t, func(t *testing.T) {
+			env := newChainingEnv(t)
+			defer env.manager.Stop()
+			withConsumers(env, map[string]string{ConfigSecretCacheTTL: "30m"})
+			release := make(chan struct{})
+			var signed atomic.Int32
+			agent := func(tokenID string) Caller {
+				c := signingAgent(tokenID, &signed)
+				resolve := c.ResolveInputs
+				c.ResolveInputs = func(ctx context.Context, spec string) (*ExchangeInputs, error) {
+					in, err := resolve(ctx, spec)
+					if err != nil {
+						return nil, err
+					}
+					sign := in.ResolveSubjectToken
+					in.ResolveSubjectToken = func(ctx context.Context) (string, error) {
+						<-release
+						return sign(ctx)
+					}
+					return in, nil
+				}
+				return c
+			}
+
+			served := make(chan *Credential, 2)
+			for i, consumer := range []string{"consumer1", "consumer2"} {
+				go func() {
+					cred, err := env.manager.IssueCredential(ctx, agent(fmt.Sprintf("session-%d", i)), consumer, nil)
+					assert.NoError(t, err)
+					served <- cred
+				}()
+			}
+			synctest.Wait()
+			close(release)
+
+			for range 2 {
+				cred := <-served
+				require.NotNil(t, cred)
+				assert.Equal(t, []string{"inner-1"}, cred.AssertionIDs)
+			}
+			assert.Equal(t, int32(1), signed.Load(), "precondition: one fetch, the other consumer joined it")
+			assert.Equal(t, int32(1), env.exchangeDriver.mintCalls.Load())
+		})
+	})
+}
+
+// A cached secret the consumer's upstream rejects obtained nothing: neither
+// the JWTs it was fetched with nor the one the rejected attempt signed are
+// the credential's. Only the refetch and the attempt that succeeded are.
+func TestChaining_RetryDropsTheStaleSecretsAssertions(t *testing.T) {
+	env := newChainingEnv(t)
+	cfg := map[string]string{ConfigSecretSpec: "exchange-secret", ConfigSecretCacheTTL: "30m"}
+	env.store.AddSpec(&CredSpec{Name: "exchange-secret", Type: TypeVaultToken, Source: "exchangesource", Config: NewConfig(map[string]string{})})
+	env.store.AddSpec(&CredSpec{Name: "consumer1", Type: TypeVaultToken, Source: "consumersource", Config: NewConfig(cfg)})
+	env.store.AddSpec(&CredSpec{Name: "consumer2", Type: TypeVaultToken, Source: "consumersource", Config: NewConfig(cfg)})
+
+	var signed atomic.Int32
+	ctx := createNamespaceContext()
+	_, err := env.manager.IssueCredential(ctx, signingAgent("session-a", &signed), "consumer1", nil)
+	require.NoError(t, err)
+	env.manager.secretCache.Wait()
+
+	// The secret fetched with inner-1 is now stale upstream.
+	var attempts atomic.Int32
+	env.consumerDriver.signs = func(ctx context.Context) {
+		NoteAssertions(ctx, fmt.Sprintf("consumer-attempt-%d", attempts.Add(1)))
+	}
+	env.consumerDriver.rejectIf = func(m SecretMaterial) bool { return m.Secret() == "SECRET-inner-1" }
+
+	cred, err := env.manager.IssueCredential(ctx, signingAgent("session-b", &signed), "consumer2", nil)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), env.exchangeDriver.mintCalls.Load(), "precondition: the stale secret was refetched")
+	assert.Equal(t, "consumer-token:SECRET-inner-2", cred.Data["token"])
+	assert.Equal(t, []string{"inner-2", "consumer-attempt-2"}, cred.AssertionIDs)
 }
 
 // TestChaining_RefusedInputsNeverReachSharedCache pins the ordering an assertion
