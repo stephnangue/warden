@@ -10,6 +10,7 @@ import (
 	metrics "github.com/hashicorp/go-metrics/compat"
 
 	"github.com/stephnangue/warden/helper/opaque"
+	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -214,26 +215,35 @@ func (g *AssertionGate) Release(ctx context.Context, a *SignedAssertion) (string
 type BoundGate struct {
 	gate   *AssertionGate
 	source string
+	ns     *namespace.Namespace
 }
 
 // Bind returns a gate that records every JWT released through it as signed
-// for source. A nil gate binds to a nil BoundGate, which releases nothing.
-func (g *AssertionGate) Bind(source string) *BoundGate {
+// for source, which lives in ns. A nil gate binds to a nil BoundGate, which
+// releases nothing.
+func (g *AssertionGate) Bind(source string, ns *namespace.Namespace) *BoundGate {
 	if g == nil {
 		return nil
 	}
-	return &BoundGate{gate: g, source: source}
+	return &BoundGate{gate: g, source: source, ns: ns}
 }
 
 // Release is AssertionGate.Release, for a JWT signed for the bound source
-// unless a names another. A nil BoundGate records nothing and returns no JWT:
-// a driver built without a gate fails loudly.
+// unless a names another. A signing whose context carries no namespace, such
+// as a driver's check that takes no context, is signed in the source's. A nil
+// BoundGate records nothing and returns no JWT: a driver built without a gate
+// fails loudly.
 func (b *BoundGate) Release(ctx context.Context, a *SignedAssertion) (string, error) {
 	if b == nil {
 		return "", fmt.Errorf("%w: the driver was built without a gate to the audit devices", ErrAssertionNotRecorded)
 	}
 	if a.SourceName == "" {
 		a.SourceName = b.source
+	}
+	if b.ns != nil {
+		if ns, err := namespace.FromContext(ctx); err != nil || ns == nil {
+			ctx = namespace.ContextWithNamespace(ctx, b.ns)
+		}
 	}
 	return b.gate.Release(ctx, a)
 }
@@ -286,6 +296,20 @@ func AssertionTrigger(ctx context.Context) string {
 	return t
 }
 
+// SigningClass names, for the key of a flight whose work may sign, the callers
+// that may share it: those whose ctx carries a request, for whom signing fails
+// closed, or those whose ctx carries none, for whom it is best effort. The work
+// signs for the caller that starts it, so a caller joining a flight of the other
+// class would get an answer its own signing would not have given it: background
+// work refused for a request's audit, or a request served a token obtained with
+// a JWT sent unrecorded.
+func SigningClass(ctx context.Context) string {
+	if AssertionOrigin(ctx) != nil {
+		return "request"
+	}
+	return "background"
+}
+
 // AssertionScope collects the ids of the JWTs signed to obtain one result, a
 // credential or a chained secret, in the order the work used them. Release notes
 // each JWT it hands out on the scope its context carries.
@@ -314,6 +338,14 @@ type assertionScopeKey struct{}
 func WithAssertionScope(ctx context.Context, spec string) (context.Context, *AssertionScope) {
 	s := &AssertionScope{spec: spec}
 	return context.WithValue(ctx, assertionScopeKey{}, s), s
+}
+
+// WithChildScope returns ctx carrying a new scope for work a flight shares
+// among its callers: it is for the spec of the scope ctx carries, "" with
+// none, and holds none of its ids. The flight's work signs under it and
+// returns its IDs with its result, for each caller to note on its own scope.
+func WithChildScope(ctx context.Context) (context.Context, *AssertionScope) {
+	return WithAssertionScope(ctx, AssertionScopeFrom(ctx).Spec())
 }
 
 // AssertionScopeFrom returns the scope ctx carries, or nil. A unit of work that

@@ -308,7 +308,9 @@ type RotationManager struct {
 // NewRotationManager creates a new rotation manager.
 // Call Start() to begin the tick loop after any configuration (e.g. tickInterval).
 func NewRotationManager(core *Core, log *logger.GatedLogger, storage sdklogical.Storage) *RotationManager {
-	ctx, cancel := context.WithCancel(context.Background())
+	// Every stage runs under this context, with no request: a JWT a driver signs
+	// to rotate is recorded as signed for a rotation.
+	ctx, cancel := context.WithCancel(credential.WithAssertionTrigger(context.Background(), credential.TriggerRotation))
 
 	workerCount := RotationWorkerCount
 	hclogLogger := logger.NewHCLogAdapter(log.WithSubsystem("manager"))
@@ -866,7 +868,7 @@ func (m *RotationManager) prepareSource(entry *RotationEntry) (staged *stagedRot
 	if err != nil {
 		return nil, fmt.Errorf("failed to get namespace for entry: %w", err)
 	}
-	ctx = namespace.ContextWithNamespace(ctx, ns)
+	ctx = entryContext(ctx, entry, ns)
 
 	if m.core == nil || m.core.credConfigStore == nil {
 		return nil, fmt.Errorf("credential config store not available")
@@ -1029,7 +1031,7 @@ func (m *RotationManager) activateSourceInline(ctx context.Context, entry *Rotat
 	}
 
 	// CLEANUP (non-fatal)
-	cleanupCtx, cleanupCancel := context.WithTimeout(m.quitCtx, StageTimeout)
+	cleanupCtx, cleanupCancel := m.cleanupContext(ctx)
 	defer cleanupCancel()
 	m.performCleanupWithRetry(cleanupCtx, entry, rotatable, cleanupConfig)
 
@@ -1077,7 +1079,7 @@ func (m *RotationManager) activateSource(entry *RotationEntry) error {
 	if err != nil {
 		return fmt.Errorf("failed to get namespace: %w", err)
 	}
-	ctx = namespace.ContextWithNamespace(ctx, ns)
+	ctx = entryContext(ctx, entry, ns)
 
 	source, err := m.core.credConfigStore.GetSource(ctx, entry.SourceName)
 	if err != nil {
@@ -1130,7 +1132,7 @@ func (m *RotationManager) activateSource(entry *RotationEntry) error {
 	}
 
 	// CLEANUP (non-fatal)
-	cleanupCtx, cleanupCancel := context.WithTimeout(m.quitCtx, StageTimeout)
+	cleanupCtx, cleanupCancel := m.cleanupContext(ctx)
 	defer cleanupCancel()
 	m.performCleanupWithRetry(cleanupCtx, entry, rotatable, cleanupConfig)
 
@@ -1152,7 +1154,7 @@ func (m *RotationManager) prepareSpec(entry *RotationEntry) (staged *stagedRotat
 	if err != nil {
 		return nil, fmt.Errorf("failed to get namespace for entry: %w", err)
 	}
-	ctx = namespace.ContextWithNamespace(ctx, ns)
+	ctx = entryContext(ctx, entry, ns)
 
 	if m.core == nil || m.core.credConfigStore == nil {
 		return nil, fmt.Errorf("credential config store not available")
@@ -1243,7 +1245,7 @@ func (m *RotationManager) activateSpecInline(ctx context.Context, entry *Rotatio
 	}
 
 	// CLEANUP (non-fatal)
-	cleanupCtx, cleanupCancel := context.WithTimeout(m.quitCtx, StageTimeout)
+	cleanupCtx, cleanupCancel := m.cleanupContext(ctx)
 	defer cleanupCancel()
 	m.performSpecCleanupWithRetry(cleanupCtx, entry, specRotatable, cleanupConfig)
 
@@ -1268,7 +1270,7 @@ func (m *RotationManager) activateSpec(entry *RotationEntry) error {
 	if err != nil {
 		return fmt.Errorf("failed to get namespace: %w", err)
 	}
-	ctx = namespace.ContextWithNamespace(ctx, ns)
+	ctx = entryContext(ctx, entry, ns)
 
 	spec, err := m.core.credConfigStore.GetSpec(ctx, entry.SpecName)
 	if err != nil {
@@ -1315,7 +1317,7 @@ func (m *RotationManager) activateSpec(entry *RotationEntry) error {
 	}
 
 	// CLEANUP (non-fatal)
-	cleanupCtx, cleanupCancel := context.WithTimeout(m.quitCtx, StageTimeout)
+	cleanupCtx, cleanupCancel := m.cleanupContext(ctx)
 	defer cleanupCancel()
 	m.performSpecCleanupWithRetry(cleanupCtx, entry, specRotatable, cleanupConfig)
 
@@ -1454,6 +1456,9 @@ func (m *RotationManager) discardEntryStaged(ctx context.Context, entry *Rotatio
 		m.logUndiscarded(entry, newConfig, "credential subsystem not available")
 		return
 	}
+	// What the discard signs is signed for the entry's spec, whether an
+	// operator's write or the manager itself discards.
+	ctx, _ = credential.WithAssertionScope(ctx, entry.SpecName)
 
 	stored, err := m.targetConfig(ctx, entry)
 	if err != nil {
@@ -1691,9 +1696,28 @@ func (m *RotationManager) retryFailedCleanups() {
 			default:
 			}
 
-			ctx := m.quitCtx
-			nsObj := &namespace.Namespace{UUID: pending.Namespace}
-			ctx = namespace.ContextWithNamespace(ctx, nsObj)
+			// The whole namespace, not just its UUID: drivers are keyed by its
+			// id, and what the cleanup signs is recorded under it.
+			nsObj, err := m.namespaceByUUID(m.quitCtx, pending.Namespace)
+			if errors.Is(err, ErrNamespaceNotFound) {
+				// Deleting a namespace deletes its pending cleanups, but one
+				// persisted by a cleanup that was running then outlives it.
+				m.storage.Delete(context.Background(), path)
+				abandoned++
+				m.log.Error("cleanup abandoned, namespace no longer exists; delete the credential at the provider",
+					logger.String("source", pending.SourceName),
+					logger.String("credential", credentialHint(pending.CleanupConfig)))
+				continue
+			}
+			if err != nil {
+				// A failed lookup says nothing about the namespace; try again
+				// at the next retry.
+				m.log.Warn("cleanup retry skipped: namespace lookup failed",
+					logger.String("source", pending.SourceName),
+					logger.Err(err))
+				continue
+			}
+			ctx := namespace.ContextWithNamespace(m.quitCtx, nsObj)
 
 			// A discard can only be done by a driver still holding the
 			// credential the staged one was to replace. Once the source's
@@ -1757,7 +1781,8 @@ func (m *RotationManager) retryFailedCleanups() {
 			pending.Attempts++
 			pending.LastAttempt = time.Now()
 
-			if err := cleanup(ctx, pending.CleanupConfig); err == nil {
+			cleanupCtx, _ := credential.WithAssertionScope(ctx, pending.SpecName)
+			if err := cleanup(cleanupCtx, pending.CleanupConfig); err == nil {
 				m.storage.Delete(context.Background(), path)
 				succeeded++
 				m.log.Info("pending cleanup succeeded",
@@ -2042,7 +2067,13 @@ func (m *RotationManager) buildEntryKey(entry *RotationEntry) string {
 
 // getNamespaceFromEntry retrieves the namespace for a rotation entry.
 func (m *RotationManager) getNamespaceFromEntry(ctx context.Context, entry *RotationEntry) (*namespace.Namespace, error) {
-	if entry.Namespace == "" {
+	return m.namespaceByUUID(ctx, entry.Namespace)
+}
+
+// namespaceByUUID resolves the namespace an entry or a pending cleanup names
+// by UUID; an empty UUID is the root.
+func (m *RotationManager) namespaceByUUID(ctx context.Context, uuid string) (*namespace.Namespace, error) {
+	if uuid == "" {
 		return namespace.RootNamespace, nil
 	}
 
@@ -2050,15 +2081,36 @@ func (m *RotationManager) getNamespaceFromEntry(ctx context.Context, entry *Rota
 		return namespace.RootNamespace, nil
 	}
 
-	ns, err := m.core.namespaceStore.GetNamespace(ctx, entry.Namespace)
+	ns, err := m.core.namespaceStore.GetNamespace(ctx, uuid)
 	if err != nil {
-		return nil, fmt.Errorf("failed to lookup namespace %s: %w", entry.Namespace, err)
+		return nil, fmt.Errorf("failed to lookup namespace %s: %w", uuid, err)
 	}
 	if ns == nil {
-		return nil, fmt.Errorf("namespace %s not found", entry.Namespace)
+		return nil, fmt.Errorf("%q: %w", uuid, ErrNamespaceNotFound)
 	}
 
 	return ns, nil
+}
+
+// entryContext puts the entry's namespace on ctx and opens the assertion scope
+// of the spec it rotates, if any: a JWT a driver signs for the entry is
+// recorded under both.
+func entryContext(ctx context.Context, entry *RotationEntry, ns *namespace.Namespace) context.Context {
+	ctx, _ = credential.WithAssertionScope(namespace.ContextWithNamespace(ctx, ns), entry.SpecName)
+	return ctx
+}
+
+// cleanupContext gives the cleanup that follows a stage its own StageTimeout.
+// It keeps the stage's values (its namespace, the spec its signing is recorded
+// under, the rotation trigger) but not the stage's deadline, which the prepare
+// and commit may have mostly spent. Stopping the manager still cancels it.
+func (m *RotationManager) cleanupContext(stage context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(stage), StageTimeout)
+	stop := context.AfterFunc(m.quitCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // signalDone sends a signal on the rotationDoneCh for testing.

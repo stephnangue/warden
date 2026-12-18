@@ -11,6 +11,7 @@ import (
 	"time"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
@@ -167,6 +168,62 @@ func TestExpirationManager_RevokesOnlyOnceStarted(t *testing.T) {
 		t.Fatal("the queued revocation did not run once the manager started")
 	}
 	assert.Equal(t, int64(0), m.GetPendingCount())
+}
+
+// revokingSigner signs a client assertion through its gate to revoke a lease,
+// as a driver that authenticates to its upstream to revoke would.
+type revokingSigner struct{ signingDriver }
+
+func (d *revokingSigner) Revoke(ctx context.Context, _ string) error {
+	_, err := signClientAssertionFor(ctx, d.gate)
+	return err
+}
+
+// revokingFactory builds revokingSigners with the gate the registry hands it.
+type revokingFactory struct{ signingFactory }
+
+func (f revokingFactory) CreateWithGate(_ context.Context, _ credential.Config, _ *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
+	return &revokingSigner{signingDriver{typ: f.Type(), gate: gate}}, nil
+}
+
+// What a driver signs to revoke an expired credential is recorded for no
+// request, as signed for the revocation, in the credential's namespace. One no
+// audit device takes is sent all the same: the revocation completes.
+func TestExpirationManager_RecordsWhatRevocationSigns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"recorded", nil},
+		{"no device took it", errors.New("device down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := createTestCore(t)
+			require.NoError(t, c.credentialDriverRegistry.RegisterFactory(revokingFactory{newSigningFactory("revoking", false, false)}))
+			require.NoError(t, c.credConfigStore.CreateSource(rootCtx(), &credential.CredSource{Name: "revoker", Type: "revoking"}))
+			rec := &assertionAudit{ok: tc.err == nil, err: tc.err}
+			c.auditManager = rec
+
+			log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+			m := NewExpirationManager(c, log, nil)
+			m.Start()
+			defer m.Stop()
+			require.NoError(t, m.RegisterCredential(rootCtx(), "cred-1", "root:cred-1", 10*time.Millisecond,
+				"lease-1", "revoker", "revoking", "api", true))
+			select {
+			case <-m.revocationDoneCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the expired credential was not revoked")
+			}
+
+			entries := rec.recorded()
+			require.Len(t, entries, 1)
+			assert.Nil(t, entries[0].Request)
+			assert.Equal(t, credential.TriggerRevocation, entries[0].Assertion.Trigger)
+			assert.Equal(t, "revoker", entries[0].Assertion.SourceName)
+			assert.Equal(t, namespace.RootNamespace.ID, entries[0].Assertion.NamespaceID)
+		})
+	}
 }
 
 // An unseal that fails stops a manager it never started: Stop returns, and

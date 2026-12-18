@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -600,8 +602,9 @@ func createTestRotationManagerWithFactory(t *testing.T, factory *mockDriverFacto
 }
 
 // createTestRotationManagerLogging is createTestRotationManagerWithFactory whose
-// rotation manager, when logs is set, writes its warnings and errors to it.
-func createTestRotationManagerLogging(t *testing.T, factory *mockDriverFactory, logs io.Writer) (*RotationManager, context.Context, *Core, func()) {
+// rotation manager, when logs is set, writes its warnings and errors to it. The
+// factory builds the drivers of the source "test-source", of type "mock".
+func createTestRotationManagerLogging(t *testing.T, factory credential.SourceDriverFactory, logs io.Writer) (*RotationManager, context.Context, *Core, func()) {
 	t.Helper()
 
 	core := createTestCore(t)
@@ -772,6 +775,182 @@ func TestRotation_RotatesOnlyOnceStarted(t *testing.T) {
 	rm.Start()
 	waitForRotation(t, rm, 5*time.Second)
 	assert.Equal(t, 1, driver.GetPrepareCount())
+}
+
+// signingSpecRotator signs a client assertion through its gate when it prepares
+// a spec's rotation and when it cleans up after one or discards one, as the
+// Azure driver does to reach Graph. Its rotations activate after
+// activateAfter, at once when it is zero.
+type signingSpecRotator struct {
+	mockSpecRotatableDriver
+	gate          *credential.BoundGate
+	activateAfter time.Duration
+}
+
+func (d *signingSpecRotator) PrepareSpecRotation(ctx context.Context, spec *credential.CredSpec) (map[string]string, map[string]string, time.Duration, error) {
+	if _, err := signClientAssertionFor(ctx, d.gate); err != nil {
+		return nil, nil, 0, err
+	}
+	newConfig, cleanupConfig, _, err := d.mockSpecRotatableDriver.PrepareSpecRotation(ctx, spec)
+	return newConfig, cleanupConfig, d.activateAfter, err
+}
+
+func (d *signingSpecRotator) StagedSpecCleanupConfig(_ context.Context, newConfig map[string]string) (map[string]string, error) {
+	return map[string]string{"discard": newConfig["secret_id"]}, nil
+}
+
+func (d *signingSpecRotator) CleanupSpecRotation(ctx context.Context, cleanupConfig map[string]string) error {
+	if _, err := signClientAssertionFor(ctx, d.gate); err != nil {
+		return err
+	}
+	return d.mockSpecRotatableDriver.CleanupSpecRotation(ctx, cleanupConfig)
+}
+
+// gatingFactory builds its driver with the gate the registry hands it.
+type gatingFactory struct {
+	*mockDriverFactory
+	driver *signingSpecRotator
+}
+
+func (f gatingFactory) CreateWithGate(_ context.Context, _ credential.Config, _ *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
+	f.driver.gate = gate
+	return f.driver, nil
+}
+
+// newSigningSpecRotation returns a rotation manager whose driver is d, and a
+// spec "rot-spec" on "test-source" in ns, registered for rotation in ns and
+// due now. Its core audits through rec.
+func newSigningSpecRotation(t *testing.T, d *signingSpecRotator, rec *assertionAudit, ns *namespace.Namespace) (*RotationManager, *RotationEntry, context.Context, func()) {
+	t.Helper()
+	rm, ctx, core, cleanup := createTestRotationManagerLogging(t, gatingFactory{&mockDriverFactory{}, d}, nil)
+	core.auditManager = rec
+	if ns != namespace.RootNamespace {
+		require.NoError(t, core.namespaceStore.SetNamespace(rootCtx(), ns))
+		ctx = namespace.ContextWithNamespace(context.Background(), ns)
+		require.NoError(t, core.credConfigStore.CreateSource(ctx, &credential.CredSource{
+			Name: "test-source", Type: "mock", Config: credential.NewConfig(map[string]string{"key": "value"}),
+		}))
+	}
+	require.NoError(t, core.credentialTypeRegistry.Register(&testCredentialType{typeName: "rotated_type"}))
+	require.NoError(t, core.credConfigStore.CreateSpec(ctx, &credential.CredSpec{
+		Name: "rot-spec", Type: "rotated_type", Source: "test-source",
+		Config: credential.NewConfig(map[string]string{"key": "value"}),
+	}))
+
+	// Due now, and not again before the test ends.
+	require.NoError(t, rm.RegisterSpec(ctx, "rot-spec", "test-source", time.Hour))
+	v, ok := rm.entries.Load(buildSpecKey(ns.UUID, "rot-spec"))
+	require.True(t, ok)
+	entry := v.(*RotationEntry)
+	entry.mu.Lock()
+	entry.NextAction = time.Now()
+	entry.mu.Unlock()
+	return rm, entry, ctx, cleanup
+}
+
+// What a rotation signs is recorded for no request, as signed for the rotation,
+// for the spec it rotates, in that spec's namespace; what its cleanup signs
+// too. One no audit device takes is sent all the same: the rotation completes.
+func TestRotation_RecordsWhatItSigns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ns   *namespace.Namespace
+		err  error
+	}{
+		{"recorded", namespace.RootNamespace, nil},
+		{"no device took it", namespace.RootNamespace, errors.New("device down")},
+		{"in a child namespace", &namespace.Namespace{Path: "team-a/"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &signingSpecRotator{mockSpecRotatableDriver: mockSpecRotatableDriver{supportsSpecRotation: true}}
+			rec := &assertionAudit{ok: tc.err == nil, err: tc.err}
+			rm, entry, _, cleanup := newSigningSpecRotation(t, driver, rec, tc.ns)
+			defer cleanup()
+			waitForRotation(t, rm, 5*time.Second)
+
+			assert.Equal(t, 1, driver.GetCommitSpecCount(), "the rotation did not complete")
+			assert.Equal(t, 1, driver.GetCleanupSpecCount())
+			assert.Empty(t, entry.GetLastError())
+			entries := rec.recorded()
+			require.Len(t, entries, 2, "the prepare's and the cleanup's")
+			require.NotEmpty(t, tc.ns.ID)
+			for i, e := range entries {
+				assert.Nil(t, e.Request, "entry %d", i)
+				assert.Equal(t, credential.TriggerRotation, e.Assertion.Trigger, "entry %d", i)
+				assert.Equal(t, "rot-spec", e.Assertion.SpecName, "entry %d", i)
+				assert.Equal(t, "test-source", e.Assertion.SourceName, "entry %d", i)
+				assert.Equal(t, tc.ns.ID, e.Assertion.NamespaceID, "entry %d", i)
+			}
+		})
+	}
+}
+
+// What deleting a staged rotation's credential signs is recorded for the spec
+// it was staged for: here for the operator's request that removes the spec.
+func TestRotation_DiscardRecordsWhatItSigns(t *testing.T) {
+	driver := &signingSpecRotator{
+		mockSpecRotatableDriver: mockSpecRotatableDriver{supportsSpecRotation: true},
+		activateAfter:           time.Hour,
+	}
+	rec := &assertionAudit{ok: true}
+	rm, entry, ctx, cleanup := newSigningSpecRotation(t, driver, rec, namespace.RootNamespace)
+	defer cleanup()
+	waitFor(t, "a staged spec rotation", func() bool { return entry.GetState() == StateStaged })
+
+	removal := &audit.LogEntry{Request: &audit.Request{ID: "req-1", Path: "sys/cred/specs/rot-spec"}}
+	require.NoError(t, rm.UnregisterSpec(credential.WithAssertionOrigin(ctx, removal), "rot-spec"))
+
+	assert.Equal(t, 1, driver.GetCleanupSpecCount(), "the staged credential was not discarded")
+	entries := rec.recorded()
+	require.Len(t, entries, 2, "the prepare's and the discard's")
+	assert.Same(t, removal.Request, entries[1].Request)
+	assert.Equal(t, "rot-spec", entries[1].Assertion.SpecName)
+	assert.Equal(t, "test-source", entries[1].Assertion.SourceName)
+}
+
+// A pending cleanup whose namespace no longer exists is dropped at its first
+// retry, not skipped until it ages out.
+func TestRotation_RetriedCleanupOfAGoneNamespaceIsAbandoned(t *testing.T) {
+	driver := &signingSpecRotator{mockSpecRotatableDriver: mockSpecRotatableDriver{supportsSpecRotation: true}}
+	rm, ctx, _, cleanup := createTestRotationManagerLogging(t, gatingFactory{&mockDriverFactory{}, driver}, nil)
+	defer cleanup()
+
+	const gone = "11111111-2222-3333-4444-555555555555"
+	rm.persistFailedCleanup(&RotationEntry{
+		EntryType: EntryTypeSpec, SpecName: "rot-spec", SourceName: "test-source", Namespace: gone,
+	}, cleanupKindCleanup, map[string]string{"old_secret_id": "old"}, "")
+	pending, err := rm.storage.List(ctx, rotationCleanupPath+gone+"/")
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+
+	rm.retryFailedCleanups()
+
+	assert.Zero(t, driver.GetCleanupSpecCount())
+	pending, err = rm.storage.List(ctx, rotationCleanupPath+gone+"/")
+	require.NoError(t, err)
+	assert.Empty(t, pending, "the cleanup of a namespace that is gone is kept for retries")
+}
+
+// A spec's cleanup retried daily signs as the rotation that left it did: for
+// the spec, in its namespace, which the retry knows only by UUID.
+func TestRotation_RetriedCleanupRecordsWhatItSigns(t *testing.T) {
+	driver := &signingSpecRotator{mockSpecRotatableDriver: mockSpecRotatableDriver{supportsSpecRotation: true}}
+	rm, _, core, cleanup := createTestRotationManagerLogging(t, gatingFactory{&mockDriverFactory{}, driver}, nil)
+	defer cleanup()
+	rec := &assertionAudit{ok: true}
+	core.auditManager = rec
+
+	rm.persistFailedCleanup(&RotationEntry{
+		EntryType: EntryTypeSpec, SpecName: "rot-spec", SourceName: "test-source", Namespace: namespace.RootNamespace.UUID,
+	}, cleanupKindCleanup, map[string]string{"old_secret_id": "old"}, "")
+	rm.retryFailedCleanups()
+
+	assert.Equal(t, 1, driver.GetCleanupSpecCount())
+	entries := rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Equal(t, credential.TriggerRotation, entries[0].Assertion.Trigger)
+	assert.Equal(t, "rot-spec", entries[0].Assertion.SpecName)
+	assert.Equal(t, namespace.RootNamespace.ID, entries[0].Assertion.NamespaceID)
 }
 
 // A rotation that changes a key its driver doesn't declare rotation managed is

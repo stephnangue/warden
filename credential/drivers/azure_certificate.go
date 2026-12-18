@@ -39,7 +39,8 @@ func (d *AzureDriver) entraTokenURL(tenantID string) string {
 // certClientAssertion signs a client assertion for clientID at tenantID's token
 // endpoint with the source's certificate: with the key the source holds, or — when
 // the key is held in a KMS — with kms, the signing capability the calling mint
-// fetched through the source's secret_spec.
+// fetched through the source's secret_spec. It returns the assertion once the
+// driver's gate has recorded it, for the request or the trigger ctx names.
 //
 // The certificate's expiry is checked first, so an expired certificate is reported
 // as what it is rather than as Entra's opaque refusal of the assertion.
@@ -72,7 +73,7 @@ func (d *AzureDriver) certClientAssertion(ctx context.Context, tenantID, clientI
 		return "", fmt.Errorf("azure: %w", err)
 	}
 	if !ca.kmsKey() {
-		assertion, err := signCertClientAssertionLocal(ca.key, ca.cert.x5tS256, claims)
+		assertion, err := signCertClientAssertionLocal(ctx, d.gate, ca.key, ca.cert.x5tS256, claims)
 		if err != nil {
 			return "", fmt.Errorf("azure: %w", err)
 		}
@@ -81,7 +82,7 @@ func (d *AzureDriver) certClientAssertion(ctx context.Context, tenantID, clientI
 	if err := d.checkKMSKey(ctx, kms); err != nil {
 		return "", err
 	}
-	assertion, err := signCertClientAssertionWithCapability(ctx, d.capSigners, kms, ca.cert.x5tS256, claims)
+	assertion, err := signCertClientAssertionWithCapability(ctx, d.gate, d.capSigners, kms, ca.cert.x5tS256, claims)
 	if err != nil {
 		return "", fmt.Errorf("azure: %w", err)
 	}

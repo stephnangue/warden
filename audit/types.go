@@ -381,6 +381,11 @@ type Assertion struct {
 	// revocation, a publish, a driver being built.
 	Trigger string `json:"trigger,omitempty"`
 
+	// NamespaceID is the namespace a JWT with no request was signed in, so
+	// that sources of one name in two namespaces are told apart. A JWT
+	// signed for a request is in that request's namespace_id.
+	NamespaceID string `json:"namespace_id,omitempty"`
+
 	// Signer is the key that signed, as the signer names it.
 	Signer Signer `json:"signer"`
 

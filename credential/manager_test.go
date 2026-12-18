@@ -1939,17 +1939,20 @@ func TestManager_IssueCredential_NamesTheAssertionsItSigned(t *testing.T) {
 	})
 }
 
-// assertionRecorder records what it is handed, or refuses it with err. With
-// unbuilt, it refuses it as a recorder that could not build the entry: with
-// no id.
+// assertionRecorder records what it is handed, and the namespace it is handed
+// it in, or refuses it with err. With unbuilt, it refuses it as a recorder
+// that could not build the entry: with no id.
 type assertionRecorder struct {
-	err     error
-	unbuilt bool
-	got     []*SignedAssertion
+	err        error
+	unbuilt    bool
+	got        []*SignedAssertion
+	namespaces []*namespace.Namespace
 }
 
-func (r *assertionRecorder) RecordAssertion(_ context.Context, a *SignedAssertion) (string, error) {
+func (r *assertionRecorder) RecordAssertion(ctx context.Context, a *SignedAssertion) (string, error) {
 	r.got = append(r.got, a)
+	ns, _ := namespace.FromContext(ctx)
+	r.namespaces = append(r.namespaces, ns)
 	if r.unbuilt {
 		return "", r.err
 	}
@@ -2047,7 +2050,7 @@ func TestAssertionGate_Release(t *testing.T) {
 // others. A driver built with no gate signs nothing.
 func TestBoundGate_Release(t *testing.T) {
 	rec := &assertionRecorder{}
-	gate := NewAssertionGate(rec, nil).Bind("idp")
+	gate := NewAssertionGate(rec, nil).Bind("idp", nil)
 	ctx, scope := WithAssertionScope(WithAssertionOrigin(context.Background(), "req-1"), "as-agent")
 
 	jwt, err := gate.Release(ctx, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("client.jwt")})
@@ -2068,7 +2071,42 @@ func TestBoundGate_Release(t *testing.T) {
 	jwt, err = unbound.Release(ctx, &SignedAssertion{JWT: opaque.New("client.jwt")})
 	assert.Empty(t, jwt)
 	assert.ErrorIs(t, err, ErrAssertionNotRecorded)
-	assert.Nil(t, (*AssertionGate)(nil).Bind("idp"), "a registry with no gate binds none")
+	assert.Nil(t, (*AssertionGate)(nil).Bind("idp", nil), "a registry with no gate binds none")
+}
+
+// A JWT a driver signs with no namespace on its context, as a check that takes
+// no context does, is signed in the namespace of the driver's source. A
+// namespace on the context stands.
+func TestBoundGate_ReleaseInTheSourceNamespace(t *testing.T) {
+	teamA := &namespace.Namespace{ID: "ns-team-a", Path: "team-a/"}
+	teamB := &namespace.Namespace{ID: "ns-team-b", Path: "team-b/"}
+	rec := &assertionRecorder{}
+	gate := NewAssertionGate(rec, nil).Bind("idp", teamA)
+	bare := WithAssertionTrigger(context.Background(), TriggerRotation)
+
+	_, err := gate.Release(bare, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("a.jwt")})
+	require.NoError(t, err)
+	_, err = gate.Release(namespace.ContextWithNamespace(bare, teamB), &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("b.jwt")})
+	require.NoError(t, err)
+	_, err = NewAssertionGate(rec, nil).Bind("idp", nil).Release(bare, &SignedAssertion{Kind: AssertionKindClient, JWT: opaque.New("c.jwt")})
+	require.NoError(t, err)
+
+	require.Len(t, rec.namespaces, 3)
+	assert.Same(t, teamA, rec.namespaces[0])
+	assert.Same(t, teamB, rec.namespaces[1])
+	assert.Nil(t, rec.namespaces[2], "a gate bound in no namespace adds none")
+}
+
+// A flight that signs is shared among callers whose signing is audited alike:
+// those with a request, or those with none, whatever their trigger.
+func TestSigningClass(t *testing.T) {
+	rotation := WithAssertionTrigger(context.Background(), TriggerRotation)
+	request := WithAssertionOrigin(rotation, "req-1")
+
+	assert.Equal(t, "request", SigningClass(request))
+	assert.Equal(t, "background", SigningClass(rotation))
+	assert.Equal(t, "background", SigningClass(context.Background()))
+	assert.Equal(t, "background", SigningClass(withoutAssertionOrigin(request)), "a driver build is done for no request")
 }
 
 // A scope collects the ids noted under its context, in order. A scope opened
@@ -2108,6 +2146,15 @@ func TestAssertionScope(t *testing.T) {
 	assert.Empty(t, none.Spec())
 	none.Rewind(0)
 	assert.Nil(t, AssertionScopeFrom(context.Background()))
+
+	// A flight's work signs for its starter's spec, on a scope of its own.
+	flightCtx, child := WithChildScope(ctx)
+	NoteAssertions(flightCtx, "flight")
+	assert.Equal(t, "consumer", child.Spec())
+	assert.Equal(t, []string{"flight"}, child.IDs())
+	assert.Equal(t, []string{"a", "d"}, outer.IDs(), "the flight wrote into its starter's scope")
+	_, orphan := WithChildScope(context.Background())
+	assert.Empty(t, orphan.Spec())
 }
 
 // A signed assertion, printed or encoded any way a log line or a failing test

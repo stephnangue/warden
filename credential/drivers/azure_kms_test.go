@@ -22,6 +22,7 @@ import (
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/types"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -141,6 +142,7 @@ type kmsCertEnv struct {
 	kv    *kvStub
 	cert  testClientCert
 	d     *AzureDriver
+	rec   *gateRecorder // takes the entries of what d signs
 }
 
 func newKMSCertEnv(t *testing.T) *kmsCertEnv {
@@ -152,7 +154,8 @@ func newKMSCertEnv(t *testing.T) *kmsCertEnv {
 	kv := newKVStub(t)
 	kv.put("/secrets/datadog-keys", "dd-value", nil)
 
-	d := newCertDriver(t, map[string]string{
+	rec := &gateRecorder{}
+	d := newGatedCertDriver(t, map[string]string{
 		"auth_method":        azureAuthMethodCertificate,
 		"tenant_id":          testAzureTenant,
 		"client_id":          testAzureClient,
@@ -160,8 +163,8 @@ func newKMSCertEnv(t *testing.T) *kmsCertEnv {
 		"secret_spec":        "entra-signer",
 		"login_endpoint":     entra.URL,
 		"key_vault_endpoint": kv.URL,
-	})
-	return &kmsCertEnv{kms: kms, entra: entra, kv: kv, cert: cert, d: d}
+	}, rec)
+	return &kmsCertEnv{kms: kms, entra: entra, kv: kv, cert: cert, d: d, rec: rec}
 }
 
 // TestAzureKMS_OnBehalfOf is the feature: the app authenticates with an assertion its
@@ -190,23 +193,47 @@ func TestAzureKMS_OnBehalfOf(t *testing.T) {
 	for _, tok := range env.kms.tokens {
 		assert.Equal(t, "hvs.capability", tok, "the store is reached only with the capability's token")
 	}
+
+	// Its entry names the key that signed it, as transit names it, and the
+	// certificate by thumbprint, as its header does.
+	entries := env.rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Equal(t, form.Get("client_assertion"), opaque.Reveal(entries[0].JWT))
+	assert.Equal(t, credential.SignerRef{Backend: "transit", Mount: "transit", Key: "client-assertion", Version: "2"}, entries[0].Signer)
+	assert.Equal(t, "PS256", entries[0].Alg)
+	assert.Equal(t, x5tS256Of(env.cert.leaf), entries[0].X5tS256)
+	assert.Empty(t, entries[0].Kid)
 }
 
+// TestAzureKMS_SecretRead: a secret read through the Key Vault token names the
+// assertion that obtained the token, also when a later read reuses it.
 func TestAzureKMS_SecretRead(t *testing.T) {
 	env := newKMSCertEnv(t)
 
-	data, _, _, _, err := env.d.MintFromSecret(context.Background(), kvSpec(nil), kmsMaterial(env.kms, nil))
+	req := &mintFor{"req-1"}
+	ctx, first := mintContext(req, "kv")
+	data, _, _, _, err := env.d.MintFromSecret(ctx, kvSpec(nil), kmsMaterial(env.kms, nil))
 	require.NoError(t, err)
 	assert.Equal(t, "dd-value", data["value"])
 	verifyCertAssertion(t, env.entra.lastForm(t).Get("client_assertion"), env.cert.leaf)
 	assert.Equal(t, keyVaultResource+".default", env.entra.lastForm(t).Get("scope"))
+	jtis := recordedJTIs(env.rec)
+	require.Len(t, jtis, 1)
+	assert.Equal(t, afterNotedFirst(jtis...), first.IDs())
+	// Signed inside the shared fetch, for the read's request and spec all the same.
+	entry := env.rec.recorded()[0]
+	assert.Same(t, req, entry.Origin)
+	assert.Equal(t, "kv", entry.SpecName)
 
 	// The Key Vault token and the key check are cached: a second read signs nothing.
-	_, _, _, _, err = env.d.MintFromSecret(context.Background(), kvSpec(nil), kmsMaterial(env.kms, nil))
+	ctx, second := mintContext(&mintFor{"req-2"}, "kv")
+	_, _, _, _, err = env.d.MintFromSecret(ctx, kvSpec(nil), kmsMaterial(env.kms, nil))
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, env.entra.calls.Load())
 	assert.EqualValues(t, 1, env.kms.signCalls.Load())
 	assert.EqualValues(t, 1, env.kms.keyReads.Load())
+	assert.Len(t, env.rec.recorded(), 1)
+	assert.Equal(t, afterNotedFirst(jtis...), second.IDs(), "the reused token does not name its assertion")
 }
 
 func TestAzureKMS_Refusals(t *testing.T) {
@@ -359,6 +386,7 @@ func TestAzureKMS_ThroughTheManager(t *testing.T) {
 	require.NoError(t, typeRegistry.Register(types.NewKeyValueCredType()))
 	require.NoError(t, typeRegistry.Register(types.NewAzureBearerTokenCredType()))
 	driverRegistry := credential.NewDriverRegistry(log)
+	driverRegistry.SetAssertionGate(credential.NewAssertionGate(&gateRecorder{}, nil))
 	require.NoError(t, driverRegistry.RegisterFactory(&AzureDriverFactory{}))
 	require.NoError(t, driverRegistry.RegisterFactory(exchangingLocalFactory{&LocalDriverFactory{}}))
 

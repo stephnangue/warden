@@ -11,6 +11,7 @@ import (
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/helper/opaque"
+	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -163,18 +164,22 @@ func TestChainedClientAuthFromMaterial(t *testing.T) {
 }
 
 // gateRecorder takes the entries of the JWTs a driver releases, as an audit device
-// would, and names each by its jti, as core's recorder does. With err set it takes
-// none.
+// would, and names each by its jti, as core's recorder does. It keeps the namespace
+// each was signed in, from which core's recorder takes an entry's namespace_id.
+// With err set it takes none.
 type gateRecorder struct {
-	mu  sync.Mutex
-	err error
-	got []*credential.SignedAssertion
+	mu         sync.Mutex
+	err        error
+	got        []*credential.SignedAssertion
+	namespaces []*namespace.Namespace
 }
 
-func (r *gateRecorder) RecordAssertion(_ context.Context, a *credential.SignedAssertion) (string, error) {
+func (r *gateRecorder) RecordAssertion(ctx context.Context, a *credential.SignedAssertion) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.got = append(r.got, a)
+	ns, _ := namespace.FromContext(ctx)
+	r.namespaces = append(r.namespaces, ns)
 	jti, _ := opaque.Reveal(a.Claims)["jti"].(string)
 	return jti, r.err
 }
@@ -186,7 +191,33 @@ func (r *gateRecorder) recorded() []*credential.SignedAssertion {
 	return slices.Clone(r.got)
 }
 
+// recordedIn returns the namespace each entry taken so far was signed in.
+func (r *gateRecorder) recordedIn() []*namespace.Namespace {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.namespaces)
+}
+
+// refuse makes the recorder take no entry from now on, as when no device is up.
+func (r *gateRecorder) refuse(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
+}
+
 // testGate is a gate bound to the source "test-source" that records through rec.
 func testGate(rec *gateRecorder) *credential.BoundGate {
-	return credential.NewAssertionGate(rec, nil).Bind("test-source")
+	return credential.NewAssertionGate(rec, nil).Bind("test-source", nil)
+}
+
+// buildContext is the context the registry builds a driver in on demand: what
+// the build signs is signed for no request, under driver_build.
+func buildContext() context.Context {
+	return credential.WithAssertionTrigger(context.Background(), credential.TriggerDriverBuild)
+}
+
+// backgroundContext is the context of work done with no request, such as a
+// rotation: what it signs is signed under the rotation trigger.
+func backgroundContext() context.Context {
+	return credential.WithAssertionTrigger(context.Background(), credential.TriggerRotation)
 }
