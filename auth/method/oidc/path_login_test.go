@@ -3,6 +3,7 @@ package oidc
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/api/dpop"
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/logical"
 )
@@ -409,18 +412,72 @@ func TestLogin_PrivateKeyJWT(t *testing.T) {
 	e.mustConfigure(map[string]any{"client_auth": "private_key_jwt", "client_secret": nil, "private_key": keyPEM})
 
 	var gotTokenURL string
-	e.b.newAssertion = func(_ *oidcConfig, tokenURL string) (string, error) {
+	e.b.newAssertion = func(_ *oidcConfig, tokenURL string) (*credential.SignedAssertion, error) {
 		gotTokenURL = tokenURL
-		return "assertion-jwt", nil
+		return fakeAssertion("assertion-jwt"), nil
 	}
+	// The login request core routes the callback with.
+	origin := &struct{ id string }{"login-1"}
+	e.ctx = credential.WithAssertionOrigin(e.ctx, origin)
 	e.tp.SetClientAssertionJWT("assertion-jwt")
 	resp := e.login(personClaims())
 	require.NoError(t, resp.Err)
 	assert.Equal(t, e.tp.Addr()+"/token", gotTokenURL, "the assertion's audience is the token endpoint")
 
+	// The assertion sent was recorded first, for the login request.
+	entries := e.rec.recorded()
+	require.Len(t, entries, 1)
+	assert.Same(t, origin, entries[0].Origin)
+	assert.Equal(t, "assertion-jwt", opaque.Reveal(entries[0].JWT))
+
 	e.tp.SetClientAssertionJWT("another-assertion")
 	resp = e.login(personClaims())
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "the provider refuses an assertion it does not expect")
+}
+
+// fakeAssertion is a client assertion as newAssertion describes one, whose
+// token is jwt.
+func fakeAssertion(jwt string) *credential.SignedAssertion {
+	return &credential.SignedAssertion{
+		Kind:   credential.AssertionKindClient,
+		Signer: credential.SignerRef{Backend: credential.SignerLocal},
+		Alg:    "RS256",
+		Typ:    "JWT",
+		JWT:    opaque.New(jwt),
+		Claims: opaque.New(map[string]any{"jti": "assertion-1"}),
+	}
+}
+
+// A client assertion no audit device recorded is never sent: the login fails as
+// a request no device records, a server error rather than the provider's
+// refusal, and says nothing of why. So does one on a mount built without a gate.
+func TestLogin_PrivateKeyJWT_NotRecorded(t *testing.T) {
+	e := newEnv(t)
+	_, keyPEM, _ := rsaKey(t)
+	e.mustConfigure(map[string]any{"client_auth": "private_key_jwt", "client_secret": nil, "private_key": keyPEM})
+	e.b.newAssertion = func(*oidcConfig, string) (*credential.SignedAssertion, error) {
+		return fakeAssertion("assertion-jwt"), nil
+	}
+	e.tp.SetClientAssertionJWT("assertion-jwt")
+	e.ctx = credential.WithAssertionOrigin(e.ctx, &struct{ id string }{"login-1"})
+
+	e.rec.refuse(errors.New("device down"))
+	resp := e.login(personClaims())
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, errNotRecorded, resp.Err)
+	assert.Nil(t, resp.Auth)
+
+	e.rec.refuse(nil)
+	e.b.gate = nil
+	resp = e.login(personClaims())
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Nil(t, resp.Auth)
+
+	// The provider would have taken it: with a device up again, the login succeeds.
+	e.b.gate = credential.NewAssertionGate(e.rec, nil)
+	resp = e.login(personClaims())
+	require.NoError(t, resp.Err)
+	assert.NotNil(t, resp.Auth)
 }
 
 // Each client_auth sends exactly one client authentication, in the form the
@@ -482,13 +539,15 @@ func TestNewClientAssertion(t *testing.T) {
 	cfg := &oidcConfig{ClientID: testClientID, ClientAuth: clientAuthKeyJWT, PrivateKey: keyPEM,
 		ClientCertificate: certPEM, ClientAssertionKID: "kid-1"}
 	require.NoError(t, cfg.checkClientAuth())
-	raw, err := newClientAssertion(cfg, "https://idp.example/token")
+	a, err := newClientAssertion(cfg, "https://idp.example/token")
 	require.NoError(t, err)
+	raw := opaque.Reveal(a.JWT)
 
 	tok, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.RS256})
 	require.NoError(t, err)
 	assert.Equal(t, "kid-1", tok.Headers[0].KeyID)
 	assert.Equal(t, cfg.x5tS256, tok.Headers[0].ExtraHeaders["x5t#S256"])
+	assert.Equal(t, "JWT", tok.Headers[0].ExtraHeaders[jose.HeaderType])
 	var claims jwt.Claims
 	require.NoError(t, tok.Claims(&key.PublicKey, &claims))
 	assert.Equal(t, testClientID, claims.Issuer)
@@ -496,6 +555,21 @@ func TestNewClientAssertion(t *testing.T) {
 	assert.Equal(t, jwt.Audience{"https://idp.example/token"}, claims.Audience)
 	assert.NotEmpty(t, claims.ID)
 	assert.True(t, claims.Expiry.Time().After(time.Now()))
+
+	// It is described for its entry as it was signed: a client assertion by a
+	// key Warden holds, under the header cap wrote, with the claims cap wrote.
+	assert.Equal(t, credential.AssertionKindClient, a.Kind)
+	assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, a.Signer)
+	assert.Equal(t, "RS256", a.Alg)
+	assert.Equal(t, "kid-1", a.Kid)
+	assert.Equal(t, cfg.x5tS256, a.X5tS256)
+	assert.Equal(t, "JWT", a.Typ)
+	assert.Empty(t, a.SubOf, "the client's own id repeats no field of the request")
+	recorded := opaque.Reveal(a.Claims)
+	assert.Equal(t, claims.ID, recorded["jti"], "the entry's id is the jti cap wrote")
+	assert.Equal(t, testClientID, recorded["sub"])
+	// go-jose writes a single audience as a string.
+	assert.Equal(t, "https://idp.example/token", recorded["aud"])
 }
 
 func TestCheckDistributedClaims(t *testing.T) {

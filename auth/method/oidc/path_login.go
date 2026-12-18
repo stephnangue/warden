@@ -16,7 +16,10 @@ import (
 
 	"github.com/stephnangue/warden/api/dpop"
 	"github.com/stephnangue/warden/auth/helper"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
+	jwtparse "github.com/stephnangue/warden/helper"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -30,6 +33,9 @@ var (
 		"offered none (dpop_jkt): sign in with a current warden CLI, without -no-store, or ask an operator to set " +
 		"dpop_enabled=false on the mount")
 	errKeyNotProven = errors.New("the login's DPoP proof of the key it offered is missing or invalid")
+	// errNotRecorded answers a login whose client assertion no audit device
+	// recorded. What failed goes to the log, not to the caller.
+	errNotRecorded = errors.New("internal error")
 )
 
 // clientAssertionType is the client_assertion_type of a JWT client assertion
@@ -239,6 +245,12 @@ func (b *oidcAuthBackend) handleCallback(ctx context.Context, req *logical.Reque
 	}
 
 	claims, err := b.exchange(ctx, cfg, p, pending, state, code)
+	if errors.Is(err, credential.ErrAssertionNotRecorded) {
+		// The client assertion was signed and not sent: the login is refused as
+		// a request no audit device records is, not as one the provider refused.
+		b.logger.Error("oidc login refused: no audit device recorded its client assertion", logger.Err(err))
+		return internalError(errNotRecorded), nil
+	}
 	if err != nil {
 		b.logger.Warn("oidc login refused", logger.Err(err))
 		return &logical.Response{StatusCode: http.StatusUnauthorized, Err: errLoginRefused}, nil
@@ -330,12 +342,18 @@ func checkLoginProof(req *logical.Request, jkt string, now time.Time) error {
 // token's claims. The request carries exactly one client authentication, the
 // mount's (exchangeCode); the ID token is then verified as cap verifies it
 // after its own exchange, against the request rebuilt from the pending login.
+// A client assertion is sent only once an audit device has recorded it, for
+// the login request ctx carries; otherwise the code is not redeemed and the
+// error wraps credential.ErrAssertionNotRecorded.
 func (b *oidcAuthBackend) exchange(ctx context.Context, cfg *oidcConfig, p *liveProvider,
 	pending *pendingLogin, state, code string) (map[string]any, error) {
 	var assertion string
 	if cfg.ClientAuth == clientAuthKeyJWT {
-		var err error
-		if assertion, err = b.newAssertion(cfg, p.tokenURL); err != nil {
+		signed, err := b.newAssertion(cfg, p.tokenURL)
+		if err != nil {
+			return nil, fmt.Errorf("client assertion: %w", err)
+		}
+		if assertion, err = b.gate.Release(ctx, signed); err != nil {
 			return nil, fmt.Errorf("client assertion: %w", err)
 		}
 	}
@@ -405,8 +423,10 @@ func exchangeCode(ctx context.Context, cfg *oidcConfig, tokenURL, redirectURI, c
 
 // newClientAssertion signs the private_key_jwt assertion: issuer and subject
 // the client ID, audience the token endpoint (RFC 7523 §3), with the key's
-// kid and, when a certificate is configured, its x5t#S256 thumbprint.
-func newClientAssertion(cfg *oidcConfig, tokenURL string) (string, error) {
+// kid and, when a certificate is configured, its x5t#S256 thumbprint. It
+// returns the assertion described for its audit entry. cap writes the jti
+// and the times as it signs, so the claims are read back from the token.
+func newClientAssertion(cfg *oidcConfig, tokenURL string) (*credential.SignedAssertion, error) {
 	var opts []clientassertion.Option
 	if cfg.ClientAssertionKID != "" {
 		opts = append(opts, clientassertion.WithKeyID(cfg.ClientAssertionKID))
@@ -416,9 +436,27 @@ func newClientAssertion(cfg *oidcConfig, tokenURL string) (string, error) {
 	}
 	j, err := clientassertion.NewJWTWithRSAKey(cfg.ClientID, []string{tokenURL}, clientassertion.RS256, cfg.privateKey, opts...)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return j.Serialize()
+	raw, err := j.Serialize()
+	if err != nil {
+		return nil, err
+	}
+	claims, err := jwtparse.ParseJWTClaimsUnverified(raw)
+	if err != nil {
+		return nil, fmt.Errorf("the signed assertion does not decode: %w", err)
+	}
+	// cap writes typ JWT in every header it signs.
+	return &credential.SignedAssertion{
+		Kind:    credential.AssertionKindClient,
+		Signer:  credential.SignerRef{Backend: credential.SignerLocal},
+		Alg:     string(clientassertion.RS256),
+		Kid:     cfg.ClientAssertionKID,
+		X5tS256: cfg.x5tS256,
+		Typ:     "JWT",
+		JWT:     opaque.New(raw),
+		Claims:  opaque.New(claims),
+	}, nil
 }
 
 // checkDistributedClaims refuses an ID token in which a claim the mount reads

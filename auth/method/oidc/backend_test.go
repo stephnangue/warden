@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/api/dpop"
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -94,6 +97,39 @@ type env struct {
 	// dpopKey is the key logins offer at auth_url and prove at callback, as
 	// warden login does.
 	dpopKey *dpop.Key
+
+	// rec takes the entries of the client assertions the mount signs.
+	rec *assertionRecorder
+}
+
+// assertionRecorder takes the entries of the JWTs a mount releases, as an audit
+// device would, and names each by its jti. With err set it takes none.
+type assertionRecorder struct {
+	mu  sync.Mutex
+	err error
+	got []*credential.SignedAssertion
+}
+
+func (r *assertionRecorder) RecordAssertion(_ context.Context, a *credential.SignedAssertion) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, a)
+	id, _ := opaque.Reveal(a.Claims)["jti"].(string)
+	return id, r.err
+}
+
+// recorded returns the entries taken so far.
+func (r *assertionRecorder) recorded() []*credential.SignedAssertion {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.got)
+}
+
+// refuse makes the recorder take no entry from now on, as when no device is up.
+func (r *assertionRecorder) refuse(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
 }
 
 func newEnv(t *testing.T) *env {
@@ -109,7 +145,7 @@ func newEnv(t *testing.T) *env {
 	dk, err := dpop.GenerateKey()
 	require.NoError(t, err)
 	e := &env{t: t, ctx: namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace),
-		tp: tp, key: key, storage: &sdklogical.InmemStorage{}, dpopKey: dk}
+		tp: tp, key: key, storage: &sdklogical.InmemStorage{}, dpopKey: dk, rec: &assertionRecorder{}}
 	e.b = e.newBackend(testAccessor)
 	return e
 }
@@ -118,6 +154,7 @@ func (e *env) newBackend(accessor string) *oidcAuthBackend {
 	e.t.Helper()
 	raw, err := Factory(e.ctx, &logical.BackendConfig{
 		Logger: testLogger(), StorageView: e.storage, Sealer: newTestSealer(e.t, e.key, accessor),
+		AssertionGate: credential.NewAssertionGate(e.rec, nil),
 	})
 	require.NoError(e.t, err)
 	b := raw.(*oidcAuthBackend)
