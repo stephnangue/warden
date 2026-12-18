@@ -58,10 +58,12 @@ Microsoft Entra ID. Register Warden there once:
 
 1. Create an application for a **public client** with PKCE, so there is no secret to keep.
 2. Give it the redirect URI `http://localhost:8251/oidc/callback`.
-3. Make it send the person's groups in the ID token, in a claim named `groups`.
+3. Make it send the person's groups in the ID token. The example below reads them from a
+   claim named `groups`.
 
-[The OIDC auth method](/auth-methods/oidc/) has the steps for each provider, and what to do
-when yours needs a client secret.
+[Your provider's page](/auth-methods/oidc/#identity-providers) has its exact settings and
+the name of its groups claim, and [the OIDC auth method](/auth-methods/oidc/) what to do
+when your provider needs a client secret.
 
 Then write down who may operate Warden:
 

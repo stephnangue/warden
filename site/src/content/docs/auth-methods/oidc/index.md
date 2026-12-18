@@ -1,5 +1,7 @@
 ---
 title: "OIDC"
+sidebar:
+  label: Overview
 updated: v0.23
 ---
 
@@ -27,6 +29,18 @@ choice work for the person is covered in
 - The **roles** you want to grant, for example the
   [built-in roles](/identity/built-in-roles/).
 
+## Identity providers
+
+Each of these pages takes one provider through the steps below, with its
+settings, how it reports MFA, and its quirks:
+
+- [Microsoft Entra ID](/auth-methods/oidc/entra/)
+
+Any other OpenID Connect provider works the same way: follow the steps below.
+Check in its documentation how it names the groups or roles claim, how many
+values it puts in a token, and whether it ignores the port on a `localhost`
+redirect URI.
+
 ## Step 1: Register Warden at the identity provider
 
 Register Warden as an OpenID Connect client that uses the authorization code
@@ -44,9 +58,6 @@ grant:
 - **Issuer.** The issuer the provider publishes must equal
   `oidc_discovery_url` exactly, trailing slash included.
 
-Step-by-step setup for Microsoft Entra ID, and notes for other providers, are
-in the [appendix](#appendix-identity-provider-setup).
-
 ## Step 2: Enable and configure the mount
 
 ```bash
@@ -61,20 +72,20 @@ stored, and its issuer must equal `oidc_discovery_url`:
 
 ```bash
 warden write auth/oidc/config '{
-  "oidc_discovery_url": "https://login.microsoftonline.com/<tenant-id>/v2.0",
-  "client_id": "<application-id>",
-  "client_auth": "client_secret",
-  "client_secret": "<client-secret>",
+  "oidc_discovery_url": "https://login.example.com",
+  "client_id": "warden",
+  "client_auth": "none",
   "allowed_redirect_uris": ["http://localhost/oidc/callback"],
-  "scopes": ["openid", "profile"],
   "facts": {
-    "oid": "oid",
-    "roles": "app_roles"
+    "groups": "idp_groups"
   },
-  "alias_name_source": "oid",
   "session_ttl": "4h"
 }'
 ```
+
+This is a public client: PKCE protects the code, and there is no secret to
+keep. For a confidential client, set `client_auth` to `client_secret` and send
+`client_secret`.
 
 `warden write` reads a JSON argument as `key=value` pairs when it contains an
 `=`. When a value holds one, put the JSON in a file and pass it on stdin:
@@ -110,25 +121,25 @@ Every ticket the mount issues answers these facts, which group rules match:
 | *mapped* | Each claim named in `facts`, under the fact name it maps to. |
 
 Every other claim is dropped at sign-in. With the configuration above, grant
-`warden-viewer` to everyone holding the `Warden.Viewer` app role:
+`warden-viewer` to everyone in the identity provider's `warden-viewers` group:
 
 ```bash
-warden identity group create entra-viewers -json '{
+warden identity group create viewers -json '{
   "type": "virtual",
-  "description": "People holding the Warden.Viewer app role in Entra",
+  "description": "People in the warden-viewers group of the identity provider",
   "roles": ["warden-viewer"],
   "rules": [
     {
       "mount": ["auth/oidc/"],
       "kind": ["human"],
-      "app_roles": ["Warden.Viewer"]
+      "idp_groups": ["warden-viewers"]
     }
   ]
 }'
 ```
 
-To match Entra groups instead, map `"groups": "entra_groups"` in `facts` and
-write the rule over `entra_groups` with the groups' object IDs.
+How the groups claim is named, and what its values look like, depends on the
+provider: see its page under [Identity providers](#identity-providers).
 
 ## Step 4: Sign in
 
@@ -257,7 +268,7 @@ of the cluster before you set it.
 | Provider | Claim to map | What to know |
 |---|---|---|
 | **Keycloak** | `acr` | Define the levels in the realm (*ACR to LoA Mapping*, such as `pwd` → 1 and `mfa` → 2), and a browser flow with one step per level. Keycloak signs the person in at the **lowest** level you list. |
-| **Microsoft Entra ID** | `acrs` | Holds the [authentication contexts](https://learn.microsoft.com/entra/identity-platform/developer-guide-conditional-access-authentication-context) the sign-in met, such as `c1`. Add `acrs` and `auth_time` as optional claims of the ID token, and put a Conditional Access policy behind the context. The policy must be **On**: in report-only mode, Entra issues the context to a sign-in with only a password. List **one** context, because Entra requires every one it is asked for. |
+| **Microsoft Entra ID** | `acrs` | An authentication context, such as `c1`, behind a Conditional Access policy that is **On**. List one context. See [Require MFA](/auth-methods/oidc/entra/#require-mfa) on the Entra page. |
 | **Others** | `acr` or `amr` | Look in the provider's documentation for the claim and its values, then check that a sign-in without MFA is refused. |
 
 Warden sends values for `acr` as `acr_values`, and the others in the `claims`
@@ -324,9 +335,10 @@ written again.
 
 - **Distributed claims.** When the ID token lists a mapped claim in
   `_claim_names` instead of carrying it (OpenID Connect distributed claims,
-  how Entra signals a groups overage), the sign-in is refused: matching it
-  would see no values, and the person would silently lose every group it
-  grants. Use app roles, or groups assigned to the application.
+  how [Entra](/auth-methods/oidc/entra/#quirks) signals a groups overage), the
+  sign-in is refused: matching it would see no values, and the person would
+  silently lose every group it grants. Map a claim with fewer values, such as
+  app roles, or only the groups assigned to the application.
 - **Ticket size.** A ticket travels in one header, bounded at 8000 bytes,
   prefix included. Only mapped claims count, but a mapped list of group
   object IDs (36 characters each) fills it at roughly 140 entries, fewer with
@@ -351,9 +363,9 @@ written again.
 
 **The configuration write fails with `discovery at <url>: …`.** Warden could
 not reach the identity provider (502), or the document's issuer differs from
-`oidc_discovery_url` (400). Use the tenant-specific Entra URL, match the published
-issuer character for character, and set `oidc_discovery_ca_pem` for a
-private CA.
+`oidc_discovery_url` (400). Match the published issuer character for
+character, and set `oidc_discovery_ca_pem` for a private CA. Each page under
+[Identity providers](#identity-providers) gives the exact URL.
 
 **`warden login` fails with `no oidc auth mount at auth/oidc/ in this
 namespace; name it with -path`.** The mount lives elsewhere, or in another
@@ -374,9 +386,8 @@ process holds the port. Pick another and register that redirect URI at the
 identity provider.
 
 **`the identity provider refused the login: <error>: <description>`.** The
-provider's own error, relayed. With Entra, `AADSTS50011` names a redirect URI
-mismatch; `AADSTS50105`, a person not assigned to the application when
-assignment is required.
+provider's own error, relayed. Each page under
+[Identity providers](#identity-providers) explains the common ones.
 
 **`the identity provider did not complete the login, or its ID token did not
 verify`** (401). The code exchange or the ID token check failed: a wrong
@@ -430,66 +441,6 @@ needs`.** Have the provider put `auth_time` in the ID token.
 **`… it kept an earlier sign-in rather than asking for a new one`.** The
 provider ignored the request to sign in again. Sign out there first, or set a
 sign-in frequency at the provider.
-
-## Appendix: identity provider setup
-
-### Microsoft Entra ID
-
-1. **Create the app registration.** In the Entra admin center, under
-   *App registrations*, create an application for your tenant. Note the
-   *Application (client) ID* and the *tenant ID*.
-2. **Add the redirect URI.** Under *Authentication*, add a platform and the
-   redirect URI `http://localhost:8251/oidc/callback`. With `client_auth`
-   `client_secret` or `private_key_jwt`, Warden is a confidential client:
-   use the *Web* platform. With `client_auth` `none`, use *Mobile and desktop
-   applications*, which Entra treats as a public client. Entra refuses a
-   client secret or assertion from a public client. Entra ignores the port
-   when it matches a `localhost` redirect URI, so this one entry covers every
-   `-callback-port`; don't add entries that differ only in the port.
-3. **Leave implicit grant off.** Warden redeems the code at the token
-   endpoint and takes the ID token from that response; the *ID tokens
-   (used for implicit and hybrid flows)* checkbox is not needed.
-4. **Create a client credential.** Under *Certificates & secrets*, add a
-   client secret, or upload the certificate of an RSA key for
-   `private_key_jwt`.
-5. **Define app roles.** Under *App roles*, create one per level of access,
-   for example `Warden.Viewer`, allowed for users and groups. Assign people or
-   groups to them on the matching *Enterprise application*. An assigned app
-   role reaches the ID token in the `roles` claim. Setting *Assignment
-   required* on the enterprise application keeps everyone else from signing
-   in at all.
-6. **Or emit groups.** *Token configuration → Add groups claim* (the
-   manifest's `groupMembershipClaims`) puts group object IDs in the `groups`
-   claim. Prefer *Groups assigned to the application*: a person in more groups
-   than Entra puts in a token gets no `groups` claim but a reference to fetch
-   them, which Warden refuses (see [Limits](#limits-and-refusals)).
-7. **Add `auth_time`.** Entra's ID tokens omit it by default. Add it as an
-   optional claim of the ID token under *Token configuration*. Warden records
-   it in the audit log as the person's authentication time, and
-   `reauthenticate_after` needs it. Without it, the audit log has no
-   authentication time.
-8. **Enforce MFA.** A Conditional Access policy targeting this application can
-   require MFA and set a sign-in frequency. Warden doesn't see that policy. To
-   have Warden check the result too, use an authentication context and
-   [`mfa_options`](#require-mfa).
-
-Use the tenant-specific issuer
-`https://login.microsoftonline.com/<tenant-id>/v2.0` as
-`oidc_discovery_url`. The multi-tenant `common` and `organizations` endpoints
-publish a templated issuer, which never equals the URL, so discovery fails.
-
-Keep `profile` in the scopes: Entra includes `oid`, the user's object ID,
-only with it. `oid` is the same for the user across the tenant's
-applications, while `sub` is specific to each application, which makes `oid`
-the better native identity.
-
-### Other identity providers
-
-Any OpenID Connect provider works the same way, with the requirements in
-[Step 1](#step-1-register-warden-at-the-identity-provider). Check your
-provider's documentation for how it names the groups or roles claim, how many
-values it puts in a token, and whether it ignores the port on a `localhost`
-redirect URI.
 
 ## See Also
 

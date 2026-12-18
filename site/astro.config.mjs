@@ -230,9 +230,22 @@ export default defineConfig({
               ],
             },
             {
+              // Listed by hand so that OIDC's provider pages form a group of
+              // their own: a new auth method page needs a line here.
               label: 'Auth methods',
               collapsed: true,
-              items: [{ autogenerate: { directory: 'auth-methods' } }],
+              items: [
+                { slug: 'auth-methods' },
+                { slug: 'auth-methods/spiffe' },
+                { slug: 'auth-methods/jwt' },
+                { slug: 'auth-methods/kubernetes' },
+                { slug: 'auth-methods/cert' },
+                {
+                  label: 'OIDC',
+                  collapsed: true,
+                  items: [{ slug: 'auth-methods/oidc' }, { slug: 'auth-methods/oidc/entra' }],
+                },
+              ],
             },
           ],
         },

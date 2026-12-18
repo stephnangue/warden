@@ -20,10 +20,10 @@ troubleshooting.
 
 | Method | Verifies | Reach for it when |
 |--------|-----------|-------------------|
-| [Certificate](/auth-methods/cert/) | an X.509 client certificate against a configured CA bundle | workloads carry a long-lived or mesh-issued certificate, or run in air-gapped networks where an IdP isn't reachable. |
+| [SPIFFE](/auth-methods/spiffe/) | a SPIFFE identity, **either** an X.509-SVID or a JWT-SVID, against a trust-domain bundle | workloads run in a SPIRE or mesh deployment that mints SVIDs, possibly federated across trust domains. |
 | [JWT](/auth-methods/jwt/) | a signed JWT against an OIDC discovery URL, a JWKS endpoint, or static public keys | workloads carry tokens from an OIDC provider, or you want roles granted from claims. |
 | [Kubernetes](/auth-methods/kubernetes/) | a Kubernetes ServiceAccount token via the issuing cluster's TokenReview API | in-cluster pods should authenticate by their ServiceAccount without distributing keys. |
-| [SPIFFE](/auth-methods/spiffe/) | a SPIFFE identity, **either** an X.509-SVID or a JWT-SVID, against a trust-domain bundle | workloads run in a SPIRE or mesh deployment that mints SVIDs, possibly federated across trust domains. |
+| [Certificate](/auth-methods/cert/) | an X.509 client certificate against a configured CA bundle | workloads carry a long-lived or mesh-issued certificate, or run in air-gapped networks where an IdP isn't reachable. |
 | [OIDC](/auth-methods/oidc/) | a person's sign-in at your identity provider, through the authorization code flow | people run the Warden CLI and should get roles from their IdP groups or app roles. |
 
 Not sure which fits? The opening of each page says when to prefer it over its
