@@ -54,6 +54,8 @@ type fakeWarden struct {
 	namespace   string
 	rolesSeen   http.Header
 	callback    map[string]any
+	// page is what the CLI answered the browser's redirect with.
+	page string
 
 	// refused is a ticket sys/introspect/roles answers refusedStatus to:
 	// one whose mount was disabled, or a server failing.
@@ -280,7 +282,11 @@ func (f *fakeWarden) browser(query string) func(string) error {
 				resp.Body.Close()
 			}
 			if resp, err := http.Get(redirect + "?" + query); err == nil {
+				page, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				f.mu.Lock()
+				f.page = string(page)
+				f.mu.Unlock()
 			}
 		}()
 		return nil
@@ -748,6 +754,27 @@ func TestLogin_IdPErrorRelayed(t *testing.T) {
 	assert.Equal(t, "access_denied", f.callback["error"], "the error reaches callback")
 	assert.Equal(t, "cancelled", f.callback["error_description"])
 	assert.Equal(t, "st-1", f.callback["state"], "with the state, for the server to check first")
+}
+
+// The browser's page says how Warden answered the code, not only that the
+// identity provider sent one: a sign-in Warden refuses is not "Signed in".
+func TestLogin_BrowserPageSaysWardensAnswer(t *testing.T) {
+	for query, want := range map[string]string{
+		"state=st-1&code=code-1": "Signed in",
+		"state=st-1&code=code-2": "Sign-in failed", // callback refuses any code but code-1
+	} {
+		t.Run(want, func(t *testing.T) {
+			useSessions(t)
+			f := newFakeWarden(t, "operator")
+			run := login(t, f, nil, func() { openBrowser = f.browser(query) })
+			assert.Equal(t, want == "Signed in", run.err == nil, "%v %s", run.err, run.stderr)
+			assert.Eventually(t, func() bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return strings.Contains(f.page, want)
+			}, 5*time.Second, 10*time.Millisecond, "the page says %q", want)
+		})
+	}
 }
 
 // A JWT in WARDEN_TOKEN is not sent on the login paths.

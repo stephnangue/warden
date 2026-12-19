@@ -403,6 +403,11 @@ func signIn(ctx context.Context, client *api.Client, mount string, stderr io.Wri
 	if silent {
 		fmt.Fprintf(stderr, "Signed in through %s with no browser: the identity provider needed no page.\n", base)
 	}
+	if l != nil {
+		// Warden issued the session: the browser's page can say so. Every
+		// other return leaves it to Close, which says the sign-in failed.
+		l.Finish(nil)
+	}
 	return &session.Session{Mount: base, Token: token, ExpiresAt: exp}, key, nil
 }
 
