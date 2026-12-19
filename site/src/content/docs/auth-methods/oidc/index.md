@@ -35,6 +35,7 @@ Each of these pages takes one provider through the steps below, with its
 settings, how it reports MFA, and its quirks:
 
 - [Microsoft Entra ID](/auth-methods/oidc/entra/)
+- [Keycloak](/auth-methods/oidc/keycloak/)
 
 Any other OpenID Connect provider works the same way: follow the steps below.
 Check in its documentation how it names the groups or roles claim, how many
@@ -267,7 +268,7 @@ of the cluster before you set it.
 
 | Provider | Claim to map | What to know |
 |---|---|---|
-| **Keycloak** | `acr` | Define the levels in the realm (*ACR to LoA Mapping*, such as `pwd` → 1 and `mfa` → 2), and a browser flow with one step per level. Keycloak signs the person in at the **lowest** level you list. |
+| **Keycloak** | `acr` | Levels from a step-up flow, named in the *ACR to LoA Mapping*, such as `mfa`. Keycloak signs the person in at the **lowest** level you list. See [Require MFA](/auth-methods/oidc/keycloak/#require-mfa) on the Keycloak page. |
 | **Microsoft Entra ID** | `acrs` | An authentication context, such as `c1`, behind a Conditional Access policy that is **On**. List one context. See [Require MFA](/auth-methods/oidc/entra/#require-mfa) on the Entra page. |
 | **Others** | `acr` or `amr` | Look in the provider's documentation for the claim and its values, then check that a sign-in without MFA is refused. |
 
