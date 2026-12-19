@@ -247,6 +247,7 @@ export default defineConfig({
                     { slug: 'auth-methods/oidc' },
                     { slug: 'auth-methods/oidc/entra' },
                     { slug: 'auth-methods/oidc/keycloak' },
+                    { slug: 'auth-methods/oidc/cognito' },
                   ],
                 },
               ],
