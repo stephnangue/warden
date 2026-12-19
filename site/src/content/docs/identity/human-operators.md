@@ -46,10 +46,10 @@ sealed into the OAuth `state`, so a sign-in survives a restart or a failover.
 
 The steps below sign people in through Microsoft Entra ID and give
 `warden-viewer`, one of the [built-in roles](/identity/built-in-roles/), to
-everyone holding the `Warden.Viewer` app role. Registering Warden at the
-identity provider, and the settings each provider needs, are covered in
-[OIDC auth method](/auth-methods/oidc/). Register the redirect URI
-`http://localhost:8251/oidc/callback`.
+everyone holding the `Warden.Viewer` app role. Registering Warden in Entra is
+covered in [Microsoft Entra ID](/auth-methods/oidc/entra/), and other
+providers in [their own pages](/auth-methods/oidc/#identity-providers). Register
+the redirect URI `http://localhost:8251/oidc/callback`.
 
 Enable the auth method:
 
