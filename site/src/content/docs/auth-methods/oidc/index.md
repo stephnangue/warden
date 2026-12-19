@@ -36,6 +36,7 @@ settings, how it reports MFA, and its quirks:
 
 - [Microsoft Entra ID](/auth-methods/oidc/entra/)
 - [Keycloak](/auth-methods/oidc/keycloak/)
+- [Amazon Cognito](/auth-methods/oidc/cognito/)
 
 Any other OpenID Connect provider works the same way: follow the steps below.
 Check in its documentation how it names the groups or roles claim, how many
@@ -243,6 +244,10 @@ Set one or both.
   warns when a write drops one. `"mfa_options": {}` clears it.
 - **Pattern values** such as `urn:example:*` are checked, but Warden can't ask
   the identity provider for them.
+- **A fact read through a JSON Pointer**, such as `"/acr": "acr"` in `facts`,
+  is checked but never asked for: the way to require a claim from an identity
+  provider that refuses the request, such as
+  [Cognito](/auth-methods/oidc/cognito/#require-mfa).
 - **In the [`bootstrap` block](/configuration/bootstrap/)**, `mfa_options` goes
   in the `config` of the `auth` block:
 
@@ -268,12 +273,14 @@ of the cluster before you set it.
 
 | Provider | Claim to map | What to know |
 |---|---|---|
+| **Amazon Cognito** | `/acr` | Levels from `urn:cognito:loa:1` to `urn:cognito:loa:4`, with managed login. Cognito refuses a sign-in that asks for a level, so map the claim through the JSON Pointer `/acr`. See [Require MFA](/auth-methods/oidc/cognito/#require-mfa) on the Cognito page. |
 | **Keycloak** | `acr` | Levels from a step-up flow, named in the *ACR to LoA Mapping*, such as `mfa`. Keycloak signs the person in at the **lowest** level you list. See [Require MFA](/auth-methods/oidc/keycloak/#require-mfa) on the Keycloak page. |
 | **Microsoft Entra ID** | `acrs` | An authentication context, such as `c1`, behind a Conditional Access policy that is **On**. List one context. See [Require MFA](/auth-methods/oidc/entra/#require-mfa) on the Entra page. |
 | **Others** | `acr` or `amr` | Look in the provider's documentation for the claim and its values, then check that a sign-in without MFA is refused. |
 
 Warden sends values for `acr` as `acr_values`, and the others in the `claims`
-parameter. A provider may ignore both, so the answer is always checked.
+parameter. A provider may ignore both, so the answer is always checked. A
+provider that refuses them takes the claim through a JSON Pointer instead.
 
 ### Ask more of some roles
 
