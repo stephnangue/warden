@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"io"
+	"sync"
 	"testing"
 	"time"
 )
@@ -114,6 +115,20 @@ func TestZerologLogger_WithSubsystemAndSystem(t *testing.T) {
 	sys := logger.WithSystem("core")
 	sys.Info("from system")
 	assert.Contains(t, buf.String(), "core")
+}
+
+// Loggers are built concurrently, as drivers for different sources are, and
+// building one writes no global that another build writes. Run with -race.
+func TestZerologLogger_ConcurrentBuildsAreRaceFree(t *testing.T) {
+	logger := NewZerologLogger(&Config{Level: InfoLevel, Format: JSONFormat, Outputs: []io.Writer{io.Discard}})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			logger.WithSubsystem("driver").WithSystem("core")
+		})
+	}
+	wg.Wait()
 }
 
 // =============================================================================
