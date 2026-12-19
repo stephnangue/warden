@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1868,6 +1869,24 @@ func TestGoldenEntries(t *testing.T) {
 	t.Log(regenerate)
 	if !t.Failed() {
 		t.Error("the golden file and the corpus hold the same records in a different layout")
+	}
+}
+
+// An assertion entry read back from a log decodes into a LogEntry, with its
+// audience whether the line holds one value, as a string, or several.
+func TestAssertionEntry_DecodesAsWritten(t *testing.T) {
+	for _, e := range []*LogEntry{goldenGrantAssertion(), goldenAgentAssertion()} {
+		line, err := NewJSONFormat().AppendAssertion(context.Background(), nil, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got LogEntry
+		if err := json.Unmarshal(line, &got); err != nil {
+			t.Fatalf("%v: %s", err, line)
+		}
+		if got.Assertion == nil || !slices.Equal(got.Assertion.Aud, e.Assertion.Aud) {
+			t.Errorf("read back %+v, want audience %q: %s", got.Assertion, e.Assertion.Aud, line)
+		}
 	}
 }
 

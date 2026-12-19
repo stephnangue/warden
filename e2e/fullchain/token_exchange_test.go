@@ -781,6 +781,67 @@ func TestIDJAG_RetriedRedemptionRedeemsANewIDJAG(t *testing.T) {
 	}
 }
 
+// TestIDJAG_EveryClientAssertionOfARetriedMintIsAudited: both legs authenticate with
+// private_key_jwt and the resource server loses its first answer, so the mint sends
+// four client assertions, one per ID-JAG request and one per redemption. Each has an
+// entry for the request, written before its response, whose id is the jti on the
+// wire. The response lists only the retry's two.
+func TestIDJAG_EveryClientAssertionOfARetriedMintIsAudited(t *testing.T) {
+	ensureEnv(t)
+	useJWTAgentLeg(t, restEnv)
+	s := serveIDJAG(t, true, idjagIdPClient, idjagResourceClient)
+	setupIDJAG(t, s, map[string]string{
+		"client_auth": "private_key_jwt", "client_secret": "", "private_key": rsaKeyPEM(t),
+		"resource_client_auth": "private_key_jwt", "resource_client_secret": "", "resource_private_key": rsaKeyPEM(t),
+	}, nil)
+
+	probe := h.ProbePath("idjag-assertions")
+	status, body, _ := h.ChainRequest(t, leaderPort, restEnv, h.ChainOpts{
+		AgentToken: h.GetJWT(t, txAgentA, "agent-secret"),
+		Role:       idjagRole,
+		Path:       probe,
+	})
+	if status != 200 {
+		t.Fatalf("status %d: %s", status, body)
+	}
+	idp, ras, _ := s.forms()
+	if len(idp) != 2 || len(ras) != 2 {
+		t.Fatalf("the IdP was asked %d times and the resource server %d, want twice each: one redemption lost, one retried", len(idp), len(ras))
+	}
+
+	trail := readAssertionTrail(t, h.NodeNumberForPort(currentLeaderPort(t)), probe)
+	jti := func(form url.Values) string {
+		id, _ := jwtPart(form.Get("client_assertion"), 1)["jti"].(string)
+		return id
+	}
+	for i, form := range append(idp, ras...) {
+		id := jti(form)
+		e, ok := trail.assertions[id]
+		switch {
+		case id == "":
+			t.Errorf("client assertion %d carries no jti", i)
+		case !ok:
+			t.Errorf("client assertion %s was sent with no entry for the request", id)
+		case e.Assertion.Kind != "client" || e.Assertion.SpecName != idjagSpec || e.Assertion.SourceName != idjagSource ||
+			e.Assertion.Signer.Backend != "local":
+			t.Errorf("client assertion %s has kind %q, spec %q, source %q and signer %+v, want a client assertion of %s and %s signed locally",
+				id, e.Assertion.Kind, e.Assertion.SpecName, e.Assertion.SourceName, e.Assertion.Signer, idjagSpec, idjagSource)
+		case trail.positions[id] > trail.responseAt:
+			t.Errorf("client assertion %s was written after the response", id)
+		}
+	}
+	if n := len(trail.assertions); n != 4 {
+		t.Errorf("the request has %d assertion entries, want 4: one per client assertion sent", n)
+	}
+
+	want, got := []string{jti(idp[1]), jti(ras[1])}, slices.Clone(trail.response.Response.Credential.AssertionIDs)
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("the response lists %v, want only the retry's client assertions %v", got, want)
+	}
+}
+
 // TestIDJAG_APublicResourceClient: a resource authorization server that knows Warden as
 // a public client, as AWS Sign-In does, is sent the client id alone on leg 2, while leg
 // 1 still authenticates at the IdP. The upstream receives what the redemption
