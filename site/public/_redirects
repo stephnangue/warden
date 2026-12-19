@@ -31,3 +31,19 @@
 /quickstarts/*      /getting-started/          301
 /agent-identity     /identity/authentication/  301
 /agent-identity/*   /identity/authentication/  301
+
+# Six use-case pages became three in December 2026: policy enforcement, agent
+# governance and credential brokering. Breach containment is the example on the
+# index. Older READMEs and search results still link to the six.
+/use-cases/runtime-authorization    /use-cases/policy-enforcement/    301
+/use-cases/runtime-authorization/   /use-cases/policy-enforcement/    301
+/use-cases/centralized-governance   /use-cases/agent-governance/      301
+/use-cases/centralized-governance/  /use-cases/agent-governance/      301
+/use-cases/audit-attribution        /use-cases/agent-governance/      301
+/use-cases/audit-attribution/       /use-cases/agent-governance/      301
+/use-cases/access-brokering         /use-cases/credential-brokering/  301
+/use-cases/access-brokering/        /use-cases/credential-brokering/  301
+/use-cases/per-user-access          /use-cases/credential-brokering/  301
+/use-cases/per-user-access/         /use-cases/credential-brokering/  301
+/use-cases/breach-containment       /use-cases/                       301
+/use-cases/breach-containment/      /use-cases/                       301

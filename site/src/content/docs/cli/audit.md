@@ -102,5 +102,5 @@ warden audit disable file/
 ## See Also
 
 - [Audit Devices](/audit-devices/) — overview and the file device guide.
-- [Audit Attribution](/use-cases/audit-attribution/) — what the log captures and why.
+- [Agent governance](/use-cases/agent-governance/#know-what-every-agent-did) — what the log captures and why.
 - [CLI overview](/cli/) — global flags, output formats, exit codes.

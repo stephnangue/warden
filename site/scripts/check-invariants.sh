@@ -107,6 +107,11 @@ check "Links: none into the removed quickstarts or agent-identity sections" \
   '/(quickstarts|agent-identity)(/|\))' \
   "$docs" ${blog[@]+"${blog[@]}"} "${skills[@]}" site/src/pages site/astro.config.mjs README.md AGENTS.md
 
+# Six use-case pages became three; the old URLs only redirect.
+check "Links: none to the removed use-case pages" \
+  '/use-cases/(access-brokering|breach-containment|per-user-access|runtime-authorization|centralized-governance|audit-attribution)' \
+  "$docs" ${blog[@]+"${blog[@]}"} "${skills[@]}" site/src/pages site/astro.config.mjs README.md AGENTS.md
+
 # The Kubernetes guide and the chart reference live under /deploy/kubernetes/.
 check "Links: none to the old /install/kubernetes/ and /install/helm/" \
   '/install/(kubernetes|helm)' \
