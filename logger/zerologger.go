@@ -12,6 +12,13 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
+// The stack marshaler is a zerolog global, so it is set once here: set in each
+// constructor, it was written by every logger built, and loggers built at the
+// same time raced on it.
+func init() {
+	zerolog.ErrorStackMarshaler = pkgerrors.MarshalStack // Better error stack traces
+}
+
 // Zerolog field implementations
 func (f StringField) apply(event *zerolog.Event) *zerolog.Event {
 	return event.Str(f.Key, f.Value)
@@ -85,7 +92,6 @@ func NewZerologLogger(config *Config) Logger {
 	}
 
 	zerolog.SetGlobalLevel(zerologLevel)
-	zerolog.ErrorStackMarshaler = pkgerrors.MarshalStack // Better error stack traces
 
 	var writers []io.Writer
 	var fileWriter *lumberjack.Logger
