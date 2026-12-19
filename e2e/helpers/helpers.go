@@ -765,6 +765,48 @@ func ReadAuditFile(t *testing.T, path, substr string) []audit.LogEntry {
 	return out
 }
 
+// AuditTokenHMACs maps the id of each assertion entry in a node's audit log
+// whose line contains substr to the entry's token_hmac. A LogEntry holds no
+// token, so the field is read from the line itself.
+func AuditTokenHMACs(t *testing.T, nodeNum int, substr string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(E2EDir(), ".logs", fmt.Sprintf("node%d-audit.log", nodeNum)))
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.Contains(line, `"type":"assertion"`) || (substr != "" && !strings.Contains(line, substr)) {
+			continue
+		}
+		var e struct {
+			Assertion struct {
+				ID        string `json:"id"`
+				TokenHMAC string `json:"token_hmac"`
+			} `json:"assertion"`
+		}
+		if json.Unmarshal([]byte(line), &e) == nil && e.Assertion.ID != "" {
+			out[e.Assertion.ID] = e.Assertion.TokenHMAC
+		}
+	}
+	return out
+}
+
+// AuditHash is what the audit device at path writes for input, from
+// sys/audit-hash on the node at port.
+func AuditHash(t *testing.T, port int, path, input string) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"input": input})
+	if err != nil {
+		t.Fatalf("encode the audit-hash input: %v", err)
+	}
+	status, resp := APIRequest(t, "POST", "sys/audit-hash/"+path, port, string(body))
+	if status != 200 {
+		t.Fatalf("sys/audit-hash/%s (status %d): %s", path, status, resp)
+	}
+	return JSONString(t, resp, "data.hash")
+}
+
 // LoginJWT logs in with a JWT, returns (statusCode, wardenToken). A login
 // admits the credential and selects no role: a request picks its role, and a
 // group grants it.

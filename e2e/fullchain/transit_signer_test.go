@@ -14,11 +14,13 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
 
@@ -60,6 +62,7 @@ type kmsAssertion struct {
 	sub      string
 	aud      string
 	clientID string
+	jwt      string // the assertion as sent
 }
 
 // serveAssertionVerifyingSTS stands in for the authorization server, and unlike the
@@ -103,8 +106,8 @@ func serveAssertionVerifyingSTS(t *testing.T, pubPEM string) (*httptest.Server, 
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		a := kmsAssertion{clientID: r.Form.Get("client_id")}
 		assertion := r.Form.Get("client_assertion")
+		a := kmsAssertion{clientID: r.Form.Get("client_id"), jwt: assertion}
 
 		fail := func(reason string) {
 			a.reason = reason
@@ -636,5 +639,209 @@ func TestKMSClientAssertion_CachedCapabilityIsReusedAndStillSigns(t *testing.T) 
 	}
 	if c.keyReads != 1 {
 		t.Errorf("the store saw %d key validations, want 1 — a reused capability is not re-validated", c.keyReads)
+	}
+}
+
+// assertionTrail is what a node's audit log holds for one request: its request
+// entry, its response entry, and the assertion entries of the JWTs signed for it,
+// each with its place in the log.
+type assertionTrail struct {
+	node, responseAt int
+	probe            string
+	request          audit.LogEntry
+	response         audit.LogEntry
+	assertions       map[string]audit.LogEntry // by assertion id
+	positions        map[string]int            // by assertion id
+}
+
+// readAssertionTrail waits for the response entry of the request to probe on node,
+// the node that served it, and reads the request's entries.
+func readAssertionTrail(t *testing.T, node int, probe string) assertionTrail {
+	t.Helper()
+	h.AwaitAuditEntries(t, node, probe, 1, func(e audit.LogEntry) bool { return e.Type == string(audit.EntryTypeResponse) })
+	tr := assertionTrail{node: node, probe: probe, responseAt: -1,
+		assertions: map[string]audit.LogEntry{}, positions: map[string]int{}}
+	for i, e := range h.ReadAuditEntries(t, node, probe) {
+		switch {
+		case e.Request == nil:
+		case e.Type == string(audit.EntryTypeRequest):
+			tr.request = e
+		case e.Type == string(audit.EntryTypeResponse):
+			tr.response, tr.responseAt = e, i
+		case e.Type == string(audit.EntryTypeAssertion) && e.Assertion != nil:
+			tr.assertions[e.Assertion.ID], tr.positions[e.Assertion.ID] = e, i
+		}
+	}
+	if tr.request.Request == nil || tr.response.Response == nil || tr.response.Response.Credential == nil {
+		t.Fatalf("node %d audit log: no request entry, or no response entry with a credential, for %s", node, probe)
+	}
+	return tr
+}
+
+// signedFor returns the assertion entries of the JWTs the response's credential
+// lists, by id, and fails unless each carries the request and precedes the response.
+func (tr assertionTrail) signedFor(t *testing.T) map[string]audit.LogEntry {
+	t.Helper()
+	ids := tr.response.Response.Credential.AssertionIDs
+	if len(ids) == 0 {
+		t.Fatal("the response lists no assertion ids")
+	}
+	out := map[string]audit.LogEntry{}
+	for _, id := range ids {
+		e, ok := tr.assertions[id]
+		switch {
+		case !ok:
+			t.Errorf("the response lists %s, but no assertion entry for the request has that id", id)
+			continue
+		case e.Request.ID != tr.request.Request.ID:
+			t.Errorf("assertion %s names request %s, want %s", id, e.Request.ID, tr.request.Request.ID)
+		case tr.positions[id] > tr.responseAt:
+			t.Errorf("assertion %s was written after the response that lists it", id)
+		}
+		out[id] = e
+	}
+	return out
+}
+
+// ofKind returns the one entry of entries whose assertion is of kind, and its id.
+func ofKind(t *testing.T, entries map[string]audit.LogEntry, kind string) (string, *audit.Assertion) {
+	t.Helper()
+	var id string
+	for k, e := range entries {
+		if e.Assertion.Kind != kind {
+			continue
+		}
+		if id != "" {
+			t.Fatalf("two %s assertions, %s and %s, want one", kind, id, k)
+		}
+		id = k
+	}
+	if id == "" {
+		t.Fatalf("no %s assertion among %v", kind, entries)
+	}
+	return id, entries[id].Assertion
+}
+
+// TestKMSClientAssertion_EverySignedJWTIsAuditedBeforeItsResponse: the request signs
+// two JWTs, the identity assertion that fetches the signing capability and the client
+// assertion the capability signs. Each has an entry that carries the request and is
+// written before the response, which lists both, and each entry names the key and
+// version that signed. The assertion the STS received is found in the log by its
+// token_hmac. A later request served from the cache signs nothing, and its response
+// lists the same JWTs.
+func TestKMSClientAssertion_EverySignedJWTIsAuditedBeforeItsResponse(t *testing.T) {
+	ensureEnv(t)
+	useJWTAgentLeg(t, restEnv)
+
+	pubPEM, version := provisionSigningKey(t)
+	sts, assertions := serveAssertionVerifyingSTS(t, pubPEM)
+	setupKMSAssertionChain(t, sts.URL, "RS256", 0)
+	upstream.Reset()
+
+	agentToken := h.GetJWT(t, txAgentA, "agent-secret")
+	mint := func(what string) assertionTrail {
+		t.Helper()
+		probe := h.ProbePath("kms-assertion-trail")
+		status, body, _ := h.ChainRequest(t, leaderPort, restEnv, h.ChainOpts{
+			AgentToken: agentToken,
+			Role:       kmsChainRole,
+			Path:       probe,
+		})
+		if status != 200 {
+			t.Fatalf("%s got status %d: %s", what, status, body)
+		}
+		return readAssertionTrail(t, h.NodeNumberForPort(currentLeaderPort(t)), probe)
+	}
+
+	first := mint("first request")
+	signed := first.signedFor(t)
+	if len(signed) != 2 {
+		t.Fatalf("the response lists %d JWTs, want 2: the identity assertion and the client assertion", len(signed))
+	}
+	identityID, identity := ofKind(t, signed, "identity")
+	clientID, client := ofKind(t, signed, "client")
+
+	if identity.SpecName != kmsSignerSpec || identity.Signer.Backend != "transit" ||
+		!strings.HasPrefix(identity.Signer.Key, "warden-oidc-") || identity.Signer.Version == "" {
+		t.Errorf("the identity assertion's entry names spec %q and signer %+v, want %s and an issuer key in transit with its version",
+			identity.SpecName, identity.Signer, kmsSignerSpec)
+	}
+
+	signer := client.Signer
+	signer.Mount = strings.Trim(signer.Mount, "/")
+	if want := (audit.Signer{Backend: "transit", Mount: "transit", Key: kmsTransitKey, Version: fmt.Sprint(version)}); signer != want {
+		t.Errorf("the client assertion's signer is %+v, want %+v: the key and version transit signed with", client.Signer, want)
+	}
+	if client.SpecName != kmsExchangeSpec || client.SourceName != kmsExchangeSource {
+		t.Errorf("the client assertion's entry names spec %q and source %q, want %s and %s",
+			client.SpecName, client.SourceName, kmsExchangeSpec, kmsExchangeSource)
+	}
+	if client.Kid != fmt.Sprintf("%s-v%d", kmsTransitKey, version) || client.Iss != kmsClientID || client.Sub != kmsClientID ||
+		!slices.Equal(client.Aud, audit.Audience{sts.URL + txTokenPath}) {
+		t.Errorf("the client assertion's entry has kid %q, iss %q, sub %q, aud %q, want the assertion's own",
+			client.Kid, client.Iss, client.Sub, client.Aud)
+	}
+
+	// The assertion on the wire is the one the entry records: its id is the jti, and
+	// its token_hmac is what audit-hash gives for the assertion the STS received.
+	wire := assertions()
+	if len(wire) != 1 {
+		t.Fatalf("the STS saw %d exchanges, want 1", len(wire))
+	}
+	if jti := jwtPart(wire[0].jwt, 1)["jti"]; jti != clientID {
+		t.Errorf("the client assertion's entry has id %s, want the jti on the wire, %v", clientID, jti)
+	}
+	hmacs := h.AuditTokenHMACs(t, first.node, first.probe)
+	if want := h.AuditHash(t, currentLeaderPort(t), "default", wire[0].jwt); hmacs[clientID] != want {
+		t.Errorf("the client assertion's entry has token_hmac %q, want %q, the hash of the assertion the STS received", hmacs[clientID], want)
+	}
+	if hmacs[identityID] == "" || hmacs[identityID] == hmacs[clientID] {
+		t.Errorf("the identity assertion's entry has token_hmac %q, want its own", hmacs[identityID])
+	}
+
+	// The same caller again: served from the cache, with nothing signed.
+	second := mint("request served from the cache")
+	if n := len(second.assertions); n != 0 {
+		t.Errorf("a request served from the cache wrote %d assertion entries, want none", n)
+	}
+	was, now := first.response.Response.Credential, second.response.Response.Credential
+	if now.CredentialID != was.CredentialID || !slices.Equal(now.AssertionIDs, was.AssertionIDs) {
+		t.Errorf("the cached credential is %s listing %v, want %s listing %v",
+			now.CredentialID, now.AssertionIDs, was.CredentialID, was.AssertionIDs)
+	}
+	if n := len(assertions()); n != 1 {
+		t.Errorf("the STS saw %d exchanges, want 1: the second request is served from the cache", n)
+	}
+}
+
+// TestKMSClientAssertion_SignedThroughAStandbyIsAuditedOnTheLeader: a request a
+// follower forwards is minted on the leader, so the leader's log holds the JWTs signed
+// for it, under the request id the leader gave it and before its response, and the
+// follower's log holds nothing for it.
+func TestKMSClientAssertion_SignedThroughAStandbyIsAuditedOnTheLeader(t *testing.T) {
+	ensureEnv(t)
+	useJWTAgentLeg(t, restEnv)
+
+	pubPEM, _ := provisionSigningKey(t)
+	sts, _ := serveAssertionVerifyingSTS(t, pubPEM)
+	setupKMSAssertionChain(t, sts.URL, "RS256", 0)
+	upstream.Reset()
+
+	standby, probe := standbyPort(t), h.ProbePath("kms-assertion-standby")
+	status, body, _ := h.ChainRequest(t, standby, restEnv, h.ChainOpts{
+		AgentToken: h.GetJWT(t, txAgentA, "agent-secret"),
+		Role:       kmsChainRole,
+		Path:       probe,
+	})
+	if status != 200 {
+		t.Fatalf("status %d: %s", status, body)
+	}
+
+	trail := readAssertionTrail(t, h.NodeNumberForPort(currentLeaderPort(t)), probe)
+	if n := len(trail.signedFor(t)); n != 2 {
+		t.Errorf("the response lists %d JWTs, want 2: the identity assertion and the client assertion", n)
+	}
+	if entries := h.ReadAuditEntries(t, h.NodeNumberForPort(standby), probe); len(entries) != 0 {
+		t.Errorf("the follower audited a request it forwarded: %d entries", len(entries))
 	}
 }

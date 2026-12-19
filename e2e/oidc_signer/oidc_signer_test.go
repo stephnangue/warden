@@ -9,10 +9,21 @@
 package oidc_signer
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
 
@@ -116,5 +127,197 @@ func TestOIDCSigner_RemoteTransit_And_HAPromotion(t *testing.T) {
 	promoted := waitForIssuerReady(t, newLeader)
 	if promoted["RS256"] != kids["RS256"] || promoted["ES256"] != kids["ES256"] {
 		t.Fatalf("JWKS kids changed across promotion: before=%v after=%v (key material must not move)", kids, promoted)
+	}
+}
+
+// gcsAccessToken is the token the stand-in token endpoint issues for every grant.
+const gcsAccessToken = "e2e-gcs-token-not-real"
+
+// serveGrantEndpoint stands in for Google's token endpoint: it answers each
+// JWT-bearer grant with gcsAccessToken, and keeps the grants it received.
+func serveGrantEndpoint(t *testing.T) (grants func() []string, tokenURL string) {
+	t.Helper()
+	var (
+		mu   sync.Mutex
+		seen []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil || r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		seen = append(seen, r.Form.Get("assertion"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600}`, gcsAccessToken)
+	}))
+	t.Cleanup(srv.Close)
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}, srv.URL + "/token"
+}
+
+// serviceAccountKey is a service-account key for email, a new RSA key, whose grants
+// go to tokenURL.
+func serviceAccountKey(t *testing.T, email, tokenURL string) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate the service-account key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("encode the service-account key: %v", err)
+	}
+	doc, err := json.Marshal(map[string]string{
+		"type": "service_account", "project_id": "e2e-project", "private_key_id": "e2e-key-1",
+		"private_key":  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"client_email": email, "client_id": "1", "token_uri": tokenURL,
+	})
+	if err != nil {
+		t.Fatalf("encode the service-account key document: %v", err)
+	}
+	return string(doc)
+}
+
+// grantEntry is the assertion entry of a grant, and the node whose log holds it.
+type grantEntry struct {
+	node  int
+	entry audit.LogEntry
+}
+
+// awaitGrantEntries waits until each of grants has an assertion entry of its own on
+// some node, matched by token_hmac, and returns the entries with those hashes. A
+// grant has no jti, so two signed within the same second are the same bytes: a hash
+// needs as many entries as grants that have it. email is the service account, which
+// every entry of its grants names as iss.
+func awaitGrantEntries(t *testing.T, port int, email string, grants []string) []grantEntry {
+	t.Helper()
+	want := map[string]int{}
+	for _, grant := range grants {
+		want[h.AuditHash(t, port, "default", grant)]++
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		byHash := map[string][]grantEntry{}
+		for _, p := range h.NodePorts {
+			node := h.NodeNumberForPort(p)
+			hmacs := h.AuditTokenHMACs(t, node, email)
+			for _, e := range h.ReadAuditEntries(t, node, email) {
+				if e.Assertion != nil && hmacs[e.Assertion.ID] != "" {
+					hash := hmacs[e.Assertion.ID]
+					byHash[hash] = append(byHash[hash], grantEntry{node: node, entry: e})
+				}
+			}
+		}
+		var found []grantEntry
+		missing := 0
+		for hash, n := range want {
+			missing += max(n-len(byHash[hash]), 0)
+			found = append(found, byHash[hash]...)
+		}
+		if missing == 0 {
+			return found
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of the %d grants the token endpoint received have no assertion entry of their own on any node",
+				missing, len(grants))
+		}
+	}
+}
+
+// checkGrant fails unless a is the entry of a grant the key for email signed for
+// tokenURL, under trigger.
+func checkGrant(t *testing.T, a *audit.Assertion, email, tokenURL, trigger string) {
+	t.Helper()
+	if a.Kind != "grant" || a.Trigger != trigger || a.Signer.Backend != "local" || a.Iss != email ||
+		!slices.Equal(a.Aud, audit.Audience{tokenURL}) {
+		t.Errorf("grant entry has kind %q, trigger %q, signer %+v, iss %q, aud %q; want a grant %s signed locally for %s, under trigger %q",
+			a.Kind, a.Trigger, a.Signer, a.Iss, a.Aud, email, tokenURL, trigger)
+	}
+}
+
+// TestOIDCSigner_GCSPublisherGrantsAreAudited: the GCS publisher obtains its token
+// with a JWT its service-account key signs, and each such JWT the token endpoint
+// receives has an assertion entry, found by its token_hmac. A config write's grants
+// carry the write's request. After a step-down, the node that takes over publishes
+// with no request: its grant's entry, under trigger publish, is in that node's own
+// log, so the grant was signed once the node's audit devices had loaded. The
+// publisher is removed afterwards, leaving the issuer as the harness set it.
+func TestOIDCSigner_GCSPublisherGrantsAreAudited(t *testing.T) {
+	h.WaitForCluster(t, 30, 2*time.Second)
+	leader := h.GetLeaderPort(t)
+
+	grants, tokenURL := serveGrantEndpoint(t)
+	gcs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.Header.Get("Authorization") != "Bearer "+gcsAccessToken {
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(gcs.Close)
+
+	email := fmt.Sprintf("e2e-publisher-%d@e2e-project.iam.gserviceaccount.com", time.Now().UnixNano())
+	config, err := json.Marshal(map[string]any{"publisher": map[string]string{
+		"type": "gcs", "bucket": "e2e-jwks", "endpoint": gcs.URL,
+		"credentials_json": serviceAccountKey(t, email, tokenURL),
+	}})
+	if err != nil {
+		t.Fatalf("encode the publisher config: %v", err)
+	}
+	// Removed before the stand-ins close: a publisher left pointing at them would fail
+	// every later config write's publish.
+	t.Cleanup(func() {
+		port := h.WaitForLeader(t, 30, time.Second)
+		if status, resp := h.APIRequest(t, "POST", "sys/oidc-issuer/config", port, `{"publisher":{"type":"none"}}`); status != 200 {
+			t.Errorf("remove the publisher (status %d): %s", status, resp)
+		}
+	})
+	if status, resp := h.APIRequest(t, "POST", "sys/oidc-issuer/config", leader, string(config)); status != 200 {
+		t.Fatalf("configure the GCS publisher (status %d): %s", status, resp)
+	}
+
+	written := grants()
+	if len(written) == 0 {
+		t.Fatal("the config write published without a token grant")
+	}
+	var writeID string
+	for _, g := range awaitGrantEntries(t, leader, email, written) {
+		switch req := g.entry.Request; {
+		case req == nil || !strings.HasSuffix(req.Path, "oidc-issuer/config"):
+			t.Errorf("a grant the config write signed has an entry for request %+v, want the write", req)
+		case writeID == "":
+			writeID = req.ID
+		case req.ID != writeID:
+			t.Errorf("the write's grants name requests %s and %s, want the one write", writeID, req.ID)
+		}
+		if g.node != h.NodeNumberForPort(leader) {
+			t.Errorf("a grant the config write signed is in node %d's log, want the leader's, node %d", g.node, h.NodeNumberForPort(leader))
+		}
+		checkGrant(t, g.entry.Assertion, email, tokenURL, "")
+	}
+
+	// The node that takes over publishes on promotion, with no request.
+	h.StepDown(t, leader)
+	time.Sleep(5 * time.Second)
+	h.WaitForCluster(t, 15, 2*time.Second)
+	promoted := h.GetLeaderPort(t)
+
+	published := grants()[len(written):]
+	for deadline := time.Now().Add(30 * time.Second); len(published) == 0 && time.Now().Before(deadline); published = grants()[len(written):] {
+		time.Sleep(500 * time.Millisecond)
+	}
+	if len(published) == 0 {
+		t.Fatal("the node that took over published without a token grant")
+	}
+	for _, g := range awaitGrantEntries(t, promoted, email, published) {
+		if g.entry.Request != nil {
+			t.Errorf("a grant signed on promotion has an entry for request %s, want none", g.entry.Request.ID)
+		}
+		if g.node != h.NodeNumberForPort(promoted) {
+			t.Errorf("a grant signed on promotion is in node %d's log, want the promoted node's, node %d", g.node, h.NodeNumberForPort(promoted))
+		}
+		checkGrant(t, g.entry.Assertion, email, tokenURL, "publish")
 	}
 }
