@@ -42,7 +42,17 @@ type callbackListener struct {
 	mu    sync.Mutex
 	state string
 	once  sync.Once
+
+	// finished is closed when the login ends, after finishErr is set: nil
+	// when Warden issued the session. The page a redirect with a code is
+	// answered with waits for it.
+	finished   chan struct{}
+	finishOnce sync.Once
+	finishErr  error
 }
+
+// errLoginEnded is how Close ends a login that Finish(nil) did not: as failed.
+var errLoginEnded = errors.New("the login ended without a session")
 
 // newCallbackListener listens on port on the loopback addresses localhost
 // may resolve to: 127.0.0.1, and ::1 where the host has IPv6. Port 0 picks a
@@ -66,7 +76,7 @@ func newCallbackListener(port int) (*callbackListener, error) {
 	default:
 		// No IPv6 loopback on this host: localhost resolves to 127.0.0.1.
 	}
-	l := &callbackListener{lns: lns, port: port, result: make(chan callbackResult, 1)}
+	l := &callbackListener{lns: lns, port: port, result: make(chan callbackResult, 1), finished: make(chan struct{})}
 	l.srv = &http.Server{Handler: http.HandlerFunc(l.handle), ReadHeaderTimeout: 10 * time.Second}
 	return l, nil
 }
@@ -109,14 +119,35 @@ func (l *callbackListener) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := callbackResult{Code: q.Get("code"), Error: q.Get("error"), ErrorDescription: q.Get("error_description")}
+	l.once.Do(func() { l.result <- res })
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if res.Error != "" {
+	if res.Error == "" {
+		// A code says only that the identity provider signed the person in:
+		// Warden may still refuse the sign-in (mfa_options, say), so the page
+		// waits for the login to end.
+		select {
+		case <-l.finished:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if res.Error != "" || l.finishErr != nil {
 		_, _ = fmt.Fprint(w, page("Sign-in failed", "Return to the terminal for details."))
 	} else {
 		_, _ = fmt.Fprint(w, page("Signed in", "You can close this window and return to the terminal."))
 	}
-	l.once.Do(func() { l.result <- res })
+}
+
+// Finish tells the browser waiting on the redirect how the login ended: err is
+// nil when Warden issued the session. The first call counts. Close calls it
+// with an error, so a login that ends any other way than Finish(nil) shows as
+// failed.
+func (l *callbackListener) Finish(err error) {
+	l.finishOnce.Do(func() {
+		l.finishErr = err
+		close(l.finished)
+	})
 }
 
 // Wait returns the first redirect carrying the login's state, or ctx's error.
@@ -132,8 +163,10 @@ func (l *callbackListener) Wait(ctx context.Context) (callbackResult, error) {
 	}
 }
 
-// Close stops the listener.
+// Close stops the listener, after answering a browser still waiting on how the
+// login ended: as failed, unless Finish(nil) came first.
 func (l *callbackListener) Close() {
+	l.Finish(errLoginEnded)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = l.srv.Shutdown(ctx)

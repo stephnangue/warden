@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -72,13 +74,42 @@ func fireCallback(t *testing.T, port int, query string) {
 	}()
 }
 
+// fireCallbackPage is fireCallback, delivering the page the browser is
+// answered with.
+func fireCallbackPage(t *testing.T, port int, query string) <-chan string {
+	t.Helper()
+	page := make(chan string, 1)
+	go func() {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/callback?%s", port, query))
+		if err != nil {
+			page <- "error: " + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		page <- string(body)
+	}()
+	return page
+}
+
+// accept redeems any code.
+func accept(string) error { return nil }
+
+// neverRedeem fails the test if a code is sent for redemption.
+func neverRedeem(t *testing.T) func(string) error {
+	return func(code string) error {
+		t.Errorf("the code %q was sent for redemption", code)
+		return nil
+	}
+}
+
 func TestAwaitCallback_Success(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=the-state")
-	code, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second)
+	code, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, accept)
 	require.NoError(t, err)
 	assert.Equal(t, "the-code", code)
 }
@@ -89,7 +120,7 @@ func TestAwaitCallback_StateMismatch(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=attacker-state")
-	_, err = awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second)
+	_, err = awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, neverRedeem(t))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "state parameter mismatch")
 }
@@ -100,7 +131,7 @@ func TestAwaitCallback_ProviderError(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "error=access_denied&error_description=user+declined")
-	_, err = awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second)
+	_, err = awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, neverRedeem(t))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "access_denied")
 }
@@ -113,7 +144,7 @@ func TestAwaitCallback_EmptyCode(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "state=the-state&code=")
-	_, err = awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second)
+	_, err = awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, neverRedeem(t))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no authorization code")
 }
@@ -123,7 +154,7 @@ func TestAwaitCallback_Timeout(t *testing.T) {
 	require.NoError(t, err)
 	defer ln.Close()
 
-	_, err = awaitCallback(context.Background(), ln, "the-state", "", 150*time.Millisecond)
+	_, err = awaitCallback(context.Background(), ln, "the-state", "", 150*time.Millisecond, neverRedeem(t))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out")
 }
@@ -138,7 +169,7 @@ func TestAwaitCallback_ContextCanceled(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
-	_, err = awaitCallback(ctx, ln, "the-state", "", 5*time.Second)
+	_, err = awaitCallback(ctx, ln, "the-state", "", 5*time.Second, neverRedeem(t))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "canceled")
 }
@@ -161,7 +192,7 @@ func TestAwaitCallback_IgnoresNonCallbackRequest(t *testing.T) {
 		}
 	}()
 
-	code, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second)
+	code, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, accept)
 	require.NoError(t, err)
 	assert.Equal(t, "real", code)
 }
@@ -259,11 +290,11 @@ func TestAwaitCallback_IssuerMismatchAbortsBeforeRedemption(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=the-state&iss=https%3A%2F%2Fattacker.example")
-	code, err := awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second)
+	code, err := awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second, neverRedeem(t))
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "issuer mismatch")
-	assert.Empty(t, code, "the code must not be returned for redemption")
+	assert.Empty(t, code, "the code must not be returned")
 }
 
 func TestAwaitCallback_IssuerMatchProceeds(t *testing.T) {
@@ -272,7 +303,7 @@ func TestAwaitCallback_IssuerMatchProceeds(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=the-state&iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth")
-	code, err := awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second)
+	code, err := awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second, accept)
 
 	require.NoError(t, err)
 	assert.Equal(t, "the-code", code)
@@ -291,7 +322,7 @@ func TestAwaitCallback_IssuerComparisonIsExact(t *testing.T) {
 		port := ln.Addr().(*net.TCPAddr).Port
 
 		fireCallback(t, port, "code=the-code&state=the-state&iss="+iss)
-		_, err = awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second)
+		_, err = awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second, neverRedeem(t))
 
 		require.Error(t, err, "iss=%s should not be treated as equivalent", iss)
 		assert.Contains(t, err.Error(), "issuer mismatch")
@@ -307,7 +338,7 @@ func TestAwaitCallback_NoRecordedIssuerProceeds(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=the-state&iss=https%3A%2F%2Fanything.example")
-	code, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second)
+	code, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, accept)
 
 	require.NoError(t, err)
 	assert.Equal(t, "the-code", code)
@@ -321,7 +352,7 @@ func TestAwaitCallback_AbsentIssParamProceeds(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=the-state")
-	code, err := awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second)
+	code, err := awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second, accept)
 
 	require.NoError(t, err)
 	assert.Equal(t, "the-code", code)
@@ -335,10 +366,57 @@ func TestAwaitCallback_StateCheckPrecedesIssuerCheck(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	fireCallback(t, port, "code=the-code&state=attacker-state&iss=https%3A%2F%2Fattacker.example")
-	_, err = awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second)
+	_, err = awaitCallback(context.Background(), ln, "the-state", "https://github.com/login/oauth", 5*time.Second, neverRedeem(t))
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "state parameter mismatch")
+}
+
+// The page waits for Warden to redeem the code: a consent Warden could not
+// complete is not "Authorization complete".
+func TestAwaitCallback_PageWaitsForRedemption(t *testing.T) {
+	for name, redeemErr := range map[string]error{
+		"redeemed": nil,
+		"refused":  errors.New("error completing connect: refused"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			port := ln.Addr().(*net.TCPAddr).Port
+
+			page := fireCallbackPage(t, port, "code=the-code&state=the-state")
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				_, err := awaitCallback(context.Background(), ln, "the-state", "", 5*time.Second, func(code string) error {
+					assert.Equal(t, "the-code", code)
+					<-release
+					return redeemErr
+				})
+				done <- err
+			}()
+
+			select {
+			case p := <-page:
+				t.Fatalf("the browser was answered before the code was redeemed: %s", p)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(release)
+			var got string
+			select {
+			case got = <-page:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the browser was not answered")
+			}
+			if redeemErr == nil {
+				assert.Contains(t, got, "Authorization complete")
+				assert.NoError(t, <-done)
+			} else {
+				assert.Contains(t, got, "Authorization failed")
+				assert.ErrorIs(t, <-done, redeemErr)
+			}
+		})
+	}
 }
 
 // warden cred spec list -o json carries rotation_managed for a spec that has

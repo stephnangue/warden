@@ -151,18 +151,21 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	code, err := awaitCallback(cmd.Context(), ln, state, authzOut.Issuer, connectTimeout)
-	if err != nil {
-		return err
-	}
-
-	connectOut, err := c.Sys().ConnectCredentialSpec(name, &api.ConnectCredentialSpecInput{
-		Code:         code,
-		RedirectURI:  redirectURI,
-		CodeVerifier: verifier,
+	var connectOut *api.ConnectCredentialSpecOutput
+	_, err = awaitCallback(cmd.Context(), ln, state, authzOut.Issuer, connectTimeout, func(code string) error {
+		var err error
+		connectOut, err = c.Sys().ConnectCredentialSpec(name, &api.ConnectCredentialSpecInput{
+			Code:         code,
+			RedirectURI:  redirectURI,
+			CodeVerifier: verifier,
+		})
+		if err != nil {
+			return fmt.Errorf("error completing connect: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("error completing connect: %w", err)
+		return err
 	}
 
 	data := map[string]any{
@@ -183,17 +186,25 @@ func runConnect(cmd *cobra.Command, args []string) error {
 }
 
 // awaitCallback serves a single request on the loopback listener, validates
-// the state and (when the source records one) the RFC 9207 issuer, and
-// returns the authorization code. It always shuts the server down.
+// the state and (when the source records one) the RFC 9207 issuer, hands the
+// authorization code to redeem, and returns the code. The browser's page waits
+// for redeem, so it reports Warden's answer, not only the provider's consent.
+// It always shuts the server down.
 //
 // issuer is "" when the source records none, which downgrades the issuer
 // check to a warning — see the callback handler.
-func awaitCallback(parent context.Context, ln net.Listener, state, issuer string, timeout time.Duration) (string, error) {
+func awaitCallback(parent context.Context, ln net.Listener, state, issuer string, timeout time.Duration,
+	redeem func(code string) error) (string, error) {
 	type result struct {
 		code string
 		err  error
 	}
 	resultCh := make(chan result, 1)
+
+	// redeemed is closed once the flow's outcome is known, after outcome is
+	// set: the success page waits for it.
+	redeemed := make(chan struct{})
+	var outcome error
 
 	// send delivers the first result and drops later ones: a browser may issue
 	// extra requests against this listener (e.g. a /favicon.ico probe), and a
@@ -264,8 +275,19 @@ func awaitCallback(parent context.Context, ln net.Listener, state, issuer string
 				send(result{err: errors.New("callback carried no authorization code")})
 				return
 			}
-			writeCallbackPage(w, true, "")
 			send(result{code: gotCode})
+			// The consent is the provider's; Warden may still fail to redeem
+			// the code, so the page waits for redeem.
+			select {
+			case <-redeemed:
+			case <-r.Context().Done():
+				return
+			}
+			if outcome != nil {
+				writeCallbackPage(w, false, "Warden could not complete the connection")
+				return
+			}
+			writeCallbackPage(w, true, "")
 		}),
 	}
 
@@ -287,6 +309,11 @@ func awaitCallback(parent context.Context, ln net.Listener, state, issuer string
 			out = result{err: fmt.Errorf("timed out after %s waiting for the browser consent", timeout)}
 		}
 	}
+	if out.err == nil {
+		out.err = redeem(out.code)
+	}
+	outcome = out.err
+	close(redeemed)
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer shutCancel()

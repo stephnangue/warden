@@ -2,6 +2,7 @@ package login
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,6 +23,36 @@ func get(t *testing.T, url string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
+// getAsync requests url as a browser would, and delivers the page it is
+// answered with: a redirect carrying a code is answered once the login ends.
+func getAsync(t *testing.T, url string) <-chan string {
+	t.Helper()
+	page := make(chan string, 1)
+	go func() {
+		resp, err := http.Get(url)
+		if err != nil {
+			page <- "error: " + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		page <- string(body)
+	}()
+	return page
+}
+
+// within returns the page delivered on page, failing after a few seconds.
+func within(t *testing.T, page <-chan string) string {
+	t.Helper()
+	select {
+	case p := <-page:
+		return p
+	case <-time.After(5 * time.Second):
+		t.Fatal("the browser was not answered")
+		return ""
+	}
+}
+
 // Only the redirect carrying the login's state completes it; anything else is
 // a 404 and the listener keeps waiting.
 func TestCallbackListener(t *testing.T) {
@@ -38,19 +69,19 @@ func TestCallbackListener(t *testing.T) {
 	status, _ := get(t, l.RedirectURI()[:len(l.RedirectURI())-len(callbackPath)]+"/other?state=st-1&code=c")
 	assert.Equal(t, http.StatusNotFound, status, "another path")
 
-	status, body := get(t, l.RedirectURI()+"?state=st-1&code=code-1")
-	assert.Equal(t, http.StatusOK, status)
-	assert.Contains(t, body, "Signed in")
-
+	page := getAsync(t, l.RedirectURI()+"?state=st-1&code=code-1")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	r, err := l.Wait(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "code-1", r.Code)
+	l.Finish(nil)
+	assert.Contains(t, within(t, page), "Signed in")
 
 	// A second matching redirect is answered but changes nothing.
-	status, _ = get(t, l.RedirectURI()+"?state=st-1&code=code-2")
+	status, body := get(t, l.RedirectURI()+"?state=st-1&code=code-2")
 	assert.Equal(t, http.StatusOK, status)
+	assert.Contains(t, body, "Signed in")
 	short, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel2()
 	_, err = l.Wait(short)
@@ -77,6 +108,38 @@ func TestCallbackListener_ErrorAndTimeout(t *testing.T) {
 	defer cancel()
 	_, err = l2.Wait(ctx)
 	assert.ErrorContains(t, err, "timed out")
+}
+
+// The page a code is answered with waits for the login to end: the identity
+// provider signing the person in does not mean Warden admits them.
+func TestCallbackListener_PageWaitsForTheLogin(t *testing.T) {
+	for name, end := range map[string]struct {
+		finish func(*callbackListener)
+		want   string
+	}{
+		"issued":  {func(l *callbackListener) { l.Finish(nil) }, "Signed in"},
+		"refused": {func(l *callbackListener) { l.Finish(errors.New("refused")) }, "Sign-in failed"},
+		"closed":  {func(l *callbackListener) { l.Close() }, "Sign-in failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, err := newCallbackListener(0)
+			require.NoError(t, err)
+			defer l.Close()
+			l.Serve("st-1")
+			page := getAsync(t, l.RedirectURI()+"?state=st-1&code=code-1")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = l.Wait(ctx)
+			require.NoError(t, err)
+			select {
+			case p := <-page:
+				t.Fatalf("the browser was answered before the login ended: %s", p)
+			case <-time.After(100 * time.Millisecond):
+			}
+			end.finish(l)
+			assert.Contains(t, within(t, page), end.want)
+		})
+	}
 }
 
 // freePort returns a port nothing listens on, on 127.0.0.1 and, where the
