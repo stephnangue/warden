@@ -45,7 +45,7 @@ The agent asks Warden *"what may I do?"*
 the roles its groups grant, and **asserts one role per call** by pointing at that role's
 gateway. Authority rides on the call, never on the connection — so there is no ambient
 grant to reuse, and a task can only ever touch its own slice. See [Roles](/identity/roles/)
-and [Runtime authorization](/use-cases/runtime-authorization/) for the full picture.
+and [Policy enforcement](/use-cases/policy-enforcement/) for the full picture.
 
 ### The four roles
 

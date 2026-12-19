@@ -160,5 +160,5 @@ warden namespace delete my-team -f    # skip the confirmation prompt
 
 - [Namespaces](/concepts/namespaces/) — the isolation model and inheritance rules.
 - [Built-in roles](/identity/built-in-roles/) — what `enable_builtin_roles` turns on.
-- [Centralized Governance](/use-cases/centralized-governance/) — namespaces in a multi-tenant setup.
+- [Agent governance](/use-cases/agent-governance/#one-control-plane) — namespaces in a multi-tenant setup.
 - [CLI overview](/cli/) — global flags, output formats, exit codes.

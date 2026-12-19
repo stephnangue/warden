@@ -7,7 +7,7 @@ Warden is a Go service that sits between workloads and providers. A [provider](/
 **Key design decisions:**
 - **Seal/unseal model** — Warden protects secrets at rest with envelope encryption behind a barrier. A server unseals itself at startup from its [seal](/configuration/seal/) (Transit, AWS/GCP/Azure/OCI KMS, KMIP, or a static key). Dev mode uses an in-memory seal. See [Seal and Unseal](/concepts/seal-unseal/).
 - **No root token** — The server's configuration says who may operate Warden, in a [`bootstrap` block](/configuration/bootstrap/). A new cluster initializes itself from it, and people sign in.
-- **Access brokering** — Warden mints or fetches the upstream credential — by [federation](/federation/keyless-credentials/), by [chaining](/federation/credential-chaining/) it from your secret store, or from a secret it stores itself — and injects a scoped, often short-lived [credential](/concepts/credentials/) into each proxied request, so workloads reach upstreams without ever holding long-lived keys.
+- **Credential brokering** — Warden mints or fetches the upstream credential — by [federation](/federation/keyless-credentials/), by [chaining](/federation/credential-chaining/) it from your secret store, or from a secret it stores itself — and injects a scoped, often short-lived [credential](/concepts/credentials/) into each proxied request, so workloads reach upstreams without ever holding long-lived keys.
 - **Active/standby HA** — See [High Availability](#high-availability) below.
 - **Namespace isolation** — Every credential source, policy, and mount point is scoped to a [namespace](/concepts/namespaces/) with hard boundaries. Policies cannot leak across namespaces.
 
