@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/middleware"
+	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -31,6 +32,7 @@ type ApiListener struct {
 	tlsDisable  bool
 	tlsCertFile string
 	tlsKeyFile  string
+	proxyCerts  listener.CertHeaders
 	stopped     atomic.Bool
 
 	// ln is the socket Bind bound, which Start serves; nil until then.
@@ -45,7 +47,13 @@ type ApiListenerConfig struct {
 	TLSClientCAFile      string
 	TLSDisable           bool     // default false => TLS on; requires TLSCertFile + TLSKeyFile
 	TLSRequireClientCert *bool    // nil = default (true when TLSClientCAFile set)
-	TrustedProxies       []string // CIDR ranges for LB cert forwarding
+	TrustedProxies       []string // CIDR ranges of proxies whose forwarding headers are believed
+
+	// TrustedProxyClientCertHeader and TrustedProxyClientCertFormat name the
+	// header a trusted proxy forwards the client certificate in, and its
+	// format (see listener.NewCertHeaders). Empty reads no header.
+	TrustedProxyClientCertHeader string
+	TrustedProxyClientCertFormat string
 
 	// ReadTimeout, WriteTimeout and IdleTimeout override the built-in HTTP
 	// server deadlines. Zero means use the default (5s read, 10s write,
@@ -76,9 +84,16 @@ func NewApiListener(cfg ApiListenerConfig, httpHandler http.Handler) (*ApiListen
 	if err := ValidateCIDRs(cfg.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("listener config: %w", err)
 	}
+	if err := listener.CertHeadersNeedProxies(cfg.TrustedProxies, cfg.TrustedProxyClientCertHeader, cfg.TrustedProxyClientCertFormat); err != nil {
+		return nil, fmt.Errorf("listener config: %w", err)
+	}
+	certs, err := listener.NewCertHeaders(cfg.TrustedProxyClientCertHeader, cfg.TrustedProxyClientCertFormat)
+	if err != nil {
+		return nil, fmt.Errorf("listener config: %w", err)
+	}
 
 	var handler http.Handler = httpHandler
-	handler = trustedForwardingMiddleware(cfg.TrustedProxies)(handler)
+	handler = trustedForwardingMiddleware(cfg.TrustedProxies, certs)(handler)
 	handler = middleware.Recoverer(handler)
 
 	readTimeout := cfg.ReadTimeout
@@ -149,7 +164,14 @@ func NewApiListener(cfg ApiListenerConfig, httpHandler http.Handler) (*ApiListen
 		tlsDisable:  cfg.TLSDisable,
 		tlsCertFile: cfg.TLSCertFile,
 		tlsKeyFile:  cfg.TLSKeyFile,
+		proxyCerts:  certs,
 	}, nil
+}
+
+// ProxyClientCertHeader is the header the listener's trusted proxies forward
+// the client certificate in, with its format, or "none".
+func (l *ApiListener) ProxyClientCertHeader() string {
+	return l.proxyCerts.String()
 }
 
 func (l *ApiListener) Addr() string {

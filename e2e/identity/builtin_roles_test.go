@@ -271,7 +271,7 @@ func TestBuiltinRoles_MachineOperatorInRoot(t *testing.T) {
 		for k, v := range headers {
 			all[k] = v
 		}
-		return h.DoMTLSRequest(t, method, h.NodeURL(port)+"/v1/"+path, all, body, cert)
+		return h.DoMTLSRequest(t, method, h.NodeURL(h.DirectPort(port))+"/v1/"+path, all, body, cert)
 	}
 	expect := func(what string, status int, body []byte, want int, contains string) {
 		t.Helper()

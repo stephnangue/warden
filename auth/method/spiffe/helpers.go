@@ -18,7 +18,7 @@ var errSPIFFEAuthFailed = fmt.Errorf("authentication failed")
 
 // extractClientCert returns the X.509-SVID presented via mTLS or a trusted
 // forwarding header, or nil. The forwarding middleware stores it in the request
-// context (header X-SSL-Client-Cert / X-Forwarded-Client-Cert, or TLS state).
+// context (the header the listener names for its trusted proxies, or TLS state).
 func extractClientCert(req *logical.Request) *x509.Certificate {
 	if req.HTTPRequest == nil {
 		return nil
