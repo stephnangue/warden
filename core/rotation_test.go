@@ -749,6 +749,31 @@ func TestRotation_FastPath(t *testing.T) {
 	assert.Empty(t, entry.GetLastError())
 }
 
+// A manager rotates nothing until Start: the unseal restores its entries
+// first and starts it once the audit devices load, since a rotation can sign
+// a JWT.
+func TestRotation_RotatesOnlyOnceStarted(t *testing.T) {
+	driver := &mockRotatableDriver{supportsRotation: true}
+	_, ctx, core, stopHelper := createTestRotationManagerWithFactory(t, &mockDriverFactory{driver: driver})
+	stopHelper() // the helper's manager is started; this test needs one that is not
+	rm := NewRotationManager(core, core.logger.WithSubsystem("rotation"), NewBarrierView(core.barrier, rotationStoragePath))
+	rm.backoffScale = 0.001
+	rm.tickInterval = 50 * time.Millisecond
+	defer rm.Stop()
+
+	require.NoError(t, rm.RegisterSource(ctx, "test-source", "mock", 50*time.Millisecond))
+	select {
+	case <-rm.rotationDoneCh:
+		t.Fatal("rotated before the manager started")
+	case <-time.After(300 * time.Millisecond):
+	}
+	assert.Equal(t, 0, driver.GetPrepareCount())
+
+	rm.Start()
+	waitForRotation(t, rm, 5*time.Second)
+	assert.Equal(t, 1, driver.GetPrepareCount())
+}
+
 // A rotation that changes a key its driver doesn't declare rotation managed is
 // stored all the same, its new credential already existing upstream, and the
 // key is named in a warning. The declared keys it rewrote are not.

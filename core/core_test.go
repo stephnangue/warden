@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -451,4 +454,70 @@ func TestUpgradeKeys_RecoveryKeyFailureKeepsStoredKeysMoving(t *testing.T) {
 	require.True(t, ok)
 	assert.ErrorContains(t, as.UpgradeKeys(ctx), "recovery key")
 	assert.Equal(t, "k2", storedKeyID(t, c, StoredBarrierKeysPath))
+}
+
+// The OIDC issuer's first publish signs a JWT when its publisher
+// authenticates (here a GCS service-account grant), so an unseal publishes
+// only once its audit devices are loaded, and one whose devices fail to load
+// publishes nothing.
+func TestUnseal_IssuerPublishesAfterAuditDevices(t *testing.T) {
+	var loaded, failLoad atomic.Bool
+	factory := &mockAuditFactory{createFunc: func(_ context.Context, mountPath, _, _ string, _ map[string]any) (audit.Device, error) {
+		if failLoad.Load() {
+			return nil, errors.New("audit device unavailable")
+		}
+		loaded.Store(true)
+		return newMockAuditDevice(mountPath), nil
+	}}
+	var grants, grantsBeforeAudit atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		grants.Add(1)
+		if !loaded.Load() {
+			grantsBeforeAudit.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer tokenSrv.Close()
+	stg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer stg.Close()
+
+	phys, _ := newInmemHABackends(t)
+	c := createHACoreWith(t, phys, nil, "http://node1:8400", func(conf *CoreConfig) {
+		conf.AuditDevices = map[string]audit.Factory{"file": factory}
+		conf.DeclarativeAuditDevices = []*MountEntry{{Type: "file", Path: "trail", Declarative: true}}
+	})
+	t.Cleanup(func() { _ = c.Shutdown() })
+	_, sealKey := initAndUnsealCore(t, c)
+
+	ctx := context.Background()
+	require.NoError(t, saveIssuerConfig(ctx, NewBarrierView(c.barrier, oidcIssuerStorePrefix), &issuerConfig{
+		Enabled:   true,
+		IssuerURL: "https://iss.example",
+		Publisher: publisherConfig{Type: "gcs", Bucket: "b", Endpoint: stg.URL,
+			CredentialsJSON: genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "K1")},
+	}))
+	unseal := func() error {
+		shamir, err := c.seal.GetShamirWrapper()
+		require.NoError(t, err)
+		require.NoError(t, shamir.SetAesGcmKeyBytes(sealKey))
+		keys, err := c.seal.GetStoredKeys(ctx)
+		require.NoError(t, err)
+		c.stateLock.Lock()
+		defer c.stateLock.Unlock()
+		return c.unsealInternal(ctx, keys[0])
+	}
+
+	require.NoError(t, c.Seal())
+	loaded.Store(false)
+	failLoad.Store(true)
+	require.Error(t, unseal(), "the audit device fails to load")
+	assert.Zero(t, grants.Load(), "an unseal whose audit devices did not load signs nothing")
+
+	failLoad.Store(false)
+	require.NoError(t, unseal())
+	assert.NotZero(t, grants.Load(), "the unseal publishes")
+	assert.Zero(t, grantsBeforeAudit.Load(), "nothing is signed before the audit devices load")
 }
