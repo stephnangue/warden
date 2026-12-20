@@ -1583,6 +1583,69 @@ func TestHandleLoginRequest_ExplicitLoginParsesBody(t *testing.T) {
 	assert.Equal(t, "caller-role", req.Data["role"])
 }
 
+// signingLoginBackend is an auth mount whose login signs a JWT through the gate
+// core built it with, as an oidc mount's callback signs its client assertion. It
+// keeps the request each JWT was signed for and what the gate answered.
+type signingLoginBackend struct {
+	*factsBackend
+	gate *credential.AssertionGate
+
+	mu      sync.Mutex
+	origins []any
+	errs    []error
+}
+
+func (b *signingLoginBackend) HandleRequest(ctx context.Context, _ *logical.Request) (*logical.Response, error) {
+	_, err := b.gate.Release(ctx, &credential.SignedAssertion{
+		Kind:   credential.AssertionKindClient,
+		Signer: credential.SignerRef{Backend: credential.SignerLocal},
+		Alg:    "RS256",
+		Typ:    "JWT",
+		JWT:    opaque.New("header.payload.signature"),
+		Claims: opaque.New(map[string]any{"jti": "login-assertion"}),
+	})
+	b.mu.Lock()
+	b.origins = append(b.origins, credential.AssertionOrigin(ctx))
+	b.errs = append(b.errs, err)
+	b.mu.Unlock()
+	return &logical.Response{StatusCode: http.StatusUnauthorized, Err: errors.New("refused")}, nil
+}
+
+// A JWT an explicit login signs is recorded with the login request's own audit
+// entry. An internal login, inside a gateway request, attaches none: a method
+// that signed there would be refused rather than recorded for no request.
+func TestHandleLoginRequest_SignsForTheLoginRequest(t *testing.T) {
+	core := createTestCore(t)
+	b := &signingLoginBackend{factsBackend: &factsBackend{typ: "signer-fake"}}
+	core.authMethods["signer-fake"] = func(_ context.Context, conf *logical.BackendConfig) (logical.Backend, error) {
+		b.gate = conf.AssertionGate
+		return b, nil
+	}
+	require.NoError(t, core.mount(rootCtx(), &MountEntry{Class: mountClassAuth, Type: "signer-fake", Path: "signer/"}))
+
+	login := func(internal bool) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/auth/signer/login", strings.NewReader(`{}`))
+		httpReq.Header.Set("Content-Type", "application/json")
+		_, _, _ = core.handleLoginRequest(rootCtx(), &logical.Request{
+			Path: "auth/signer/login", Operation: logical.UpdateOperation, HTTPRequest: httpReq,
+		}, internal)
+	}
+	login(false)
+	login(true)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	require.Len(t, b.origins, 2)
+	entry, ok := b.origins[0].(*audit.LogEntry)
+	require.True(t, ok, "an explicit login signs for its request, not for %T", b.origins[0])
+	require.NotNil(t, entry.Request)
+	assert.Equal(t, "auth/signer/login", entry.Request.Path)
+	assert.NoError(t, b.errs[0], "recorded with the login's entry")
+
+	assert.Nil(t, b.origins[1], "an internal login attaches no request")
+	assert.ErrorIs(t, b.errs[1], credential.ErrAssertionNotRecorded)
+}
+
 // TestHandleNonLoginRequest_ParsesBody tests that handleNonLoginRequest parses body before CheckToken
 func TestHandleNonLoginRequest_ParsesBody(t *testing.T) {
 	core := createTestCore(t)

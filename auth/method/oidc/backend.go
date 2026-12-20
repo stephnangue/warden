@@ -21,6 +21,7 @@ import (
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 
 	"github.com/stephnangue/warden/auth/helper"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
@@ -58,8 +59,12 @@ type oidcAuthBackend struct {
 	mountFacts *logical.MountFacts
 
 	// newAssertion builds the client assertion of a private_key_jwt
-	// exchange; tests replace it.
-	newAssertion func(cfg *oidcConfig, tokenURL string) (string, error)
+	// exchange, described for its audit entry; tests replace it.
+	newAssertion func(cfg *oidcConfig, tokenURL string) (*credential.SignedAssertion, error)
+
+	// gate hands back each client assertion once an audit device has recorded
+	// it. Set when the backend is built and never written after.
+	gate *credential.AssertionGate
 }
 
 // liveProvider is a cap provider, what discovery told about it, and the
@@ -119,6 +124,7 @@ func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 		sealer:       conf.Sealer,
 		mountFacts:   &logical.MountFacts{},
 		newAssertion: newClientAssertion,
+		gate:         conf.AssertionGate,
 	}
 	b.Backend = &framework.Backend{
 		Help:         oidcAuthHelp,

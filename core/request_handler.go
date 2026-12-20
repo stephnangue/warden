@@ -859,8 +859,17 @@ func (c *Core) handleLoginRequest(ctx context.Context, req *logical.Request, isI
 		return nil, nil, ErrInternalError
 	}
 
+	// A JWT a login signs (an OIDC mount's client assertion at callback) is
+	// recorded with this request's entry. An internal login runs inside a
+	// gateway request, for a transparent method that signs nothing, so it
+	// attaches nothing.
+	routeCtx := ctx
+	if !isInternalLogin {
+		routeCtx = credential.WithAssertionOrigin(ctx, auditEntry)
+	}
+
 	// Route the request
-	resp, routeErr := c.doRouting(ctx, req)
+	resp, routeErr := c.doRouting(routeCtx, req)
 
 	// If the response generated an authentication, then generate the token.
 	// Transparent token types are reserved for the internal gateway auth flow
