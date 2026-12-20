@@ -37,11 +37,16 @@ const githubMaxRetryAttempts = 3
 var _ credential.SourceDriver = (*GitHubDriver)(nil)
 var _ credential.SpecVerifier = (*GitHubDriver)(nil)
 var _ credential.ChainedSecretMinter = (*GitHubDriver)(nil)
+var _ credential.GatedDriverFactory = (*GitHubDriverFactory)(nil)
 
-// appTokenCache holds a cached GitHub App installation token
+// appTokenCache holds a cached GitHub App installation token. assertionIDs names
+// the App JWT that obtained it, for every caller served the token to note: the mint
+// that signed it is shared, and the token outlives it in the cache. Never written
+// once stored.
 type appTokenCache struct {
-	token     string
-	expiresAt time.Time
+	token        string
+	expiresAt    time.Time
+	assertionIDs []string
 }
 
 // appTokenCacheKey keys a cached installation token by the inputs it was minted
@@ -107,6 +112,11 @@ type GitHubDriver struct {
 	appTokens      map[string]*appTokenCache
 	appTokenMu     sync.Mutex
 	appTokenFlight flight.Group[*appTokenCache]
+
+	// gate releases every App JWT the driver signs, once an audit device has
+	// recorded it. Nil for a driver built without one, which mints no App token.
+	// Set when the driver is built and never written after.
+	gate *credential.BoundGate
 }
 
 // GitHubDriverFactory creates GitHubDriver instances
@@ -156,10 +166,18 @@ func (f *GitHubDriverFactory) InferCredentialType(_ credential.Config) (string, 
 	return credential.TypeGitHubToken, nil
 }
 
-// Create instantiates a new GitHubDriver.
-// The driver only needs the github_url from source config. Auth credentials
-// are provided per-spec at MintCredential time.
+// Create instantiates a new GitHubDriver with no gate to the audit devices: it
+// serves PATs, and fails every App mint, which signs. The registry builds drivers
+// with CreateWithGate.
 func (f *GitHubDriverFactory) Create(config credential.Config, log *logger.GatedLogger) (credential.SourceDriver, error) {
+	return f.CreateWithGate(context.Background(), config, log, nil)
+}
+
+// CreateWithGate instantiates a new GitHubDriver that releases the App JWTs it
+// signs through gate. The driver only needs the github_url from source config.
+// Auth credentials are provided per-spec at MintCredential time, so building it
+// signs nothing.
+func (f *GitHubDriverFactory) CreateWithGate(_ context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
 	driver := &GitHubDriver{
 		credSource: &credential.CredSource{
 			Type:   credential.SourceTypeGitHub,
@@ -167,6 +185,7 @@ func (f *GitHubDriverFactory) Create(config credential.Config, log *logger.Gated
 		},
 		logger:    log.WithSubsystem(credential.SourceTypeGitHub),
 		appTokens: make(map[string]*appTokenCache),
+		gate:      gate,
 	}
 
 	httpClient, err := BuildHTTPClient(config, 30*time.Second)
@@ -289,6 +308,10 @@ func (d *GitHubDriver) MintFromSecret(ctx context.Context, spec *credential.Cred
 // The request runs detached from any one caller's context (bounded by the HTTP
 // client's timeout), so a caller that gives up does not fail the others waiting on
 // the same mint; each caller still returns as soon as its own context ends.
+//
+// The App JWT obtains the token: every caller that receives the token, from the
+// mint or from the cache, notes the JWT on the scope its ctx carries. The JWT is
+// recorded for the caller that started the mint.
 func (d *GitHubDriver) mintAppCredentialWithKey(ctx context.Context, spec *credential.CredSpec, keyPEM string, chained bool) (map[string]interface{}, map[string]interface{}, time.Duration, string, error) {
 	appID := credential.GetString(spec.Config, "app_id", "")
 	installationID := credential.GetString(spec.Config, "installation_id", "")
@@ -296,16 +319,20 @@ func (d *GitHubDriver) mintAppCredentialWithKey(ctx context.Context, spec *crede
 		spec.Config.Get("repositories"), spec.Config.Get("permissions"))
 
 	if cached, ok := d.cachedAppToken(cacheKey); ok {
+		credential.NoteAssertions(ctx, cached.assertionIDs...)
 		return appTokenRawData(cached), nil, time.Until(cached.expiresAt), "", nil
 	}
 
-	// The origin is part of the flight key but not the cache key: a token is the
-	// same whichever way its key arrived, but chained decides how a refusal is
-	// classified, and an inline caller must not receive a chained caller's error.
-	flightKey := cacheKey + "|inline"
+	// Where the key came from is part of the flight key but not the cache key: a
+	// token is the same whichever way its key arrived, but chained decides how a
+	// refusal is classified, and an inline caller must not receive a chained
+	// caller's error. The mint signs for its starter, so it is shared only among
+	// callers whose signing is audited alike.
+	keyFrom := "inline"
 	if chained {
-		flightKey = cacheKey + "|chained"
+		keyFrom = "chained"
 	}
+	flightKey := cacheKey + "|" + keyFrom + "|" + credential.SigningClass(ctx)
 	// The mint runs detached from the request that started it and is bounded by the
 	// group's default timeout; each caller waits on its own ctx.
 	entry, err := d.appTokenFlight.Do(ctx, flightKey, func(ctx context.Context) (*appTokenCache, error) {
@@ -328,12 +355,15 @@ func (d *GitHubDriver) mintAppCredentialWithKey(ctx context.Context, spec *crede
 			return nil, fmt.Errorf("failed to parse private key: %w", err)
 		}
 
+		// Callers that joined the mint share its result, so the JWT it signs is
+		// noted on a scope of its own and handed to each in the entry.
+		ctx, signed := credential.WithChildScope(ctx)
 		token, expiresAt, err := d.mintInstallationToken(ctx, key, appID, installationID, scope, chained)
 		if err != nil {
 			return nil, fmt.Errorf("failed to mint installation token: %w", err)
 		}
 
-		entry := &appTokenCache{token: token, expiresAt: expiresAt}
+		entry := &appTokenCache{token: token, expiresAt: expiresAt, assertionIDs: signed.IDs()}
 		d.storeAppToken(cacheKey, entry)
 
 		if d.logger != nil {
@@ -352,6 +382,7 @@ func (d *GitHubDriver) mintAppCredentialWithKey(ctx context.Context, spec *crede
 	if ttl <= 0 {
 		return nil, nil, 0, "", fmt.Errorf("GitHub installation token already expired or has an invalid expiration time")
 	}
+	credential.NoteAssertions(ctx, entry.assertionIDs...)
 	return appTokenRawData(entry), nil, ttl, "", nil
 }
 
@@ -416,7 +447,7 @@ func (d *GitHubDriver) mintPATFromToken(token string) (map[string]interface{}, m
 // zero scope sends no body and gets everything the installation has.
 func (d *GitHubDriver) mintInstallationToken(ctx context.Context, key *rsa.PrivateKey, appID, installationID string, scope types.GitHubTokenScope, chained bool) (string, time.Time, error) {
 	// Generate JWT for GitHub App authentication
-	jwt, err := generateAppJWT(key, appID)
+	jwt, err := generateAppJWT(ctx, d.gate, key, appID)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("failed to generate JWT: %w", err)
 	}
@@ -592,10 +623,12 @@ func (d *GitHubDriver) doGitHubRequest(ctx context.Context, method, path string,
 
 // --- JWT generation ---
 
-// generateAppJWT creates a signed JWT for GitHub App authentication.
-// The JWT is used to authenticate as the App and request installation tokens.
-// Format: RS256, iss=app_id, iat=now-60, exp=now+600 (10min max per GitHub docs)
-func generateAppJWT(key *rsa.PrivateKey, appID string) (string, error) {
+// generateAppJWT creates a signed JWT for GitHub App authentication, and returns it
+// once gate has recorded it. The JWT is used to authenticate as the App and request
+// installation tokens: a client assertion, though GitHub takes it as a bearer token.
+// Format: RS256, iss=app_id, iat=now-60, exp=now+600 (10min max per GitHub docs).
+// It carries no jti, so its entry's id is one the recorder makes.
+func generateAppJWT(ctx context.Context, gate *credential.BoundGate, key *rsa.PrivateKey, appID string) (string, error) {
 	now := time.Now()
 	payload := map[string]interface{}{
 		"iss": appID,
@@ -609,7 +642,7 @@ func generateAppJWT(key *rsa.PrivateKey, appID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to sign JWT: %w", err)
 	}
-	return jwt, nil
+	return releaseClientAssertion(ctx, gate, jwt, payload, "RS256", "", "", credential.SignerRef{Backend: credential.SignerLocal})
 }
 
 // --- Helper functions ---
