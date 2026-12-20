@@ -34,3 +34,33 @@ func ParseJWTClaimsUnverified(token string) (map[string]any, error) {
 	}
 	return claims, nil
 }
+
+// JWSHeader is the part of a JWS header an audit entry names.
+type JWSHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+	Typ string `json:"typ"`
+}
+
+// ParseJWTUnverified decodes a JWT's header and claims, as
+// ParseJWTClaimsUnverified does its claims, for a JWT Warden had signed: its
+// audit entry then describes the JWT as it was signed rather than as it was
+// asked for. **No signature verification.** A header that names no alg is an
+// error: what does not decode as a signed JWT is not one.
+func ParseJWTUnverified(token string) (JWSHeader, map[string]any, error) {
+	claims, err := ParseJWTClaimsUnverified(token)
+	if err != nil {
+		return JWSHeader{}, nil, err
+	}
+	// Three segments, by the parse above.
+	segment, _, _ := strings.Cut(token, ".")
+	raw, err := base64.RawURLEncoding.DecodeString(segment)
+	if err != nil {
+		return JWSHeader{}, nil, errors.New("JWT header is not valid base64url")
+	}
+	var header JWSHeader
+	if err := json.Unmarshal(raw, &header); err != nil || header.Alg == "" {
+		return JWSHeader{}, nil, errors.New("JWT header names no alg")
+	}
+	return header, claims, nil
+}

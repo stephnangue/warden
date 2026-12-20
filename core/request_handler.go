@@ -1595,7 +1595,8 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 	}
 
 	// A JWT a control-plane request signs (a spec's verification mint, a connect
-	// callback's code exchange) is recorded with this request's entry. A streamed
+	// callback's code exchange, an issuer config write's publish) is recorded with
+	// this request's entry. A streamed
 	// request signs only in its mint, whose caller carries the entry instead, so
 	// the gateway path attaches nothing.
 	routeCtx := ctx

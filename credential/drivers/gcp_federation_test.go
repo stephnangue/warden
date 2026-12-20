@@ -950,29 +950,6 @@ func TestGCPDriver_DelegatedAccessToken_GrantNoDeviceRecordsIsNotSent(t *testing
 	f.mu.Unlock()
 }
 
-// decodeSignedJWT reads the header and claims of the JWT Google returned, and
-// refuses anything that is not one rather than record it in part.
-func TestDecodeSignedJWT(t *testing.T) {
-	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
-	payload := enc(`{"iss":"a","sub":"b"}`)
-
-	header, claims, err := decodeSignedJWT(enc(`{"alg":"RS256","kid":"k1","typ":"JWT"}`) + "." + payload + ".sig")
-	require.NoError(t, err)
-	assert.Equal(t, jwsHeader{Alg: "RS256", Kid: "k1", Typ: "JWT"}, header)
-	assert.Equal(t, map[string]any{"iss": "a", "sub": "b"}, claims)
-
-	for name, token := range map[string]string{
-		"not a JWT":              "SIGNED-JWT",
-		"header not base64url":   "%%%." + payload + ".sig",
-		"header not JSON":        enc("nope") + "." + payload + ".sig",
-		"header with no alg":     enc(`{"typ":"JWT"}`) + "." + payload + ".sig",
-		"payload not a claimset": enc(`{"alg":"RS256"}`) + "." + enc("[1]") + ".sig",
-	} {
-		_, _, err := decodeSignedJWT(token)
-		assert.Error(t, err, name)
-	}
-}
-
 // A static source holds the key Google's guidance says not to have, and cannot
 // receive the user's claims.
 func TestGCPDriver_DelegatedAccessToken_RefusedOnStaticSource(t *testing.T) {

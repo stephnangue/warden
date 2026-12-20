@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -254,6 +257,39 @@ func TestSysOIDCIssuerConfig_PublishFailureSurfaces(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.IsError(), "a publish failure must surface at config time")
 	assert.Contains(t, resp.Err.Error(), "publishing failed")
+}
+
+// An issuer config write whose GCS publisher signs a grant no audit device
+// records is answered as a request no device records: 500, not a publish
+// failure. The grant is never sent, so no object is uploaded.
+func TestSysOIDCIssuerConfig_UnrecordedPublishGrantIsAnInternalError(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	schema := backend.pathOIDCIssuer()[0].Fields
+	gate, log := testGate()
+	log.err = errors.New("device down")
+	core.assertionGate = gate
+
+	tokenSrv, received := grantTokenServer(t, log)
+	stg, puts := countingStorage(t)
+	raw := map[string]any{
+		"enabled":    true,
+		"issuer_url": "https://iss.example",
+		"publisher": map[string]any{
+			"type":             "gcs",
+			"bucket":           "b",
+			"endpoint":         stg.URL,
+			"credentials_json": genTestSAKeyJSON(t, tokenSrv.URL, "proj", "sa@proj", "K1"),
+		},
+	}
+	// The request handler attaches the write's audit entry.
+	ctx = credential.WithAssertionOrigin(ctx, &audit.LogEntry{Request: &audit.Request{ID: "req-1"}})
+	resp, err := backend.handleOIDCIssuerConfigWrite(ctx, createTestRequest(logical.UpdateOperation, "oidc-issuer/config", raw), createFieldData(schema, raw))
+	require.NoError(t, err)
+	require.True(t, resp.IsError())
+	assert.ErrorIs(t, resp.Err, ErrInternalError)
+	grants, _ := received()
+	assert.Empty(t, grants, "a grant no device recorded never leaves")
+	assert.Zero(t, puts.Load())
 }
 
 // TestSetupOIDCIssuer_BadPublisherDoesNotFailUnseal verifies that a persisted

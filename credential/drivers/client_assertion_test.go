@@ -257,8 +257,8 @@ func backgroundContext() context.Context {
 //   - with no request, the JWT is sent all the same, and the gate warns, naming
 //     what signed it.
 //
-// The identity assertion and the OIDC auth method's client assertion are checked
-// in their own packages.
+// The identity assertion, the OIDC auth method's client assertion and the GCS
+// publisher's grant are checked in their own packages.
 func TestEveryJWTOnTheWireWasRecorded(t *testing.T) {
 	deviceDown := errors.New("device down")
 	request := func() context.Context {
@@ -440,6 +440,20 @@ var wireRows = []wireRow{
 			d.gate, d.httpClient = env.gate, env.tap.client(d.httpClient)
 			return func(ctx context.Context) error {
 				_, _, _, _, err := d.MintCredentialWithExchange(ctx, delegationSpec(0), delegationInputs("alice@example.com"))
+				return err
+			}
+		},
+	},
+	{
+		name: "Google service-account key grant",
+		setup: func(t *testing.T, env wireEnv) func(context.Context) error {
+			srv := tokenGrantServer(t, 3600)
+			// Its build probe is checked in gcp_driver_test.go: the row looks at the
+			// mint.
+			d := newStaticGCPDriver(t, srv.URL, newTestGCPSAKey(t, srv.URL, "sa@test-project.iam.gserviceaccount.com"))
+			d.gate, d.httpClient = env.gate, env.tap.client(d.httpClient)
+			return func(ctx context.Context) error {
+				_, _, err := d.getSourceToken(ctx, []string{gcpCloudPlatformScope})
 				return err
 			}
 		},

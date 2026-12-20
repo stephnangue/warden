@@ -23,7 +23,7 @@ func TestHTTPPutPublisher(t *testing.T) {
 
 	p, err := newJWKSPublisher(publisherConfig{
 		Type: "http_put", BaseURL: srv.URL, AuthValue: "Bearer cf-token",
-	}, "public, max-age=60")
+	}, "public, max-age=60", nil)
 	require.NoError(t, err)
 	require.NoError(t, p.Publish(context.Background(), []byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`)))
 
@@ -43,7 +43,7 @@ func TestHTTPPutPublisher_ErrorOnNon2xx(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer srv.Close()
-	p, err := newJWKSPublisher(publisherConfig{Type: "http_put", BaseURL: srv.URL, AuthValue: "Bearer x"}, "")
+	p, err := newJWKSPublisher(publisherConfig{Type: "http_put", BaseURL: srv.URL, AuthValue: "Bearer x"}, "", nil)
 	require.NoError(t, err)
 	require.Error(t, p.Publish(context.Background(), []byte(`{}`), []byte(`{}`)))
 }

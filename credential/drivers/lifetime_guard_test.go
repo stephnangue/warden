@@ -358,6 +358,16 @@ var signingCalls = []signingCall{
 		},
 	},
 	{
+		// A token source x/oauth2 builds from a service-account key signs a grant
+		// each time it is asked for a token.
+		name:  "golang.org/x/oauth2/google",
+		match: pkgFunc("golang.org/x/oauth2/google", "*"),
+		callers: map[string]callerRole{
+			"internal/googlesa/googlesa.go:Token":    allowed, // its transport releases each grant before it is sent
+			"internal/googlesa/googlesa.go:Validate": allowed, // parses the key, and never asks for a token
+		},
+	},
+	{
 		name: "a crypto signing function",
 		match: anyOf(
 			pkgFunc("crypto/ecdsa", "Sign"), pkgFunc("crypto/ecdsa", "SignASN1"),
@@ -402,9 +412,8 @@ var signingImports = []struct {
 	{"github.com/lestrrat-go/jwx", nil},
 	// Its NewJWT calls are in signingCalls.
 	{"github.com/hashicorp/cap/oidc/clientassertion", []string{"auth/method/oidc/path_login.go"}},
-	// x/oauth2 signs these two files' service-account grants inside the library,
-	// out of the gate's sight for now.
-	{"golang.org/x/oauth2/google", []string{"credential/drivers/gcp_driver.go", "core/oidc_publisher_gcs.go"}},
+	// Its calls are in signingCalls.
+	{"golang.org/x/oauth2/google", []string{"internal/googlesa/googlesa.go"}},
 	{"golang.org/x/oauth2/jwt", nil},
 	{"golang.org/x/oauth2/jws", nil},
 	{"github.com/Azure/azure-sdk-for-go/sdk/azidentity", nil},

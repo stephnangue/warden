@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/stephnangue/warden/credential"
 )
 
 // The OIDC issuer's public documents are published under these object paths, so
@@ -146,7 +148,8 @@ type RotatablePublisher interface {
 // configured (the built-in HTTP endpoint remains the surface). cacheControl is
 // the Cache-Control header value Warden derives from the JWKS cache TTL and sends
 // on uploads, so a verifier refreshes the JWKS before a newly published key signs.
-func newJWKSPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
+// gate releases the JWTs a publisher signs to obtain its tokens.
+func newJWKSPublisher(cfg publisherConfig, cacheControl string, gate *credential.AssertionGate) (JWKSPublisher, error) {
 	switch cfg.Type {
 	case "", "none":
 		return nil, nil
@@ -162,7 +165,7 @@ func newJWKSPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, 
 	case "azure_blob":
 		return newAzureBlobPublisher(cfg, cacheControl)
 	case "gcs":
-		return newGCSPublisher(cfg, cacheControl)
+		return newGCSPublisher(cfg, cacheControl, gate)
 	default:
 		return nil, fmt.Errorf("oidc publisher: unsupported type %q", cfg.Type)
 	}

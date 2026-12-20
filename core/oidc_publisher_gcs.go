@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stephnangue/warden/internal/googlesa"
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 )
 
 // gcsUploadTimeout bounds a single object upload, matching the other cloud
@@ -37,13 +37,19 @@ const gcsScope = "https://www.googleapis.com/auth/devstorage.read_write"
 // it is a planned rotation follow-on. Uploading directly rather than via the cloud
 // SDK keeps the credential path identical to the source drivers and avoids a large
 // dependency for two small PUTs.
+//
+// Each publish and each rotation step mints its own token, so the JWT the key
+// signs for it is recorded as signed for that publish or step: a token source
+// kept across them would sign whenever its token expired, for whatever happened
+// to ask.
 type gcsPublisher struct {
-	// mu guards the mutable credential (tokenSource + credentialsJSON), which
-	// CommitRotation swaps in place while Publish may be reading it concurrently.
+	// mu guards credentialsJSON, which CommitRotation swaps in place while Publish
+	// may be reading it concurrently.
 	mu              sync.RWMutex
-	tokenSource     oauth2.TokenSource
-	credentialsJSON string // raw SA key JSON, retained for rotation
+	credentialsJSON string // raw SA key JSON
 
+	// gate releases the grants the key signs.
+	gate         googlesa.Gate
 	endpoint     string
 	bucket       string
 	prefix       string
@@ -51,7 +57,7 @@ type gcsPublisher struct {
 	client       *http.Client
 }
 
-func newGCSPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
+func newGCSPublisher(cfg publisherConfig, cacheControl string, gate googlesa.Gate) (JWKSPublisher, error) {
 	if cfg.Bucket == "" {
 		return nil, fmt.Errorf("oidc publisher: gcs requires 'bucket'")
 	}
@@ -62,8 +68,7 @@ func newGCSPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, e
 	// config here is a security risk: an external_account/workload-identity JSON
 	// could point token minting at an attacker-controlled URL, so anything but a
 	// service account is rejected.
-	creds, err := google.CredentialsFromJSONWithType(gcsOAuthCtx(context.Background()), []byte(cfg.CredentialsJSON), google.ServiceAccount, gcsScope)
-	if err != nil {
+	if err := googlesa.Validate(cfg.CredentialsJSON); err != nil {
 		return nil, fmt.Errorf("oidc publisher: gcs credentials: %w", err)
 	}
 	endpoint := cfg.Endpoint
@@ -71,8 +76,8 @@ func newGCSPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, e
 		endpoint = gcsDefaultEndpoint
 	}
 	return &gcsPublisher{
-		tokenSource:     creds.TokenSource,
 		credentialsJSON: cfg.CredentialsJSON,
+		gate:            gate,
 		endpoint:        strings.TrimRight(endpoint, "/"),
 		bucket:          cfg.Bucket,
 		prefix:          strings.Trim(cfg.Prefix, "/"),
@@ -84,23 +89,23 @@ func newGCSPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, e
 func (p *gcsPublisher) Type() string { return "gcs" }
 
 func (p *gcsPublisher) Publish(ctx context.Context, discovery, jwks []byte) error {
-	if err := p.put(ctx, oidcDiscoveryObjectPath, discovery); err != nil {
+	p.mu.RLock()
+	credJSON := p.credentialsJSON
+	p.mu.RUnlock()
+	token, err := p.token(ctx, credJSON, gcsScope)
+	if err != nil {
+		return fmt.Errorf("oidc publisher: gcs token: %w", err)
+	}
+	if err := p.put(ctx, token, oidcDiscoveryObjectPath, discovery); err != nil {
 		return err
 	}
-	return p.put(ctx, oidcJWKSObjectPath, jwks)
+	return p.put(ctx, token, oidcJWKSObjectPath, jwks)
 }
 
-func (p *gcsPublisher) put(ctx context.Context, name string, body []byte) error {
+func (p *gcsPublisher) put(ctx context.Context, token *oauth2.Token, name string, body []byte) error {
 	object := name
 	if p.prefix != "" {
 		object = p.prefix + "/" + name
-	}
-	p.mu.RLock()
-	ts := p.tokenSource
-	p.mu.RUnlock()
-	token, err := ts.Token()
-	if err != nil {
-		return fmt.Errorf("oidc publisher: gcs token: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, gcsUploadTimeout)
 	defer cancel()
@@ -152,14 +157,17 @@ var gcsRotationVerifyTimeout = 60 * time.Second
 // honors context cancellation nor sets a client timeout on the token POST, so a
 // black-holed token endpoint would otherwise wedge a token fetch forever — hanging the
 // rotation goroutine and, through it, seal and config writes that join the loop. We bound
-// it by injecting a timeout-bearing HTTP client into the context the credential is built
-// with (the token source reuses that client for every fetch).
+// it by minting every token over gcsTokenClient, whose timeout covers each request.
 const gcsTokenHTTPTimeout = 15 * time.Second
 
-// gcsOAuthCtx returns ctx carrying an HTTP client whose per-request timeout bounds OAuth2
-// token exchanges built from it.
-func gcsOAuthCtx(ctx context.Context) context.Context {
-	return context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: gcsTokenHTTPTimeout})
+// gcsTokenClient is the HTTP client OAuth2 token exchanges run over.
+var gcsTokenClient = &http.Client{Timeout: gcsTokenHTTPTimeout}
+
+// token mints an access token for scope with the key credJSON. The grant the key
+// signs for it is released through the publisher's gate as signed for ctx: for a
+// config write's request, or under the publish or rotation trigger.
+func (p *gcsPublisher) token(ctx context.Context, credJSON, scope string) (*oauth2.Token, error) {
+	return googlesa.Token(ctx, gcsTokenClient, p.gate, credJSON, scope)
 }
 
 // gcsIAMEndpoint is the IAM API host. It is a package-level var (not operator config)
@@ -199,10 +207,11 @@ func (p *gcsPublisher) PrepareRotation(ctx context.Context) (map[string]string, 
 		return nil, nil, nil, fmt.Errorf("oidc publisher: gcs rotation parse current key: %w", err)
 	}
 
-	iamToken, err := gcsMintToken(ctx, curJSON, gcsIAMScope)
+	iamTok, err := p.token(ctx, curJSON, gcsIAMScope)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("oidc publisher: gcs rotation iam token: %w", err)
 	}
+	iamToken := iamTok.AccessToken
 
 	newJSON, err := p.createSAKey(ctx, iamToken, saKey.ProjectID, saKey.ClientEmail)
 	if err != nil {
@@ -243,18 +252,16 @@ func (p *gcsPublisher) PrepareRotation(ctx context.Context) (map[string]string, 
 	return newFields, prevFields, cleanup, nil
 }
 
-// CommitRotation swaps the live token source to the newly persisted key.
+// CommitRotation swaps the live key to the newly persisted one.
 func (p *gcsPublisher) CommitRotation(newFields map[string]string) error {
 	newJSON := newFields["credentials_json"]
 	if newJSON == "" {
 		return fmt.Errorf("oidc publisher: gcs rotation commit: missing credentials_json")
 	}
-	creds, err := google.CredentialsFromJSONWithType(gcsOAuthCtx(context.Background()), []byte(newJSON), google.ServiceAccount, gcsScope)
-	if err != nil {
+	if err := googlesa.Validate(newJSON); err != nil {
 		return fmt.Errorf("oidc publisher: gcs rotation commit credentials: %w", err)
 	}
 	p.mu.Lock()
-	p.tokenSource = creds.TokenSource
 	p.credentialsJSON = newJSON
 	p.mu.Unlock()
 	return nil
@@ -274,7 +281,7 @@ func (p *gcsPublisher) CleanupRotation(ctx context.Context, cleanup map[string]s
 		authJSON = p.credentialsJSON
 		p.mu.RUnlock()
 	}
-	iamToken, err := gcsMintIAMTokenWithRetry(ctx, authJSON)
+	iamToken, err := p.iamTokenWithRetry(ctx, authJSON)
 	if err != nil {
 		return fmt.Errorf("oidc publisher: gcs rotation cleanup iam token: %w", err)
 	}
@@ -298,7 +305,7 @@ func (p *gcsPublisher) RollbackRotation(ctx context.Context, newFields map[strin
 	p.mu.RLock()
 	curJSON := p.credentialsJSON
 	p.mu.RUnlock()
-	iamToken, err := gcsMintIAMTokenWithRetry(ctx, curJSON)
+	iamToken, err := p.iamTokenWithRetry(ctx, curJSON)
 	if err != nil {
 		return fmt.Errorf("oidc publisher: gcs rotation rollback iam token: %w", err)
 	}
@@ -308,17 +315,17 @@ func (p *gcsPublisher) RollbackRotation(ctx context.Context, newFields map[strin
 	return nil
 }
 
-// gcsMintIAMTokenWithRetry mints an IAM-scoped token, retrying briefly to absorb
+// iamTokenWithRetry mints an IAM-scoped token, retrying briefly to absorb
 // eventual-consistency lag in GCP's key propagation: a recently created key can
 // transiently return "Invalid JWT Signature" from the token endpoint before its public
 // half is recognized across all replicas. Abortable via ctx.
-func gcsMintIAMTokenWithRetry(ctx context.Context, credJSON string) (string, error) {
+func (p *gcsPublisher) iamTokenWithRetry(ctx context.Context, credJSON string) (string, error) {
 	var err error
 	backoff := time.Second
 	for attempt := 0; ; attempt++ {
-		var tok string
-		if tok, err = gcsMintToken(ctx, credJSON, gcsIAMScope); err == nil {
-			return tok, nil
+		var tok *oauth2.Token
+		if tok, err = p.token(ctx, credJSON, gcsIAMScope); err == nil {
+			return tok.AccessToken, nil
 		}
 		if attempt >= 4 {
 			return "", err
@@ -339,16 +346,12 @@ func gcsMintIAMTokenWithRetry(ctx context.Context, credJSON string) (string, err
 func (p *gcsPublisher) verifyKey(ctx context.Context, credJSON string) error {
 	ctx, cancel := context.WithTimeout(ctx, gcsRotationVerifyTimeout)
 	defer cancel()
-	// Build the credential from the bounded, timeout-scoped context so each token
-	// attempt is both time-bounded (the HTTP client timeout) and unable to outlive the
-	// verify window.
-	creds, err := google.CredentialsFromJSONWithType(gcsOAuthCtx(ctx), []byte(credJSON), google.ServiceAccount, gcsScope)
-	if err != nil {
-		return err
-	}
+	// Each attempt is bounded by the token client's timeout. x/oauth2 posts with
+	// no context, so the verify window is checked between attempts.
+	var err error
 	backoff := time.Second
 	for {
-		if _, terr := creds.TokenSource.Token(); terr == nil {
+		if _, terr := p.token(ctx, credJSON, gcsScope); terr == nil {
 			return nil
 		} else {
 			err = terr
@@ -362,20 +365,6 @@ func (p *gcsPublisher) verifyKey(ctx context.Context, credJSON string) error {
 			backoff *= 2
 		}
 	}
-}
-
-// gcsMintToken mints an OAuth2 access token for the given scope from an SA key JSON,
-// pinned to a service-account credential (never external_account/workload-identity).
-func gcsMintToken(ctx context.Context, credJSON, scope string) (string, error) {
-	creds, err := google.CredentialsFromJSONWithType(gcsOAuthCtx(ctx), []byte(credJSON), google.ServiceAccount, scope)
-	if err != nil {
-		return "", fmt.Errorf("credentials: %w", err)
-	}
-	tok, err := creds.TokenSource.Token()
-	if err != nil {
-		return "", fmt.Errorf("token: %w", err)
-	}
-	return tok.AccessToken, nil
 }
 
 // createSAKey creates a new key for the service account via the IAM API and returns the
