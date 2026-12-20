@@ -158,6 +158,16 @@ func (c *Capability) KeyID() string {
 	return c.Backend + "\x00" + store + "\x00" + c.Ref.KeyName + "\x00" + c.Ref.Version
 }
 
+// Location names where the capability's key lives as the store's own audit log
+// names it: for transit, the namespace ("" for the root) and the mount. A
+// backend without one or the other returns "" for it.
+func (c *Capability) Location() (namespace, mount string) {
+	if l, ok := c.coords.(interface{ location() (string, string) }); ok {
+		return l.location()
+	}
+	return "", ""
+}
+
 // ReservedCapabilityKeys is every payload key a backend's capability is built from,
 // shared and backend-specific. A producer that lets an operator add arbitrary keys to
 // a payload must refuse these: a passthrough named like a coordinate would replace it.

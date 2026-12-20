@@ -411,7 +411,7 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 		// started it, including once that request has stopped waiting, and noted
 		// on this mint's scope, so that the credential names them.
 		ctx = WithAssertionOrigin(ctx, caller.Origin)
-		ctx, scope := WithAssertionScope(ctx)
+		ctx, scope := WithAssertionScope(ctx, specName)
 
 		// Materialize a lazily-resolved subject token (e.g. a Warden-minted
 		// identity assertion) only now — after both cache checks have confirmed a
@@ -726,7 +726,7 @@ func (m *Manager) resolveAndMintChained(
 	// The JWTs the secret was fetched with and those the consumer's mint signs
 	// are the credential's, unless the attempt is retried: the retry rewinds to
 	// here, and what the rejected attempt used obtained nothing.
-	scope := assertionScope(ctx)
+	scope := AssertionScopeFrom(ctx)
 	mark := scope.Mark()
 	cs, fromCache, key, err := m.resolveChainedSecretData(ctx, caller, bound, secretRef, inputsB)
 	if err != nil {
@@ -817,7 +817,7 @@ func (m *Manager) fetchChainedSecret(ctx context.Context, caller Caller, secretR
 	// The JWTs signed to fetch the secret are noted on a scope of its own: the
 	// fetch may run in a flight that other consumers join, and its ids travel
 	// with the secret to each of them.
-	ctx, scope := WithAssertionScope(ctx)
+	ctx, scope := WithAssertionScope(ctx, secretRef)
 
 	// Materialize any lazily-minted subject/actor tokens here: the referenced spec is
 	// minted via the non-caching internal path, which — unlike the caching wrapper —
@@ -1350,7 +1350,7 @@ func (m *Manager) issueWithWriteBack(ctx context.Context, caller Caller, specNam
 	}
 
 	// What the rejected attempt signed obtained nothing: the retry rewinds to here.
-	scope := assertionScope(ctx)
+	scope := AssertionScopeFrom(ctx)
 	mark := scope.Mark()
 	err = attempt(false)
 	if err != nil && errors.Is(err, ErrRefreshTokenRejected) {

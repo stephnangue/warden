@@ -323,6 +323,45 @@ func TestCapability_KeyID(t *testing.T) {
 	}
 }
 
+// TestCapability_Location names the namespace and mount of a capability's key as
+// a signer on the same transit engine does, so both read like transit's own
+// audit log; a backend with neither names neither.
+func TestCapability_Location(t *testing.T) {
+	for configured, want := range map[string]string{
+		"transit":        "transit",
+		"transit/":       "transit",
+		"/keys/transit/": "keys/transit",
+	} {
+		c, err := DecodeCapability(transitCapabilityPayload("https://kms.example", map[string]string{"transit_mount": configured}))
+		require.NoError(t, err)
+		_, mount := c.Location()
+		assert.Equal(t, want, mount, "mount %q", configured)
+	}
+
+	for configured, want := range map[string]string{
+		"":         "",
+		"root":     "",
+		"/":        "",
+		"team-a":   "team-a/",
+		"/team-a/": "team-a/",
+		"a//b":     "a/b/",
+	} {
+		over := map[string]string{"transit_mount": "keys/transit"}
+		if configured != "" {
+			over["vault_namespace"] = configured
+		}
+		c, err := DecodeCapability(transitCapabilityPayload("https://kms.example", over))
+		require.NoError(t, err)
+		ns, mount := c.Location()
+		assert.Equal(t, want, ns, "namespace %q", configured)
+		assert.Equal(t, "keys/transit", mount)
+	}
+
+	ns, mount := (&Capability{Backend: "cloudkms"}).Location()
+	assert.Empty(t, ns)
+	assert.Empty(t, mount)
+}
+
 // TestCapabilitySigners_Classify: a refusal the store answered exposes its status
 // through HTTPStatus alone — the only thing a caller outside this package can rely on
 // for a backend it knows nothing about — and says whether a new capability would help.

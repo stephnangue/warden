@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -70,11 +72,19 @@ func newRecordingTokenEndpoint(t *testing.T, answer map[string]interface{}) (*ht
 }
 
 // newOAuth2DriverFromConfig builds a driver the way the registry does, so a source key
-// is parsed exactly as it is in production.
+// is parsed exactly as it is in production, with a gate that takes every client
+// assertion it signs.
 func newOAuth2DriverFromConfig(t *testing.T, cfg map[string]string) *OAuth2Driver {
 	t.Helper()
+	return newGatedOAuth2Driver(t, cfg, &gateRecorder{})
+}
+
+// newGatedOAuth2Driver is newOAuth2DriverFromConfig with a gate that records through
+// rec.
+func newGatedOAuth2Driver(t *testing.T, cfg map[string]string, rec *gateRecorder) *OAuth2Driver {
+	t.Helper()
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
-	drv, err := (&OAuth2DriverFactory{}).Create(credential.NewConfig(cfg), log)
+	drv, err := (&OAuth2DriverFactory{}).CreateWithGate(context.Background(), credential.NewConfig(cfg), log, testGate(rec))
 	require.NoError(t, err)
 	return drv.(*OAuth2Driver)
 }
@@ -234,6 +244,68 @@ func TestOAuth2Driver_PrivateKeyJWT_AuthorizationCodeAndRefresh(t *testing.T) {
 		assert.Equal(t, "alice-key", kid, "request %d", i)
 	}
 	assert.NotEqual(t, reqs[0].form.Get("client_assertion"), reqs[1].form.Get("client_assertion"))
+}
+
+// Each client assertion is recorded before it is sent, the code exchange's and every
+// refresh's: for the request and spec it was signed for, under the spec's own kid. An
+// assertion no audit device took is not sent.
+func TestOAuth2Driver_PrivateKeyJWT_AssertionsAreRecorded(t *testing.T) {
+	key := newOAuth2TestKey(t)
+	srv, received := newRecordingTokenEndpoint(t, map[string]interface{}{
+		"access_token": "at", "refresh_token": "rt-1", "expires_in": 3600,
+	})
+	rec := &gateRecorder{}
+	d := newGatedOAuth2Driver(t, map[string]string{
+		"token_url":   srv.URL,
+		"auth_url":    "https://idp.example.com/authorize",
+		"client_auth": "private_key_jwt",
+	}, rec)
+	spec := &credential.CredSpec{Name: "alice", Type: credential.TypeOAuthBearerToken, Config: credential.NewConfig(map[string]string{
+		"auth_method":          "authorization_code",
+		"client_id":            "alice-app",
+		"private_key":          key.pem,
+		"client_assertion_kid": "alice-key",
+	})}
+
+	callback, mint := &mintFor{"callback"}, &mintFor{"mint"}
+	ctx, callbackScope := mintContext(callback, "alice")
+	sealed, err := d.ExchangeAuthorizationCode(ctx, spec, "the-code", "http://127.0.0.1:8765/callback", "the-verifier")
+	require.NoError(t, err)
+	spec.Config = spec.Config.With("refresh_token", sealed["refresh_token"])
+	ctx, mintScope := mintContext(mint, "alice")
+	_, _, _, _, err = d.MintCredential(ctx, spec)
+	require.NoError(t, err)
+
+	reqs, got := received(), rec.recorded()
+	require.Len(t, reqs, 2)
+	require.Len(t, got, 2)
+	for i, want := range []*mintFor{callback, mint} {
+		assert.Equal(t, reqs[i].form.Get("client_assertion"), opaque.Reveal(got[i].JWT), "request %d was sent without its entry", i)
+		assert.Same(t, want, got[i].Origin, "request %d", i)
+		assert.Equal(t, "alice", got[i].SpecName, "request %d", i)
+		assert.Equal(t, "test-source", got[i].SourceName, "request %d", i)
+		assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, got[i].Signer, "request %d", i)
+		assert.Equal(t, "alice-key", got[i].Kid, "request %d", i)
+	}
+	assert.Equal(t, afterNotedFirst(assertionJTI(reqs[0].form.Get("client_assertion"))), callbackScope.IDs())
+	assert.Equal(t, afterNotedFirst(assertionJTI(reqs[1].form.Get("client_assertion"))), mintScope.IDs())
+
+	t.Run("an unrecorded assertion is not sent", func(t *testing.T) {
+		srv, received := newRecordingTokenEndpoint(t, oauth2BearerAnswer)
+		rec := &gateRecorder{err: errors.New("device down")}
+		d := newGatedOAuth2Driver(t, map[string]string{
+			"token_url":   srv.URL,
+			"client_auth": "private_key_jwt",
+			"client_id":   "warden-gateway",
+			"private_key": key.pem,
+		}, rec)
+		ctx, _ := mintContext(&mintFor{"mint"}, "s")
+
+		_, _, _, _, err := d.MintCredential(ctx, &credential.CredSpec{Name: "s", Config: credential.NewConfig(nil)})
+		assert.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+		assert.Empty(t, received(), "an unrecorded assertion was sent")
+		assert.Len(t, rec.recorded(), 1, "the refusal was retried")
+	})
 }
 
 // A spec's key brings its own kid and never inherits the source's: the source's kid
@@ -455,19 +527,19 @@ func TestOAuth2Driver_PrivateKeyJWT_RetryPresentsAFreshAssertion(t *testing.T) {
 	spec := func(cfg map[string]string) *credential.CredSpec {
 		return &credential.CredSpec{Name: "s", Config: credential.NewConfig(cfg)}
 	}
-	flows := map[string]func(d *OAuth2Driver) error{
-		"client_credentials": func(d *OAuth2Driver) error {
-			_, _, _, _, err := d.MintCredential(context.Background(), spec(map[string]string{"client_id": "c", "private_key": key.pem}))
+	flows := map[string]func(ctx context.Context, d *OAuth2Driver) error{
+		"client_credentials": func(ctx context.Context, d *OAuth2Driver) error {
+			_, _, _, _, err := d.MintCredential(ctx, spec(map[string]string{"client_id": "c", "private_key": key.pem}))
 			return err
 		},
-		"authorization code exchange": func(d *OAuth2Driver) error {
-			_, err := d.ExchangeAuthorizationCode(context.Background(), spec(map[string]string{
+		"authorization code exchange": func(ctx context.Context, d *OAuth2Driver) error {
+			_, err := d.ExchangeAuthorizationCode(ctx, spec(map[string]string{
 				"auth_method": "authorization_code", "client_id": "c", "private_key": key.pem,
 			}), "the-code", "http://127.0.0.1:8765/callback", "")
 			return err
 		},
-		"refresh": func(d *OAuth2Driver) error {
-			_, _, _, _, err := d.MintCredential(context.Background(), spec(map[string]string{
+		"refresh": func(ctx context.Context, d *OAuth2Driver) error {
+			_, _, _, _, err := d.MintCredential(ctx, spec(map[string]string{
 				"auth_method": "authorization_code", "client_id": "c", "private_key": key.pem, "refresh_token": "rt-0",
 			}))
 			return err
@@ -476,13 +548,19 @@ func TestOAuth2Driver_PrivateKeyJWT_RetryPresentsAFreshAssertion(t *testing.T) {
 	for name, flow := range flows {
 		t.Run(name, func(t *testing.T) {
 			as := newSingleUseAS(t, loseAnswerTo500, answer)
-			d := newOAuth2DriverFromConfig(t, map[string]string{
+			rec := &gateRecorder{}
+			d := newGatedOAuth2Driver(t, map[string]string{
 				"token_url":   as.srv.URL,
 				"auth_url":    "https://idp.example.com/authorize",
 				"client_auth": "private_key_jwt",
-			})
-			require.NoError(t, flow(d), "the retry must not be refused as a replay")
-			assertTwoDistinctJTIs(t, as.received())
+			}, rec)
+			ctx, scope := mintContext(&mintFor{"req-1"}, "s")
+			require.NoError(t, flow(ctx, d), "the retry must not be refused as a replay")
+			sent := as.received()
+			assertTwoDistinctJTIs(t, sent)
+			// Each attempt is recorded; the credential names only the one answered.
+			assert.Equal(t, sent, recordedJTIs(rec), "an assertion was sent without its entry")
+			assert.Equal(t, afterNotedFirst(sent[1]), scope.IDs())
 		})
 	}
 }

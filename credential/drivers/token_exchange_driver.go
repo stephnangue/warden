@@ -95,10 +95,16 @@ type TokenExchangeDriver struct {
 	// inline are the clients the source's own config names, resolved once when the
 	// driver is built. A chained source resolves its clients per mint instead.
 	inline tokenClients
+	// gate releases every client assertion the driver signs, once an audit device
+	// has recorded it. Nil for a driver built without one, which signs nothing.
+	gate *credential.BoundGate
 }
 
-// TokenExchangeDriverFactory creates TokenExchangeDriver instances.
+// TokenExchangeDriverFactory creates TokenExchangeDriver instances. Its drivers sign
+// client assertions, so the registry builds them with CreateWithGate.
 type TokenExchangeDriverFactory struct{}
+
+var _ credential.GatedDriverFactory = (*TokenExchangeDriverFactory)(nil)
 
 // Type returns the driver type identifier.
 func (f *TokenExchangeDriverFactory) Type() string {
@@ -621,19 +627,26 @@ func (f *TokenExchangeDriverFactory) InferCredentialType(_ credential.Config) (s
 	return credential.TypeOAuthBearerToken, nil
 }
 
-// Create instantiates a new TokenExchangeDriver.
+// Create instantiates a new TokenExchangeDriver with no gate: one that signs no client
+// assertion. The registry builds drivers with CreateWithGate.
 func (f *TokenExchangeDriverFactory) Create(config credential.Config, log *logger.GatedLogger) (credential.SourceDriver, error) {
+	return f.CreateWithGate(context.Background(), config, log, nil)
+}
+
+// CreateWithGate instantiates a new TokenExchangeDriver that releases the client
+// assertions it signs through gate. Building it signs nothing.
+func (f *TokenExchangeDriverFactory) CreateWithGate(_ context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
 	client, err := BuildHTTPClient(config, 30*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("invalid TLS configuration: %w", err)
 	}
-	return newTokenExchangeDriver(config, client, log.WithSubsystem(credential.SourceTypeTokenExchange)), nil
+	return newTokenExchangeDriver(config, client, log.WithSubsystem(credential.SourceTypeTokenExchange), gate), nil
 }
 
 // newTokenExchangeDriver assembles a driver for a source's config. It is the one place a
 // driver is built, and it is rebuilt whenever its source changes, so what a stored
 // source's config decides once, rather than on every mint, is decided here.
-func newTokenExchangeDriver(config credential.Config, client *http.Client, log *logger.GatedLogger) *TokenExchangeDriver {
+func newTokenExchangeDriver(config credential.Config, client *http.Client, log *logger.GatedLogger, gate *credential.BoundGate) *TokenExchangeDriver {
 	d := &TokenExchangeDriver{
 		credSource: &credential.CredSource{Type: credential.SourceTypeTokenExchange, Config: config},
 		logger:     log,
@@ -643,6 +656,7 @@ func newTokenExchangeDriver(config credential.Config, client *http.Client, log *
 		capSigners: remotesign.NewCapabilitySigners(log, remotesign.CapabilityOptions{}),
 		refusal:    storedIDJAGRefusal(config),
 		inline:     tokenClients{idp: inlineClient(config, idpClientKeys), resource: inlineClient(config, resourceClientKeys)},
+		gate:       gate,
 	}
 	d.warnStoredIDJAG()
 	return d
@@ -953,6 +967,11 @@ func (d *TokenExchangeDriver) mintIDJAG(ctx context.Context, spec *credential.Cr
 	if err != nil {
 		return nil, idJAGRedemption{}, err
 	}
+	// A retried redemption spends the ID-JAG an earlier attempt sent, and with it what
+	// was signed to get it: it rewinds to here before asking the IdP for a new one, so
+	// the credential names the assertions of the leg 1 whose ID-JAG was redeemed.
+	ids := credential.AssertionScopeFrom(ctx)
+	idsMark := ids.Mark()
 	// A refused subject asks the user to sign in again only when the user's token is the
 	// one thing the request could be refused for: a request that also carries an actor
 	// token or extras of the source's own can be refused for those, which a new user
@@ -990,6 +1009,7 @@ func (d *TokenExchangeDriver) mintIDJAG(ctx context.Context, spec *credential.Cr
 	var jti string
 	resp, err := d.postWithClientAuth(ctx, redeem, func() (url.Values, error) {
 		if jag == "" {
+			ids.Rewind(idsMark)
 			if d.logger != nil {
 				d.logger.Debug("requesting a new ID-JAG for a retried redemption",
 					logger.String("resource_token_url", redeem.endpoint))
@@ -1385,7 +1405,7 @@ func (d *TokenExchangeDriver) buildClientAssertion(ctx context.Context, c *token
 	if err := c.unusable(); err != nil {
 		return "", err
 	}
-	assertion, err := signClientAssertionLocal(c.key, c.kid, claims)
+	assertion, err := signClientAssertionLocal(ctx, d.gate, c.key, c.kid, claims)
 	if err != nil {
 		return "", fmt.Errorf("token_exchange: %w", err)
 	}
@@ -1397,7 +1417,7 @@ func (d *TokenExchangeDriver) buildClientAssertion(ctx context.Context, c *token
 // driver that authenticates with a capability (signClientAssertionWithCapability); this
 // names the driver in what it reports.
 func (d *TokenExchangeDriver) signAssertionWithCapability(ctx context.Context, c *remotesign.Capability, claims map[string]interface{}) (string, error) {
-	assertion, err := signClientAssertionWithCapability(ctx, d.capSigners, c, claims)
+	assertion, err := signClientAssertionWithCapability(ctx, d.gate, d.capSigners, c, claims)
 	if err != nil {
 		return "", fmt.Errorf("token_exchange: %w", err)
 	}

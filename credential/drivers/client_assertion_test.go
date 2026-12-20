@@ -1,12 +1,16 @@
 package drivers
 
 import (
+	"context"
 	"encoding/base64"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,4 +160,33 @@ func TestChainedClientAuthFromMaterial(t *testing.T) {
 		assert.ErrorIs(t, err, credential.ErrChainedSecretIncomplete, "a refetch may bring the id")
 		assert.Contains(t, err.Error(), "store it under 'resource_client_id')", "a public client has no secret to sit beside")
 	})
+}
+
+// gateRecorder takes the entries of the JWTs a driver releases, as an audit device
+// would, and names each by its jti, as core's recorder does. With err set it takes
+// none.
+type gateRecorder struct {
+	mu  sync.Mutex
+	err error
+	got []*credential.SignedAssertion
+}
+
+func (r *gateRecorder) RecordAssertion(_ context.Context, a *credential.SignedAssertion) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, a)
+	jti, _ := opaque.Reveal(a.Claims)["jti"].(string)
+	return jti, r.err
+}
+
+// recorded returns the entries taken so far.
+func (r *gateRecorder) recorded() []*credential.SignedAssertion {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.got)
+}
+
+// testGate is a gate bound to the source "test-source" that records through rec.
+func testGate(rec *gateRecorder) *credential.BoundGate {
+	return credential.NewAssertionGate(rec, nil).Bind("test-source")
 }

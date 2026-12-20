@@ -76,10 +76,16 @@ type OAuth2Driver struct {
 	// capSigners signs with fetched signing capabilities (kms_private_key_jwt) over
 	// pooled connections. Safe for concurrent use; it opens nothing until first used.
 	capSigners *remotesign.CapabilitySigners
+	// gate releases every client assertion the driver signs, once an audit device
+	// has recorded it. Nil for a driver built without one, which signs nothing.
+	gate *credential.BoundGate
 }
 
-// OAuth2DriverFactory creates OAuth2Driver instances.
+// OAuth2DriverFactory creates OAuth2Driver instances. Its drivers sign client
+// assertions, so the registry builds them with CreateWithGate.
 type OAuth2DriverFactory struct{}
+
+var _ credential.GatedDriverFactory = (*OAuth2DriverFactory)(nil)
 
 // Type returns the driver type identifier.
 func (f *OAuth2DriverFactory) Type() string {
@@ -346,8 +352,15 @@ func (f *OAuth2DriverFactory) InferCredentialType(_ credential.Config) (string, 
 	return credential.TypeOAuthBearerToken, nil
 }
 
-// Create instantiates a new OAuth2Driver.
+// Create instantiates a new OAuth2Driver with no gate: one that signs no client
+// assertion. The registry builds drivers with CreateWithGate.
 func (f *OAuth2DriverFactory) Create(config credential.Config, log *logger.GatedLogger) (credential.SourceDriver, error) {
+	return f.CreateWithGate(context.Background(), config, log, nil)
+}
+
+// CreateWithGate instantiates a new OAuth2Driver that releases the client assertions
+// it signs through gate. Building it signs nothing.
+func (f *OAuth2DriverFactory) CreateWithGate(_ context.Context, config credential.Config, log *logger.GatedLogger, gate *credential.BoundGate) (credential.SourceDriver, error) {
 	driverLog := log.WithSubsystem(credential.SourceTypeOAuth2)
 	driver := &OAuth2Driver{
 		credSource: &credential.CredSource{
@@ -358,6 +371,7 @@ func (f *OAuth2DriverFactory) Create(config credential.Config, log *logger.Gated
 		// The source's TLS settings describe its token endpoint, not the signing
 		// store, so they are not handed to the signers.
 		capSigners: remotesign.NewCapabilitySigners(driverLog, remotesign.CapabilityOptions{}),
+		gate:       gate,
 	}
 
 	httpClient, err := BuildHTTPClient(config, 30*time.Second)
@@ -703,9 +717,9 @@ func (d *OAuth2Driver) applyClientAuth(ctx context.Context, auth *oauth2ClientAu
 		}
 		var assertion string
 		if auth.kms != nil {
-			assertion, err = signClientAssertionWithCapability(ctx, d.capSigners, auth.kms, claims)
+			assertion, err = signClientAssertionWithCapability(ctx, d.gate, d.capSigners, auth.kms, claims)
 		} else {
-			assertion, err = signClientAssertionLocal(auth.key, auth.kid, claims)
+			assertion, err = signClientAssertionLocal(ctx, d.gate, auth.key, auth.kid, claims)
 		}
 		if err != nil {
 			return err

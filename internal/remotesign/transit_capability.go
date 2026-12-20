@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +64,13 @@ type transitCoords struct {
 // storeID names the transit engine the coordinates point at, without the token.
 func (c transitCoords) storeID() string {
 	return c.address + "\x00" + c.namespace + "\x00" + c.mount
+}
+
+// location is the namespace and mount of the transit engine, as transit's
+// audit log writes them, and with the mount trimmed of slashes, as a signer
+// on the same engine names it.
+func (c transitCoords) location() (namespace, mount string) {
+	return transitAuditNamespace(c.namespace), strings.Trim(c.mount, "/")
 }
 
 type transitCodec struct{}

@@ -1244,7 +1244,15 @@ func (b *SystemBackend) handleCredentialSpecConnect(ctx context.Context, req *lo
 		return errResp, nil
 	}
 
-	sealed, err := authorizer.ExchangeAuthorizationCode(ctx, spec, code, redirectURI, codeVerifier)
+	exchangeCtx, _ := credential.WithAssertionScope(ctx, spec.Name)
+	sealed, err := authorizer.ExchangeAuthorizationCode(exchangeCtx, spec, code, redirectURI, codeVerifier)
+	if errors.Is(err, credential.ErrAssertionNotRecorded) {
+		// The exchange signed a client assertion no audit device recorded, and did
+		// not send it: the callback is refused as a request no device records.
+		b.logger.Error("spec not connected: no audit device recorded a JWT its code exchange signed",
+			logger.String("spec_name", spec.Name), logger.Err(err))
+		return logical.ErrorResponse(ErrInternalError), nil
+	}
 	if err != nil {
 		return logical.ErrorResponse(logical.ErrBadRequest(err.Error())), nil
 	}

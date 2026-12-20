@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/remotesign"
 )
 
@@ -258,25 +259,62 @@ func clientAssertionClaims(clientID, aud string) (map[string]interface{}, error)
 }
 
 // signClientAssertionLocal signs client-assertion claims with an RSA key held in this
-// process, stamping kid in the header when there is one.
-func signClientAssertionLocal(key *rsa.PrivateKey, kid string, claims map[string]interface{}) (string, error) {
+// process, stamping kid in the header when there is one, and returns the assertion
+// once gate has recorded it.
+func signClientAssertionLocal(ctx context.Context, gate *credential.BoundGate, key *rsa.PrivateKey, kid string, claims map[string]interface{}) (string, error) {
 	assertion, err := signRS256JWT(key, kidHeader(kid), claims)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign client assertion: %w", err)
 	}
-	return assertion, nil
+	return releaseClientAssertion(ctx, gate, assertion, claims, "RS256", kid, credential.SignerRef{Backend: credential.SignerLocal})
 }
 
 // signClientAssertionWithCapability signs client-assertion claims with a key the
-// capability names but Warden cannot read.
+// capability names but Warden cannot read, and returns the assertion once gate has
+// recorded it.
 //
 // Errors are mapped deliberately. Anything meaning "this capability is spent" carries
 // ErrChainedSecretRejected, so the minting layer discards the cached one and mints a
 // fresh capability — the same self-healing a rotated secret gets. Anything meaning "the
 // KMS is unreachable" carries no sentinel at all: a refetch cannot mend a network, and
-// evicting a perfectly good capability would turn a blip into a stampede.
-func signClientAssertionWithCapability(ctx context.Context, signers *remotesign.CapabilitySigners, c *remotesign.Capability, claims map[string]interface{}) (string, error) {
-	return signWithCapability(ctx, signers, c, kidHeader(c.Kid), claims)
+// evicting a perfectly good capability would turn a blip into a stampede. Nor does an
+// assertion no audit device recorded: the capability signed it, and a new one would
+// fare no better.
+func signClientAssertionWithCapability(ctx context.Context, gate *credential.BoundGate, signers *remotesign.CapabilitySigners, c *remotesign.Capability, claims map[string]interface{}) (string, error) {
+	assertion, err := signWithCapability(ctx, signers, c, kidHeader(c.Kid), claims)
+	if err != nil {
+		return "", err
+	}
+	return releaseClientAssertion(ctx, gate, assertion, claims, c.Ref.Alg, c.Kid, capabilitySigner(c))
+}
+
+// releaseClientAssertion hands a client assertion just signed to gate, and returns it
+// once its audit entry is recorded: a request that no device records is not served,
+// and neither is the JWT signed for it. alg and kid are its header's; typ is the
+// "JWT" SignCompactJWS writes when the header names none.
+func releaseClientAssertion(ctx context.Context, gate *credential.BoundGate, assertion string, claims map[string]interface{}, alg, kid string, signer credential.SignerRef) (string, error) {
+	return gate.Release(ctx, &credential.SignedAssertion{
+		Kind:   credential.AssertionKindClient,
+		Signer: signer,
+		Alg:    alg,
+		Kid:    kid,
+		Typ:    "JWT",
+		JWT:    opaque.New(assertion),
+		Claims: opaque.New(claims),
+	})
+}
+
+// capabilitySigner names the key a capability signs with as its store names it, so
+// that the store's record of the signature can be matched with the assertion's entry.
+func capabilitySigner(c *remotesign.Capability) credential.SignerRef {
+	namespace, mount := c.Location()
+	return credential.SignerRef{
+		Backend:   c.Backend,
+		Namespace: namespace,
+		Mount:     mount,
+		Key:       c.Ref.KeyName,
+		Version:   c.Ref.Version,
+	}
 }
 
 // signWithCapability signs claims under header with the key a capability names, with

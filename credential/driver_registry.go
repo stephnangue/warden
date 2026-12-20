@@ -44,6 +44,10 @@ type DriverRegistry struct {
 	// upstream. A second caller for the same key waits on the build in flight
 	// rather than starting its own.
 	building map[string]*driverBuild
+
+	// gate is what the drivers of a GatedDriverFactory release the JWTs they
+	// sign through, each bound to its source. Read under mu.
+	gate *AssertionGate
 }
 
 // staleDriverCleanupTimeout bounds the cleanup of a driver built from config that
@@ -67,6 +71,15 @@ func NewDriverRegistry(log *logger.GatedLogger) *DriverRegistry {
 		building:    make(map[string]*driverBuild),
 		log:         log,
 	}
+}
+
+// SetAssertionGate sets the gate that every driver built from here on releases
+// the JWTs it signs through. Core sets it once, as it builds the registry.
+// Without one, a driver that signs is built with no gate and signs nothing.
+func (r *DriverRegistry) SetAssertionGate(g *AssertionGate) {
+	r.mu.Lock()
+	r.gate = g
+	r.mu.Unlock()
 }
 
 // RegisterFactory registers a driver factory
@@ -164,20 +177,59 @@ func (r *DriverRegistry) CreateDriver(ctx context.Context, sourceName string, so
 
 	build := &driverBuild{done: make(chan struct{})}
 	r.building[qualifiedName] = build
+	gate := r.gate.Bind(sourceName)
 	r.mu.Unlock()
 
-	driver, err := r.runBuild(qualifiedName, build, factory, source, observedGeneration)
+	// The driver serves every mint after it, not the request that asked for it
+	// first: what its build signs is signed for no request.
+	ctx = buildContext(withoutAssertionOrigin(ctx))
+	driver, err := r.runBuild(ctx, qualifiedName, build, factory, gate, source, observedGeneration)
 	if err != nil {
 		return nil, false, err
 	}
 	return driver, true, nil
 }
 
-// runBuild runs factory.Create for an in-flight build and settles it: installs the
+// BuildDriver builds a driver for a source being written, to check it before it
+// is stored, logging to log. The driver is not installed, and the caller cleans
+// it up. What the build signs is signed for the request ctx carries, the
+// write's, or with none under TriggerDriverBuild.
+func (r *DriverRegistry) BuildDriver(ctx context.Context, sourceName string, source *CredSource, log *logger.GatedLogger) (SourceDriver, error) {
+	r.mu.RLock()
+	factory, ok := r.factories[source.Type]
+	gate := r.gate.Bind(sourceName)
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrDriverNotFound, source.Type)
+	}
+	return create(buildContext(ctx), factory, gate, source, log)
+}
+
+// buildContext is the context a driver is built in: ctx's values without its
+// cancellation, since one build serves every caller waiting on it;
+// TriggerDriverBuild as what signs when ctx carries no request; and a scope of
+// its own, since nothing a build signs obtains a caller's credential.
+func buildContext(ctx context.Context) context.Context {
+	ctx = WithAssertionTrigger(context.WithoutCancel(ctx), TriggerDriverBuild)
+	ctx, _ = WithAssertionScope(ctx, "")
+	return ctx
+}
+
+// create builds a driver for source that logs to log: through CreateWithGate
+// when the factory's drivers sign, handing them gate, and through Create
+// otherwise.
+func create(ctx context.Context, factory SourceDriverFactory, gate *BoundGate, source *CredSource, log *logger.GatedLogger) (SourceDriver, error) {
+	if gf, ok := factory.(GatedDriverFactory); ok {
+		return gf.CreateWithGate(ctx, source.Config, log, gate)
+	}
+	return factory.Create(source.Config, log)
+}
+
+// runBuild runs the factory for an in-flight build and settles it: installs the
 // driver if the key's generation is still observedGeneration, and otherwise
 // refuses it and cleans it up. The build is removed from building and its waiters
 // released on every path, a panicking factory included.
-func (r *DriverRegistry) runBuild(key string, build *driverBuild, factory SourceDriverFactory, source *CredSource, observedGeneration uint64) (driver SourceDriver, err error) {
+func (r *DriverRegistry) runBuild(ctx context.Context, key string, build *driverBuild, factory SourceDriverFactory, gate *BoundGate, source *CredSource, observedGeneration uint64) (driver SourceDriver, err error) {
 	var stale SourceDriver
 	settled := false
 	defer func() {
@@ -199,7 +251,7 @@ func (r *DriverRegistry) runBuild(key string, build *driverBuild, factory Source
 		}
 	}()
 
-	driver, err = factory.Create(source.Config, r.log)
+	driver, err = create(ctx, factory, gate, source, r.log)
 	if err != nil {
 		// Both wrapped: a driver that calls its upstream while being created
 		// (a login, a token fetch) can fail with that upstream's refusal,
