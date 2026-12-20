@@ -1835,12 +1835,15 @@ func TestBuildAuditCredential_Basic(t *testing.T) {
 		SpecName:     "dev",
 		Revocable:    true,
 		Data:         map[string]string{"access_key_id": "AKIA123"},
+		AssertionIDs: []string{"mJ3qT0vXbW9aLr2kYc8sNg"},
 	}
 	result := buildAuditCredential(cred)
 	require.NotNil(t, result)
 	assert.Equal(t, "cred-1", result.CredentialID)
 	assert.Equal(t, "AKIA123", result.Data["access_key_id"])
 	assert.True(t, result.Revocable)
+	require.Equal(t, cred.AssertionIDs, result.AssertionIDs)
+	assert.Same(t, &cred.AssertionIDs[0], &result.AssertionIDs[0], "shared, not copied: a cache hit's entry allocates nothing for them")
 }
 
 func TestBuildAuditCredential_NilData(t *testing.T) {

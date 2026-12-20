@@ -161,6 +161,9 @@ type chainedSecret struct {
 	// one secret share an entry but may each set a different secret_cache_ttl.
 	IssuedAt  time.Time
 	ExpiresAt time.Time
+	// AssertionIDs are the ids of the JWTs signed to fetch it. A consumer notes
+	// them on its own scope, whether it fetched the secret or the cache served it.
+	AssertionIDs []string
 }
 
 // live reports whether the secret is still valid, with the same margin before its
@@ -186,7 +189,7 @@ func newChainedSecret(credB *Credential) chainedSecret {
 	if issued.IsZero() {
 		issued = time.Now()
 	}
-	cs := chainedSecret{Data: credB.Data, Type: credB.Type, IssuedAt: issued}
+	cs := chainedSecret{Data: credB.Data, Type: credB.Type, IssuedAt: issued, AssertionIDs: credB.AssertionIDs}
 	if credB.LeaseTTL > 0 {
 		cs.ExpiresAt = issued.Add(credB.LeaseTTL)
 	}
@@ -208,16 +211,27 @@ var credentialStructBytes = int64(reflect.TypeFor[Credential]().Size())
 // actingUserBytes is the size of an ActingUser itself.
 var actingUserBytes = int64(reflect.TypeFor[ActingUser]().Size())
 
+// stringHeaderBytes is the size of a string itself, before its bytes: what each
+// element of a slice of strings holds.
+var stringHeaderBytes = int64(reflect.TypeFor[string]().Size())
+
 // credentialCost is the credential cache cost of cred: its approximate size in
-// memory, the struct, its strings, its data and metadata maps and the user it
-// acts for, so the cache's budget is bytes it really holds. It runs once per
-// mint, before the credential is shared, and allocates nothing.
+// memory, the struct, its strings, its data and metadata maps, the user it
+// acts for and the ids of the JWTs signed for it, so the cache's budget is
+// bytes it really holds. It runs once per mint, before the credential is
+// shared, and allocates nothing.
 func credentialCost(cred *Credential) int64 {
 	cost := credentialStructBytes + int64(len(cred.CredentialID)+len(cred.Type)+len(cred.Category)+
 		len(cred.LeaseID)+len(cred.TokenID)+len(cred.SourceName)+len(cred.SourceType)+len(cred.SpecName)) +
 		cachesize.StringMapBytes(cred.Data) + cachesize.StringMapBytes(cred.Metadata)
 	if u := cred.ActingFor; u != nil {
 		cost += actingUserBytes + int64(len(u.Claim)+len(u.Value)+len(u.MountAccessor))
+	}
+	if len(cred.AssertionIDs) > 0 {
+		cost += int64(len(cred.AssertionIDs)) * stringHeaderBytes
+		for _, id := range cred.AssertionIDs {
+			cost += int64(len(id))
+		}
 	}
 	return cost
 }
@@ -394,8 +408,10 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 		}
 
 		// Every JWT this mint signs is recorded as signed for the request that
-		// started it, including once that request has stopped waiting.
+		// started it, including once that request has stopped waiting, and noted
+		// on this mint's scope, so that the credential names them.
 		ctx = WithAssertionOrigin(ctx, caller.Origin)
+		ctx, scope := WithAssertionScope(ctx)
 
 		// Materialize a lazily-resolved subject token (e.g. a Warden-minted
 		// identity assertion) only now — after both cache checks have confirmed a
@@ -439,6 +455,10 @@ func (m *Manager) IssueCredential(ctx context.Context, caller Caller, specName s
 		// Bind credential to token and spec
 		cred.TokenID = caller.TokenID
 		cred.SpecName = specName
+
+		// Published with the credential: the starter, the requests that joined
+		// this mint and every cache hit after it read the same ids.
+		cred.AssertionIDs = scope.IDs()
 
 		// sessionTTL bounds the cached credential's lifetime by the requesting
 		// principals' token lifetimes: the agent (caller.TokenTTL) always caps it,
@@ -703,10 +723,16 @@ func (m *Manager) resolveAndMintChained(
 	mintFn func(ctx context.Context, spec *CredSpec, material SecretMaterial) (*Credential, error),
 ) (*Credential, error) {
 	spec := bound.spec
+	// The JWTs the secret was fetched with and those the consumer's mint signs
+	// are the credential's, unless the attempt is retried: the retry rewinds to
+	// here, and what the rejected attempt used obtained nothing.
+	scope := assertionScope(ctx)
+	mark := scope.Mark()
 	cs, fromCache, key, err := m.resolveChainedSecretData(ctx, caller, bound, secretRef, inputsB)
 	if err != nil {
 		return nil, err
 	}
+	NoteAssertions(ctx, cs.AssertionIDs...)
 	material := m.buildSecretMaterial(bound, cs.Data, cs.Type)
 
 	cred, err := mintFn(ctx, spec, material)
@@ -715,11 +741,13 @@ func (m *Manager) resolveAndMintChained(
 		// something the driver needs — evict it and retry once with a fresh fetch, in
 		// case it was rotated or completed at the source after we cached it.
 		m.invalidateChainedSecret(key)
+		scope.Rewind(mark)
 		var rerr error
 		cs, _, _, rerr = m.resolveChainedSecretData(ctx, caller, bound, secretRef, inputsB)
 		if rerr != nil {
 			return nil, rerr
 		}
+		NoteAssertions(ctx, cs.AssertionIDs...)
 		cred, err = mintFn(ctx, spec, m.buildSecretMaterial(bound, cs.Data, cs.Type))
 	}
 	if err != nil {
@@ -786,6 +814,11 @@ func (m *Manager) buildSecretMaterial(bound boundSpec, data map[string]string, t
 // non-caching internal path (so the fetched secret is never cached), and enforces
 // that the referenced credential holds no lease.
 func (m *Manager) fetchChainedSecret(ctx context.Context, caller Caller, secretRef string, boundB boundSpec, inputsB *ExchangeInputs) (*Credential, error) {
+	// The JWTs signed to fetch the secret are noted on a scope of its own: the
+	// fetch may run in a flight that other consumers join, and its ids travel
+	// with the secret to each of them.
+	ctx, scope := WithAssertionScope(ctx)
+
 	// Materialize any lazily-minted subject/actor tokens here: the referenced spec is
 	// minted via the non-caching internal path, which — unlike the caching wrapper —
 	// does not run ResolveSubjectToken/ResolveActorToken, so a warden_identity subject
@@ -825,6 +858,7 @@ func (m *Manager) fetchChainedSecret(ctx context.Context, caller Caller, secretR
 		return nil, fmt.Errorf("secret_spec %q must reference a leaseless credential, but it returned a lease", secretRef)
 	}
 
+	credB.AssertionIDs = scope.IDs()
 	return credB, nil
 }
 
@@ -1315,6 +1349,9 @@ func (m *Manager) issueWithWriteBack(ctx context.Context, caller Caller, specNam
 		return err
 	}
 
+	// What the rejected attempt signed obtained nothing: the retry rewinds to here.
+	scope := assertionScope(ctx)
+	mark := scope.Mark()
 	err = attempt(false)
 	if err != nil && errors.Is(err, ErrRefreshTokenRejected) {
 		// The token was rejected as already-used. Reload from storage (another
@@ -1322,6 +1359,7 @@ func (m *Manager) issueWithWriteBack(ctx context.Context, caller Caller, specNam
 		// and retry exactly once.
 		m.log.Info("oauth2 refresh token rejected; reloading spec from storage and retrying once",
 			logger.String("spec", specName))
+		scope.Rewind(mark)
 		err = attempt(true)
 	}
 	if err != nil {

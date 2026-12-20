@@ -242,6 +242,9 @@ func buildAuditCredential(cred *credential.Credential) *audit.Credential {
 		SourceType:   cred.SourceType,
 		SpecName:     cred.SpecName,
 		Revocable:    cred.Revocable,
+		// Shared, not copied: a credential's ids are never written once it is
+		// published, so the entry of every request it serves reads them as they are.
+		AssertionIDs: cred.AssertionIDs,
 	}
 
 	// Include credential data raw - format layer will HMAC salt it

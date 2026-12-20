@@ -1311,6 +1311,7 @@ func goldenFull() *LogEntry {
 		hostile:      "hostile key",
 	}
 	e.Response.Credential.Metadata = map[string]string{"email": "alice@example.com", "subject": "sub-1"}
+	e.Response.Credential.AssertionIDs = []string{"mJ3qT0vXbW9aLr2kYc8sNg", "", hostile}
 
 	// A delegation: the user as the subject, the agent as the first actor and
 	// the user token's own chain after it.

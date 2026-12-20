@@ -111,6 +111,13 @@ type Credential struct {
 	// ActingFor is the user this credential acts for, nil for a spec that acts for
 	// none. A cached credential is served to no one else.
 	ActingFor *ActingUser
+
+	// AssertionIDs are the audit ids of the JWTs Warden signed to obtain this
+	// credential, or what the exchange that produced it reused (a chained
+	// secret), in the order the mint used them; nil when none was signed. Set
+	// before the credential is cached and never written again: every request
+	// it serves shares the slice.
+	AssertionIDs []string
 }
 
 // IsExpired reports whether the credential should no longer be served: its lease
