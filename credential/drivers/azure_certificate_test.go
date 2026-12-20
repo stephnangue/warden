@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -171,7 +173,13 @@ func certSourceConfig(c testClientCert, login string) map[string]string {
 // newCertDriver builds a certificate source's driver the way the registry does.
 func newCertDriver(t *testing.T, cfg map[string]string) *AzureDriver {
 	t.Helper()
-	drv, err := (&AzureDriverFactory{}).Create(credential.NewConfig(cfg), testGatedLogger())
+	return newGatedCertDriver(t, cfg, &gateRecorder{})
+}
+
+// newGatedCertDriver is newCertDriver with a gate that records through rec.
+func newGatedCertDriver(t *testing.T, cfg map[string]string, rec *gateRecorder) *AzureDriver {
+	t.Helper()
+	drv, err := (&AzureDriverFactory{}).CreateWithGate(buildContext(), credential.NewConfig(cfg), testGatedLogger(), testGate(rec))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = drv.Cleanup(context.Background()) })
 	return drv.(*AzureDriver)
@@ -265,14 +273,20 @@ func TestAzureCertificate_StoredSecrets(t *testing.T) {
 
 // TestAzureCertificate_SourceToken is the feature: Create's probe and every source
 // token authenticate with a PS256 assertion signed by the certificate's key, and no
-// secret is ever sent.
+// secret is ever sent. Each assertion has its entry before it is sent, and a token
+// names the assertion that obtained it to every caller it serves, from the cache too.
 func TestAzureCertificate_SourceToken(t *testing.T) {
 	c := validTestClientCert(t)
 	entra := newCertEntra(t)
 	entra.register(c)
 
-	d := newCertDriver(t, certSourceConfig(c, entra.URL))
+	rec := &gateRecorder{}
+	d := newGatedCertDriver(t, certSourceConfig(c, entra.URL), rec)
 	require.EqualValues(t, 1, entra.calls.Load(), "Create probes Entra with the certificate")
+	probe := recordedJTIs(rec)
+	require.Len(t, probe, 1, "the probe's assertion has no entry")
+	assert.Equal(t, entra.lastForm(t).Get("client_assertion"), opaque.Reveal(rec.recorded()[0].JWT))
+	assert.Equal(t, "test-source", rec.recorded()[0].SourceName)
 
 	form := entra.lastForm(t)
 	assert.Equal(t, "client_credentials", form.Get("grant_type"))
@@ -285,24 +299,73 @@ func TestAzureCertificate_SourceToken(t *testing.T) {
 	assert.Equal(t, testAzureClient, claims["sub"])
 
 	// The probe's token is cached; a different resource is a new, fresh assertion.
-	tok, err := d.getSourceToken(context.Background(), armResource)
+	ctx, scope := credential.WithAssertionScope(context.Background(), "")
+	tok, err := d.getSourceToken(ctx, armResource)
 	require.NoError(t, err)
 	assert.Equal(t, "tok-1", tok)
-	_, err = d.getSourceToken(context.Background(), graphResource)
+	assert.Equal(t, probe, scope.IDs(), "a cached token does not name the assertion that obtained it")
+
+	ctx, scope = credential.WithAssertionScope(context.Background(), "")
+	_, err = d.getSourceToken(ctx, graphResource)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, entra.calls.Load())
 	second := entra.lastForm(t)
 	assert.NotEqual(t, form.Get("client_assertion"), second.Get("client_assertion"), "every assertion is fresh")
 	verifyCertAssertion(t, second.Get("client_assertion"), c.leaf)
+	jtis := recordedJTIs(rec)
+	require.Len(t, jtis, 2, "the fresh assertion has no entry")
+	assert.Equal(t, second.Get("client_assertion"), opaque.Reveal(rec.recorded()[1].JWT))
+	assert.Equal(t, jtis[1:], scope.IDs())
+}
+
+// A certificate source's driver signs with no request twice: the probe when the
+// registry builds it on demand, and the Graph check the rotation manager runs
+// before it rotates, which takes no context. Neither is recorded for the request
+// that asked for the driver; each names what signed it, and both are signed in
+// the source's namespace.
+func TestAzureCertificate_SignsForNoRequestInItsNamespace(t *testing.T) {
+	c := validTestClientCert(t)
+	entra := newCertEntra(t)
+	entra.register(c)
+	rec := &gateRecorder{}
+	registry := credential.NewDriverRegistry(testGatedLogger())
+	registry.SetAssertionGate(credential.NewAssertionGate(rec, nil))
+	require.NoError(t, registry.RegisterFactory(&AzureDriverFactory{}))
+
+	ctx := credential.WithAssertionOrigin(chainNamespaceContext(), &mintFor{"req-1"})
+	gen, err := registry.Generation(ctx, "entra-app")
+	require.NoError(t, err)
+	drv, created, err := registry.CreateDriver(ctx, "entra-app", &credential.CredSource{
+		Name: "entra-app", Type: credential.SourceTypeAzure, Config: credential.NewConfig(certSourceConfig(c, entra.URL)),
+	}, gen)
+	require.NoError(t, err)
+	require.True(t, created)
+	t.Cleanup(func() { _ = drv.Cleanup(context.Background()) })
+
+	assert.True(t, drv.(*AzureDriver).SupportsSpecRotation())
+
+	entries := rec.recorded()
+	require.Len(t, entries, 2, "the probe and the Graph check")
+	for i, trigger := range []string{credential.TriggerDriverBuild, credential.TriggerRotation} {
+		assert.Nil(t, entries[i].Origin, "entry %d is recorded for the request that asked for the driver", i)
+		assert.Equal(t, trigger, entries[i].Trigger, "entry %d", i)
+		assert.Equal(t, "entra-app", entries[i].SourceName, "entry %d", i)
+		if ns := rec.recordedIn()[i]; assert.NotNil(t, ns, "entry %d is signed in no namespace", i) {
+			assert.Equal(t, "chain-ns", ns.ID, "entry %d is signed outside the source's namespace", i)
+		}
+	}
+	assert.Equal(t, entra.lastForm(t).Get("client_assertion"), opaque.Reveal(entries[1].JWT))
 }
 
 // TestAzureCertificate_ConcurrentMissesCoalesce: concurrent misses for one resource
-// share one assertion and one request, and racing Cleanup is safe.
+// share one assertion and one request, and racing Cleanup is safe. Every caller,
+// whether it started the request or joined it, names that one assertion.
 func TestAzureCertificate_ConcurrentMissesCoalesce(t *testing.T) {
 	c := validTestClientCert(t)
 	entra := newCertEntra(t)
 	entra.register(c)
-	d := newCertDriver(t, certSourceConfig(c, entra.URL))
+	rec := &gateRecorder{}
+	d := newGatedCertDriver(t, certSourceConfig(c, entra.URL), rec)
 	base := entra.calls.Load()
 
 	entra.mu.Lock()
@@ -311,11 +374,14 @@ func TestAzureCertificate_ConcurrentMissesCoalesce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	tokens := make([]string, 20)
+	scopes := make([]*credential.AssertionScope, len(tokens))
 	for i := range tokens {
 		wg.Add(1)
+		ctx, scope := credential.WithAssertionScope(context.Background(), "")
+		scopes[i] = scope
 		go func(i int) {
 			defer wg.Done()
-			tok, err := d.getSourceToken(context.Background(), keyVaultResource)
+			tok, err := d.getSourceToken(ctx, keyVaultResource)
 			assert.NoError(t, err)
 			tokens[i] = tok
 		}(i)
@@ -333,13 +399,66 @@ func TestAzureCertificate_ConcurrentMissesCoalesce(t *testing.T) {
 	for _, tok := range tokens {
 		assert.Equal(t, tokens[0], tok)
 	}
+	jtis := recordedJTIs(rec)
+	require.Len(t, jtis, 2, "the probe and the shared assertion")
+	for i, scope := range scopes {
+		assert.Equal(t, jtis[1:], scope.IDs(), "caller %d", i)
+	}
+}
+
+// A request and background work that miss together do not share a fetch: the
+// fetch signs for whoever starts it, and a request's assertion fails closed
+// where a rotation's is sent all the same. Each has its own, audited as its own.
+func TestAzureCertificate_RequestAndBackgroundFetchApart(t *testing.T) {
+	c := validTestClientCert(t)
+	entra := newCertEntra(t)
+	entra.register(c)
+	rec := &gateRecorder{}
+	d := newGatedCertDriver(t, certSourceConfig(c, entra.URL), rec)
+	base := entra.calls.Load()
+
+	entra.mu.Lock()
+	entra.gate = make(chan struct{})
+	entra.mu.Unlock()
+	// Released before the server closes, so a failure below does not hang it.
+	release := sync.OnceFunc(func() { close(entra.gate) })
+	t.Cleanup(release)
+
+	req := &mintFor{"req-1"}
+	var wg sync.WaitGroup
+	for _, ctx := range []context.Context{credential.WithAssertionOrigin(context.Background(), req), backgroundContext()} {
+		wg.Add(1)
+		go func(ctx context.Context) {
+			defer wg.Done()
+			_, err := d.getSourceToken(ctx, graphResource)
+			assert.NoError(t, err)
+		}(ctx)
+	}
+	require.Eventually(t, func() bool { return entra.calls.Load() == base+2 }, 5*time.Second, 5*time.Millisecond,
+		"a request and a rotation shared one fetch")
+	release()
+	wg.Wait()
+
+	entries := rec.recorded()[1:] // after the probe's
+	require.Len(t, entries, 2)
+	var forRequest, forRotation int
+	for _, e := range entries {
+		switch {
+		case e.Origin == req:
+			forRequest++
+		case e.Origin == nil && e.Trigger == credential.TriggerRotation:
+			forRotation++
+		}
+	}
+	assert.Equal(t, 1, forRequest, "the request's fetch")
+	assert.Equal(t, 1, forRotation, "the rotation's fetch")
 }
 
 func TestAzureCertificate_Refusals(t *testing.T) {
 	t.Run("unregistered certificate", func(t *testing.T) {
 		c := validTestClientCert(t)
 		entra := newCertEntra(t)
-		_, err := (&AzureDriverFactory{}).Create(credential.NewConfig(certSourceConfig(c, entra.URL)), testGatedLogger())
+		_, err := (&AzureDriverFactory{}).CreateWithGate(context.Background(), credential.NewConfig(certSourceConfig(c, entra.URL)), testGatedLogger(), testGate(&gateRecorder{}))
 		require.Error(t, err)
 		msg := err.Error()
 		assert.Contains(t, msg, "refused the certificate assertion of app "+testAzureClient)
@@ -366,7 +485,7 @@ func TestAzureCertificate_Refusals(t *testing.T) {
 		c := newTestClientCert(t, time.Now().Add(2*time.Minute), time.Now().Add(48*time.Hour))
 		entra := newCertEntra(t)
 		entra.register(c)
-		_, err := (&AzureDriverFactory{}).Create(credential.NewConfig(certSourceConfig(c, entra.URL)), testGatedLogger())
+		_, err := (&AzureDriverFactory{}).CreateWithGate(context.Background(), credential.NewConfig(certSourceConfig(c, entra.URL)), testGatedLogger(), testGate(&gateRecorder{}))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "is not valid until")
 		assert.EqualValues(t, 0, entra.calls.Load())
@@ -375,10 +494,44 @@ func TestAzureCertificate_Refusals(t *testing.T) {
 	t.Run("expired certificate", func(t *testing.T) {
 		c := newTestClientCert(t, time.Now().Add(-48*time.Hour), time.Now().Add(-time.Hour))
 		entra := newCertEntra(t)
-		_, err := (&AzureDriverFactory{}).Create(credential.NewConfig(certSourceConfig(c, entra.URL)), testGatedLogger())
+		_, err := (&AzureDriverFactory{}).CreateWithGate(context.Background(), credential.NewConfig(certSourceConfig(c, entra.URL)), testGatedLogger(), testGate(&gateRecorder{}))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "expired at")
 		assert.EqualValues(t, 0, entra.calls.Load(), "an expired certificate never reaches Entra")
+	})
+
+	t.Run("assertion no device records is not sent", func(t *testing.T) {
+		c := validTestClientCert(t)
+		entra := newCertEntra(t)
+		entra.register(c)
+		rec := &gateRecorder{}
+		d := newGatedCertDriver(t, certSourceConfig(c, entra.URL), rec)
+		before := entra.calls.Load()
+		rec.refuse(errors.New("device down"))
+
+		// Every caller sees the refusal, whether it started the fetch or joined it.
+		// The trigger under the request would have the JWT sent all the same if
+		// the fetch lost the request it signs for.
+		ctx := credential.WithAssertionOrigin(backgroundContext(), &mintFor{"req-1"})
+		errs := make([]error, 10)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, errs[i] = d.getSourceToken(ctx, graphResource)
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			assert.ErrorIs(t, err, credential.ErrAssertionNotRecorded, "caller %d", i)
+		}
+		assert.Equal(t, before, entra.calls.Load(), "an assertion was sent without its entry")
+
+		// The rotation manager's Graph check signs for no request: it is sent
+		// unrecorded, and the source can still rotate.
+		assert.True(t, d.SupportsSpecRotation(), "an audit outage stopped rotation")
+		assert.Equal(t, before+1, entra.calls.Load())
 	})
 
 	t.Run("expires while serving", func(t *testing.T) {
@@ -437,12 +590,15 @@ func TestAzureCertificate_OnBehalfOf(t *testing.T) {
 	c := validTestClientCert(t)
 	entra := newCertEntra(t)
 	entra.register(c)
-	d := newCertDriver(t, certSourceConfig(c, entra.URL))
+	rec := &gateRecorder{}
+	d := newGatedCertDriver(t, certSourceConfig(c, entra.URL), rec)
 
 	user := fakeJWT(t, map[string]any{"oid": "user-oid", "aud": testAzureClient})
 	spec := oboSpec(nil)
 
-	data, meta, _, _, err := d.MintCredentialWithExchange(context.Background(), spec, &credential.ExchangeInputs{SubjectToken: user})
+	req := &mintFor{"req-1"}
+	ctx, scope := mintContext(req, "m365")
+	data, meta, _, _, err := d.MintCredentialWithExchange(ctx, spec, &credential.ExchangeInputs{SubjectToken: user})
 	require.NoError(t, err)
 	assert.NotEmpty(t, data["access_token"])
 	assert.Equal(t, "user-oid", meta["subject"])
@@ -455,6 +611,18 @@ func TestAzureCertificate_OnBehalfOf(t *testing.T) {
 	assert.Empty(t, form.Get("client_secret"))
 	verifyCertAssertion(t, form.Get("client_assertion"), c.leaf)
 	assert.NotEqual(t, user, form.Get("client_assertion"))
+
+	// The exchange's client assertion is recorded for the mint's request and spec,
+	// and the delegated token names it.
+	entries, jtis := rec.recorded(), recordedJTIs(rec)
+	require.Len(t, entries, 2, "the probe and the exchange")
+	exchange := entries[1]
+	assert.Equal(t, form.Get("client_assertion"), opaque.Reveal(exchange.JWT))
+	assert.Same(t, req, exchange.Origin)
+	assert.Equal(t, "m365", exchange.SpecName)
+	assert.Equal(t, "PS256", exchange.Alg)
+	assert.Equal(t, x5tS256Of(c.leaf), exchange.X5tS256)
+	assert.Equal(t, afterNotedFirst(jtis[1]), scope.IDs())
 
 	t.Run("actor refused", func(t *testing.T) {
 		_, _, _, _, err := d.MintCredentialWithExchange(context.Background(), spec,

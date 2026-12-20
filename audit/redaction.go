@@ -112,6 +112,7 @@ const (
 	fAssertionSlot
 	fAssertionProfile
 	fAssertionTrigger
+	fAssertionNamespaceID
 	fAssertionSigner
 	fAssertionAlg
 	fAssertionKid
@@ -227,6 +228,7 @@ var fieldNames = [numFields]string{
 	fAssertionSlot:           "slot",
 	fAssertionProfile:        "profile",
 	fAssertionTrigger:        "trigger",
+	fAssertionNamespaceID:    "namespace_id",
 	fAssertionSigner:         "signer",
 	fAssertionAlg:            "alg",
 	fAssertionKid:            "kid",

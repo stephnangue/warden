@@ -13,6 +13,7 @@ import (
 	"time"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/fairshare"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -154,7 +155,9 @@ type ExpirationManager struct {
 // The core parameter provides access to namespace lookup for context reconstruction during revocation.
 // It can be nil for testing purposes (namespace lookup will be skipped).
 func NewExpirationManager(core *Core, log *logger.GatedLogger, storage sdklogical.Storage) *ExpirationManager {
-	ctx, cancel := context.WithCancel(context.Background())
+	// Every revocation runs under this context, with no request: a JWT a driver
+	// signs to revoke is recorded as signed for a revocation.
+	ctx, cancel := context.WithCancel(credential.WithAssertionTrigger(context.Background(), credential.TriggerRevocation))
 
 	workerCount := DefaultWorkerCount
 

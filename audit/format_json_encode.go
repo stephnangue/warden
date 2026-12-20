@@ -500,6 +500,7 @@ func (e *jsonEncoder) assertion(a *Assertion) {
 	e.strFieldOmit(fAssertionSlot, a.Slot)
 	e.strFieldOmit(fAssertionProfile, a.Profile)
 	e.strFieldOmit(fAssertionTrigger, a.Trigger)
+	e.strFieldOmit(fAssertionNamespaceID, a.NamespaceID)
 
 	// A structure, so always written: empty when the device omits it.
 	e.key(fieldNames[fAssertionSigner])

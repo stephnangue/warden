@@ -23,6 +23,31 @@ func TestTokenCache_GetSet(t *testing.T) {
 	assert.WithinDuration(t, expiresAt, gotExpiry, time.Second)
 }
 
+// A token is served with the JWTs signed to obtain it, by every lookup that
+// finds it and by none that refuses it.
+func TestTokenCache_LookupNamesTheAssertionsBehindTheToken(t *testing.T) {
+	tc := NewTokenCache()
+	ids := []string{"client-assertion-1"}
+	require.True(t, tc.SetIfGeneration("key", "token", time.Now().Add(time.Hour), tc.GetGeneration(), ids...))
+
+	for range 2 {
+		entry, ok := tc.Lookup("key", 30*time.Second)
+		require.True(t, ok)
+		assert.Equal(t, "token", entry.Token)
+		assert.Equal(t, ids, entry.AssertionIDs)
+	}
+
+	tc.Set("plain", "token", time.Now().Add(time.Hour))
+	entry, ok := tc.Lookup("plain", 30*time.Second)
+	require.True(t, ok)
+	assert.Nil(t, entry.AssertionIDs, "a token obtained without signing names nothing")
+
+	tc.InvalidateGeneration()
+	entry, ok = tc.Lookup("key", 30*time.Second)
+	assert.False(t, ok)
+	assert.Nil(t, entry.AssertionIDs, "a refused lookup names the retired token's assertions")
+}
+
 func TestTokenCache_RefreshBufferRefusesImminentExpiry(t *testing.T) {
 	tc := NewTokenCache()
 	tc.Set("key", "token", time.Now().Add(10*time.Second))

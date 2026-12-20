@@ -266,7 +266,7 @@ func signClientAssertionLocal(ctx context.Context, gate *credential.BoundGate, k
 	if err != nil {
 		return "", fmt.Errorf("failed to sign client assertion: %w", err)
 	}
-	return releaseClientAssertion(ctx, gate, assertion, claims, "RS256", kid, credential.SignerRef{Backend: credential.SignerLocal})
+	return releaseClientAssertion(ctx, gate, assertion, claims, "RS256", kid, "", credential.SignerRef{Backend: credential.SignerLocal})
 }
 
 // signClientAssertionWithCapability signs client-assertion claims with a key the
@@ -285,22 +285,23 @@ func signClientAssertionWithCapability(ctx context.Context, gate *credential.Bou
 	if err != nil {
 		return "", err
 	}
-	return releaseClientAssertion(ctx, gate, assertion, claims, c.Ref.Alg, c.Kid, capabilitySigner(c))
+	return releaseClientAssertion(ctx, gate, assertion, claims, c.Ref.Alg, c.Kid, "", capabilitySigner(c))
 }
 
 // releaseClientAssertion hands a client assertion just signed to gate, and returns it
 // once its audit entry is recorded: a request that no device records is not served,
-// and neither is the JWT signed for it. alg and kid are its header's; typ is the
-// "JWT" SignCompactJWS writes when the header names none.
-func releaseClientAssertion(ctx context.Context, gate *credential.BoundGate, assertion string, claims map[string]interface{}, alg, kid string, signer credential.SignerRef) (string, error) {
+// and neither is the JWT signed for it. alg, kid and x5tS256 are its header's; typ is
+// the "JWT" SignCompactJWS writes when the header names none.
+func releaseClientAssertion(ctx context.Context, gate *credential.BoundGate, assertion string, claims map[string]interface{}, alg, kid, x5tS256 string, signer credential.SignerRef) (string, error) {
 	return gate.Release(ctx, &credential.SignedAssertion{
-		Kind:   credential.AssertionKindClient,
-		Signer: signer,
-		Alg:    alg,
-		Kid:    kid,
-		Typ:    "JWT",
-		JWT:    opaque.New(assertion),
-		Claims: opaque.New(claims),
+		Kind:    credential.AssertionKindClient,
+		Signer:  signer,
+		Alg:     alg,
+		Kid:     kid,
+		X5tS256: x5tS256,
+		Typ:     "JWT",
+		JWT:     opaque.New(assertion),
+		Claims:  opaque.New(claims),
 	})
 }
 
@@ -363,25 +364,31 @@ func certClientAssertionClaims(clientID, aud string) (map[string]interface{}, er
 }
 
 // signCertClientAssertionLocal signs a certificate client assertion with the
-// certificate's private key held in this process.
-func signCertClientAssertionLocal(key *rsa.PrivateKey, x5tS256 string, claims map[string]interface{}) (string, error) {
+// certificate's private key held in this process, and returns it once gate has
+// recorded it.
+func signCertClientAssertionLocal(ctx context.Context, gate *credential.BoundGate, key *rsa.PrivateKey, x5tS256 string, claims map[string]interface{}) (string, error) {
 	assertion, err := signRSAJWT(key, certAssertionAlg, certAssertionHeader(x5tS256), claims)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign client assertion: %w", err)
 	}
-	return assertion, nil
+	return releaseClientAssertion(ctx, gate, assertion, claims, certAssertionAlg, "", x5tS256, credential.SignerRef{Backend: credential.SignerLocal})
 }
 
 // signCertClientAssertionWithCapability signs a certificate client assertion with a
-// key held in a KMS. The capability decides the algorithm, so it must be PS256: a
-// capability for any other alg is a misconfigured signer spec, refused before the
-// store is asked to sign.
-func signCertClientAssertionWithCapability(ctx context.Context, signers *remotesign.CapabilitySigners, c *remotesign.Capability, x5tS256 string, claims map[string]interface{}) (string, error) {
+// key held in a KMS, and returns it once gate has recorded it. The capability decides
+// the algorithm, so it must be PS256: a capability for any other alg is a
+// misconfigured signer spec, refused before the store is asked to sign. Errors are
+// mapped as signClientAssertionWithCapability documents.
+func signCertClientAssertionWithCapability(ctx context.Context, gate *credential.BoundGate, signers *remotesign.CapabilitySigners, c *remotesign.Capability, x5tS256 string, claims map[string]interface{}) (string, error) {
 	if c.Ref.Alg != certAssertionAlg {
 		return "", fmt.Errorf("the signing capability is for %s, but a certificate client assertion is signed %s (set signing_alg=%s on the signer spec)",
 			c.Ref.Alg, certAssertionAlg, certAssertionAlg)
 	}
-	return signWithCapability(ctx, signers, c, certAssertionHeader(x5tS256), claims)
+	assertion, err := signWithCapability(ctx, signers, c, certAssertionHeader(x5tS256), claims)
+	if err != nil {
+		return "", err
+	}
+	return releaseClientAssertion(ctx, gate, assertion, claims, certAssertionAlg, "", x5tS256, capabilitySigner(c))
 }
 
 // kidHeader is the JWS header carrying kid, or an empty one when there is no kid.
