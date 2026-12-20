@@ -29,19 +29,21 @@ import (
 
 // mockAuditDevice implements audit.Device for testing
 type mockAuditDevice struct {
-	name             string
-	deviceType       string
-	deviceClass      string
-	description      string
-	accessor         string
-	enabled          bool
-	logRequestErr    error
-	logResponseErr   error
-	logRequestCalls  int
-	logResponseCalls int
-	closeCalls       int
-	lastEntry        *audit.LogEntry
-	mu               sync.Mutex
+	name              string
+	deviceType        string
+	deviceClass       string
+	description       string
+	accessor          string
+	enabled           bool
+	logRequestErr     error
+	logResponseErr    error
+	logAssertionErr   error
+	logRequestCalls   int
+	logResponseCalls  int
+	logAssertionCalls int
+	closeCalls        int
+	lastEntry         *audit.LogEntry
+	mu                sync.Mutex
 }
 
 func newMockAuditDevice(name string) *mockAuditDevice {
@@ -67,6 +69,14 @@ func (d *mockAuditDevice) LogResponse(ctx context.Context, entry *audit.LogEntry
 	d.logResponseCalls++
 	d.lastEntry = entry
 	return d.logResponseErr
+}
+
+func (d *mockAuditDevice) LogAssertion(ctx context.Context, entry *audit.LogEntry) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.logAssertionCalls++
+	d.lastEntry = entry
+	return d.logAssertionErr
 }
 
 func (d *mockAuditDevice) LogTestRequest(ctx context.Context) error {
@@ -186,19 +196,22 @@ func (f *mockAuditFactory) Initialize(logger *logger.GatedLogger) error {
 
 // mockAuditManagerFull implements audit.AuditManager for testing with full functionality
 type mockAuditManagerFull struct {
-	devices           map[string]audit.Device
-	logRequestErr     error
-	logResponseErr    error
-	logRequestResult  bool
-	logResponseResult bool
-	mu                sync.RWMutex
+	devices            map[string]audit.Device
+	logRequestErr      error
+	logResponseErr     error
+	logAssertionErr    error
+	logRequestResult   bool
+	logResponseResult  bool
+	logAssertionResult bool
+	mu                 sync.RWMutex
 }
 
 func newMockAuditManagerFull() *mockAuditManagerFull {
 	return &mockAuditManagerFull{
-		devices:           make(map[string]audit.Device),
-		logRequestResult:  true,
-		logResponseResult: true,
+		devices:            make(map[string]audit.Device),
+		logRequestResult:   true,
+		logResponseResult:  true,
+		logAssertionResult: true,
 	}
 }
 
@@ -261,6 +274,10 @@ func (m *mockAuditManagerFull) LogResponse(ctx context.Context, entry *audit.Log
 	return m.logResponseResult, m.logResponseErr
 }
 
+func (m *mockAuditManagerFull) LogAssertion(ctx context.Context, entry *audit.LogEntry) (bool, error) {
+	return m.logAssertionResult, m.logAssertionErr
+}
+
 func (m *mockAuditManagerFull) Close() error {
 	return nil
 }
@@ -289,6 +306,10 @@ func (m *mockAuditManager) LogRequest(ctx context.Context, entry *audit.LogEntry
 }
 
 func (m *mockAuditManager) LogResponse(ctx context.Context, entry *audit.LogEntry) (bool, error) {
+	return true, nil
+}
+
+func (m *mockAuditManager) LogAssertion(ctx context.Context, entry *audit.LogEntry) (bool, error) {
 	return true, nil
 }
 

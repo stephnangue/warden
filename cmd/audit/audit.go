@@ -35,6 +35,10 @@ Usage: warden audit <subcommand> [options]
 
       $ warden audit disable file/
 
+  Hash a value as an audit device salts it, to search its log:
+
+      $ printf %s "$VALUE" | warden audit hash file/
+
   Please see the individual subcommand help for detailed usage information.
 `,
 	}
@@ -45,4 +49,5 @@ func init() {
 	AuditCmd.AddCommand(DisableCmd)
 	AuditCmd.AddCommand(ListCmd)
 	AuditCmd.AddCommand(ReadCmd)
+	AuditCmd.AddCommand(HashCmd)
 }

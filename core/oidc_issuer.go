@@ -18,6 +18,7 @@ import (
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/profiles"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/remotesign"
 	"github.com/stephnangue/warden/logical"
 )
@@ -57,6 +58,10 @@ type OIDCIssuer struct {
 	// pushed to the publisher. Derived from the JWKS cache TTL so a cached JWKS is
 	// always refreshed before a newly published key starts signing.
 	cacheControl string
+
+	// gate records every assertion the issuer signs to the audit devices before
+	// handing it out. Set once, at construction.
+	gate *credential.AssertionGate
 }
 
 // oidcCacheControl derives the Cache-Control header from the JWKS cache TTL.
@@ -145,13 +150,15 @@ const defaultClockSkewLeeway = 60 * time.Second
 
 // NewOIDCIssuer returns an issuer with no signing key installed (not ready).
 // Call RestoreKeys (from storage, or with freshly generated keys) to activate it.
-func NewOIDCIssuer(issuerURL string) *OIDCIssuer {
+// gate records what it signs; with a nil gate it signs nothing it hands out.
+func NewOIDCIssuer(issuerURL string, gate *credential.AssertionGate) *OIDCIssuer {
 	return &OIDCIssuer{
 		issuerURL:       issuerURL,
 		keysets:         make(map[string]*algKeyset),
 		clockSkewLeeway: defaultClockSkewLeeway,
 		assertionTTL:    defaultAssertionTTL,
 		cacheControl:    oidcCacheControl(defaultJWKSCacheTTL),
+		gate:            gate,
 	}
 }
 
@@ -400,6 +407,12 @@ type AssertionClaims struct {
 	// at setup, beside the cache identity it heads, so a mint run later or apart
 	// from the request names the same subject the cache entry was keyed on.
 	EntityID string
+	// SpecName, SourceName and Slot name what the assertion is signed for in its
+	// audit entry: the spec and source it is minted for, and the token-exchange
+	// slot it fills ("subject" or "actor"). The JWT does not carry them.
+	SpecName   string
+	SourceName string
+	Slot       string
 }
 
 // MintIdentityAssertion signs a short-lived JWT with the alg-selected signing key,
@@ -512,7 +525,65 @@ func (i *OIDCIssuer) MintIdentityAssertion(ctx context.Context, te *logical.Toke
 	// No alg here: signJWT sets it from the key, so the header cannot name another.
 	header := map[string]string{"typ": typ, "kid": active.kid}
 
-	return signJWT(ctx, active, header, claims)
+	jwt, err := signJWT(ctx, active, header, claims)
+	if err != nil {
+		return "", err
+	}
+
+	// Handed out only once its audit entry is recorded.
+	subOf, actOf := assertionRepeats(claims, identity, c.User)
+	jwt, err = i.gate.Release(ctx, &credential.SignedAssertion{
+		Kind:       credential.AssertionKindIdentity,
+		SpecName:   c.SpecName,
+		SourceName: c.SourceName,
+		Slot:       c.Slot,
+		Profile:    profile.Name(),
+		Signer:     signerRef(active.key),
+		Alg:        active.alg,
+		Kid:        active.kid,
+		Typ:        typ,
+		SubOf:      subOf,
+		ActOf:      actOf,
+		JWT:        opaque.New(jwt),
+		Claims:     opaque.New(claims),
+	})
+	if err != nil {
+		return "", fmt.Errorf("oidc issuer: %w", err)
+	}
+	return jwt, nil
+}
+
+// assertionRepeats names the fields of the request's audit entry that an
+// identity assertion's sub, and the first actor of its act, repeat: the user,
+// when a profile rendered the disclosed user as the subject, with the agent
+// as the actor; otherwise the agent, by its principal or by the entity it
+// speaks for.
+func assertionRepeats(claims map[string]any, agent credential.AssertionIdentity, user *credential.AssertionIdentity) (subOf, actOf string) {
+	agentOf := credential.RepeatsPrincipal
+	if agent.EntityID != "" {
+		agentOf = credential.RepeatsEntity
+	}
+	if sub, _ := claims["sub"].(string); user != nil && sub == user.PrincipalID {
+		return credential.RepeatsUser, agentOf
+	}
+	return agentOf, ""
+}
+
+// signerRef names the key that signs for k, as its signer names it: the
+// backend, namespace, mount, key and version of a remote key, or a local key.
+func signerRef(k crypto.Signer) credential.SignerRef {
+	rs, ok := k.(*remotesign.Signer)
+	if !ok {
+		return credential.SignerRef{Backend: credential.SignerLocal}
+	}
+	ref := rs.Ref()
+	return credential.SignerRef{
+		Backend:   rs.BackendType(),
+		Namespace: rs.Namespace(),
+		Mount:     rs.Mount(),
+		Key:       ref.KeyName,
+		Version:   ref.Version,
+	}
 }
 
 // identityFromTokenEntry projects a token entry onto the plain identity struct a

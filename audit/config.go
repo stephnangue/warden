@@ -53,8 +53,10 @@ const (
 
 // defaultSaltFields are salted on every device, whatever its salt_fields
 // says: an operator's list adds to them and can never remove one. They cover
-// every secret Warden issues (access keys, tokens, passwords).
-var defaultSaltFields = []string{"response.credential.data"}
+// every secret Warden issues (access keys, tokens, passwords), and the claims
+// of the JWTs it signs that no field of the entry holds: projected metadata
+// and user claims, whose values are the operator's and the IdP's to keep.
+var defaultSaltFields = []string{"response.credential.data", "assertion.claims"}
 
 func mapToFileDeviceConfig(data map[string]any) (*FileDeviceConfig, error) {
 	// Set defaults first. The salt and omit lists are not pre-filled: an

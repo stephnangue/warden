@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -1259,11 +1261,13 @@ var hostile = "\"q\" \\ <b>&</b> \b\f\n\r\t\x00\x1f \x7f " +
 // goldenEntry is one entry of the golden corpus. A narrow entry is one every
 // single-path configuration formats: between them the three show what a path
 // does to a field that is set, to one that is empty, and to one whose parent
-// is missing.
+// is missing. An assertion entry is formatted as an assertion only, by the
+// broad configurations and those whose path its subjects can repeat.
 type goldenEntry struct {
-	name   string
-	entry  *LogEntry
-	narrow bool
+	name      string
+	entry     *LogEntry
+	narrow    bool
+	assertion bool
 }
 
 // goldenFull is an entry with every field set, by reflection so that a field
@@ -1307,8 +1311,21 @@ func goldenFull() *LogEntry {
 		hostile:      "hostile key",
 	}
 	e.Response.Credential.Metadata = map[string]string{"email": "alice@example.com", "subject": "sub-1"}
+
+	// A delegation: the user as the subject, the agent as the first actor and
+	// the user token's own chain after it.
+	a := e.Assertion
+	a.SubOf, a.ActOf = credential.RepeatsUser, credential.RepeatsPrincipal
+	a.Aud = Audience{"https://idp.example.com", "", hostile}
+	a.Act = []ActorRef{{Subject: "wid:root:auth_jwt_1:agent-7", Issuer: "https://warden.example.com"}, {Subject: "portal"}, {Subject: ""}}
+	a.Claims = map[string]string{"warden_metadata.team": "payments", "warden_namespace": "root", "empty": "", hostile: hostile}
+	a.Token = opaque.New(goldenJWT)
 	return &e
 }
+
+// goldenJWT is the token of the golden assertions. Only its salted form is
+// ever written.
+const goldenJWT = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImM0MWYwYTllIiwidHlwIjoiSldUIn0.GOLDEN-PAYLOAD.GOLDEN-SIGNATURE"
 
 // goldenEmptyParts is an entry in which every part is present and holds
 // nothing: pointers to empty structures, and slices and maps that are empty
@@ -1443,16 +1460,88 @@ func goldenEntries() []goldenEntry {
 			Request:   &Request{ID: "req-anonymous", Operation: "update", Path: "sys/mcp", Method: "POST", ClientIP: "10.0.0.9"},
 			Auth:      &Auth{Discovery: &DiscoveryAuth{Anonymous: true, CredentialUnverified: true}},
 		}},
+		{name: "assertion-delegation", entry: gatewayAssertionEntry(), assertion: true},
+		{name: "assertion-agent", entry: goldenAgentAssertion(), assertion: true},
+		{name: "assertion-grant", entry: goldenGrantAssertion(), assertion: true},
+		{name: "assertion-background", entry: backgroundAssertionEntry(), assertion: true},
+		{name: "assertion-entity", entry: goldenEntityAssertion(), assertion: true},
+		{name: "assertion-unknown-repeat", entry: goldenUnknownRepeatAssertion(), assertion: true},
 	}
+}
+
+// goldenEntityAssertion is an identity assertion that names the agent by its
+// entity of record: its subject repeats auth.entity_id.
+func goldenEntityAssertion() *LogEntry {
+	e := goldenAgentAssertion()
+	e.Assertion.Sub, e.Assertion.SubOf = "wfe:root:research-agent", credential.RepeatsEntity
+	return e
+}
+
+// goldenUnknownRepeatAssertion is a delegation whose subjects repeat a field
+// the encoder does not know: in every configuration its sub is left out and
+// its actors' subjects are written empty, never in clear beside a field the
+// device may hide.
+func goldenUnknownRepeatAssertion() *LogEntry {
+	e := gatewayAssertionEntry()
+	e.Assertion.SubOf, e.Assertion.ActOf = "auth.no_such_field", "auth.no_such_field"
+	return e
+}
+
+// goldenAgentAssertion is an identity assertion that names the agent: its
+// subject repeats the principal, and it asserts no act chain.
+func goldenAgentAssertion() *LogEntry {
+	e := gatewayAssertionEntry()
+	e.Auth.User = nil
+	a := e.Assertion
+	a.Sub, a.SubOf = a.Act[0].Subject, credential.RepeatsPrincipal
+	a.Act, a.ActOf = nil, ""
+	// Two values: written as a list.
+	a.Aud = Audience{"https://sts.example.com", "https://sts.example.com/v2"}
+	a.Claims = map[string]string{"warden_metadata.team": "research"}
+	return e
+}
+
+// goldenGrantAssertion is a grant Google's IAM signed for a service account,
+// on behalf of a user a driver also records in the credential's metadata. It
+// has no jti, so its id is Warden's.
+func goldenGrantAssertion() *LogEntry {
+	e := gatewayAssertionEntry()
+	e.Assertion = &Assertion{
+		ID:         "Rk7pW2xQa9LmN4vB0cYt3g",
+		Kind:       string(credential.AssertionKindGrant),
+		SpecName:   "gmail-as-user",
+		SourceName: "gcp-dwd",
+		Signer: Signer{
+			Backend: "gcp_iam",
+			Key:     "warden-dwd@acme-prod.iam.gserviceaccount.com",
+			Version: "2b6f0e8d41c9a7e35f1d0b8c6a4e2f9d1c3b5a7e",
+		},
+		Alg: "RS256",
+		Kid: "2b6f0e8d41c9a7e35f1d0b8c6a4e2f9d1c3b5a7e",
+		Typ: "JWT",
+		Iss: "warden-dwd@acme-prod.iam.gserviceaccount.com",
+		Sub: "alice@example.com",
+		Aud: Audience{"https://oauth2.googleapis.com/token"},
+		Iat: 1794826602,
+		Exp: 1794826912,
+		Claims: map[string]string{
+			"scope": "https://www.googleapis.com/auth/gmail.send",
+		},
+		SubOf: credential.RepeatsMetadata + "delegated_user",
+		Token: opaque.New(goldenJWT),
+	}
+	return e
 }
 
 // goldenFormat is one device configuration of the golden corpus. A broad one
 // formats every entry, as a request and as a response; the others, which set
-// a single path, format the narrow entries as responses.
+// a single path, format the narrow entries as responses, and the assertion
+// entries too when an assertion's subjects can repeat the field of that path.
 type goldenFormat struct {
-	name   string
-	format *JSONFormat
-	broad  bool
+	name       string
+	format     *JSONFormat
+	broad      bool
+	assertions bool
 }
 
 // goldenFormats are the configurations of the golden corpus: devices as the
@@ -1529,6 +1618,17 @@ func goldenFormats(t *testing.T) []goldenFormat {
 		{name: "whole-parts-omitted", broad: true, format: device(map[string]any{
 			"hmac_key": goldenKey, "omit_fields": []string{"auth", "request", "response", "error"},
 		})},
+		// An assertion's subjects salted by their own paths, and hidden with
+		// the fields they repeat: an agent's principal, a user, and a
+		// credential metadata key.
+		{name: "assertion-subjects-salted", broad: true, format: device(map[string]any{
+			"hmac_key": goldenKey, "salt_fields": []string{"assertion.sub", "assertion.act"},
+		})},
+		{name: "assertion-subjects-follow-their-fields", broad: true, format: device(map[string]any{
+			"hmac_key":    goldenKey,
+			"salt_fields": []string{"auth.principal_id", credentialMeta + ".delegated_user"},
+			"omit_fields": []string{"auth.user"},
+		})},
 		// Two listed keys, one of whose names starts with the other's: two
 		// keys, both salted. The longer one was once taken for a key below
 		// the shorter, dropped from the list, and left in clear.
@@ -1566,20 +1666,28 @@ func goldenFormats(t *testing.T) []goldenFormat {
 		)},
 	}
 
+	// The fields an assertion's subjects can repeat, and what holds them: a
+	// path among these formats the assertion entries too.
+	repeated := map[string]bool{
+		"auth": true, credential.RepeatsPrincipal: true, credential.RepeatsEntity: true, credential.RepeatsUser: true,
+		"response": true, "response.credential": true, credentialMeta: true, credentialMeta + ".delegated_user": true,
+	}
 	for _, p := range acceptedSaltPaths {
-		formats = append(formats, goldenFormat{name: "salt " + p, format: device(map[string]any{
+		formats = append(formats, goldenFormat{name: "salt " + p, assertions: repeated[p], format: device(map[string]any{
 			"hmac_key": goldenKey, "salt_fields": []string{p},
 		})})
 	}
 	omit := append(entryFieldPaths(),
 		inputs, inputs+".agent.metadata.env", inputs+".agent",
-		credentialData+".secret_key", credentialMeta+".email",
+		credentialData+".secret_key", credentialMeta+".email", credentialMeta+".delegated_user",
+		// The hash of a token, and one claim: no field of a structure.
+		"assertion.token_hmac", "assertion.claims.warden_metadata.team",
 		// Retired: no entry records these any more.
 		"request.data", "request.headers", "response.data", "response.headers",
 		"request.data.password", "request.headers.Authorization",
 	)
 	for _, p := range omit {
-		formats = append(formats, goldenFormat{name: "omit " + p, format: device(map[string]any{
+		formats = append(formats, goldenFormat{name: "omit " + p, assertions: repeated[p], format: device(map[string]any{
 			"hmac_key": goldenKey, "omit_fields": []string{p},
 		})})
 	}
@@ -1626,7 +1734,7 @@ func goldenRecords(t *testing.T) []goldenRecord {
 	}
 	for _, f := range goldenFormats(t) {
 		for _, e := range entries {
-			if !f.broad && !e.narrow {
+			if !f.broad && !e.narrow && !(f.assertions && e.assertion) {
 				continue
 			}
 			// Only the default configuration's records are held whole.
@@ -1636,6 +1744,11 @@ func goldenRecords(t *testing.T) []goldenRecord {
 					return ""
 				}
 				return name(goldenBaseFormat, kind)
+			}
+			if e.assertion {
+				line, err := f.format.FormatAssertion(ctx, e.entry)
+				add(name(f.name, "assertion"), base("assertion"), line, err)
+				continue
 			}
 			if f.broad {
 				line, err := f.format.FormatRequest(ctx, e.entry)
@@ -1648,11 +1761,28 @@ func goldenRecords(t *testing.T) []goldenRecord {
 
 	// Every format was handed the same entries: none may have changed one.
 	for i, fresh := range goldenEntries() {
-		if !reflect.DeepEqual(entries[i].entry, fresh.entry) {
+		if !sameEntry(entries[i].entry, fresh.entry) {
 			t.Errorf("formatting changed the %s entry", fresh.name)
 		}
 	}
 	return records
+}
+
+// sameEntry reports whether a and b hold the same values. reflect.DeepEqual
+// alone finds two tokens different whatever they hold: it compares the
+// functions that hold them, which are equal only when both are nil.
+func sameEntry(a, b *LogEntry) bool {
+	if a.Assertion == nil || b.Assertion == nil {
+		return reflect.DeepEqual(a, b)
+	}
+	ea, eb := *a, *b
+	aa, ab := *a.Assertion, *b.Assertion
+	if opaque.Reveal(aa.Token) != opaque.Reveal(ab.Token) {
+		return false
+	}
+	aa.Token, ab.Token = opaque.Value[string]{}, opaque.Value[string]{}
+	ea.Assertion, eb.Assertion = &aa, &ab
+	return reflect.DeepEqual(&ea, &eb)
 }
 
 // The bytes a device writes for an entry are a released format: log shippers
@@ -1809,8 +1939,11 @@ func randomValue(v reflect.Value, r *rand.Rand) {
 			v.Set(reflect.ValueOf(randomTimes[r.IntN(len(randomTimes))]))
 			return
 		}
+		// A field encoding/json does not write is not compared: one the
+		// encoder reads to redact (which field a subject repeats) is set by
+		// the entries that test it.
 		for i := range v.NumField() {
-			if v.Type().Field(i).IsExported() {
+			if f := v.Type().Field(i); f.IsExported() && f.Tag.Get("json") != "-" {
 				randomValue(v.Field(i), r)
 			}
 		}
@@ -1898,6 +2031,11 @@ func TestEncoderMatchesEncodingJSON(t *testing.T) {
 	}
 
 	for _, e := range goldenEntries() {
+		// Subjects that repeat a field the encoder does not know are hidden
+		// with nothing to redact: encoding/json has no such rule.
+		if e.name == "assertion-unknown-repeat" {
+			continue
+		}
 		check(t, e.name, e.entry)
 	}
 

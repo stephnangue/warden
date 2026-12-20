@@ -117,16 +117,21 @@ var entryBuffers = sync.Pool{New: func() any { return new([]byte) }}
 // larger than the others does not leave its buffer behind for good.
 const maxPooledEntry = 64 << 10
 
-// write formats entry, as a request or as a response, in a pooled buffer and
+// write formats entry, as an entry of the given type, in a pooled buffer and
 // hands it to the sink. It says which of the two failed.
-func (d *device) write(ctx context.Context, entry *LogEntry, asRequest bool) (formatErr, sinkErr error) {
+func (d *device) write(ctx context.Context, entry *LogEntry, as EntryType) (formatErr, sinkErr error) {
 	buf := entryBuffers.Get().(*[]byte)
 
 	var formatted []byte
-	if asRequest {
+	switch as {
+	case EntryTypeRequest:
 		formatted, formatErr = d.format.AppendRequest(ctx, (*buf)[:0], entry)
-	} else {
+	case EntryTypeResponse:
 		formatted, formatErr = d.format.AppendResponse(ctx, (*buf)[:0], entry)
+	case EntryTypeAssertion:
+		formatted, formatErr = d.format.AppendAssertion(ctx, (*buf)[:0], entry)
+	default:
+		formatted, formatErr = (*buf)[:0], fmt.Errorf("no entry is of type %q", as)
 	}
 	if formatErr == nil {
 		sinkErr = d.sink.Write(ctx, formatted)
@@ -141,27 +146,24 @@ func (d *device) write(ctx context.Context, entry *LogEntry, asRequest bool) (fo
 
 // LogRequest logs a request
 func (d *device) LogRequest(ctx context.Context, entry *LogEntry) error {
-	if !d.enabled.Load() {
-		return nil
-	}
-
-	if !d.shouldLog(entry) {
-		return nil
-	}
-
-	formatErr, sinkErr := d.write(ctx, entry, true)
-	if formatErr != nil {
-		return fmt.Errorf("failed to format request: %w", formatErr)
-	}
-	if sinkErr != nil {
-		return fmt.Errorf("failed to write to sink: %w", sinkErr)
-	}
-
-	return nil
+	return d.log(ctx, entry, EntryTypeRequest)
 }
 
 // LogResponse logs a response
 func (d *device) LogResponse(ctx context.Context, entry *LogEntry) error {
+	return d.log(ctx, entry, EntryTypeResponse)
+}
+
+// LogAssertion logs the entry of a signed JWT. Its path filters apply as to
+// any entry: one with no request is kept by exclude_paths and dropped by
+// include_paths, and an entry a filter drops counts as taken.
+func (d *device) LogAssertion(ctx context.Context, entry *LogEntry) error {
+	return d.log(ctx, entry, EntryTypeAssertion)
+}
+
+// log logs entry as an entry of the given type, unless the device is
+// disabled or its filters drop it.
+func (d *device) log(ctx context.Context, entry *LogEntry, as EntryType) error {
 	if !d.enabled.Load() {
 		return nil
 	}
@@ -170,9 +172,9 @@ func (d *device) LogResponse(ctx context.Context, entry *LogEntry) error {
 		return nil
 	}
 
-	formatErr, sinkErr := d.write(ctx, entry, false)
+	formatErr, sinkErr := d.write(ctx, entry, as)
 	if formatErr != nil {
-		return fmt.Errorf("failed to format response: %w", formatErr)
+		return fmt.Errorf("failed to format %s: %w", as, formatErr)
 	}
 	if sinkErr != nil {
 		return fmt.Errorf("failed to write to sink: %w", sinkErr)
@@ -194,7 +196,7 @@ func (d *device) LogTestRequest(ctx context.Context) error {
 		},
 	}
 
-	formatErr, sinkErr := d.write(ctx, entry, true)
+	formatErr, sinkErr := d.write(ctx, entry, EntryTypeRequest)
 	if formatErr != nil {
 		return fmt.Errorf("failed to format test request: %w", formatErr)
 	}

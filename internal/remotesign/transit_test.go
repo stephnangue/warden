@@ -429,6 +429,34 @@ func TestSigner_RoutesToBackend(t *testing.T) {
 	require.NoError(t, rsa.VerifyPKCS1v15(info.Public.(*rsa.PublicKey), crypto.SHA256, digest[:], sig))
 }
 
+// A signer names the namespace and mount its key lives under as transit's
+// audit log does, whatever slashes the configuration carries; a signer with no
+// backend names neither.
+func TestSigner_MountAndNamespace(t *testing.T) {
+	ref := KeyRef{KeyName: "warden-issuer", Version: "3", Alg: "RS256"}
+	for configured, want := range map[string]string{
+		"":         "",
+		"root":     "",
+		"/":        "",
+		"team-a":   "team-a/",
+		"/team-a/": "team-a/",
+		"a//b":     "a/b/",
+	} {
+		c, err := api.NewClient(api.DefaultConfig())
+		require.NoError(t, err)
+		c.SetNamespace(configured)
+		b, err := NewTransitClientBackend(c, "/keys/transit/", 0, nil)
+		require.NoError(t, err)
+		s := NewSigner(b, ref, nil, 0)
+		assert.Equal(t, "keys/transit", s.Mount())
+		assert.Equal(t, want, s.Namespace(), "namespace %q", configured)
+	}
+
+	verifyOnly := NewVerifyingSigner(BackendTypeTransit, ref, nil)
+	assert.Empty(t, verifyOnly.Mount())
+	assert.Empty(t, verifyOnly.Namespace())
+}
+
 // newClientTestBackend builds the client-injected backend the credential drivers use:
 // an existing client, no key-name prefix, no renewal.
 func newClientTestBackend(t *testing.T, f *fakeTransit) *TransitBackend {

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 )
@@ -997,6 +999,73 @@ func gatewayResponseEntry() *LogEntry {
 	}
 }
 
+// gatewayAssertionEntry is the entry of the identity assertion signed while
+// the credential of the gateway request was minted: a delegation, the user the
+// subject and the agent the actor, carrying the request and its auth.
+func gatewayAssertionEntry() *LogEntry {
+	return &LogEntry{
+		Type:      string(EntryTypeAssertion),
+		Timestamp: time.Date(2026, 11, 16, 10, 30, 15, 141592653, time.UTC),
+		Request:   gatewayRequest(),
+		Auth:      gatewayAuth(),
+		Assertion: &Assertion{
+			ID:         "mJ3qT0vXbW9aLr2kYc8sNg",
+			Kind:       string(credential.AssertionKindIdentity),
+			SpecName:   "research-readonly",
+			SourceName: "github-exchange",
+			Slot:       "subject",
+			Profile:    "default",
+			Signer:     Signer{Backend: "transit", Namespace: "team-a/", Mount: "transit", Key: "warden-oidc-rs256", Version: "3"},
+			Alg:        "RS256",
+			Kid:        "c41f0a9e",
+			Typ:        "JWT",
+			Iss:        "https://warden.example.com",
+			Sub:        "alice@example.com",
+			Aud:        Audience{"https://idp.example.com"},
+			JTI:        "mJ3qT0vXbW9aLr2kYc8sNg",
+			Iat:        1794826215,
+			Nbf:        1794826155,
+			Exp:        1794826515,
+			WardenRole: "root/research",
+			Act: []ActorRef{{
+				Subject: "wid:root:auth_jwt_3c1f9a2b:spiffe://prod.example.com/ns/agents/sa/research-agent",
+				Issuer:  "https://warden.example.com",
+			}},
+			Claims: map[string]string{"warden_namespace": "root", "act.warden_metadata.team": "research"},
+			SubOf:  credential.RepeatsUser,
+			ActOf:  credential.RepeatsPrincipal,
+			Token:  opaque.New(goldenJWT),
+		},
+	}
+}
+
+// backgroundAssertionEntry is the entry of a client assertion signed with no
+// request: a scheduled rotation's, whose request is null.
+func backgroundAssertionEntry() *LogEntry {
+	return &LogEntry{
+		Type:      string(EntryTypeAssertion),
+		Timestamp: time.Date(2026, 11, 16, 11, 0, 0, 17733000, time.UTC),
+		Assertion: &Assertion{
+			ID:         "b83f1e0a6c2d4975e1f0a3b5c7d9e2f4",
+			Kind:       string(credential.AssertionKindClient),
+			SourceName: "entra-app",
+			Trigger:    credential.TriggerRotation,
+			Signer:     Signer{Backend: credential.SignerLocal},
+			Alg:        "PS256",
+			X5tS256:    "kq8Zy1n0bT3vR6wXe2pLa9sDf4gHj7uMc5oNi0QwEr8",
+			Typ:        "JWT",
+			Iss:        "6c1f2a9e-3b4d-4e7f-8a0c-9d2e5b7f1c46",
+			Sub:        "6c1f2a9e-3b4d-4e7f-8a0c-9d2e5b7f1c46",
+			Aud:        Audience{"https://login.microsoftonline.com/0f3a5c7e/oauth2/v2.0/token"},
+			JTI:        "b83f1e0a6c2d4975e1f0a3b5c7d9e2f4",
+			Iat:        1794829600,
+			Nbf:        1794829600,
+			Exp:        1794829900,
+			Token:      opaque.New(goldenJWT),
+		},
+	}
+}
+
 // writeLog is the order in which the sinks sharing it were written to.
 type writeLog struct {
 	mu    sync.Mutex
@@ -1487,4 +1556,109 @@ func BenchmarkPipelineGatewayRequest(b *testing.B) {
 			return sink.Write(ctx, respLine)
 		}
 	})
+}
+
+// An assertion entry is taken or refused as a request's is: let through with
+// no device registered, refused between a seal and the next unseal, refused
+// with every device's failure when none takes it, and taken by a device whose
+// filters drop it.
+func TestManagerLogAssertion(t *testing.T) {
+	ctx := context.Background()
+	entry := gatewayAssertionEntry()
+
+	mgr, _ := managerWithServerLog(t)
+	if ok, err := mgr.LogAssertion(ctx, entry); !ok || err != nil {
+		t.Errorf("no device: ok=%v err=%v, want it let through", ok, err)
+	}
+
+	writes := &writeLog{}
+	var down atomic.Bool
+	down.Store(true)
+	if err := mgr.RegisterDevice("first/", faultyDevice("first/", writes, &down)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := mgr.LogAssertion(ctx, entry); ok || !errors.Is(err, errSinkDown) {
+		t.Errorf("its one device failing: ok=%v err=%v, want the device's failure", ok, err)
+	}
+	down.Store(false)
+	if ok, err := mgr.LogAssertion(ctx, entry); !ok || err != nil {
+		t.Errorf("its device recovered: ok=%v err=%v", ok, err)
+	}
+	if got, want := writes.written(), []string{"first/"}; !slices.Equal(got, want) {
+		t.Errorf("devices written: %q, want %q", got, want)
+	}
+
+	// A device that keeps only some paths drops an entry with no request,
+	// and takes it all the same.
+	if err := mgr.UnregisterDevice("first/"); err != nil {
+		t.Fatal(err)
+	}
+	filtered := NewDevice("filtered/", NewJSONFormat(), recordingSink{name: "filtered/", log: writes},
+		&DeviceConfig{Name: "filtered/", Enabled: true, IncludePaths: []string{"github/"}})
+	if err := mgr.RegisterDevice("filtered/", filtered); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := mgr.LogAssertion(ctx, backgroundAssertionEntry()); !ok || err != nil {
+		t.Errorf("dropped by the filters: ok=%v err=%v, want it taken", ok, err)
+	}
+	if got := writes.written(); len(got) != 1 {
+		t.Errorf("devices written: %q, want the dropped entry not written", got)
+	}
+
+	if err := mgr.Reset(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := mgr.LogAssertion(ctx, entry); ok || !errors.Is(err, errSealed) {
+		t.Errorf("after the reset: ok=%v err=%v, want it refused", ok, err)
+	}
+}
+
+// An entry of a type no device takes is refused before any device sees it,
+// and no device is reported failing for it.
+func TestManagerRefusesAnUnknownEntryType(t *testing.T) {
+	mgr, serverLog := managerWithServerLog(t)
+	writes := &writeLog{}
+	device := NewDevice("first/", NewJSONFormat(), recordingSink{name: "first/", log: writes},
+		&DeviceConfig{Name: "first/", Enabled: true})
+	if err := mgr.RegisterDevice("first/", device); err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := mgr.(*manager).logToDevices(context.Background(), gatewayAssertionEntry(), EntryType("mint"))
+	if ok || err == nil || !strings.Contains(err.Error(), `"mint"`) {
+		t.Errorf("ok=%v err=%v, want it refused for its type", ok, err)
+	}
+	if got := writes.written(); len(got) != 0 {
+		t.Errorf("devices written: %q, want none", got)
+	}
+	if strings.Contains(serverLog.String(), "failing") {
+		t.Errorf("a device was reported failing:\n%s", serverLog)
+	}
+}
+
+// BenchmarkManagerLogAssertion measures what recording one signed JWT costs:
+// the entry of an identity assertion, through a device as the factory builds
+// it (HMAC key, default salt fields), to a sink that writes nothing.
+func BenchmarkManagerLogAssertion(b *testing.B) {
+	ctx := context.Background()
+	conf, err := mapToFileDeviceConfig(benchFileDeviceConfig(b.TempDir()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	format, _ := jsonFormatFor(conf)
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	mgr := NewAuditManager(log)
+	if err := mgr.RegisterDevice("bench/", NewDevice("bench/", format, discardSink{}, &DeviceConfig{Name: "bench/", Enabled: true})); err != nil {
+		b.Fatal(err)
+	}
+	defer mgr.Close()
+
+	entry := gatewayAssertionEntry()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if ok, err := mgr.LogAssertion(ctx, entry); !ok || err != nil {
+			b.Fatalf("ok=%v err=%v", ok, err)
+		}
+	}
 }

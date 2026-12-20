@@ -4,16 +4,20 @@ import (
 	"context"
 	"crypto"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/cap/jwt"
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/profiles"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,12 +73,63 @@ func mustGen(t *testing.T, alg string) *signingKey {
 	return k
 }
 
+// assertionLog is an assertion recorder that keeps what it is handed, or
+// refuses all of it with err.
+type assertionLog struct {
+	mu  sync.Mutex
+	got []*credential.SignedAssertion
+	err error
+}
+
+func (l *assertionLog) RecordAssertion(_ context.Context, a *credential.SignedAssertion) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return "", l.err
+	}
+	l.got = append(l.got, a)
+	return "recorded", nil
+}
+
+// recorded returns what the log took.
+func (l *assertionLog) recorded() []*credential.SignedAssertion {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]*credential.SignedAssertion(nil), l.got...)
+}
+
+// testGate returns a gate that records into a fresh log.
+func testGate() (*credential.AssertionGate, *assertionLog) {
+	log := &assertionLog{}
+	return credential.NewAssertionGate(log, nil), log
+}
+
+// requestCtx is the context an assertion is signed under for a request: it
+// carries the request's audit entry, as the request handler's mint does. The
+// issuer a core wires refuses to sign for no request.
+func requestCtx() context.Context {
+	return credential.WithAssertionOrigin(context.Background(), &audit.LogEntry{Request: &audit.Request{ID: "req-1"}})
+}
+
+// acceptingGate returns a gate that records everything, for tests that do not
+// read what it records.
+func acceptingGate() *credential.AssertionGate {
+	gate, _ := testGate()
+	return gate
+}
+
 // newReadyIssuer returns a fully-ready issuer: an active key for EVERY supported
 // algorithm (so Ready() is true). RS256-focused tests reach the RS256 key via
 // rs256Keys; the extra ES256 key just rides along in the JWKS.
 func newReadyIssuer(t *testing.T, issuerURL string) *OIDCIssuer {
 	t.Helper()
-	iss := NewOIDCIssuer(issuerURL)
+	return newReadyIssuerWithGate(t, issuerURL, acceptingGate())
+}
+
+// newReadyIssuerWithGate is newReadyIssuer, handing what it signs to gate.
+func newReadyIssuerWithGate(t *testing.T, issuerURL string, gate *credential.AssertionGate) *OIDCIssuer {
+	t.Helper()
+	iss := NewOIDCIssuer(issuerURL, gate)
 	iss.RestoreKeys(map[string]*algKeyset{
 		oidcAlgRS256: {active: mustGen(t, oidcAlgRS256)},
 		oidcAlgES256: {active: mustGen(t, oidcAlgES256)},
@@ -87,7 +142,7 @@ func newReadyIssuer(t *testing.T, issuerURL string) *OIDCIssuer {
 // rotation-shaped tests.
 func newReadyIssuerWithNext(t *testing.T, issuerURL string) (iss *OIDCIssuer, active, next *signingKey) {
 	t.Helper()
-	iss = NewOIDCIssuer(issuerURL)
+	iss = NewOIDCIssuer(issuerURL, acceptingGate())
 	active, next = mustGen(t, oidcAlgRS256), mustGen(t, oidcAlgRS256)
 	iss.RestoreKeys(map[string]*algKeyset{
 		oidcAlgRS256: {active: active, next: next},
@@ -255,7 +310,7 @@ func TestOIDCIssuer_Mint_WardenResourceClaim(t *testing.T) {
 // the JWKS renders a proper EC JWK.
 func TestOIDCIssuer_ES256_MintAndJWKS(t *testing.T) {
 	const issuerURL = "https://warden-oidc.example.com"
-	iss := NewOIDCIssuer(issuerURL)
+	iss := NewOIDCIssuer(issuerURL, acceptingGate())
 	key, err := generateSigningKey(oidcAlgES256)
 	require.NoError(t, err)
 	iss.RestoreKeys(map[string]*algKeyset{oidcAlgES256: {active: key}})
@@ -344,7 +399,7 @@ func TestOIDCIssuer_KeyStorage_RejectsOldVersion(t *testing.T) {
 // TestOIDCIssuer_JWKS_EmptyIsArray ensures the JWKS renders keys as [] (a valid
 // RFC 7517 array), not null, when the issuer holds no keys.
 func TestOIDCIssuer_JWKS_EmptyIsArray(t *testing.T) {
-	body, err := NewOIDCIssuer("https://iss.example").JWKS()
+	body, err := NewOIDCIssuer("https://iss.example", acceptingGate()).JWKS()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"keys":[]}`, string(body))
 }
@@ -367,7 +422,7 @@ func TestOIDCIssuer_AlgSpec_Extensible(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.alg, func(t *testing.T) {
 			const issuerURL = "https://iss.example"
-			iss := NewOIDCIssuer(issuerURL)
+			iss := NewOIDCIssuer(issuerURL, acceptingGate())
 			iss.RestoreKeys(map[string]*algKeyset{tc.alg: {active: mustGen(t, tc.alg)}})
 			jwks := serveJWKS(t, iss)
 
@@ -406,7 +461,7 @@ func TestOIDCIssuer_FailClosed(t *testing.T) {
 	te := &logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"}
 
 	// Not ready: no active key.
-	notReady := NewOIDCIssuer("https://iss.example")
+	notReady := NewOIDCIssuer("https://iss.example", acceptingGate())
 	if notReady.Ready() {
 		t.Fatal("issuer with no key must not be ready")
 	}
@@ -429,7 +484,7 @@ func TestOIDCIssuer_FailClosed(t *testing.T) {
 	// it is promoted to active.
 	// RS256 has a next key but no active (ES256 is complete, so the not-ready state
 	// is caused specifically by RS256 lacking an active key, not by a missing alg).
-	nextOnly := NewOIDCIssuer("https://iss.example")
+	nextOnly := NewOIDCIssuer("https://iss.example", acceptingGate())
 	nextOnly.RestoreKeys(map[string]*algKeyset{
 		oidcAlgRS256: {next: mustGen(t, oidcAlgRS256)},
 		oidcAlgES256: {active: mustGen(t, oidcAlgES256), next: mustGen(t, oidcAlgES256)},
@@ -500,7 +555,7 @@ func TestOIDCIssuer_KeyStorage_RoundTrip(t *testing.T) {
 	}
 
 	// The reloaded key mints an assertion that verifies against the same key's JWKS.
-	iss := NewOIDCIssuer("https://iss.example")
+	iss := NewOIDCIssuer("https://iss.example", acceptingGate())
 	iss.RestoreKeys(rs256Keyset(loaded, loadedNext, nil))
 	jwks := serveJWKS(t, iss)
 	tok, err := iss.MintIdentityAssertion(context.Background(), &logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"}, AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgRS256})
@@ -572,7 +627,7 @@ func TestCore_setupOIDCIssuer(t *testing.T) {
 	if iss == nil || !iss.Ready() {
 		t.Fatal("active node must produce a ready issuer")
 	}
-	tok, err := iss.MintIdentityAssertion(context.Background(), &logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"}, AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgRS256})
+	tok, err := iss.MintIdentityAssertion(requestCtx(), &logical.TokenEntry{PrincipalID: "p", NamespaceID: "n", MountAccessor: "m"}, AssertionClaims{Audience: "aud", TTL: time.Minute, Alg: oidcAlgRS256})
 	if err != nil || tok == "" {
 		t.Fatalf("ready issuer must mint: %v", err)
 	}
@@ -724,7 +779,7 @@ func TestOIDCIssuer_DerivedCacheControl(t *testing.T) {
 	assert.Equal(t, "public, max-age=120", oidcCacheControl(120*time.Second))
 	assert.Equal(t, "public, max-age=0", oidcCacheControl(0))
 
-	iss := NewOIDCIssuer("https://iss")
+	iss := NewOIDCIssuer("https://iss", acceptingGate())
 	iss.SetCacheControl(90 * time.Second)
 	assert.Equal(t, "public, max-age=90", iss.CacheControl())
 
@@ -1649,6 +1704,88 @@ func TestMintIdentityAssertion_ProfileControlsTyp(t *testing.T) {
 	// alg and kid stay the issuer's: a profile controls claims and typ, nothing else.
 	assert.Equal(t, oidcAlgRS256, header["alg"])
 	assert.NotEmpty(t, header["kid"])
+}
+
+// The issuer hands every assertion it signs to its gate before handing it out:
+// the JWT and its claims as signed, what it is signed for, the key that
+// signed it, and the fields of the request's audit entry its sub and its
+// first actor repeat, which follow what the profile rendered.
+func TestMintIdentityAssertion_RecordsWhatItSigns(t *testing.T) {
+	gate, log := testGate()
+	iss := newReadyIssuerWithGate(t, "https://warden-oidc.example", gate)
+	active, _, _ := rs256Keys(iss)
+	te := &logical.TokenEntry{PrincipalID: "agent-7", RoleName: "reader", NamespaceID: "root", MountAccessor: "auth_jwt_1"}
+	user := &credential.AssertionIdentity{PrincipalID: "alice", RoleName: "users"}
+	awsProfile := &profiles.AWSProfile{}
+	minimal := profiles.MinimalProfile{}
+
+	cases := []struct {
+		name         string
+		entity       string
+		user         *credential.AssertionIdentity
+		profile      credential.AssertionProfile
+		subOf, actOf string
+	}{
+		{name: "the agent", subOf: credential.RepeatsPrincipal},
+		{name: "its entity", entity: "ent-1", subOf: credential.RepeatsEntity},
+		{name: "a user the agent acts for", user: user, subOf: credential.RepeatsUser, actOf: credential.RepeatsPrincipal},
+		{name: "a user the entity acts for", entity: "ent-1", user: user, subOf: credential.RepeatsUser, actOf: credential.RepeatsEntity},
+		{name: "a user the profile does not render", user: user, profile: awsProfile, subOf: credential.RepeatsPrincipal},
+		{name: "the agent, by the minimal profile", profile: minimal, subOf: credential.RepeatsPrincipal},
+		{name: "a user the minimal profile does not render", entity: "ent-1", user: user, profile: minimal, subOf: credential.RepeatsEntity},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jwt, err := iss.MintIdentityAssertion(context.Background(), te, AssertionClaims{
+				Audience: "https://sts.example", TTL: time.Minute, Alg: oidcAlgRS256,
+				EntityID: tc.entity, User: tc.user, Profile: tc.profile,
+				SpecName: "api-as-agent", SourceName: "idp-exchange", Slot: "subject",
+			})
+			require.NoError(t, err)
+			got := log.recorded()
+			require.Len(t, got, i+1)
+			a := got[i]
+
+			profile := tc.profile
+			if profile == nil {
+				profile = profiles.Default()
+			}
+			assert.Equal(t, credential.AssertionKindIdentity, a.Kind)
+			assert.Equal(t, "api-as-agent", a.SpecName)
+			assert.Equal(t, "idp-exchange", a.SourceName)
+			assert.Equal(t, "subject", a.Slot)
+			assert.Equal(t, profile.Name(), a.Profile)
+			assert.Equal(t, credential.SignerRef{Backend: credential.SignerLocal}, a.Signer)
+			assert.Equal(t, oidcAlgRS256, a.Alg)
+			assert.Equal(t, active.kid, a.Kid)
+			assert.Equal(t, decodeAssertionHeader(t, jwt)["typ"], a.Typ)
+			assert.Equal(t, tc.subOf, a.SubOf)
+			assert.Equal(t, tc.actOf, a.ActOf)
+			assert.Equal(t, jwt, opaque.Reveal(a.JWT), "the JWT recorded is the one handed out")
+			signed := decodeAssertionClaims(t, jwt)
+			assert.Equal(t, signed["jti"], opaque.Reveal(a.Claims)["jti"])
+			assert.Equal(t, signed["sub"], opaque.Reveal(a.Claims)["sub"])
+		})
+	}
+}
+
+// An assertion signed for a request is not handed out when no audit device
+// took its entry, nor by an issuer no gate records for.
+func TestMintIdentityAssertion_UnrecordedIsNotHandedOut(t *testing.T) {
+	te := &logical.TokenEntry{PrincipalID: "agent-7", RoleName: "reader", NamespaceID: "root", MountAccessor: "auth_jwt_1"}
+	c := AssertionClaims{Audience: "https://sts.example", TTL: time.Minute, Alg: oidcAlgRS256}
+	forRequest := requestCtx()
+
+	gate, log := testGate()
+	log.err = errors.New("no device took it")
+	jwt, err := newReadyIssuerWithGate(t, "https://warden-oidc.example", gate).MintIdentityAssertion(forRequest, te, c)
+	assert.Empty(t, jwt)
+	assert.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
+	assert.ErrorIs(t, err, log.err)
+
+	jwt, err = newReadyIssuerWithGate(t, "https://warden-oidc.example", nil).MintIdentityAssertion(forRequest, te, c)
+	assert.Empty(t, jwt)
+	assert.ErrorIs(t, err, credential.ErrAssertionNotRecorded)
 }
 
 // TestIdentityFromTokenEntry pins the projection that lets package credential stay

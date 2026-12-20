@@ -4,8 +4,11 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
+	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -128,12 +131,18 @@ func (e *jsonEncoder) strFieldOmit(f field, v string) {
 	if v == "" || e.omits(f) {
 		return
 	}
-	if !e.red.salt.has(f) {
-		e.str(fieldNames[f], v)
+	e.strSalted(fieldNames[f], v, e.red.salt.has(f))
+}
+
+// strSalted writes v, which is not empty, under name: salted when salt is
+// set, and not at all when its salted form is empty.
+func (e *jsonEncoder) strSalted(name, v string, salt bool) {
+	if !salt {
+		e.str(name, v)
 		return
 	}
 	before := len(e.buf)
-	e.key(fieldNames[f])
+	e.key(name)
 	value := len(e.buf)
 	e.salted(v)
 	if len(e.buf) == value+len(`""`) {
@@ -261,6 +270,10 @@ func (e *jsonEncoder) entry(entry *LogEntry, entryType string) error {
 	if entry.Auth != nil && !e.omits(fAuth) {
 		e.key(fieldNames[fAuth])
 		e.auth(entry.Auth)
+	}
+	if entry.Assertion != nil && !e.omits(fAssertion) {
+		e.key(fieldNames[fAssertion])
+		e.assertion(entry.Assertion)
 	}
 	if !e.omits(fError) {
 		e.strOmit(fieldNames[fError], entry.Error)
@@ -475,6 +488,146 @@ func (e *jsonEncoder) mcpDecision(d *logical.MCPDecision) {
 		e.condition(c, nil)
 	}
 	e.end()
+}
+
+func (e *jsonEncoder) assertion(a *Assertion) {
+	e.open()
+	e.strField(fAssertionID, a.ID)
+	e.strField(fAssertionKind, a.Kind)
+	e.strFieldOmit(fAssertionSpecName, a.SpecName)
+	e.strFieldOmit(fAssertionSourceName, a.SourceName)
+	e.strFieldOmit(fAssertionSlot, a.Slot)
+	e.strFieldOmit(fAssertionProfile, a.Profile)
+	e.strFieldOmit(fAssertionTrigger, a.Trigger)
+
+	// A structure, so always written: empty when the device omits it.
+	e.key(fieldNames[fAssertionSigner])
+	e.open()
+	if s := &a.Signer; !e.omits(fAssertionSigner) {
+		e.strOmit("backend", s.Backend)
+		e.strOmit("namespace", s.Namespace)
+		e.strOmit("mount", s.Mount)
+		e.strOmit("key", s.Key)
+		e.strOmit("version", s.Version)
+	}
+	e.end()
+
+	e.strField(fAssertionAlg, a.Alg)
+	e.strFieldOmit(fAssertionKid, a.Kid)
+	e.strFieldOmit(fAssertionX5tS256, a.X5tS256)
+	e.strFieldOmit(fAssertionTyp, a.Typ)
+	e.strFieldOmit(fAssertionIss, a.Iss)
+	if omit, salt := e.repeats(a.SubOf); a.Sub != "" && !omit && !e.omits(fAssertionSub) {
+		e.strSalted(fieldNames[fAssertionSub], a.Sub, salt || e.red.salt.has(fAssertionSub))
+	}
+	if len(a.Aud) > 0 && !e.omits(fAssertionAud) {
+		e.key(fieldNames[fAssertionAud])
+		e.audience(a.Aud)
+	}
+	e.strFieldOmit(fAssertionJTI, a.JTI)
+	e.numFieldOmit(fAssertionIat, a.Iat)
+	e.numFieldOmit(fAssertionNbf, a.Nbf)
+	e.numFieldOmit(fAssertionExp, a.Exp)
+	e.strFieldOmit(fAssertionWardenRole, a.WardenRole)
+	e.strFieldOmit(fAssertionWardenResource, a.WardenResource)
+	if len(a.Act) > 0 && !e.omits(fAssertionAct) {
+		e.key(fieldNames[fAssertionAct])
+		e.act(a.Act, a.ActOf)
+	}
+	e.strMapOmit("claims", a.Claims, &e.red.assertionClaims)
+	e.tokenHMAC(a.Token)
+	e.end()
+}
+
+// audience writes an aud claim as Audience.MarshalJSON does: a string when it
+// holds one value, a list otherwise.
+func (e *jsonEncoder) audience(aud Audience) {
+	if len(aud) == 1 {
+		e.buf = appendJSONString(e.buf, aud[0])
+		return
+	}
+	e.buf = append(e.buf, '[')
+	for i, s := range aud {
+		if i > 0 {
+			e.buf = append(e.buf, ',')
+		}
+		e.buf = appendJSONString(e.buf, s)
+	}
+	e.buf = append(e.buf, ']')
+}
+
+// act writes an act chain. Its first actor repeats the field of, and the
+// actors after it the user's own chain, under auth.user: each subject is
+// omitted or salted as what it repeats is, and salted when the device salts
+// assertion.act. A subject is always written, empty when omitted.
+func (e *jsonEncoder) act(actors []ActorRef, of string) {
+	saltAll := e.red.salt.has(fAssertionAct)
+	e.buf = append(e.buf, '[')
+	for i := range actors {
+		if i > 0 {
+			e.buf = append(e.buf, ',')
+			of = credential.RepeatsUser
+		}
+		omit, salt := e.repeats(of)
+		sub := actors[i].Subject
+		if omit {
+			sub = ""
+		}
+		e.open()
+		e.key("subject")
+		if sub != "" && (salt || saltAll) {
+			e.salted(sub)
+		} else {
+			e.buf = appendJSONString(e.buf, sub)
+		}
+		e.strOmit("issuer", actors[i].Issuer)
+		e.end()
+	}
+	e.buf = append(e.buf, ']')
+}
+
+// repeats reports what the device does to the field of an entry that path
+// names, as a salt or omit path names it (credential.RepeatsPrincipal and the
+// others): whether it omits it, itself or with what holds it, and whether it
+// salts it. A value that repeats the field is hidden as the field is. A path
+// this encoder does not know is taken as omitted, so that a value it cannot
+// place is not written in clear beside a field the device salts.
+func (e *jsonEncoder) repeats(path string) (omit, salt bool) {
+	switch path {
+	case "":
+		return false, false
+	case credential.RepeatsPrincipal:
+		return e.omits(fAuth) || e.omits(fAuthPrincipalID), e.red.salt.has(fAuthPrincipalID)
+	case credential.RepeatsEntity:
+		return e.omits(fAuth) || e.omits(fAuthEntityID), false
+	case credential.RepeatsUser:
+		return e.omits(fAuth) || e.omits(fAuthUser), false
+	}
+	if key, ok := strings.CutPrefix(path, credential.RepeatsMetadata); ok && key != "" {
+		rule := &e.red.credentialMetadata
+		return e.omits(fResponse) || e.omits(fResponseCredential) || rule.omits(key), rule.salts(key)
+	}
+	return true, false
+}
+
+// tokenHMAC writes a signed JWT as token_hmac: its salted form under the
+// device's key, which sys/audit-hash computes for the same JWT. Only a device
+// with a key writes it, and no salt path changes how: a salt function of the
+// caller's is never handed the JWT.
+func (e *jsonEncoder) tokenHMAC(token opaque.Value[string]) {
+	h := e.red.hmac
+	if h == nil || token.IsZero() || e.omits(fAssertionTokenHMAC) {
+		return
+	}
+	jwt := opaque.Reveal(token)
+	if jwt == "" {
+		return
+	}
+	// A salted value is a prefix and hex digits: nothing to escape.
+	e.key(fieldNames[fAssertionTokenHMAC])
+	e.buf = append(e.buf, '"')
+	e.buf = h.AppendSalt(e.buf, jwt)
+	e.buf = append(e.buf, '"')
 }
 
 // condition writes a condition's decision, with what inputs asks of its

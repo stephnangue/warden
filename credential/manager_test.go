@@ -1,9 +1,12 @@
 package credential
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/cachesize"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -1768,6 +1772,158 @@ func TestManager_IssueCredential_FollowerCancellationReturnsPromptly(t *testing.
 	closeRelease()
 	require.NoError(t, within(t, leader, "the leader's mint"))
 	assert.EqualValues(t, 1, mints.Load())
+}
+
+// A JWT a mint signs is recorded as signed for the request that started the
+// mint: its origin reaches the mint's context, whoever waits on the mint and
+// whether or not the starter still does. A caller with no origin signs for no
+// request.
+func TestManager_IssueCredential_MintCarriesTheStartersOrigin(t *testing.T) {
+	manager, _ := createExchangeTestManager(t)
+	defer manager.Stop()
+	ctx := createNamespaceContext()
+
+	type request struct{ id string }
+	starter, waiter := &request{"starter"}, &request{"waiter"}
+
+	entered := make(chan struct{}, 2)
+	release, closeRelease := releaser(t)
+	seen := make(chan any, 2)
+	inputs := func() *ExchangeInputs {
+		return &ExchangeInputs{
+			SubjectTokenType:     TokenTypeJWT,
+			SubjectCacheIdentity: "id-shared",
+			ResolveSubjectToken: func(ctx context.Context) (string, error) {
+				entered <- struct{}{}
+				<-release
+				seen <- AssertionOrigin(ctx)
+				return "assertion", nil
+			},
+		}
+	}
+
+	starterCtx, starterGone := context.WithCancel(ctx)
+	go func() {
+		_, _ = manager.IssueCredential(starterCtx, Caller{TokenID: "tok", TokenTTL: time.Hour, Origin: starter}, "ex-spec", inputs())
+	}()
+	within(t, entered, "the starter to start the mint")
+
+	waited := make(chan error, 1)
+	go func() {
+		_, err := manager.IssueCredential(ctx, Caller{TokenID: "tok", TokenTTL: time.Hour, Origin: waiter}, "ex-spec", inputs())
+		waited <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let the waiter join the flight
+
+	starterGone()
+	closeRelease()
+	require.NoError(t, within(t, waited, "the waiter's credential"))
+	assert.Same(t, starter, within(t, seen, "the mint's origin"), "the starter's request, after it stopped waiting")
+
+	_, err := manager.IssueCredential(ctx, Caller{TokenID: "other", TokenTTL: time.Hour}, "ex-spec", inputs())
+	require.NoError(t, err)
+	assert.Nil(t, within(t, seen, "the mint's origin"), "a caller with no origin signs for no request")
+}
+
+// assertionRecorder records what it is handed, or refuses it with err.
+type assertionRecorder struct {
+	err error
+	got []*SignedAssertion
+}
+
+func (r *assertionRecorder) RecordAssertion(_ context.Context, a *SignedAssertion) (string, error) {
+	r.got = append(r.got, a)
+	return "assertion-id", r.err
+}
+
+// Release hands a JWT out once its entry is recorded. One whose entry no device
+// took is withheld, unless it was signed with no request under a named
+// trigger: that one is sent all the same, with a warning and a count. A gate
+// nobody built hands out nothing.
+func TestAssertionGate_Release(t *testing.T) {
+	type request struct{ id string }
+	origin := &request{"req-1"}
+	deviceDown := errors.New("device down")
+
+	cases := []struct {
+		name       string
+		recordErr  error
+		origin     any
+		trigger    string
+		wantJWT    string
+		wantErr    bool
+		wantTrig   string
+		wantCounts []string
+	}{
+		{name: "recorded for a request", origin: origin, wantJWT: "signed.jwt.value"},
+		{name: "recorded with no request", trigger: TriggerRotation, wantJWT: "signed.jwt.value", wantTrig: TriggerRotation},
+		{name: "a request outranks a trigger", origin: origin, trigger: TriggerRotation, wantJWT: "signed.jwt.value"},
+		{name: "unrecorded for a request", recordErr: deviceDown, origin: origin, wantErr: true},
+		{name: "unrecorded with no request", recordErr: deviceDown, trigger: TriggerRotation, wantJWT: "signed.jwt.value",
+			wantTrig: TriggerRotation, wantCounts: []string{TriggerRotation}},
+		{name: "unrecorded with neither a request nor a trigger", recordErr: deviceDown, wantErr: true},
+		{name: "unrecorded for a request, under a trigger", recordErr: deviceDown, origin: origin, trigger: TriggerRotation, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &bytes.Buffer{}
+			log, _ := logger.NewGatedLogger(&logger.Config{Level: logger.WarnLevel, Outputs: []io.Writer{logs}},
+				logger.GatedWriterConfig{InitialState: logger.GateOpen})
+			rec := &assertionRecorder{err: tc.recordErr}
+			gate := NewAssertionGate(rec, log)
+			var counts []string
+			gate.countUnrecorded = func(trigger string) { counts = append(counts, trigger) }
+
+			a := &SignedAssertion{Kind: AssertionKindClient, SourceName: "idp", JWT: opaque.New("signed.jwt.value")}
+			ctx := WithAssertionTrigger(WithAssertionOrigin(context.Background(), tc.origin), tc.trigger)
+			jwt, err := gate.Release(ctx, a)
+
+			assert.Equal(t, tc.wantJWT, jwt)
+			if tc.wantErr {
+				assert.ErrorIs(t, err, ErrAssertionNotRecorded)
+				assert.ErrorIs(t, err, deviceDown)
+			} else {
+				assert.NoError(t, err)
+			}
+			require.Len(t, rec.got, 1)
+			assert.Equal(t, tc.origin, rec.got[0].Origin, "the recorder sees the request the JWT is signed for")
+			assert.Equal(t, tc.wantTrig, rec.got[0].Trigger)
+			assert.Equal(t, tc.wantCounts, counts)
+			if tc.wantCounts != nil {
+				assert.Contains(t, logs.String(), "no audit device recorded it")
+				assert.Contains(t, logs.String(), "assertion-id")
+				assert.NotContains(t, logs.String(), "signed.jwt.value")
+			} else {
+				assert.Empty(t, logs.String())
+			}
+		})
+	}
+
+	t.Run("no gate", func(t *testing.T) {
+		for _, gate := range []*AssertionGate{nil, NewAssertionGate(nil, nil)} {
+			jwt, err := gate.Release(context.Background(), &SignedAssertion{JWT: opaque.New("signed.jwt.value")})
+			assert.Empty(t, jwt)
+			assert.ErrorIs(t, err, ErrAssertionNotRecorded)
+		}
+	})
+}
+
+// A signed assertion, printed or encoded any way a log line or a failing test
+// would, never shows its JWT or its claims.
+func TestSignedAssertion_NeverPrintsItsJWT(t *testing.T) {
+	a := &SignedAssertion{
+		Kind:   AssertionKindIdentity,
+		JWT:    opaque.New("SECRET-JWT"),
+		Claims: opaque.New(map[string]any{"warden_metadata": map[string]string{"team": "SECRET-CLAIM"}}),
+	}
+	enc, err := json.Marshal(a)
+	require.NoError(t, err)
+	for _, out := range []string{
+		fmt.Sprintf("%v", a), fmt.Sprintf("%+v", a), fmt.Sprintf("%#v", a),
+		fmt.Sprintf("%v", *a), fmt.Sprintf("%+v", []any{a}), string(enc),
+	} {
+		assert.NotContains(t, out, "SECRET")
+	}
 }
 
 // A failure inside the lazy mint must surface as an error, must NOT invoke the

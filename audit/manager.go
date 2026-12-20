@@ -191,13 +191,19 @@ func (m *manager) ListDevices() []string {
 // LogRequest logs a request to all enabled devices. See logToDevices for what
 // it returns.
 func (m *manager) LogRequest(ctx context.Context, entry *LogEntry) (bool, error) {
-	return m.logToDevices(ctx, entry, true)
+	return m.logToDevices(ctx, entry, EntryTypeRequest)
 }
 
 // LogResponse logs a response to all enabled devices. See logToDevices for
 // what it returns.
 func (m *manager) LogResponse(ctx context.Context, entry *LogEntry) (bool, error) {
-	return m.logToDevices(ctx, entry, false)
+	return m.logToDevices(ctx, entry, EntryTypeResponse)
+}
+
+// LogAssertion logs the entry of a signed JWT to all enabled devices. See
+// logToDevices for what it returns.
+func (m *manager) LogAssertion(ctx context.Context, entry *LogEntry) (bool, error) {
+	return m.logToDevices(ctx, entry, EntryTypeAssertion)
 }
 
 // logToDevices is a shared implementation for logging to all enabled devices.
@@ -228,20 +234,20 @@ func (m *manager) LogResponse(ctx context.Context, entry *LogEntry) (bool, error
 // the devices listed now, as that of a request that came after the change is.
 // A seal keeps its devices listed until they are closed, then lists none,
 // sealed: the entries it catches stay refused.
-func (m *manager) logToDevices(ctx context.Context, entry *LogEntry, isRequest bool) (bool, error) {
+func (m *manager) logToDevices(ctx context.Context, entry *LogEntry, as EntryType) (bool, error) {
 	list := m.published.Load()
-	ok, err := m.logToList(ctx, list, entry, isRequest)
+	ok, err := m.logToList(ctx, list, entry, as)
 	if ok {
 		return true, nil
 	}
 	if now := m.published.Load(); now != list {
-		return m.logToList(ctx, now, entry, isRequest)
+		return m.logToList(ctx, now, entry, as)
 	}
 	return false, err
 }
 
 // logToList logs entry to the devices of list, as logToDevices describes.
-func (m *manager) logToList(ctx context.Context, list *deviceList, entry *LogEntry, isRequest bool) (bool, error) {
+func (m *manager) logToList(ctx context.Context, list *deviceList, entry *LogEntry, as EntryType) (bool, error) {
 	if list != nil && list.sealed {
 		return false, errSealed
 	}
@@ -261,10 +267,16 @@ func (m *manager) logToList(ctx context.Context, list *deviceList, entry *LogEnt
 			continue
 		}
 		var err error
-		if isRequest {
+		switch as {
+		case EntryTypeRequest:
 			err = device.LogRequest(ctx, entry)
-		} else {
+		case EntryTypeResponse:
 			err = device.LogResponse(ctx, entry)
+		case EntryTypeAssertion:
+			err = device.LogAssertion(ctx, entry)
+		default:
+			// No device can take it, and none is failing.
+			return false, fmt.Errorf("no entry is of type %q", as)
 		}
 		if err != nil {
 			m.deviceRefused(device, listed.health, err)
