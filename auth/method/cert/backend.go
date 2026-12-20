@@ -298,8 +298,8 @@ const certAuthHelp = `
 The certificate auth method authenticates clients using TLS client certificates.
 
 Clients present a certificate during the TLS handshake (direct mTLS) or via
-a forwarding header from a trusted load balancer (X-Forwarded-Client-Cert or
-X-SSL-Client-Cert).
+the forwarding header the listener names for its trusted load balancers
+(trusted_proxy_client_cert_header).
 
 The certificate is validated against the trusted CAs the mount configures.
 

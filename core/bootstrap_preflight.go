@@ -900,8 +900,9 @@ func (p *preflight) handshake(pa *preflightAuth) {
 		p.errorf(pa.block.DefRange, "%s: %s is granted through it, and the anchor %s is in no listener's tls_client_ca_file: "+
 			"such a certificate fails in the handshake", where, builtinRootRole, missing[0])
 	case !pa.rootGrant && (!handshake || len(missing) > 0):
-		p.warnf(pa.block.DefRange, "%s: the certificate proves no key: it reaches Warden through trusted_proxies, or its anchor "+
-			"is in no listener's tls_client_ca_file; it holds the operator roles without key proof", where)
+		p.warnf(pa.block.DefRange, "%s: the certificate proves no key: no listener takes it in a TLS handshake, or its anchor "+
+			"is in no listener's tls_client_ca_file, so it reaches Warden only in a trusted proxy's "+
+			"trusted_proxy_client_cert_header; it holds the operator roles without key proof", where)
 	}
 }
 

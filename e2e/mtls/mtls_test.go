@@ -12,8 +12,9 @@ import (
 // --- Direct mTLS tests (connect directly to Warden nodes) ---
 
 // TestMTLSCertTransparentGateway verifies transparent gateway access via direct
-// mTLS connection to the leader. The TLS fallback in certForwardingMiddleware
-// extracts the client cert from r.TLS.PeerCertificates for implicit auth.
+// mTLS connection to the leader's listener without trusted_proxies. The
+// forwarding middleware takes the client cert from r.TLS.PeerCertificates for
+// implicit auth.
 func TestMTLSCertTransparentGateway(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	h.SetupCertVaultEnvWithMTLSCA(t, port)
@@ -22,7 +23,7 @@ func TestMTLSCertTransparentGateway(t *testing.T) {
 	caCertPEM, caKey := h.LoadMTLSClientCA(t)
 	clientCertPEM, clientKeyPEM := h.GenerateClientCert(t, caCertPEM, caKey, "agent-mtls-login")
 
-	status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", "e2e-cert-reader", port, clientCertPEM, clientKeyPEM)
+	status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", "e2e-cert-reader", h.DirectPort(port), clientCertPEM, clientKeyPEM)
 	if status != 200 {
 		t.Fatalf("mTLS cert transparent gateway failed (status %d): %s", status, string(body))
 	}
@@ -30,7 +31,7 @@ func TestMTLSCertTransparentGateway(t *testing.T) {
 
 // TestMTLSCertTransparentGatewayViaStandby verifies transparent gateway access
 // via mTLS through a standby node. Exercises the full forwarding chain:
-// client → standby (TLS fallback → context) → standby forwarder (context → header)
+// client → standby's direct listener (handshake → context) → standby forwarder (context → header)
 // → leader cluster listener (header → context) → implicit cert auth → gateway
 func TestMTLSCertTransparentGatewayViaStandby(t *testing.T) {
 	leaderPort := h.GetLeaderPort(t)
@@ -42,7 +43,7 @@ func TestMTLSCertTransparentGatewayViaStandby(t *testing.T) {
 	caCertPEM, caKey := h.LoadMTLSClientCA(t)
 	clientCertPEM, clientKeyPEM := h.GenerateClientCert(t, caCertPEM, caKey, "agent-mtls-standby")
 
-	status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", "e2e-cert-reader", standbyPort, clientCertPEM, clientKeyPEM)
+	status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", "e2e-cert-reader", h.DirectPort(standbyPort), clientCertPEM, clientKeyPEM)
 	if status != 200 {
 		t.Fatalf("mTLS cert transparent gateway via standby failed (status %d): %s", status, string(body))
 	}
@@ -52,9 +53,9 @@ func TestMTLSCertTransparentGatewayViaStandby(t *testing.T) {
 // certificate from a TLS handshake on a listener with no trusted_proxies is
 // granted it and finds it on its menu, a standby passing on that a handshake
 // happened; the same certificate in a header proves nothing, is refused, and
-// does not find it; and so does the handshake on a listener that trusts the
-// client's address as a proxy's, whose connection may carry its own
-// certificate.
+// does not find it. On a listener that trusts the client's address as a
+// proxy's, the handshake certificate is not read at all: it would be the
+// proxy's own.
 func TestMTLSKeyProofOnly(t *testing.T) {
 	leaderPort := h.GetLeaderPort(t)
 	standbyPort := h.GetStandbyPort(t)
@@ -77,8 +78,8 @@ func TestMTLSKeyProofOnly(t *testing.T) {
 		}
 
 		status, body = h.VaultCertTransparentRequestViaMTLS(t, "GET", "secret/data/e2e/app-config", h.CertReaderRole, port, clientCertPEM, clientKeyPEM)
-		if status != 403 || !strings.Contains(h.ErrorText(body), "requires proof of key possession") {
-			t.Fatalf("node %d: handshake from a trusted proxy's address not refused for its proof (status %d): %s", port, status, string(body))
+		if status != 401 {
+			t.Fatalf("node %d: handshake from a trusted proxy's address read as the client's (status %d): %s", port, status, string(body))
 		}
 
 		status, body = h.VaultCertTransparentRequest(t, "GET", "secret/data/e2e/app-config", h.CertReaderRole, port, clientCertPEM)
@@ -94,7 +95,7 @@ func TestMTLSKeyProofOnly(t *testing.T) {
 }
 
 // TestMTLSCertTransparentRead verifies transparent vault read via direct mTLS.
-// Path: client → Warden (TLS fallback) → cert auth → mint Vault token → proxy to Vault.
+// Path: client → Warden's direct listener (handshake) → cert auth → mint Vault token → proxy to Vault.
 func TestMTLSCertTransparentRead(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	h.SetupCertVaultEnvWithMTLSCA(t, port)
@@ -104,7 +105,7 @@ func TestMTLSCertTransparentRead(t *testing.T) {
 	clientCertPEM, clientKeyPEM := h.GenerateClientCert(t, caCertPEM, caKey, "agent-mtls-transparent")
 
 	status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET",
-		"secret/data/e2e/app-config", "e2e-cert-reader", port, clientCertPEM, clientKeyPEM)
+		"secret/data/e2e/app-config", "e2e-cert-reader", h.DirectPort(port), clientCertPEM, clientKeyPEM)
 	if status != 200 {
 		t.Fatalf("mTLS transparent read failed (status %d): %s", status, string(body))
 	}
@@ -116,7 +117,7 @@ func TestMTLSCertTransparentRead(t *testing.T) {
 }
 
 // TestMTLSCertTransparentReadAlternate verifies: mTLS transparent read with a different cert CN.
-// Path: client -> Warden (TLS fallback) -> cert auth -> mint Vault token -> proxy to Vault.
+// Path: client -> Warden's direct listener (handshake) -> cert auth -> mint Vault token -> proxy to Vault.
 func TestMTLSCertTransparentReadAlternate(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	h.SetupCertVaultEnvWithMTLSCA(t, port)
@@ -126,7 +127,7 @@ func TestMTLSCertTransparentReadAlternate(t *testing.T) {
 	clientCertPEM, clientKeyPEM := h.GenerateClientCert(t, caCertPEM, caKey, "agent-mtls-alt")
 
 	status, body := h.VaultCertTransparentRequestViaMTLS(t, "GET",
-		"secret/data/e2e/app-config", "e2e-cert-reader", port, clientCertPEM, clientKeyPEM)
+		"secret/data/e2e/app-config", "e2e-cert-reader", h.DirectPort(port), clientCertPEM, clientKeyPEM)
 	if status != 200 {
 		t.Fatalf("mTLS transparent read failed (status %d): %s", status, string(body))
 	}
@@ -163,7 +164,7 @@ func TestLBPassthroughCertTransparentGateway(t *testing.T) {
 
 // TestLBPassthroughCertTransparentRead verifies transparent vault read via LB
 // TLS passthrough + mTLS. Full path:
-// client → nginx:8001 (passthrough) → Warden TLS fallback → cert auth → gateway → Vault
+// client → nginx:8001 (passthrough) → Warden's direct listener (handshake) → cert auth → gateway → Vault
 func TestLBPassthroughCertTransparentRead(t *testing.T) {
 	h.SkipWithoutLBPassthrough(t)
 
@@ -187,9 +188,8 @@ func TestLBPassthroughCertTransparentRead(t *testing.T) {
 }
 
 // TestLBPassthroughJWTTransparentRead verifies JWT auth through the TLS
-// passthrough port (no client cert). This confirms the TLS fallback is a no-op
-// when r.TLS.PeerCertificates is empty — JWT auth works normally over TLS
-// without interference from the cert fallback logic.
+// passthrough port (no client cert). This confirms a handshake without a
+// client certificate gives none — JWT auth works normally over TLS.
 func TestLBPassthroughJWTTransparentRead(t *testing.T) {
 	h.SkipWithoutLBPassthrough(t)
 

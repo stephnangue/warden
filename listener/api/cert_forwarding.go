@@ -32,22 +32,20 @@ import (
 //     pick it. The header itself is left as sent, so it still reaches the
 //     upstream; the cluster's internal id header is removed, since only a
 //     forwarding node may set it.
-//   - Client certificate: from a trusted proxy, its forwarding headers
-//     (X-Forwarded-Client-Cert or X-SSL-Client-Cert, which only
-//     listener.CertHeaders reads); from anyone else those headers are
-//     stripped. Failing that, the certificate of the TLS
-//     connection itself — a direct mTLS client, or a load balancer in TLS
-//     passthrough — which Go's TLS stack took from the handshake, so it cannot
-//     be forged through a header. It is recorded as coming from a handshake,
-//     a key proven, only when the peer is not a trusted proxy: a proxy's
-//     connection may carry the proxy's own certificate. The cluster's
-//     internal header saying so is removed, since only a forwarding node may
-//     set it. The cluster listener does not use this middleware, so
-//     standby-to-leader forwarding never picks up a node's certificate as the
-//     client's.
-func trustedForwardingMiddleware(trustedProxies []string) func(http.Handler) http.Handler {
+//   - Client certificate: from a trusted proxy, the one header certs names
+//     (trusted_proxy_client_cert_header), or none; every certificate header
+//     is removed from every request, read or not. From anyone else, the
+//     certificate of the TLS connection itself — a direct mTLS client, or a
+//     load balancer in TLS passthrough — which Go's TLS stack took from the
+//     handshake, so it cannot be forged through a header, and is recorded as
+//     proving its key. A trusted proxy's own connection certificate is never
+//     taken: it is the proxy's, not the client's. The cluster's internal
+//     header saying a certificate came from a handshake is removed, since
+//     only a forwarding node may set it. The cluster listener does not use
+//     this middleware, so standby-to-leader forwarding never picks up a
+//     node's certificate as the client's.
+func trustedForwardingMiddleware(trustedProxies []string, certs listener.CertHeaders) func(http.Handler) http.Handler {
 	networks := parseCIDRs(trustedProxies)
-	certs := listener.TrustedProxyCertHeaders()
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,19 +76,12 @@ func trustedForwardingMiddleware(trustedProxies []string) func(http.Handler) htt
 			}
 			ctx = listener.WithRequestID(ctx, requestID)
 
-			if listener.ForwardedClientCert(ctx) == nil &&
-				r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-				// A trusted proxy's TLS connection hands over either the
-				// client's certificate (a passthrough) or the proxy's own (an
-				// L7 proxy re-encrypting with a client certificate), and its
-				// address can't say which: the certificate is taken as the
-				// client's, as before, but proves no key. Only a connection
-				// from an address outside trusted_proxies proves one.
-				if trusted {
-					ctx = listener.WithForwardedClientCert(ctx, r.TLS.PeerCertificates[0])
-				} else {
-					ctx = listener.WithHandshakeClientCert(ctx, r.TLS.PeerCertificates[0])
-				}
+			// A peer in trusted_proxies is an L7 proxy: a certificate in its
+			// handshake is its own, re-encrypting to Warden. Direct mTLS
+			// clients and passthrough balancers use a listener, or an
+			// address, outside trusted_proxies.
+			if !trusted && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				ctx = listener.WithHandshakeClientCert(ctx, r.TLS.PeerCertificates[0])
 			}
 
 			next.ServeHTTP(w, r.WithContext(ctx))

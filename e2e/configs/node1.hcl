@@ -36,6 +36,8 @@ listener "tcp" {
     tls_client_ca_file      = "../.certs/client-ca.crt"
     tls_require_client_cert = false
     trusted_proxies         = ["127.0.0.1/32", "172.16.0.0/12", "192.168.0.0/16"]
+    # nginx sets this one; every other certificate header is removed unread.
+    trusted_proxy_client_cert_header = "x-ssl-client-cert"
 }
 
 # Direct and passthrough clients: no trusted_proxies, so a certificate from

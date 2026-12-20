@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -248,6 +249,34 @@ func TestBuildSpiffeSources_FailClosed(t *testing.T) {
 	assert.Nil(t, sources)
 	assert.Nil(t, closeFn)
 	assert.Contains(t, err.Error(), "SPIFFE serving identity")
+}
+
+// Each listener is handed its trusted proxies' certificate header and format,
+// and the start-up summary names what it reads. The format given is not the
+// one the header would infer, so it shows only if it reached the listener.
+func TestInitListeners_ProxyClientCertHeader(t *testing.T) {
+	logger, _ := log.NewGatedLogger(log.DefaultConfig(), log.GatedWriterConfig{})
+	conf := &config.Config{
+		Listeners: []config.ListenerBlock{
+			{
+				Type: "tcp", Address: "127.0.0.1:0", TLSDisable: true,
+				TrustedProxies:               []string{"10.0.0.0/8"},
+				TrustedProxyClientCertHeader: "X-Forwarded-Client-Cert",
+				TrustedProxyClientCertFormat: "urlencoded-pem",
+			},
+			{Type: "tcp", Address: "127.0.0.1:0", TLSDisable: true, TrustedProxies: []string{"10.0.0.0/8"}},
+			{Type: "tcp", Address: "127.0.0.1:0", TLSDisable: true},
+		},
+	}
+	var keys []string
+	info := map[string]string{}
+	lns, err := initListeners(http.NotFoundHandler(), http.NotFoundHandler(), nil, conf, logger, &keys, &info, nil)
+	require.NoError(t, err)
+	require.Len(t, lns, 3)
+
+	assert.Equal(t, `tcp (addr: "127.0.0.1:0", proxy client cert header: x-forwarded-client-cert (urlencoded-pem))`, info["listener 1"])
+	assert.Equal(t, `tcp (addr: "127.0.0.1:0", proxy client cert header: none)`, info["listener 2"])
+	assert.Equal(t, `tcp (addr: "127.0.0.1:0")`, info["listener 3"])
 }
 
 // Every shipped provider skill must be named after its provider type under

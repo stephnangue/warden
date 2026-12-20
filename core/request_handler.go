@@ -3807,9 +3807,9 @@ func newTransparentAuthFlight(c *Core) *flight.Group[*TokenEntry] {
 
 // extractTransparentClientCert extracts the client certificate from a request.
 // The cert forwarding middleware stores it in the request context after
-// extracting it from either a forwarding header (X-SSL-Client-Cert or
-// X-Forwarded-Client-Cert from a trusted proxy) or the TLS connection
-// state (r.TLS.PeerCertificates for direct mTLS / LB passthrough).
+// extracting it from either the header the listener names for its trusted
+// proxies (trusted_proxy_client_cert_header) or, on a listener without
+// trusted proxies, the TLS connection state (direct mTLS / LB passthrough).
 // On cluster-forwarded requests (standby → leader), the header is
 // re-forwarded and re-parsed, so ForwardedClientCert works correctly
 // for all paths.

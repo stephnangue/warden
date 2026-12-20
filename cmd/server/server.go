@@ -1068,13 +1068,15 @@ func initListeners(apiHandler, clusterHandler http.Handler, c *core.Core, conf *
 		case listenerTypeTCP, listenerTypeUnix:
 			readTimeout, writeTimeout, idleTimeout := lnConfig.HTTPTimeouts()
 			apiCfg := api.ApiListenerConfig{
-				Logger:         logger.WithSystem(subsystemListener),
-				Address:        lnConfig.Address,
-				TLSDisable:     lnConfig.TLSDisable,
-				TrustedProxies: lnConfig.TrustedProxies,
-				ReadTimeout:    readTimeout,
-				WriteTimeout:   writeTimeout,
-				IdleTimeout:    idleTimeout,
+				Logger:                       logger.WithSystem(subsystemListener),
+				Address:                      lnConfig.Address,
+				TLSDisable:                   lnConfig.TLSDisable,
+				TrustedProxies:               lnConfig.TrustedProxies,
+				TrustedProxyClientCertHeader: lnConfig.TrustedProxyClientCertHeader,
+				TrustedProxyClientCertFormat: lnConfig.TrustedProxyClientCertFormat,
+				ReadTimeout:                  readTimeout,
+				WriteTimeout:                 writeTimeout,
+				IdleTimeout:                  idleTimeout,
 			}
 
 			typeLabel := lnConfig.Type
@@ -1103,6 +1105,10 @@ func initListeners(apiHandler, clusterHandler http.Handler, c *core.Core, conf *
 
 			infoKey := fmt.Sprintf("listener %d", len(lns))
 			(*info)[infoKey] = fmt.Sprintf("%s (addr: %q)", typeLabel, lnConfig.Address)
+			if len(lnConfig.TrustedProxies) > 0 {
+				(*info)[infoKey] = fmt.Sprintf("%s (addr: %q, proxy client cert header: %s)",
+					typeLabel, lnConfig.Address, ln.ProxyClientCertHeader())
+			}
 			*infoKeys = append(*infoKeys, infoKey)
 		default:
 			return nil, fmt.Errorf("unknown listener type: %s", lnConfig.Type)

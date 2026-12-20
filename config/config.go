@@ -10,6 +10,8 @@ import (
 	"strings"
 	"text/template"
 	"time"
+
+	"github.com/stephnangue/warden/listener"
 )
 
 // Config is the configuration for warden server.
@@ -540,7 +542,14 @@ type ListenerBlock struct {
 	TLSClientCAFile      string   `hcl:"tls_client_ca_file,optional"`
 	TLSDisable           bool     `hcl:"tls_disable,optional"`             // default false => TLS on; requires tls_cert_file + tls_key_file
 	TLSRequireClientCert *bool    `hcl:"tls_require_client_cert,optional"` // nil = default (true when tls_client_ca_file set)
-	TrustedProxies       []string `hcl:"trusted_proxies,optional"`         // CIDR ranges for LB cert forwarding
+	TrustedProxies       []string `hcl:"trusted_proxies,optional"`         // CIDR ranges of proxies whose forwarding headers are believed
+
+	// The header the trusted proxies forward the client certificate in, and
+	// its format: xfcc or urlencoded-pem, inferred for
+	// X-Forwarded-Client-Cert and X-SSL-Client-Cert. Unset or "none" reads
+	// no header.
+	TrustedProxyClientCertHeader string `hcl:"trusted_proxy_client_cert_header,optional"`
+	TrustedProxyClientCertFormat string `hcl:"trusted_proxy_client_cert_format,optional"`
 
 	// SPIFFE serving identity. When TLSSPIFFE is set, the listener sources its
 	// serving cert from the SPIFFE Workload API (auto-rotating, never on disk)
@@ -809,6 +818,13 @@ func validateConfig(config *Config) error {
 			if d <= 0 {
 				return fmt.Errorf("listener[%d]: %s must be positive, got %s", i, f.name, d)
 			}
+		}
+
+		if err := listener.CertHeadersNeedProxies(ln.TrustedProxies, ln.TrustedProxyClientCertHeader, ln.TrustedProxyClientCertFormat); err != nil {
+			return fmt.Errorf("listener[%d]: %w", i, err)
+		}
+		if _, err := listener.NewCertHeaders(ln.TrustedProxyClientCertHeader, ln.TrustedProxyClientCertFormat); err != nil {
+			return fmt.Errorf("listener[%d]: %w", i, err)
 		}
 
 		spiffeSubKeySet := ln.TLSSPIFFESocket != "" || ln.TLSSPIFFEStartupTimeout != ""
