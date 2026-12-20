@@ -67,38 +67,115 @@ func WithHandshakeClientCert(ctx context.Context, cert *x509.Certificate) contex
 	return context.WithValue(ctx, ctxForwardedClientCert, clientCert{cert: cert, handshake: true})
 }
 
-// ParseForwardedCert extracts a client certificate from forwarding headers
-// (X-Forwarded-Client-Cert or X-SSL-Client-Cert) and strips the headers.
-func ParseForwardedCert(r *http.Request) *x509.Certificate {
-	cert := ParseCertFromHeaders(r)
-	StripCertHeaders(r)
+// The request headers a client certificate is forwarded in, in canonical form,
+// so a request's header map is read and cleared with no conversion per request.
+var (
+	xfccHeader          = http.CanonicalHeaderKey("X-Forwarded-Client-Cert")
+	sslClientCertHeader = http.CanonicalHeaderKey("X-SSL-Client-Cert")
+)
+
+// CertHeaders is how a listener takes a client certificate a proxy forwards in
+// a request header, and which certificate headers it removes from every
+// request. It is the only reader of those headers. It is built once per
+// listener and never changed, so request goroutines share it without locking.
+type CertHeaders struct {
+	read  []certHeader // tried in order; the first that yields a certificate wins
+	strip []string     // canonical names
+}
+
+// certHeader is one header a certificate is read from, and how its value is
+// decoded.
+type certHeader struct {
+	name   string // canonical
+	decode func(string) *x509.Certificate
+}
+
+// TrustedProxyCertHeaders reads what a trusted proxy forwards:
+// X-Forwarded-Client-Cert first, then X-SSL-Client-Cert.
+func TrustedProxyCertHeaders() CertHeaders {
+	return CertHeaders{
+		read: []certHeader{
+			{name: xfccHeader, decode: parseXFCC},
+			{name: sslClientCertHeader, decode: parseURLEncodedPEM},
+		},
+		strip: []string{xfccHeader, sslClientCertHeader},
+	}
+}
+
+// Take returns the certificate h carries, or nil, and removes every
+// certificate header from h, so none reaches an auth method or an upstream.
+// Only the first value of a header is read.
+func (c CertHeaders) Take(h http.Header) *x509.Certificate {
+	var cert *x509.Certificate
+	for _, ch := range c.read {
+		if v := h[ch.name]; len(v) > 0 && v[0] != "" {
+			if cert = ch.decode(v[0]); cert != nil {
+				break
+			}
+		}
+	}
+	c.Strip(h)
 	return cert
 }
 
-// ParseCertFromHeaders tries to extract a client certificate from forwarding headers.
-// Checks X-Forwarded-Client-Cert (XFCC) first, then X-SSL-Client-Cert.
-func ParseCertFromHeaders(r *http.Request) *x509.Certificate {
-	if xfcc := r.Header.Get("X-Forwarded-Client-Cert"); xfcc != "" {
-		if cert := ParseXFCCHeader(xfcc); cert != nil {
-			return cert
-		}
+// Strip removes every certificate header from h, unread.
+func (c CertHeaders) Strip(h http.Header) {
+	for _, name := range c.strip {
+		delete(h, name)
 	}
-
-	if sslCert := r.Header.Get("X-SSL-Client-Cert"); sslCert != "" {
-		if cert := ParseSSLClientCertHeader(sslCert); cert != nil {
-			return cert
-		}
-	}
-
-	return nil
 }
 
-// ParseXFCCHeader parses the X-Forwarded-Client-Cert header (Envoy/Istio format).
-// Format: Hash=<hex-encoded SHA-256>;Cert="<URL-encoded PEM>";Subject="..."
+// clusterCertHeaders is the hop between cluster nodes: a forwarded request's
+// client certificate travels in X-SSL-Client-Cert, beside
+// ForwardedCertHandshakeHeader. The format is fixed, so nodes of different
+// versions understand each other.
+var clusterCertHeaders = CertHeaders{
+	read:  []certHeader{{name: sslClientCertHeader, decode: parseURLEncodedPEM}},
+	strip: []string{xfccHeader, sslClientCertHeader},
+}
+
+// SetClusterClientCert writes ctx's client certificate into h for the active
+// node, with the marker when it came from a handshake. The certificate
+// headers and the marker already in h are removed first: the marker vouches
+// for the certificate set here, and only for it.
+func SetClusterClientCert(ctx context.Context, h http.Header) {
+	clusterCertHeaders.Strip(h)
+	h.Del(ForwardedCertHandshakeHeader)
+	cc, _ := ctx.Value(ctxForwardedClientCert).(clientCert)
+	if cc.cert == nil {
+		return
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cc.cert.Raw})
+	h[sslClientCertHeader] = []string{url.QueryEscape(string(pemBytes))}
+	if cc.handshake {
+		h.Set(ForwardedCertHandshakeHeader, ForwardedCertHandshakeTrue)
+	}
+}
+
+// TakeClusterClientCert is the active node's side of SetClusterClientCert: it
+// returns ctx holding the certificate h carries, from a handshake only when
+// the marker says so, and removes the certificate headers and the marker from
+// h. A node that sets no marker, an older one among them, passed on a
+// certificate a header supplied.
+func TakeClusterClientCert(ctx context.Context, h http.Header) context.Context {
+	fromHandshake := h.Get(ForwardedCertHandshakeHeader) == ForwardedCertHandshakeTrue
+	h.Del(ForwardedCertHandshakeHeader)
+	switch cert := clusterCertHeaders.Take(h); {
+	case cert == nil:
+		return ctx
+	case fromHandshake:
+		return WithHandshakeClientCert(ctx, cert)
+	default:
+		return WithForwardedClientCert(ctx, cert)
+	}
+}
+
+// parseXFCC reads the certificate of an X-Forwarded-Client-Cert value
+// (Envoy/Istio format): Hash=<hex-encoded SHA-256>;Cert="<URL-encoded PEM>";Subject="..."
 //
 // When a Hash field is present, it is validated against the SHA-256 fingerprint
 // of the extracted certificate. A mismatch returns nil (cert rejected).
-func ParseXFCCHeader(xfcc string) *x509.Certificate {
+func parseXFCC(xfcc string) *x509.Certificate {
 	var certValue, hashValue string
 
 	for _, part := range strings.Split(xfcc, ";") {
@@ -121,7 +198,7 @@ func ParseXFCCHeader(xfcc string) *x509.Certificate {
 	if err != nil {
 		return nil
 	}
-	cert := ParsePEMCertificate(decoded)
+	cert := parsePEMCertificate(decoded)
 	if cert == nil {
 		return nil
 	}
@@ -144,18 +221,18 @@ func ParseXFCCHeader(xfcc string) *x509.Certificate {
 	return cert
 }
 
-// ParseSSLClientCertHeader parses the X-SSL-Client-Cert header (NGINX/HAProxy format).
-// The value is a URL-encoded PEM certificate.
-func ParseSSLClientCertHeader(value string) *x509.Certificate {
+// parseURLEncodedPEM reads a URL-encoded PEM certificate, the form nginx's
+// $ssl_client_escaped_cert gives.
+func parseURLEncodedPEM(value string) *x509.Certificate {
 	decoded, err := url.QueryUnescape(value)
 	if err != nil {
 		return nil
 	}
-	return ParsePEMCertificate(decoded)
+	return parsePEMCertificate(decoded)
 }
 
-// ParsePEMCertificate parses a PEM-encoded certificate string.
-func ParsePEMCertificate(pemData string) *x509.Certificate {
+// parsePEMCertificate parses a PEM-encoded certificate string.
+func parsePEMCertificate(pemData string) *x509.Certificate {
 	block, _ := pem.Decode([]byte(pemData))
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil
@@ -165,10 +242,4 @@ func ParsePEMCertificate(pemData string) *x509.Certificate {
 		return nil
 	}
 	return cert
-}
-
-// StripCertHeaders removes cert forwarding headers from the request.
-func StripCertHeaders(r *http.Request) {
-	r.Header.Del("X-Forwarded-Client-Cert")
-	r.Header.Del("X-SSL-Client-Cert")
 }

@@ -10,11 +10,18 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +31,7 @@ import (
 )
 
 // generateTestCert creates a self-signed certificate for testing.
-func generateTestCert(t *testing.T, cn string) (certPEM string, cert *x509.Certificate) {
+func generateTestCert(t testing.TB, cn string) (certPEM string, cert *x509.Certificate) {
 	t.Helper()
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -560,13 +567,22 @@ func TestCertForwardingMiddleware_TLSWithEmptyPeerCerts(t *testing.T) {
 	}
 }
 
+// takeForwardedCert is the certificate a trusted proxy forwards in header, as
+// the listener reads it.
+func takeForwardedCert(header, value string) *x509.Certificate {
+	h := http.Header{}
+	h.Set(header, value)
+	return listener.TrustedProxyCertHeaders().Take(h)
+}
+
 func TestParseXFCCHeader(t *testing.T) {
 	certPEM, expectedCert := generateTestCert(t, "xfcc-parse-test")
 	encodedPEM := url.QueryEscape(certPEM)
 	correctHash := fmt.Sprintf("%x", sha256.Sum256(expectedCert.Raw))
+	parse := func(value string) *x509.Certificate { return takeForwardedCert("X-Forwarded-Client-Cert", value) }
 
 	// Standard format with correct hash
-	cert := listener.ParseXFCCHeader("Hash=" + correctHash + ";Cert=" + encodedPEM + ";Subject=\"CN=test\"")
+	cert := parse("Hash=" + correctHash + ";Cert=" + encodedPEM + ";Subject=\"CN=test\"")
 	if cert == nil {
 		t.Fatal("expected cert from XFCC header with correct hash")
 	}
@@ -575,31 +591,31 @@ func TestParseXFCCHeader(t *testing.T) {
 	}
 
 	// With quoted value and no hash (should pass — hash is optional)
-	cert = listener.ParseXFCCHeader("Cert=\"" + encodedPEM + "\"")
+	cert = parse("Cert=\"" + encodedPEM + "\"")
 	if cert == nil {
 		t.Fatal("expected cert from quoted XFCC header without hash")
 	}
 
 	// No Cert field
-	cert = listener.ParseXFCCHeader("Hash=abc;Subject=\"CN=test\"")
+	cert = parse("Hash=abc;Subject=\"CN=test\"")
 	if cert != nil {
 		t.Fatal("expected nil cert when no Cert field in XFCC")
 	}
 
 	// Invalid cert data
-	cert = listener.ParseXFCCHeader("Cert=not-a-cert")
+	cert = parse("Cert=not-a-cert")
 	if cert != nil {
 		t.Fatal("expected nil cert for invalid data")
 	}
 
 	// Mismatched hash — cert should be rejected
-	cert = listener.ParseXFCCHeader("Hash=0000000000000000000000000000000000000000000000000000000000000000;Cert=" + encodedPEM)
+	cert = parse("Hash=0000000000000000000000000000000000000000000000000000000000000000;Cert=" + encodedPEM)
 	if cert != nil {
 		t.Fatal("expected nil cert when hash does not match certificate")
 	}
 
 	// Invalid (non-hex) hash — cert should be rejected
-	cert = listener.ParseXFCCHeader("Hash=not-a-valid-hash;Cert=" + encodedPEM)
+	cert = parse("Hash=not-a-valid-hash;Cert=" + encodedPEM)
 	if cert != nil {
 		t.Fatal("expected nil cert when hash is not valid hex")
 	}
@@ -607,8 +623,9 @@ func TestParseXFCCHeader(t *testing.T) {
 
 func TestParseSSLClientCertHeader(t *testing.T) {
 	certPEM, expectedCert := generateTestCert(t, "ssl-cert-test")
+	parse := func(value string) *x509.Certificate { return takeForwardedCert("X-SSL-Client-Cert", value) }
 
-	cert := listener.ParseSSLClientCertHeader(url.QueryEscape(certPEM))
+	cert := parse(url.QueryEscape(certPEM))
 	if cert == nil {
 		t.Fatal("expected cert from X-SSL-Client-Cert header")
 	}
@@ -617,15 +634,96 @@ func TestParseSSLClientCertHeader(t *testing.T) {
 	}
 
 	// Invalid URL encoding
-	cert = listener.ParseSSLClientCertHeader("%zz-invalid")
+	cert = parse("%zz-invalid")
 	if cert != nil {
 		t.Fatal("expected nil for invalid URL encoding")
 	}
 
 	// Valid URL encoding but not a cert
-	cert = listener.ParseSSLClientCertHeader(url.QueryEscape("not a certificate"))
+	cert = parse(url.QueryEscape("not a certificate"))
 	if cert != nil {
 		t.Fatal("expected nil for non-PEM data")
+	}
+}
+
+// A client certificate reaches an auth method only through the listener: a
+// proxy's header through listener.CertHeaders (the hop between nodes beside
+// it), a connection's own certificate through trustedForwardingMiddleware,
+// which knows whether the peer is a trusted proxy. This fails on a string
+// naming a certificate header outside listener/cert_forwarding.go, and on a
+// read of PeerCertificates outside listener/api/cert_forwarding.go. e2e/ is
+// the client side, which writes those headers, and is skipped.
+func TestCertificateHeadersAreReadOnlyByTheListener(t *testing.T) {
+	headers := map[string]bool{"x-forwarded-client-cert": true, "x-ssl-client-cert": true}
+	root := certGuardModuleRoot(t)
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "vendor", "testdata", "site":
+				return filepath.SkipDir
+			}
+			if rel == "e2e" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
+			return nil
+		}
+		file, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil {
+			return nil // the compiler reports it
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.BasicLit:
+				if n.Kind != token.STRING || rel == "listener/cert_forwarding.go" {
+					return true
+				}
+				if s, err := strconv.Unquote(n.Value); err == nil && headers[strings.ToLower(s)] {
+					t.Errorf("%s:%d names the certificate header %s: only listener.CertHeaders reads or writes it",
+						rel, fset.Position(n.Pos()).Line, s)
+				}
+			case *ast.SelectorExpr:
+				if n.Sel.Name == "PeerCertificates" && rel != "listener/api/cert_forwarding.go" {
+					t.Errorf("%s:%d reads PeerCertificates: a client's certificate comes from listener.ForwardedClientCert",
+						rel, fset.Position(n.Pos()).Line)
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// certGuardModuleRoot is the directory of the go.mod above this package.
+func certGuardModuleRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("go.mod not found above the package directory")
+		}
+		dir = parent
 	}
 }
 
@@ -692,6 +790,42 @@ func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 			}
 			if gotMarker != "" {
 				t.Fatalf("expected the internal marker removed, got %q", gotMarker)
+			}
+		})
+	}
+}
+
+// The middleware is on every request's path: its cost for an untrusted peer,
+// a trusted one forwarding no certificate, and a trusted one forwarding a
+// certificate in each header it reads.
+func BenchmarkTrustedForwardingMiddleware(b *testing.B) {
+	certPEM, _ := generateTestCert(b, "bench-client")
+	encodedPEM := url.QueryEscape(certPEM)
+	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	for _, bc := range []struct {
+		name, peer, header, value string
+	}{
+		{"untrusted peer", "192.0.2.1:4000", "X-SSL-Client-Cert", encodedPEM},
+		{"trusted, no certificate", "10.0.0.5:4000", "", ""},
+		{"trusted, X-SSL-Client-Cert", "10.0.0.5:4000", "X-SSL-Client-Cert", encodedPEM},
+		{"trusted, X-Forwarded-Client-Cert", "10.0.0.5:4000", "X-Forwarded-Client-Cert", "Cert=" + encodedPEM},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/sys/health", nil)
+			req.Header.Set("X-Forwarded-For", "203.0.113.7")
+			key, value := http.CanonicalHeaderKey(bc.header), []string{bc.value}
+			w := httptest.NewRecorder()
+			b.ReportAllocs()
+			for b.Loop() {
+				// The middleware removes the header and rewrites the
+				// address: both are put back without allocating.
+				if bc.header != "" {
+					req.Header[key] = value
+				}
+				req.RemoteAddr = bc.peer
+				handler.ServeHTTP(w, req)
 			}
 		})
 	}
