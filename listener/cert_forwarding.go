@@ -171,26 +171,39 @@ func TakeClusterClientCert(ctx context.Context, h http.Header) context.Context {
 }
 
 // parseXFCC reads the certificate of an X-Forwarded-Client-Cert value
-// (Envoy/Istio format): Hash=<hex-encoded SHA-256>;Cert="<URL-encoded PEM>";Subject="..."
+// (Envoy/Istio format): elements separated by ",", one per proxy, each a list
+// of key=value pairs separated by ";", keys in any case, and a value holding
+// ",", ";" or "=" double-quoted (\" for a quote), e.g.
+//
+//	Hash=<hex-encoded SHA-256>;Cert="<URL-encoded PEM>";Subject="..."
+//
+// A proxy appends its element to those the request came with, so only the
+// last element is read: the nearest proxy's. Without a Cert in it, with Cert
+// or Hash twice, or with a quote left open, there is no certificate.
 //
 // When a Hash field is present, it is validated against the SHA-256 fingerprint
 // of the extracted certificate. A mismatch returns nil (cert rejected).
 func parseXFCC(xfcc string) *x509.Certificate {
-	var certValue, hashValue string
-
-	for _, part := range strings.Split(xfcc, ";") {
-		part = strings.TrimSpace(part)
-		switch {
-		case strings.HasPrefix(part, "Cert="):
-			certValue = strings.TrimPrefix(part, "Cert=")
-			certValue = strings.Trim(certValue, "\"")
-		case strings.HasPrefix(part, "Hash="):
-			hashValue = strings.TrimPrefix(part, "Hash=")
-			hashValue = strings.Trim(hashValue, "\"")
-		}
+	var element string
+	if !eachXFCCPart(xfcc, ',', func(e string) { element = e }) {
+		return nil // where the elements end cannot be told
 	}
 
-	if certValue == "" {
+	var certValue, hashValue string
+	var certs, hashes int
+	eachXFCCPart(element, ';', func(pair string) {
+		key, value, _ := strings.Cut(pair, "=")
+		switch key = strings.TrimSpace(key); {
+		case strings.EqualFold(key, "Cert"):
+			certs++
+			certValue = xfccValue(value)
+		case strings.EqualFold(key, "Hash"):
+			hashes++
+			hashValue = xfccValue(value)
+		}
+	})
+
+	if certs != 1 || hashes > 1 || certValue == "" {
 		return nil
 	}
 
@@ -219,6 +232,36 @@ func parseXFCC(xfcc string) *x509.Certificate {
 	}
 
 	return cert
+}
+
+// eachXFCCPart calls yield with each part of s between the seps that are
+// outside double quotes (inside them, a backslash escapes the next byte), and
+// reports whether s closes every quote it opens.
+func eachXFCCPart(s string, sep byte, yield func(part string)) bool {
+	start, quoted := 0, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case !quoted && c == sep:
+			yield(s[start:i])
+			start = i + 1
+		}
+	}
+	yield(s[start:])
+	return !quoted
+}
+
+// xfccValue is an XFCC value without the double quotes around it. Cert and
+// Hash values hold no quote, so nothing inside is unescaped.
+func xfccValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return v[1 : len(v)-1]
+	}
+	return v
 }
 
 // parseURLEncodedPEM reads a URL-encoded PEM certificate, the form nginx's
