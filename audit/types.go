@@ -456,6 +456,22 @@ func (a Audience) MarshalJSON() ([]byte, error) {
 	return json.Marshal([]string(a))
 }
 
+// UnmarshalJSON implements json.Unmarshaler, reading either form MarshalJSON
+// writes, so an entry read back from a log decodes.
+func (a *Audience) UnmarshalJSON(data []byte) error {
+	var many []string
+	if err := json.Unmarshal(data, &many); err == nil {
+		*a = many
+		return nil
+	}
+	var one string
+	if err := json.Unmarshal(data, &one); err != nil {
+		return err
+	}
+	*a = Audience{one}
+	return nil
+}
+
 // EntryType defines the type of audit entry
 type EntryType string
 
