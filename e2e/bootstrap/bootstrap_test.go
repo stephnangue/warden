@@ -535,11 +535,10 @@ func TestBootstrapCluster_CertBreakGlass(t *testing.T) {
 	assert.Contains(t, string(body), "requires proof of key possession")
 
 	// Nor does the handshake on the listener that trusts 127.0.0.1 as a
-	// proxy: a proxy's connection may carry the proxy's own certificate.
+	// proxy: it is not read at all, being the proxy's own certificate.
 	status, body = h.DoMTLSRequest(t, http.MethodGet, h.NodeURL(leader)+"/v1/sys/bootstrap",
 		map[string]string{"X-Warden-Role": "warden-root"}, "", cert)
-	assert.Equal(t, http.StatusForbidden, status, "a handshake from a trusted proxy's address: %s", body)
-	assert.Contains(t, string(body), "requires proof of key possession")
+	assert.Equal(t, http.StatusUnauthorized, status, "a handshake from a trusted proxy's address: %s", body)
 }
 
 // Terraform's two identities: Hydra's client_credentials tokens carry the

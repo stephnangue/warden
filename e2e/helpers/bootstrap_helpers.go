@@ -252,12 +252,13 @@ storage "postgres" {
 }
 
 listener "tcp" {
-  address                 = "127.0.0.1:%[1]d"
-  tls_cert_file           = %[5]q
-  tls_key_file            = %[6]q
-  tls_client_ca_file      = %[7]q
-  tls_require_client_cert = false
-  trusted_proxies         = ["127.0.0.1/32"]
+  address                          = "127.0.0.1:%[1]d"
+  tls_cert_file                    = %[5]q
+  tls_key_file                     = %[6]q
+  tls_client_ca_file               = %[7]q
+  tls_require_client_cert          = false
+  trusted_proxies                  = ["127.0.0.1/32"]
+  trusted_proxy_client_cert_header = "x-ssl-client-cert"
 }
 
 listener "tcp" {

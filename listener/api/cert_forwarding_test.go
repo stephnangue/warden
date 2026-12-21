@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -64,7 +65,7 @@ func TestCertForwardingMiddleware_TrustedProxyWithXSSLClientCert(t *testing.T) {
 	encodedPEM := url.QueryEscape(certPEM)
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"})(
+	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -98,7 +99,7 @@ func TestCertForwardingMiddleware_TrustedProxyWithXFCC(t *testing.T) {
 	xfcc := "Hash=" + certHash + ";Cert=" + encodedPEM + ";Subject=\"CN=xfcc-client\""
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "x-forwarded-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -125,7 +126,7 @@ func TestCertForwardingMiddleware_UntrustedProxyStripsHeaders(t *testing.T) {
 	encodedPEM := url.QueryEscape(certPEM)
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -156,7 +157,7 @@ func TestCertForwardingMiddleware_NoTrustedProxies(t *testing.T) {
 	certPEM, _ := generateTestCert(t, "no-proxy-client")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware(nil)(
+	handler := trustedForwardingMiddleware(nil, certHeaders(t, "", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -177,7 +178,7 @@ func TestCertForwardingMiddleware_NoTrustedProxies(t *testing.T) {
 
 func TestCertForwardingMiddleware_TrustedProxyNoCertHeader(t *testing.T) {
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"})(
+	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -232,7 +233,7 @@ func TestTrustedForwardingMiddleware_ClientIP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.RemoteAddr }))
 			req := httptest.NewRequest("GET", "/test", nil)
 			req.RemoteAddr = tc.peer
@@ -262,7 +263,7 @@ func TestTrustedForwardingMiddleware_RequestIDHygiene(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var id, internal string
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					id = middleware.GetReqID(r.Context())
 					internal = r.Header.Get(listener.ForwardedRequestIDHeader)
@@ -299,7 +300,7 @@ func TestTrustedForwardingMiddleware_RequestID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var id, header string
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					id = middleware.GetReqID(r.Context())
 					header = r.Header.Get("X-Request-Id")
@@ -404,13 +405,13 @@ func TestExtractRemoteIP(t *testing.T) {
 	}
 }
 
-// --- TLS fallback tests ---
+// --- Handshake certificate tests ---
 
-func TestCertForwardingMiddleware_TLSFallback_NoProxies(t *testing.T) {
+func TestCertForwardingMiddleware_Handshake_NoProxies(t *testing.T) {
 	_, tlsCert := generateTestCert(t, "direct-tls-client")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware(nil)(
+	handler := trustedForwardingMiddleware(nil, certHeaders(t, "", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -427,39 +428,144 @@ func TestCertForwardingMiddleware_TLSFallback_NoProxies(t *testing.T) {
 	handler.ServeHTTP(rr, req)
 
 	if extractedCert == nil {
-		t.Fatal("expected cert from TLS fallback, got nil")
+		t.Fatal("expected cert from the handshake, got nil")
 	}
 	if extractedCert.Subject.CommonName != "direct-tls-client" {
 		t.Fatalf("expected CN %q, got %q", "direct-tls-client", extractedCert.Subject.CommonName)
 	}
 }
 
-func TestCertForwardingMiddleware_TLSFallback_TrustedProxyNoHeaders(t *testing.T) {
-	_, tlsCert := generateTestCert(t, "passthrough-client")
+// A trusted proxy's own TLS certificate is the proxy's, not the client's,
+// whether the listener names a header or not.
+func TestCertForwardingMiddleware_TrustedProxyTLSIsNotTheClients(t *testing.T) {
+	_, tlsCert := generateTestCert(t, "proxy-own-cert")
 
-	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"})(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			extractedCert = listener.ForwardedClientCert(r.Context())
-			w.WriteHeader(http.StatusOK)
-		}),
+	for _, header := range []string{"", "none", "x-ssl-client-cert"} {
+		t.Run("header="+header, func(t *testing.T) {
+			var extractedCert *x509.Certificate
+			handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, header, ""))(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					extractedCert = listener.ForwardedClientCert(r.Context())
+					w.WriteHeader(http.StatusOK)
+				}),
+			)
+
+			req := httptest.NewRequest("GET", "/test", nil)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.TLS = &tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{tlsCert},
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			if extractedCert != nil {
+				t.Fatalf("expected no certificate from a trusted proxy's own TLS, got CN %q", extractedCert.Subject.CommonName)
+			}
+		})
+	}
+}
+
+// A listener reads the one header it names, in its format, and only from a
+// trusted proxy; unset reads none. Every certificate header leaves the
+// request, read or not.
+func TestCertForwardingMiddleware_NamedHeader(t *testing.T) {
+	aPEM, _ := generateTestCert(t, "cert-a")
+	bPEM, _ := generateTestCert(t, "cert-b")
+	_, tlsCert := generateTestCert(t, "tls-cert")
+	pemA, pemB := url.QueryEscape(aPEM), url.QueryEscape(bPEM)
+	xfccA := `Cert="` + pemA + `"`
+
+	type request struct {
+		name    string
+		headers [][2]string
+		tls     bool
+	}
+	var (
+		xfccOnly  = request{"XFCC only", [][2]string{{"X-Forwarded-Client-Cert", xfccA}}, false}
+		sslOnly   = request{"X-SSL-Client-Cert only", [][2]string{{"X-SSL-Client-Cert", pemA}}, false}
+		both      = request{"both, different certificates", [][2]string{{"X-Forwarded-Client-Cert", xfccA}, {"X-SSL-Client-Cert", pemB}}, false}
+		custom    = request{"X-Client-Cert only", [][2]string{{"X-Client-Cert", pemA}}, false}
+		sslTwice  = request{"X-SSL-Client-Cert twice", [][2]string{{"X-SSL-Client-Cert", pemA}, {"X-SSL-Client-Cert", pemA}}, false}
+		sslFolded = request{"X-SSL-Client-Cert twice on one line", [][2]string{{"X-SSL-Client-Cert", pemA + "," + pemB}}, false}
+		sslFolds  = request{"X-SSL-Client-Cert twice on one line, spaced", [][2]string{{"X-SSL-Client-Cert", pemA + ", " + pemB}}, false}
+		pemInXFCC = request{"URL-encoded PEM in XFCC", [][2]string{{"X-Forwarded-Client-Cert", pemA}}, false}
+		ownTLS    = request{"no header over the peer's own TLS", nil, true}
 	)
 
-	req := httptest.NewRequest("GET", "/test", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	// No cert headers — simulates LB passthrough
-	req.TLS = &tls.ConnectionState{
-		PeerCertificates: []*x509.Certificate{tlsCert},
-	}
+	for _, tc := range []struct {
+		header, format string
+		req            request
+		want           string // the certificate seen from a trusted peer
+	}{
+		{"x-forwarded-client-cert", "", xfccOnly, "cert-a"},
+		{"x-forwarded-client-cert", "", sslOnly, ""},
+		{"x-forwarded-client-cert", "", both, "cert-a"},
+		{"x-forwarded-client-cert", "", pemInXFCC, ""},
+		{"x-forwarded-client-cert", "urlencoded-pem", pemInXFCC, "cert-a"},
+		{"x-forwarded-client-cert", "", ownTLS, ""},
+		{"x-ssl-client-cert", "", sslOnly, "cert-a"},
+		{"x-ssl-client-cert", "", xfccOnly, ""},
+		{"x-ssl-client-cert", "", both, "cert-b"},
+		{"x-ssl-client-cert", "", sslTwice, ""},
+		{"x-ssl-client-cert", "", sslFolded, ""},
+		{"x-ssl-client-cert", "", sslFolds, ""},
+		{"x-ssl-client-cert", "", ownTLS, ""},
+		{"X-Client-Cert", "urlencoded-pem", custom, "cert-a"},
+		{"X-Client-Cert", "urlencoded-pem", sslOnly, ""},
+		{"none", "", xfccOnly, ""},
+		{"none", "", sslOnly, ""},
+		{"none", "", ownTLS, ""},
+		{"", "", xfccOnly, ""},
+		{"", "", sslOnly, ""},
+		{"", "", ownTLS, ""},
+	} {
+		for _, trusted := range []bool{true, false} {
+			name := fmt.Sprintf("%s %s, %s, trusted=%v", tc.header, tc.format, tc.req.name, trusted)
+			t.Run(name, func(t *testing.T) {
+				var gotCN string
+				var gotHandshake bool
+				var left []string
+				handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, tc.header, tc.format))(
+					http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if cert := listener.ForwardedClientCert(r.Context()); cert != nil {
+							gotCN = cert.Subject.CommonName
+						}
+						gotHandshake = listener.ClientCertFromHandshake(r.Context())
+						for _, h := range []string{"X-Forwarded-Client-Cert", "X-SSL-Client-Cert", "X-Client-Cert"} {
+							if len(r.Header.Values(h)) > 0 {
+								left = append(left, h)
+							}
+						}
+					}))
+				req := httptest.NewRequest(http.MethodGet, "/v1/sys/health", nil)
+				req.RemoteAddr = "192.0.2.1:4000"
+				if trusted {
+					req.RemoteAddr = "10.0.0.5:4000"
+				}
+				for _, kv := range tc.req.headers {
+					req.Header.Add(kv[0], kv[1])
+				}
+				if tc.req.tls {
+					req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{tlsCert}}
+				}
+				handler.ServeHTTP(httptest.NewRecorder(), req)
 
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, req)
-
-	if extractedCert == nil {
-		t.Fatal("expected cert from TLS fallback in passthrough scenario, got nil")
-	}
-	if extractedCert.Subject.CommonName != "passthrough-client" {
-		t.Fatalf("expected CN %q, got %q", "passthrough-client", extractedCert.Subject.CommonName)
+				want, wantHandshake := tc.want, false
+				if !trusted {
+					// No header is read from an untrusted peer; its own TLS
+					// certificate is the client's, its key proven.
+					want = ""
+					if tc.req.tls {
+						want, wantHandshake = "tls-cert", true
+					}
+				}
+				if gotCN != want || gotHandshake != wantHandshake {
+					t.Fatalf("expected certificate %q (handshake %v), got %q (handshake %v)", want, wantHandshake, gotCN, gotHandshake)
+				}
+				if len(left) > 0 {
+					t.Fatalf("certificate headers left on the request: %v", left)
+				}
+			})
+		}
 	}
 }
 
@@ -468,7 +574,7 @@ func TestCertForwardingMiddleware_HeaderWinsOverTLS(t *testing.T) {
 	_, tlsCert := generateTestCert(t, "tls-cert")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"})(
+	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -493,11 +599,11 @@ func TestCertForwardingMiddleware_HeaderWinsOverTLS(t *testing.T) {
 	}
 }
 
-func TestCertForwardingMiddleware_TLSFallback_UntrustedProxyWithTLS(t *testing.T) {
+func TestCertForwardingMiddleware_Handshake_UntrustedPeerHeadersStripped(t *testing.T) {
 	_, tlsCert := generateTestCert(t, "untrusted-tls-client")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
+	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -516,7 +622,7 @@ func TestCertForwardingMiddleware_TLSFallback_UntrustedProxyWithTLS(t *testing.T
 
 	// Headers should be stripped, but TLS cert should be used
 	if extractedCert == nil {
-		t.Fatal("expected cert from TLS fallback after header stripping, got nil")
+		t.Fatal("expected cert from the handshake after header stripping, got nil")
 	}
 	if extractedCert.Subject.CommonName != "untrusted-tls-client" {
 		t.Fatalf("expected CN %q, got %q", "untrusted-tls-client", extractedCert.Subject.CommonName)
@@ -525,7 +631,7 @@ func TestCertForwardingMiddleware_TLSFallback_UntrustedProxyWithTLS(t *testing.T
 
 func TestCertForwardingMiddleware_NoCertAnywhere(t *testing.T) {
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"})(
+	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -546,7 +652,7 @@ func TestCertForwardingMiddleware_NoCertAnywhere(t *testing.T) {
 
 func TestCertForwardingMiddleware_TLSWithEmptyPeerCerts(t *testing.T) {
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware(nil)(
+	handler := trustedForwardingMiddleware(nil, certHeaders(t, "", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -567,19 +673,30 @@ func TestCertForwardingMiddleware_TLSWithEmptyPeerCerts(t *testing.T) {
 	}
 }
 
+// certHeaders is a listener's trusted_proxy_client_cert_header and
+// trusted_proxy_client_cert_format, which must be valid.
+func certHeaders(t testing.TB, header, format string) listener.CertHeaders {
+	t.Helper()
+	c, err := listener.NewCertHeaders(header, format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 // takeForwardedCert is the certificate a trusted proxy forwards in header, as
-// the listener reads it.
-func takeForwardedCert(header, value string) *x509.Certificate {
+// a listener naming that header reads it.
+func takeForwardedCert(t *testing.T, header, value string) *x509.Certificate {
 	h := http.Header{}
 	h.Set(header, value)
-	return listener.TrustedProxyCertHeaders().Take(h)
+	return certHeaders(t, header, "").Take(h)
 }
 
 func TestParseXFCCHeader(t *testing.T) {
 	certPEM, expectedCert := generateTestCert(t, "xfcc-parse-test")
 	encodedPEM := url.QueryEscape(certPEM)
 	correctHash := fmt.Sprintf("%x", sha256.Sum256(expectedCert.Raw))
-	parse := func(value string) *x509.Certificate { return takeForwardedCert("X-Forwarded-Client-Cert", value) }
+	parse := func(value string) *x509.Certificate { return takeForwardedCert(t, "X-Forwarded-Client-Cert", value) }
 
 	// Standard format with correct hash
 	cert := parse("Hash=" + correctHash + ";Cert=" + encodedPEM + ";Subject=\"CN=test\"")
@@ -654,7 +771,7 @@ func TestParseXFCCHeader(t *testing.T) {
 
 func TestParseSSLClientCertHeader(t *testing.T) {
 	certPEM, expectedCert := generateTestCert(t, "ssl-cert-test")
-	parse := func(value string) *x509.Certificate { return takeForwardedCert("X-SSL-Client-Cert", value) }
+	parse := func(value string) *x509.Certificate { return takeForwardedCert(t, "X-SSL-Client-Cert", value) }
 
 	cert := parse(url.QueryEscape(certPEM))
 	if cert == nil {
@@ -686,34 +803,8 @@ func TestParseSSLClientCertHeader(t *testing.T) {
 // the client side, which writes those headers, and is skipped.
 func TestCertificateHeadersAreReadOnlyByTheListener(t *testing.T) {
 	headers := map[string]bool{"x-forwarded-client-cert": true, "x-ssl-client-cert": true}
-	root := certGuardModuleRoot(t)
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", "vendor", "testdata", "site":
-				return filepath.SkipDir
-			}
-			if rel == "e2e" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
-			return nil
-		}
-		file, perr := parser.ParseFile(fset, path, nil, 0)
-		if perr != nil {
-			return nil // the compiler reports it
-		}
+	eachModuleGoFile(t, fset, func(rel string, file *ast.File) {
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.BasicLit:
@@ -732,11 +823,199 @@ func TestCertificateHeadersAreReadOnlyByTheListener(t *testing.T) {
 			}
 			return true
 		})
+	})
+}
+
+// A listener's trusted proxies cannot forward the certificate in a header the
+// server reads for something else: that header would be removed from every
+// request before its reader sees it. NewCertHeaders must refuse every header
+// name the server code reads in Header.Get, Header.Values or Header[...], or
+// declares as a token channel to ExtractTokensWithChannels, when the name is
+// written as a string literal or a constant of the module. api/ and cmd/ are
+// the client side and are skipped; so is listener/cert_forwarding.go, which
+// reads the certificate headers themselves.
+func TestCertHeaderRefusesHeadersWardenReads(t *testing.T) {
+	type source struct {
+		dir     string            // the package's directory, from the module root
+		imports map[string]string // local name → directory, for the module's own packages
+	}
+	type constant struct {
+		value ast.Expr
+		in    source
+	}
+	type read struct {
+		expr ast.Expr
+		in   source
+		at   string
+	}
+	modPath := certGuardModulePath(t)
+	consts := map[string]map[string]constant{}
+	var reads []read
+
+	isHeader := func(e ast.Expr) bool {
+		sel, ok := e.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "Header"
+	}
+	fset := token.NewFileSet()
+	eachModuleGoFile(t, fset, func(rel string, file *ast.File) {
+		in := source{dir: path.Dir(rel), imports: map[string]string{}}
+		for _, imp := range file.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || !strings.HasPrefix(p, modPath+"/") {
+				continue
+			}
+			local := path.Base(p)
+			if imp.Name != nil {
+				local = imp.Name.Name
+			}
+			in.imports[local] = strings.TrimPrefix(p, modPath+"/")
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if i < len(vs.Values) {
+						if consts[in.dir] == nil {
+							consts[in.dir] = map[string]constant{}
+						}
+						consts[in.dir][name.Name] = constant{vs.Values[i], in}
+					}
+				}
+			}
+		}
+
+		if strings.HasPrefix(rel, "api/") || strings.HasPrefix(rel, "cmd/") || rel == "listener/cert_forwarding.go" {
+			return
+		}
+		add := func(e ast.Expr) {
+			reads = append(reads, read{e, in, fmt.Sprintf("%s:%d", rel, fset.Position(e.Pos()).Line)})
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.CallExpr:
+				fun, ok := n.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				switch {
+				case (fun.Sel.Name == "Get" || fun.Sel.Name == "Values") && isHeader(fun.X) && len(n.Args) == 1:
+					add(n.Args[0])
+				case fun.Sel.Name == "ExtractTokensWithChannels" && len(n.Args) > 2:
+					for _, arg := range n.Args[2:] {
+						add(arg)
+					}
+				}
+			case *ast.IndexExpr:
+				if isHeader(n.X) {
+					add(n.Index)
+				}
+			}
+			return true
+		})
+	})
+
+	var resolve func(e ast.Expr, in source, depth int) (string, bool)
+	resolve = func(e ast.Expr, in source, depth int) (string, bool) {
+		if depth > 8 {
+			return "", false
+		}
+		switch e := e.(type) {
+		case *ast.BasicLit:
+			if e.Kind == token.STRING {
+				s, err := strconv.Unquote(e.Value)
+				return s, err == nil
+			}
+		case *ast.Ident:
+			if c, ok := consts[in.dir][e.Name]; ok {
+				return resolve(c.value, c.in, depth+1)
+			}
+		case *ast.SelectorExpr:
+			if pkg, ok := e.X.(*ast.Ident); ok {
+				if c, ok := consts[in.imports[pkg.Name]][e.Sel.Name]; ok {
+					return resolve(c.value, c.in, depth+1)
+				}
+			}
+		}
+		return "", false
+	}
+
+	seen := map[string]bool{}
+	for _, r := range reads {
+		name, ok := resolve(r.expr, r.in, 0)
+		if !ok || seen[strings.ToLower(name)] {
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		if _, err := listener.NewCertHeaders(name, listener.CertFormatXFCC); err == nil {
+			t.Errorf("%s reads the header %s, which trusted_proxy_client_cert_header accepts: add it to otherHeaders in listener/cert_forwarding.go",
+				r.at, name)
+		}
+	}
+	// The module reads a few dozen header names; far fewer means the walk is
+	// broken, not that they went away.
+	if len(seen) < 20 {
+		t.Fatalf("found only %d header names read: %v", len(seen), seen)
+	}
+}
+
+// eachModuleGoFile parses every non-test Go file of the module outside e2e/,
+// the client side of the end-to-end tests, and calls fn with its path from
+// the module root, slash-separated.
+func eachModuleGoFile(t *testing.T, fset *token.FileSet, fn func(rel string, file *ast.File)) {
+	t.Helper()
+	root := certGuardModuleRoot(t)
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "vendor", "testdata", "site":
+				return filepath.SkipDir
+			}
+			if rel == "e2e" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
+			return nil
+		}
+		file, perr := parser.ParseFile(fset, p, nil, 0)
+		if perr != nil {
+			return nil // the compiler reports it
+		}
+		fn(rel, file)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// certGuardModulePath is the module path go.mod declares.
+func certGuardModulePath(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(certGuardModuleRoot(t), "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if p, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
+			return strings.TrimSpace(p)
+		}
+	}
+	t.Fatal("no module line in go.mod")
+	return ""
 }
 
 // certGuardModuleRoot is the directory of the go.mod above this package.
@@ -760,9 +1039,9 @@ func certGuardModuleRoot(t *testing.T) string {
 
 // Only a certificate taken from the handshake of a connection whose peer is
 // not a trusted proxy is recorded as one: a trusted proxy's header never is,
-// nor its connection's own certificate, which may be the proxy's. Nobody
-// outside the cluster can claim otherwise, so the internal marker is removed
-// from every request, whoever sent it.
+// and its connection's own certificate, the proxy's, is not taken at all.
+// Nobody outside the cluster can claim otherwise, so the internal marker is
+// removed from every request, whoever sent it.
 func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 	headerPEM, _ := generateTestCert(t, "header-cert")
 	_, tlsCert := generateTestCert(t, "tls-cert")
@@ -778,12 +1057,12 @@ func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 		wantHandshake bool
 	}{
 		{name: "direct mTLS", peer: untrustedPeer, tls: true, wantCN: "tls-cert", wantHandshake: true},
-		// A trusted peer's own TLS certificate may be the proxy's, not the
-		// client's: taken as the client's, it proves no key.
-		{name: "passthrough from a trusted peer", peer: trustedPeer, tls: true, wantCN: "tls-cert"},
+		// A trusted peer's own TLS certificate is the proxy's: it is not
+		// taken as the client's.
+		{name: "TLS from a trusted peer", peer: trustedPeer, tls: true},
 		{name: "trusted proxy's header", peer: trustedPeer, header: encodedHeader, wantCN: "header-cert"},
 		{name: "trusted proxy's header over its own TLS", peer: trustedPeer, header: encodedHeader, tls: true, wantCN: "header-cert"},
-		{name: "unusable header over TLS", peer: trustedPeer, header: "not-a-cert", tls: true, wantCN: "tls-cert"},
+		{name: "unusable header over TLS", peer: trustedPeer, header: "not-a-cert", tls: true},
 		{name: "untrusted peer's header", peer: untrustedPeer, header: encodedHeader},
 		{name: "untrusted peer's header over TLS", peer: untrustedPeer, header: encodedHeader, tls: true, wantCN: "tls-cert", wantHandshake: true},
 		{name: "no certificate", peer: untrustedPeer},
@@ -792,7 +1071,7 @@ func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotCN, gotMarker string
 			var gotHandshake bool
-			handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"})(
+			handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if cert := listener.ForwardedClientCert(r.Context()); cert != nil {
 						gotCN = cert.Subject.CommonName
@@ -828,22 +1107,22 @@ func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 
 // The middleware is on every request's path: its cost for an untrusted peer,
 // a trusted one forwarding no certificate, and a trusted one forwarding a
-// certificate in each header it reads.
+// certificate in the header the listener names, for each format.
 func BenchmarkTrustedForwardingMiddleware(b *testing.B) {
 	certPEM, _ := generateTestCert(b, "bench-client")
 	encodedPEM := url.QueryEscape(certPEM)
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"})(
-		http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	for _, bc := range []struct {
-		name, peer, header, value string
+		name, named, peer, header, value string
 	}{
-		{"untrusted peer", "192.0.2.1:4000", "X-SSL-Client-Cert", encodedPEM},
-		{"trusted, no certificate", "10.0.0.5:4000", "", ""},
-		{"trusted, X-SSL-Client-Cert", "10.0.0.5:4000", "X-SSL-Client-Cert", encodedPEM},
-		{"trusted, X-Forwarded-Client-Cert", "10.0.0.5:4000", "X-Forwarded-Client-Cert", "Cert=" + encodedPEM},
+		{"untrusted peer", "x-ssl-client-cert", "192.0.2.1:4000", "X-SSL-Client-Cert", encodedPEM},
+		{"trusted, no certificate", "x-ssl-client-cert", "10.0.0.5:4000", "", ""},
+		{"trusted, X-SSL-Client-Cert", "x-ssl-client-cert", "10.0.0.5:4000", "X-SSL-Client-Cert", encodedPEM},
+		{"trusted, X-Forwarded-Client-Cert", "x-forwarded-client-cert", "10.0.0.5:4000", "X-Forwarded-Client-Cert", "Cert=" + encodedPEM},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
+			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(b, bc.named, ""))(
+				http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 			req := httptest.NewRequest(http.MethodGet, "/v1/sys/health", nil)
 			req.Header.Set("X-Forwarded-For", "203.0.113.7")
 			key, value := http.CanonicalHeaderKey(bc.header), []string{bc.value}

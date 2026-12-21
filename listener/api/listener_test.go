@@ -510,7 +510,7 @@ func TestApiListener_ForwardingHeadersTrust(t *testing.T) {
 	certPEM, _ := generateTestCert(t, "victim")
 
 	type seen struct{ clientIP, requestID, certCN string }
-	serve := func(t *testing.T, trustedProxies []string) (string, *seen) {
+	serve := func(t *testing.T, trustedProxies []string, certHeader string) (string, *seen) {
 		got := &seen{}
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			got.clientIP = listener.ClientIP(r)
@@ -522,6 +522,7 @@ func TestApiListener_ForwardingHeadersTrust(t *testing.T) {
 		addr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
 		ln, err := NewApiListener(ApiListenerConfig{
 			Logger: log, Address: addr, TLSDisable: true, TrustedProxies: trustedProxies,
+			TrustedProxyClientCertHeader: certHeader,
 		}, handler)
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -546,7 +547,7 @@ func TestApiListener_ForwardingHeadersTrust(t *testing.T) {
 	t.Run("caller that is not a trusted proxy", func(t *testing.T) {
 		// X-Real-IP names an address inside trusted_proxies: the check must
 		// be made against the connection, not against what the caller says.
-		addr, got := serve(t, []string{"10.255.255.0/24"})
+		addr, got := serve(t, []string{"10.255.255.0/24"}, "x-ssl-client-cert")
 		send(t, addr)
 		assert.Empty(t, got.certCN, "a forged certificate header must not log the caller in")
 		assert.Equal(t, "127.0.0.1", got.clientIP)
@@ -555,12 +556,74 @@ func TestApiListener_ForwardingHeadersTrust(t *testing.T) {
 	})
 
 	t.Run("trusted proxy", func(t *testing.T) {
-		addr, got := serve(t, []string{"127.0.0.1/32"})
+		addr, got := serve(t, []string{"127.0.0.1/32"}, "x-ssl-client-cert")
 		send(t, addr)
 		assert.Equal(t, "victim", got.certCN)
 		assert.Equal(t, "203.0.113.7", got.clientIP)
 		assert.Equal(t, "chosen-by-caller", got.requestID)
 	})
+
+	// The certificate is read only from the header the listener names; the
+	// client's address still comes from the proxy.
+	for _, header := range []string{"x-forwarded-client-cert", "none", ""} {
+		t.Run("trusted proxy naming "+header, func(t *testing.T) {
+			addr, got := serve(t, []string{"127.0.0.1/32"}, header)
+			send(t, addr)
+			assert.Empty(t, got.certCN, "X-SSL-Client-Cert is not the header the listener names")
+			assert.Equal(t, "203.0.113.7", got.clientIP)
+		})
+	}
+}
+
+// A listener refuses a certificate header it cannot use, and reports the one
+// it reads.
+func TestNewApiListener_ProxyClientCertHeader(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	build := func(proxies []string, header, format string) (*ApiListener, error) {
+		return NewApiListener(ApiListenerConfig{
+			Logger: log, Address: "127.0.0.1:0", TLSDisable: true, TrustedProxies: proxies,
+			TrustedProxyClientCertHeader: header, TrustedProxyClientCertFormat: format,
+		}, http.NotFoundHandler())
+	}
+
+	for _, tc := range []struct {
+		proxies        []string
+		header, format string
+		want           string
+	}{
+		{[]string{"10.0.0.0/8"}, "", "", "none"},
+		{[]string{"10.0.0.0/8"}, "none", "", "none"},
+		{[]string{"10.0.0.0/8"}, "NONE", "", "none"},
+		{[]string{"10.0.0.0/8"}, "X-SSL-Client-Cert", "", "x-ssl-client-cert (urlencoded-pem)"},
+		{[]string{"10.0.0.0/8"}, "x-forwarded-client-cert", "", "x-forwarded-client-cert (xfcc)"},
+		{[]string{"10.0.0.0/8"}, "x-client-cert", "urlencoded-pem", "x-client-cert (urlencoded-pem)"},
+		{nil, "", "", "none"},
+	} {
+		ln, err := build(tc.proxies, tc.header, tc.format)
+		require.NoError(t, err, "%q %q", tc.header, tc.format)
+		assert.Equal(t, tc.want, ln.ProxyClientCertHeader())
+	}
+
+	for _, tc := range []struct {
+		proxies        []string
+		header, format string
+		want           string
+	}{
+		{nil, "x-ssl-client-cert", "", "trusted_proxy_client_cert_header requires trusted_proxies"},
+		{nil, "", "xfcc", "trusted_proxy_client_cert_format requires trusted_proxies"},
+		{[]string{"10.0.0.0/8"}, "x-client-cert", "", `trusted_proxy_client_cert_header "x-client-cert" needs trusted_proxy_client_cert_format`},
+		{[]string{"10.0.0.0/8"}, "x-client-cert", "pem", `invalid trusted_proxy_client_cert_format "pem"`},
+		{[]string{"10.0.0.0/8"}, "", "xfcc", "trusted_proxy_client_cert_format requires trusted_proxy_client_cert_header"},
+		{[]string{"10.0.0.0/8"}, "none", "xfcc", `trusted_proxy_client_cert_format cannot be set when trusted_proxy_client_cert_header = "none"`},
+		{[]string{"10.0.0.0/8"}, "None", "urlencoded-pem", `trusted_proxy_client_cert_format cannot be set when trusted_proxy_client_cert_header = "none"`},
+		{[]string{"10.0.0.0/8"}, "x ssl cert", "", `invalid trusted_proxy_client_cert_header "x ssl cert": not a header name`},
+		{[]string{"10.0.0.0/8"}, "X-Forwarded-For", "", `trusted_proxy_client_cert_header "X-Forwarded-For": Warden reads that header for something else`},
+		{[]string{"10.0.0.0/8"}, "x-warden-role", "", "Warden reads that header for something else"},
+	} {
+		_, err := build(tc.proxies, tc.header, tc.format)
+		require.Error(t, err, "%q %q", tc.header, tc.format)
+		assert.Contains(t, err.Error(), tc.want)
+	}
 }
 
 // =============================================================================

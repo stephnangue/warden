@@ -479,7 +479,8 @@ func LoadMTLSClientCA(t *testing.T) (caCertPEM string, caKey *ecdsa.PrivateKey) 
 
 // CertLoginRequestViaMTLS performs a cert auth login via direct mTLS connection.
 // The client cert is presented during the TLS handshake (not via headers).
-// Warden extracts it from r.TLS.PeerCertificates via the TLS fallback.
+// Warden reads it only on a listener without trusted_proxies: pass
+// DirectPort(port).
 func CertLoginRequestViaMTLS(t *testing.T, port int, clientCertPEM, clientKeyPEM string) (int, []byte) {
 	t.Helper()
 	return certLoginRequestViaMTLSOnMount(t, port, "auth/cert", clientCertPEM, clientKeyPEM)
@@ -506,7 +507,8 @@ func CertLoginRequestViaLBPassthrough(t *testing.T, clientCertPEM, clientKeyPEM 
 
 // VaultCertTransparentRequestViaMTLS makes a transparent vault gateway request
 // via direct mTLS connection. The client cert is presented during the TLS
-// handshake and extracted by Warden's TLS fallback.
+// handshake, which Warden reads only on a listener without trusted_proxies:
+// pass DirectPort(port).
 func VaultCertTransparentRequestViaMTLS(t *testing.T, method, vaultPath, role string, port int, clientCertPEM, clientKeyPEM string) (int, []byte) {
 	t.Helper()
 	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)
@@ -515,6 +517,8 @@ func VaultCertTransparentRequestViaMTLS(t *testing.T, method, vaultPath, role st
 }
 
 // IntrospectRolesViaMTLS reads sys/introspect/roles via direct mTLS connection.
+// Warden reads the handshake certificate only on a listener without
+// trusted_proxies: pass DirectPort(port).
 func IntrospectRolesViaMTLS(t *testing.T, port int, clientCertPEM, clientKeyPEM string) (int, []byte) {
 	t.Helper()
 	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)

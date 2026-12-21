@@ -7,9 +7,11 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -39,9 +41,10 @@ type clientCert struct {
 }
 
 // ForwardedClientCert retrieves the client certificate stored in the context
-// by the cert forwarding middleware. The cert may originate from a forwarding
-// header (trusted proxy / LB), the TLS connection state (direct mTLS / LB
-// passthrough), or re-injection by the cluster listener on forwarded requests.
+// by the cert forwarding middleware. The cert may originate from the header
+// a listener names for its trusted proxies, the TLS connection state of a
+// listener without trusted proxies (direct mTLS / LB passthrough), or
+// re-injection by the cluster listener on forwarded requests.
 func ForwardedClientCert(ctx context.Context) *x509.Certificate {
 	cc, _ := ctx.Value(ctxForwardedClientCert).(clientCert)
 	return cc.cert
@@ -74,44 +77,144 @@ var (
 	sslClientCertHeader = http.CanonicalHeaderKey("X-SSL-Client-Cert")
 )
 
+// The formats a forwarded client certificate header carries, as
+// trusted_proxy_client_cert_format names them.
+const (
+	CertFormatXFCC          = "xfcc"           // Envoy's X-Forwarded-Client-Cert
+	CertFormatURLEncodedPEM = "urlencoded-pem" // nginx's $ssl_client_escaped_cert
+)
+
+// CertHeaderNone, as trusted_proxy_client_cert_header, names no header: the
+// listener's trusted proxies forward no client certificate. It is also what
+// an unset value means.
+const CertHeaderNone = "none"
+
+var certDecoders = map[string]func(string) *x509.Certificate{
+	CertFormatXFCC:          parseXFCC,
+	CertFormatURLEncodedPEM: parseURLEncodedPEM,
+}
+
+// otherHeaders are headers Warden reads for something else, or HTTP itself
+// uses for the connection or the message, which a listener cannot also take a
+// certificate from, since it removes that header from every request; so are
+// the headers starting with otherHeaderPrefixes. A source test fails on a
+// header the server reads that is missing here.
+var otherHeaders = []string{
+	"accept", "api-key", "authorization", "connection", "content-encoding", "content-length", "content-type",
+	"cookie", "date", "dpop", "host", "keep-alive", "link", "location", "mcp-method", "mcp-name",
+	"mcp-protocol-version", "private-token", "proxy-authorization", "proxy-connection", "smithy-protocol",
+	"te", "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-query-mode", "x-api-key",
+	"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "x-request-id", "x-vault-token",
+}
+
+// otherHeaderPrefixes start Warden's own headers and the signed headers of
+// the request-signing schemes it verifies and re-signs.
+var otherHeaderPrefixes = []string{"x-warden-", "x-amz-", "x-acs-"}
+
 // CertHeaders is how a listener takes a client certificate a proxy forwards in
 // a request header, and which certificate headers it removes from every
 // request. It is the only reader of those headers. It is built once per
 // listener and never changed, so request goroutines share it without locking.
 type CertHeaders struct {
-	read  []certHeader // tried in order; the first that yields a certificate wins
-	strip []string     // canonical names
+	name    string                         // canonical; "" when no header is read
+	decode  func(string) *x509.Certificate // nil when no header is read
+	strip   []string                       // canonical names
+	display string
 }
 
-// certHeader is one header a certificate is read from, and how its value is
-// decoded.
-type certHeader struct {
-	name   string // canonical
-	decode func(string) *x509.Certificate
-}
-
-// TrustedProxyCertHeaders reads what a trusted proxy forwards:
-// X-Forwarded-Client-Cert first, then X-SSL-Client-Cert.
-func TrustedProxyCertHeaders() CertHeaders {
-	return CertHeaders{
-		read: []certHeader{
-			{name: xfccHeader, decode: parseXFCC},
-			{name: sslClientCertHeader, decode: parseURLEncodedPEM},
-		},
-		strip: []string{xfccHeader, sslClientCertHeader},
+// NewCertHeaders is the header a listener's trusted proxies forward the
+// client certificate in, from trusted_proxy_client_cert_header and
+// trusted_proxy_client_cert_format: the one place that configuration becomes
+// behaviour. An empty header is "none", and reads none. The format may be left
+// out for X-Forwarded-Client-Cert (xfcc) and X-SSL-Client-Cert
+// (urlencoded-pem); another header needs it. Both of those headers, and the
+// named one, are removed from every request.
+func NewCertHeaders(header, format string) (CertHeaders, error) {
+	strip := []string{xfccHeader, sslClientCertHeader}
+	switch {
+	case header == "" && format != "":
+		return CertHeaders{}, errors.New("trusted_proxy_client_cert_format requires trusted_proxy_client_cert_header")
+	case header == "" || strings.EqualFold(header, CertHeaderNone):
+		if format != "" {
+			return CertHeaders{}, fmt.Errorf("trusted_proxy_client_cert_format cannot be set when trusted_proxy_client_cert_header = %q", CertHeaderNone)
+		}
+		return CertHeaders{strip: strip, display: CertHeaderNone}, nil
+	case !validHeaderName(header):
+		return CertHeaders{}, fmt.Errorf("invalid trusted_proxy_client_cert_header %q: not a header name", header)
 	}
+
+	lower := strings.ToLower(header)
+	if slices.Contains(otherHeaders, lower) ||
+		slices.ContainsFunc(otherHeaderPrefixes, func(p string) bool { return strings.HasPrefix(lower, p) }) {
+		return CertHeaders{}, fmt.Errorf("trusted_proxy_client_cert_header %q: Warden reads that header for something else", header)
+	}
+	if format == "" {
+		switch lower {
+		case "x-forwarded-client-cert":
+			format = CertFormatXFCC
+		case "x-ssl-client-cert":
+			format = CertFormatURLEncodedPEM
+		default:
+			return CertHeaders{}, fmt.Errorf("trusted_proxy_client_cert_header %q needs trusted_proxy_client_cert_format: one of: %s, %s",
+				header, CertFormatXFCC, CertFormatURLEncodedPEM)
+		}
+	}
+	decode, ok := certDecoders[format]
+	if !ok {
+		return CertHeaders{}, fmt.Errorf("invalid trusted_proxy_client_cert_format %q: must be one of: %s, %s",
+			format, CertFormatXFCC, CertFormatURLEncodedPEM)
+	}
+
+	name := http.CanonicalHeaderKey(header)
+	if !slices.Contains(strip, name) {
+		strip = append(strip, name)
+	}
+	return CertHeaders{name: name, decode: decode, strip: strip, display: lower + " (" + format + ")"}, nil
 }
+
+// CertHeadersNeedProxies refuses trusted_proxy_client_cert_header or
+// trusted_proxy_client_cert_format on a listener without trusted_proxies,
+// naming the one that is set.
+func CertHeadersNeedProxies(trustedProxies []string, header, format string) error {
+	switch {
+	case len(trustedProxies) > 0:
+		return nil
+	case header != "":
+		return errors.New("trusted_proxy_client_cert_header requires trusted_proxies")
+	case format != "":
+		return errors.New("trusted_proxy_client_cert_format requires trusted_proxies")
+	}
+	return nil
+}
+
+// validHeaderName reports whether s is an HTTP field name: one or more token
+// characters (RFC 9110, section 5.6.2).
+func validHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// String is the header and its format, or "none", for the start-up summary.
+func (c CertHeaders) String() string { return c.display }
 
 // Take returns the certificate h carries, or nil, and removes every
 // certificate header from h, so none reaches an auth method or an upstream.
-// Only the first value of a header is read.
+// A header sent more than once carries no certificate: a proxy that sets it
+// sends it once.
 func (c CertHeaders) Take(h http.Header) *x509.Certificate {
 	var cert *x509.Certificate
-	for _, ch := range c.read {
-		if v := h[ch.name]; len(v) > 0 && v[0] != "" {
-			if cert = ch.decode(v[0]); cert != nil {
-				break
-			}
+	if c.decode != nil {
+		if v := h[c.name]; len(v) == 1 && v[0] != "" {
+			cert = c.decode(v[0])
 		}
 	}
 	c.Strip(h)
@@ -130,8 +233,9 @@ func (c CertHeaders) Strip(h http.Header) {
 // ForwardedCertHandshakeHeader. The format is fixed, so nodes of different
 // versions understand each other.
 var clusterCertHeaders = CertHeaders{
-	read:  []certHeader{{name: sslClientCertHeader, decode: parseURLEncodedPEM}},
-	strip: []string{xfccHeader, sslClientCertHeader},
+	name:   sslClientCertHeader,
+	decode: parseURLEncodedPEM,
+	strip:  []string{xfccHeader, sslClientCertHeader},
 }
 
 // SetClusterClientCert writes ctx's client certificate into h for the active
@@ -265,8 +369,12 @@ func xfccValue(v string) string {
 }
 
 // parseURLEncodedPEM reads a URL-encoded PEM certificate, the form nginx's
-// $ssl_client_escaped_cert gives.
+// $ssl_client_escaped_cert gives. URL-encoded PEM has no comma, so a value
+// with one is two values folded into one line, and carries no certificate.
 func parseURLEncodedPEM(value string) *x509.Certificate {
+	if strings.IndexByte(value, ',') >= 0 {
+		return nil
+	}
 	decoded, err := url.QueryUnescape(value)
 	if err != nil {
 		return nil

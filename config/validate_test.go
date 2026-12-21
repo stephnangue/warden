@@ -476,6 +476,100 @@ listener "tcp" {
 	assert.Zero(t, idle, "an unset field must not manufacture a deadline")
 }
 
+// The header a listener's trusted proxies forward the client certificate in
+// is checked at load, with the same rules the listener applies.
+func TestLoadConfig_ListenerTrustedProxyClientCertHeader(t *testing.T) {
+	listenerWith := func(lines string) string {
+		return minimalConfigHCL + `
+listener "tcp" {
+  address     = ":8540"
+  tls_disable = true
+` + lines + `
+}
+`
+	}
+	const proxies = `  trusted_proxies = ["10.0.0.0/8"]` + "\n"
+	tests := []struct {
+		name    string
+		lines   string
+		wantErr string // substring; "" means expect success
+	}{
+		{name: "unset", lines: proxies},
+		{name: "none", lines: proxies + `  trusted_proxy_client_cert_header = "none"`},
+		{name: "XFCC, format inferred", lines: proxies + `  trusted_proxy_client_cert_header = "x-forwarded-client-cert"`},
+		{name: "X-SSL-Client-Cert, format inferred", lines: proxies + `  trusted_proxy_client_cert_header = "X-SSL-Client-Cert"`},
+		{name: "a known header with another format", lines: proxies + `  trusted_proxy_client_cert_header = "x-forwarded-client-cert"
+  trusted_proxy_client_cert_format = "urlencoded-pem"`},
+		{name: "another header with its format", lines: proxies + `  trusted_proxy_client_cert_header = "x-client-cert"
+  trusted_proxy_client_cert_format = "urlencoded-pem"`},
+		{
+			name:    "a header without trusted_proxies",
+			lines:   `  trusted_proxy_client_cert_header = "x-ssl-client-cert"`,
+			wantErr: "listener[1]: trusted_proxy_client_cert_header requires trusted_proxies",
+		},
+		{
+			name:    "a format without trusted_proxies",
+			lines:   `  trusted_proxy_client_cert_format = "xfcc"`,
+			wantErr: "listener[1]: trusted_proxy_client_cert_format requires trusted_proxies",
+		},
+		{
+			name:    "another header without its format",
+			lines:   proxies + `  trusted_proxy_client_cert_header = "x-client-cert"`,
+			wantErr: `listener[1]: trusted_proxy_client_cert_header "x-client-cert" needs trusted_proxy_client_cert_format: one of: xfcc, urlencoded-pem`,
+		},
+		{
+			name: "an unknown format",
+			lines: proxies + `  trusted_proxy_client_cert_header = "x-client-cert"
+  trusted_proxy_client_cert_format = "pem"`,
+			wantErr: `listener[1]: invalid trusted_proxy_client_cert_format "pem": must be one of: xfcc, urlencoded-pem`,
+		},
+		{
+			name:    "a format without a header",
+			lines:   proxies + `  trusted_proxy_client_cert_format = "xfcc"`,
+			wantErr: "listener[1]: trusted_proxy_client_cert_format requires trusted_proxy_client_cert_header",
+		},
+		{
+			name: "a format with none",
+			lines: proxies + `  trusted_proxy_client_cert_header = "none"
+  trusted_proxy_client_cert_format = "xfcc"`,
+			wantErr: `listener[1]: trusted_proxy_client_cert_format cannot be set when trusted_proxy_client_cert_header = "none"`,
+		},
+		{
+			name:    "not a header name",
+			lines:   proxies + `  trusted_proxy_client_cert_header = "x ssl cert"`,
+			wantErr: `listener[1]: invalid trusted_proxy_client_cert_header "x ssl cert": not a header name`,
+		},
+		{
+			name:    "a header Warden reads for something else",
+			lines:   proxies + `  trusted_proxy_client_cert_header = "x-forwarded-for"`,
+			wantErr: `listener[1]: trusted_proxy_client_cert_header "x-forwarded-for": Warden reads that header for something else`,
+		},
+		{
+			name:    "an X-Warden- header",
+			lines:   proxies + `  trusted_proxy_client_cert_header = "X-Warden-Token"`,
+			wantErr: "Warden reads that header for something else",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadFromHCL(t, listenerWith(tt.lines))
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+
+	// The keys reach the listener block under their HCL names.
+	cfg, err := loadFromHCL(t, listenerWith(proxies+`  trusted_proxy_client_cert_header = "x-client-cert"
+  trusted_proxy_client_cert_format = "urlencoded-pem"`))
+	require.NoError(t, err)
+	assert.Equal(t, "x-client-cert", cfg.Listeners[1].TrustedProxyClientCertHeader)
+	assert.Equal(t, "urlencoded-pem", cfg.Listeners[1].TrustedProxyClientCertFormat)
+}
+
 func TestLoadConfig_ClusterAddrValidation(t *testing.T) {
 	tests := []struct {
 		name    string
