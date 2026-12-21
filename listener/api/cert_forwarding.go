@@ -33,8 +33,9 @@ import (
 //     upstream; the cluster's internal id header is removed, since only a
 //     forwarding node may set it.
 //   - Client certificate: from a trusted proxy, its forwarding headers
-//     (X-Forwarded-Client-Cert or X-SSL-Client-Cert); from anyone else those
-//     headers are stripped. Failing that, the certificate of the TLS
+//     (X-Forwarded-Client-Cert or X-SSL-Client-Cert, which only
+//     listener.CertHeaders reads); from anyone else those headers are
+//     stripped. Failing that, the certificate of the TLS
 //     connection itself — a direct mTLS client, or a load balancer in TLS
 //     passthrough — which Go's TLS stack took from the handshake, so it cannot
 //     be forged through a header. It is recorded as coming from a handshake,
@@ -46,6 +47,7 @@ import (
 //     client's.
 func trustedForwardingMiddleware(trustedProxies []string) func(http.Handler) http.Handler {
 	networks := parseCIDRs(trustedProxies)
+	certs := listener.TrustedProxyCertHeaders()
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,12 +64,12 @@ func trustedForwardingMiddleware(trustedProxies []string) func(http.Handler) htt
 				if ip := forwardedClientIP(r, networks); ip != nil {
 					r.RemoteAddr = withHost(r.RemoteAddr, ip)
 				}
-				if cert := listener.ParseForwardedCert(r); cert != nil {
+				if cert := certs.Take(r.Header); cert != nil {
 					ctx = listener.WithForwardedClientCert(ctx, cert)
 				}
 				requestID = r.Header.Get(middleware.RequestIDHeader)
 			} else {
-				listener.StripCertHeaders(r)
+				certs.Strip(r.Header)
 			}
 			r.Header.Del(listener.ForwardedRequestIDHeader)
 			r.Header.Del(listener.ForwardedCertHandshakeHeader)
