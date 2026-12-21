@@ -619,6 +619,37 @@ func TestParseXFCCHeader(t *testing.T) {
 	if cert != nil {
 		t.Fatal("expected nil cert when hash is not valid hex")
 	}
+
+	// A proxy appends its element to those the request came with: only the
+	// last one, the nearest proxy's, is read.
+	clientPEM, _ := generateTestCert(t, "client-written")
+	earlier := `Cert="` + url.QueryEscape(clientPEM) + `"`
+	last := `Cert="` + encodedPEM + `"`
+	hash := "Hash=" + correctHash
+	for _, tc := range []struct {
+		name, value, wantCN string
+	}{
+		{"the last element's certificate", earlier + "," + hash + ";" + last, "xfcc-parse-test"},
+		{"last element without Cert, starting with By", earlier + ",By=spiffe://proxy;" + hash + `;Subject="CN=proxy"`, ""},
+		{"last element without Cert, starting with Hash", earlier + "," + hash + `;Subject="CN=proxy"`, ""},
+		{"keys in any case", "hash=" + correctHash + ";cert=" + last[len("Cert="):], "xfcc-parse-test"},
+		{"quoted , ; and = in a value", hash + ";" + last + `;Subject="CN=a,O=b;c"`, "xfcc-parse-test"},
+		{"escaped quote in a quoted value", `Subject="CN=\"a,b\"";` + hash + ";" + last, "xfcc-parse-test"},
+		{"a quote left open in an earlier element", earlier + `;Subject="CN=a,` + hash + ";" + last, ""},
+		{"Cert twice in the element", hash + ";" + last + ";" + last, ""},
+		{"Hash twice in the element", hash + ";" + hash + ";" + last, ""},
+		{"a trailing comma", hash + ";" + last + ",", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if cert := parse(tc.value); cert != nil {
+				got = cert.Subject.CommonName
+			}
+			if got != tc.wantCN {
+				t.Fatalf("expected certificate %q, got %q", tc.wantCN, got)
+			}
+		})
+	}
 }
 
 func TestParseSSLClientCertHeader(t *testing.T) {
