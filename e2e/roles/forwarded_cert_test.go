@@ -16,7 +16,8 @@ import (
 // rule pins one, so a certificate with the right CN from the other CA is
 // admitted but not granted, as is one from the pinned CA with another CN. The
 // role is selected with ?role= or X-Warden-Role, and a request selecting none
-// is refused before admission.
+// is refused before admission. The same certificate in
+// X-Forwarded-Client-Cert, a header the listener does not name, is not read.
 func TestForwardedCert_TransparentOperations(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	const (
@@ -73,4 +74,15 @@ func TestForwardedCert_TransparentOperations(t *testing.T) {
 
 	status, body = request(pinned, "", nil)
 	expectRefused(t, "a request selecting no role", status, body, 400, "no role selected")
+
+	// The listener names X-SSL-Client-Cert for its trusted proxies: the same
+	// certificate in X-Forwarded-Client-Cert, from the same trusted address, is
+	// removed unread.
+	status, body = get(t, h.NodeURL(port)+"/v1/"+target, map[string]string{
+		"X-Forwarded-Client-Cert": h.BuildXFCCHeader(pinned),
+		"X-Warden-Namespace":      ns,
+		"X-Warden-Role":           role,
+	})
+	expectRefused(t, "the pinned CA's certificate in X-Forwarded-Client-Cert", status, body, 401,
+		"requires a TLS client certificate and the request presents none")
 }

@@ -109,6 +109,44 @@ func TestLBCertHeaderForwarding(t *testing.T) {
 	}
 }
 
+// TestLBCertInXFCCNotRead verifies that Warden reads only the header the
+// listener names for nginx, X-SSL-Client-Cert, which nginx sets from the
+// handshake. nginx passes a client's own X-Forwarded-Client-Cert on, and
+// Warden removes it unread: the handshake certificate decides the role, and a
+// certificate in X-Forwarded-Client-Cert alone is no credential.
+func TestLBCertInXFCCNotRead(t *testing.T) {
+	h.SkipWithoutLB(t)
+
+	port := h.GetLeaderPort(t)
+	caCertPEM, caKey := h.LoadLBCA(t)
+	h.SetupCertVaultEnvWithCA(t, port, caCertPEM)
+	defer h.TeardownCertVaultEnv(t, port)
+
+	// The role is granted to agent-* certificates; both come from the CA
+	// nginx and the cert mount trust.
+	grantedPEM, grantedKey := h.GenerateClientCert(t, caCertPEM, caKey, "agent-cert-lb-xfcc")
+	otherPEM, otherKey := h.GenerateClientCert(t, caCertPEM, caKey, "lb-not-granted")
+	granted := h.ClientTLSCert(t, grantedPEM, grantedKey)
+	other := h.ClientTLSCert(t, otherPEM, otherKey)
+	u := h.LBNodeURL() + "/v1/vault-cert/role/" + h.CertReaderRole + "/gateway/v1/secret/data/e2e/app-config"
+	xfcc := func(certPEM string) map[string]string {
+		return map[string]string{"X-Forwarded-Client-Cert": h.BuildXFCCHeader(certPEM)}
+	}
+
+	status, body := h.DoLBRequest(t, "GET", u, xfcc(otherPEM), "", &granted)
+	if status != 200 {
+		t.Fatalf("granted handshake certificate with another in XFCC: expected 200, got %d: %s", status, body)
+	}
+	status, body = h.DoLBRequest(t, "GET", u, xfcc(grantedPEM), "", &other)
+	if status != 403 {
+		t.Fatalf("handshake certificate not granted, a granted one in XFCC: expected 403, got %d: %s", status, body)
+	}
+	status, body = h.DoLBRequest(t, "GET", u, xfcc(grantedPEM), "", nil)
+	if status != 401 {
+		t.Fatalf("a granted certificate in XFCC alone: expected 401, got %d: %s", status, body)
+	}
+}
+
 // TestLBKeyProofOnlyCertRefused verifies that a certificate the load balancer
 // forwards in a header is not granted a key_proof_only role: nginx did the
 // handshake, not Warden. The flag takes effect on the next request.
