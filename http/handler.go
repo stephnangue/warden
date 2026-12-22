@@ -29,6 +29,11 @@ const (
 	// the active node before timing out, when not explicitly configured.
 	defaultForwardingTimeout = 60 * time.Second
 
+	// forwardingIdleConns is how many idle connections a standby keeps to
+	// the active node: forwarded requests in flight at once, past this, open
+	// a connection each and close it after, a full handshake every time.
+	forwardingIdleConns = 100
+
 	// sysMCPPath is Warden's own MCP discovery endpoint, served through the
 	// /v1/sys/ catch-all like every system path. It is the one control-plane
 	// path that can answer with an open-ended SSE stream
@@ -221,8 +226,10 @@ func (f *standbyForwarder) getProxy(clusterAddr, redirectAddr string) *httputil.
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: f.forwardingTimeout,
 		IdleConnTimeout:       30 * time.Second,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   10,
+		// The transport reaches one host, the active node, so all its idle
+		// connections may be to it.
+		MaxIdleConns:        forwardingIdleConns,
+		MaxIdleConnsPerHost: forwardingIdleConns,
 	}
 	if f.tlsConfigFunc == nil {
 		f.logger.Error("mTLS is required for request forwarding but no TLS config func was provided")

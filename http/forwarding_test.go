@@ -140,6 +140,22 @@ func TestGetProxy_ValidConfig(t *testing.T) {
 	assert.Equal(t, proxy, proxy2, "should return cached proxy")
 }
 
+// The standby keeps an idle connection to the active node for each of up to
+// forwardingIdleConns requests forwarded at once: its transport reaches no
+// other host, so a lower limit per host would only close connections the next
+// requests reopen, each with a full handshake.
+func TestGetProxy_KeepsItsIdleConnectionsForTheActiveNode(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	cert := &x509.Certificate{}
+	cert.Subject.CommonName = "fw-test"
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{{Leaf: cert}}}
+	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
+	transport, ok := f.getProxy("https://leader:8201", "https://leader:8200").Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.Equal(t, forwardingIdleConns, transport.MaxIdleConns)
+	assert.Equal(t, forwardingIdleConns, transport.MaxIdleConnsPerHost)
+}
+
 func TestGetProxy_CacheInvalidatedOnAddrChange(t *testing.T) {
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	cert := &x509.Certificate{}
@@ -664,9 +680,9 @@ func BenchmarkStandbyForward(b *testing.B) {
 }
 
 // The hop from a standby to the active node over loopback: as the standby
-// builds it, and with each change that would spare a burst of forwarded
-// requests a new handshake per request — a larger idle pool, TLS session
-// resumption, HTTP/2. The active node answers at once, so what is measured is
+// builds it, and with TLS session resumption or HTTP/2, either of which would
+// spare a burst wider than the idle pool a new handshake per request. The
+// active node answers at once, so what is measured is
 // the hop: the standby's proxy, the connections and their protocol, and the
 // handshakes, which cost what the cluster key makes them cost. Allocations are
 // both nodes'.
@@ -688,13 +704,11 @@ func BenchmarkForwardingHop(b *testing.B) {
 	} {
 		for _, workers := range []int{1, 10, 50} {
 			for _, hop := range []struct {
-				name        string
-				idlePerHost int // 0 keeps the standby's
-				resume      bool
-				http2       bool
+				name   string
+				resume bool
+				http2  bool
 			}{
 				{name: "today"},
-				{name: "idle-pool-64", idlePerHost: 64},
 				{name: "tls-resumption", resume: true},
 				{name: "http2", http2: true},
 			} {
@@ -720,9 +734,6 @@ func BenchmarkForwardingHop(b *testing.B) {
 					// The transport is the standby's: only the setting under
 					// test changes, before its first request.
 					transport := proxy.Transport.(*http.Transport)
-					if hop.idlePerHost > 0 {
-						transport.MaxIdleConnsPerHost = hop.idlePerHost
-					}
 					if hop.resume {
 						transport.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(0)
 					}
