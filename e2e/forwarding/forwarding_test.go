@@ -126,6 +126,40 @@ func TestStandbyForwardWithInvalidToken(t *testing.T) {
 	}
 }
 
+// TestStandbyForwardKeepsTheClientAddress sends a gateway request to a
+// standby's listener, which trusts 127.0.0.1 as a proxy, with X-Forwarded-For
+// naming the client. The active node serves and audits it under that client's
+// address, not the standby's nor 127.0.0.1, and the same when the request's
+// Connection header names X-Forwarded-For. DoRequest speaks HTTP/1.1, so that
+// header goes out as written.
+func TestStandbyForwardKeepsTheClientAddress(t *testing.T) {
+	const client = "203.0.113.7"
+	standby := h.GetStandbyPort(t)
+	jwt := h.GetDefaultJWT(t)
+
+	for name, connection := range map[string]string{"no Connection header": "", "Connection names it": "X-Forwarded-For"} {
+		t.Run(name, func(t *testing.T) {
+			probe := h.ProbePath("fwd-client-ip")
+			headers := map[string]string{"Authorization": "Bearer " + jwt, "X-Forwarded-For": client}
+			if connection != "" {
+				headers["Connection"] = connection
+			}
+			status, body := h.DoRequest(t, "GET", fmt.Sprintf("%s/v1/vault/role/e2e-reader/gateway/v1/secret/data/e2e/%s",
+				h.NodeURL(standby), probe), headers, "")
+			if status != 404 {
+				t.Fatalf("expected Vault's 404 for a secret that does not exist, got %d: %s", status, body)
+			}
+
+			// The request and the response entry, both on the active node.
+			for _, e := range h.AwaitAuditEntries(t, h.NodeNumberForPort(h.GetLeaderPort(t)), probe, 2, nil) {
+				if e.Request == nil || e.Request.ClientIP != client {
+					t.Errorf("%s entry: request %+v, want client_ip %q", e.Type, e.Request, client)
+				}
+			}
+		})
+	}
+}
+
 // TestStandbyForwardTimeoutHandling verifies that when the leader is paused (SIGSTOP),
 // forwarded requests from the standby time out (T-020).
 func TestStandbyForwardTimeoutHandling(t *testing.T) {

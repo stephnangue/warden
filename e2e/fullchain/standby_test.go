@@ -92,6 +92,36 @@ func TestStandby_TwoPrincipalChainIsForwarded(t *testing.T) {
 	}
 }
 
+// TestStandby_ConnectionHeaderKeepsTheCertificate drives the same chain at a
+// follower with a Connection header naming every header the follower sets
+// for the leader. Connection makes a header hop-by-hop on the client's own
+// connection only: the follower sets those headers after it removes the ones
+// Connection names, so the agent's certificate, which the follower's listener
+// took off the request, still reaches the leader. chainClient speaks HTTP/1.1
+// — its TLS config is its own, and it does not force HTTP/2 — so the header
+// goes out as written.
+func TestStandby_ConnectionHeaderKeepsTheCertificate(t *testing.T) {
+	ensureEnv(t)
+
+	headers := h.InertDecoyHeaders()
+	headers["Connection"] = "X-SSL-Client-Cert, X-Warden-Forwarded-Cert-Handshake, X-Warden-Request-Id, " +
+		"X-Forwarded-For, X-Forwarded-Host, X-Forwarded-Proto"
+	status, body, _ := h.ChainRequest(t, standbyPort(t), splunkEnv, h.ChainOpts{
+		AgentCertPEM: agentCert(t),
+		Bearer:       h.FullChainUserJWT(t),
+		Role:         splunkEnv.CertRole(),
+		Path:         h.ProbePath("standby-connection"),
+		Headers:      headers,
+	})
+
+	h.AssertChain(t, upstream, status, body, h.ChainWant{
+		Status:        200,
+		Injected:      map[string]string{"Authorization": "Bearer " + splunkKey},
+		Absent:        h.AlwaysAbsent(),
+		UpstreamCalls: 1,
+	})
+}
+
 // TestStandby_UntrustedCertificateIsRefusedAtTheFollower checks that entering
 // through a follower confers no trust: a certificate is still validated against
 // the cert mount's CA, and a request bearing an untrusted one reaches no

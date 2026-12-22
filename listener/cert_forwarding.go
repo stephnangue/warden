@@ -101,7 +101,7 @@ var certDecoders = map[string]func(string) *x509.Certificate{
 // header the server reads that is missing here.
 var otherHeaders = []string{
 	"accept", "api-key", "authorization", "connection", "content-encoding", "content-length", "content-type",
-	"cookie", "date", "dpop", "host", "keep-alive", "link", "location", "mcp-method", "mcp-name",
+	"cookie", "date", "dpop", "forwarded", "host", "keep-alive", "link", "location", "mcp-method", "mcp-name",
 	"mcp-protocol-version", "private-token", "proxy-authorization", "proxy-connection", "smithy-protocol",
 	"te", "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-query-mode", "x-api-key",
 	"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "x-request-id", "x-vault-token",
