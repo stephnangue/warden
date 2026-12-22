@@ -728,6 +728,133 @@ func TestLoadConfigDir_Bootstrap(t *testing.T) {
 	assert.Contains(t, err.Error(), "10-bootstrap.hcl:1")
 }
 
+// The custodian block decodes: its type, its attributes as written, and its
+// badges with their two labels. Which attributes a type takes isn't checked
+// here, and a {{ env }} template is expanded before the block is read.
+func TestLoadConfig_Custodian(t *testing.T) {
+	t.Setenv("WARDEN_TEST_REGION", "eu")
+	cfg, err := loadBootstrap(t, `
+custodian "vault" {
+  auth_method = "token_file"
+  address     = "https://vault.{{ env "WARDEN_TEST_REGION" }}.example.com"
+
+  badge "database" "warden-storage" {
+    auth_role = "warden-storage"
+  }
+  badge "token" "warden-seal" {}
+}
+
+custodian "other" {}
+`)
+	require.NoError(t, err)
+	require.Len(t, cfg.Custodians, 2)
+	c := cfg.Custodians[0]
+	assert.Equal(t, "vault", c.Type)
+	assert.Equal(t, map[string]string{"auth_method": "token_file", "address": "https://vault.eu.example.com"}, c.Attrs)
+	assert.Contains(t, c.DefRange.String(), "warden.hcl:", "positions are kept for findings")
+	require.Len(t, c.Badges, 2)
+	assert.Equal(t, "database", c.Badges[0].Type)
+	assert.Equal(t, "warden-storage", c.Badges[0].Name)
+	assert.Equal(t, map[string]string{"auth_role": "warden-storage"}, c.Badges[0].Attrs)
+	assert.Equal(t, "warden-seal", c.Badges[1].Name)
+	assert.Empty(t, c.Badges[1].Attrs)
+	assert.Equal(t, "other", cfg.Custodians[1].Type)
+
+	cfg, err = loadBootstrap(t, "")
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Custodians, "no block")
+}
+
+// The block is strict, as the bootstrap block is: what the rest of the config
+// would drop with a warning is an error here.
+func TestLoadConfig_CustodianStrict(t *testing.T) {
+	custodian := func(body string) string { return "custodian \"vault\" {\n" + body + "\n}\n" }
+	badge := func(name string) string { return custodian(fmt.Sprintf("badge \"token\" %q {}", name)) }
+	const reference = "want the value itself: the block holds no secret, and takes no file:// or env:// reference."
+	for name, tc := range map[string]struct{ block, want string }{
+		"a custodian without a type":  {"custodian {}\n", `A custodian block takes one label, its type`},
+		"a custodian with two labels": {"custodian \"vault\" \"main\" {}\n", `A custodian block takes one label, its type`},
+		"a badge without a name":      {custodian(`badge "token" {}`), `A badge block takes two labels, its type and its name`},
+		"a badge with three labels":   {custodian(`badge "token" "a" "b" {}`), `A badge block takes two labels, its type and its name`},
+		"a badge at the top level":    {"badge \"token\" \"warden-seal\" {}\n", "A badge block goes inside the custodian block that issues it."},
+		"another block in a custodian": {custodian(`bagde "token" "x" {}`),
+			`custodian "vault": a "bagde" block is not expected here; it holds badge blocks only.`},
+		"a block in a badge": {custodian("badge \"token\" \"x\" {\n  tls {}\n}"),
+			`custodian "vault": badge "token" "x": a "tls" block is not expected here; it holds no block.`},
+		"a number":                {custodian(`address = 1`), `custodian "vault": address: want a string.`},
+		"a null":                  {custodian(`address = null`), `custodian "vault": address: want a string.`},
+		"a list in a badge":       {custodian("badge \"token\" \"x\" {\n  auth_role = [\"a\"]\n}"), `custodian "vault": badge "token" "x": auth_role: want a string.`},
+		"a template expression":   {custodian(`address = "${x}"`), "Variables not allowed"},
+		"a function call":         {custodian(`address = upper("x")`), "Functions may not be called here"},
+		"an env reference":        {custodian(`address = "env://VAULT_ADDR"`), `custodian "vault": address: ` + reference},
+		"a file reference":        {custodian("badge \"token\" \"x\" {\n  auth_role = \"file:///role\"\n}"), `badge "token" "x": auth_role: ` + reference},
+		"an empty badge name":     {badge(""), "a badge's name is lower-case letters"},
+		"an upper-case name":      {badge("Warden"), "a badge's name is lower-case letters"},
+		"an underscore in a name": {badge("warden_seal"), "a badge's name is lower-case letters"},
+		"a double hyphen":         {badge("warden--seal"), "a badge's name is lower-case letters"},
+		"a trailing hyphen":       {badge("warden-"), "a badge's name is lower-case letters"},
+		"a name with a newline":   {badge("warden\n"), "a badge's name is lower-case letters"},
+		"a name too long":         {badge(strings.Repeat("a", 64)), "at most 63 characters"},
+		"two custodians of a type": {"custodian \"vault\" {}\ncustodian \"vault\" {}\n",
+			`custodian "vault": declared twice, at `},
+		"two badges of a name": {custodian("badge \"token\" \"x\" {}\nbadge \"kv\" \"x\" {}"),
+			`two badges are named "x", at `},
+		"a badge name in two custodians": {custodian(`badge "token" "x" {}`) + "custodian \"other\" {\n  badge \"token\" \"x\" {}\n}\n",
+			`two badges are named "x", at `},
+	} {
+		_, err := loadBootstrap(t, tc.block)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), tc.want, name)
+	}
+
+	_, err := loadBootstrap(t, badge(strings.Repeat("a", 63)))
+	require.NoError(t, err, "the longest name")
+}
+
+// A near-miss of the block's name, or the block written as an attribute, is an
+// error, as for the bootstrap block.
+func TestLoadConfig_CustodianNearMiss(t *testing.T) {
+	for _, name := range []string{"custodain", "custodan", "Custodian", "custodians"} {
+		_, err := loadBootstrap(t, name+" \"vault\" {}\n")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), fmt.Sprintf(`Unknown block %q`, name), name)
+		assert.Contains(t, err.Error(), `Did you mean "custodian"?`, name)
+	}
+	_, err := loadBootstrap(t, "custodian = { address = \"x\" }\n")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `Unknown attribute "custodian"`)
+	assert.Contains(t, err.Error(), `Did you mean the block custodian "<type>" { ... }, with no "="?`)
+}
+
+// In a config directory a custodian doesn't replace an earlier file's: two of
+// one type are an error, and so is a badge name used in two files. Custodians
+// of two types are both kept.
+func TestLoadConfigDir_Custodian(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "00-base.hcl", bootstrapBase)
+	writeFile(t, dir, "10-custodian.hcl", "custodian \"vault\" {\n  badge \"token\" \"warden-seal\" {}\n}\n")
+	writeFile(t, dir, "20-other.hcl", "custodian \"other\" {}\n")
+	cfg, err := LoadConfigDir(dir)
+	require.NoError(t, err)
+	require.Len(t, cfg.Custodians, 2)
+	assert.Equal(t, "vault", cfg.Custodians[0].Type)
+	assert.Equal(t, "other", cfg.Custodians[1].Type)
+
+	writeFile(t, dir, "20-other.hcl", "custodian \"other\" {\n  badge \"kv\" \"warden-seal\" {}\n}\n")
+	_, err = LoadConfigDir(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `two badges are named "warden-seal"`)
+	assert.Contains(t, err.Error(), "10-custodian.hcl:2")
+	assert.Contains(t, err.Error(), "20-other.hcl:2")
+
+	writeFile(t, dir, "20-other.hcl", "custodian \"vault\" {}\n")
+	_, err = LoadConfigDir(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `custodian "vault": declared twice`)
+	assert.Contains(t, err.Error(), "10-custodian.hcl:1")
+	assert.Contains(t, err.Error(), "20-other.hcl:1")
+}
+
 // The storage URL may be a reference, resolved when the backend's config is
 // built; any other value reaches the backend byte for byte, and no error
 // holds the URL.

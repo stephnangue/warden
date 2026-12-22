@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"maps"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 	authhelper "github.com/stephnangue/warden/auth/helper"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core"
+	"github.com/stephnangue/warden/internal/badge"
 	log "github.com/stephnangue/warden/logger"
 	wardenlogical "github.com/stephnangue/warden/logical"
 )
@@ -872,6 +874,68 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	out.Reset()
 	require.NoError(t, validateConfig(conf, &out))
 	assert.Contains(t, out.String(), `warning: signer "transit": token: env PF_SIGNER_NOT_IN_CI: not set; it is resolved at start`)
+}
+
+// testCustodian is a custodian type that issues token badges, and whose local
+// checks fail with checkErr when it is set.
+type testCustodian struct{ checkErr error }
+
+func (c testCustodian) Issues() []badge.Type { return []badge.Type{badge.TypeToken} }
+func (c testCustodian) NewCustodian(map[string]string) (badge.Custodian, error) {
+	return c, nil
+}
+func (c testCustodian) Check(context.Context) error { return c.checkErr }
+func (c testCustodian) NewBadge(typ badge.Type, name string, _ map[string]string) (badge.Badge, error) {
+	return testBadge{typ, name}, nil
+}
+
+type testBadge struct {
+	typ  badge.Type
+	name string
+}
+
+func (b testBadge) Type() badge.Type { return b.typ }
+func (b testBadge) Name() string     { return b.name }
+
+// -validate-config checks the custodians and their badges: each finding is an
+// error of its own, and what is only on the server a warning.
+func TestValidateConfig_Custodians(t *testing.T) {
+	savedTypes, savedConsumers := custodianTypes, badgeConsumers
+	t.Cleanup(func() { custodianTypes, badgeConsumers = savedTypes, savedConsumers })
+
+	validate := func(blocks string) (string, error) {
+		path := filepath.Join(t.TempDir(), "warden.hcl")
+		require.NoError(t, os.WriteFile(path, []byte(preflightBase+`seal "static" {
+  current_key_id = "k1"
+  current_key    = "file:///k"
+}
+`+blocks), 0o600))
+		conf, err := config.LoadConfig(path)
+		require.NoError(t, err)
+		var out bytes.Buffer
+		err = validateConfig(conf, &out)
+		return out.String(), err
+	}
+
+	custodianTypes = map[string]badge.CustodianType{"test": testCustodian{}}
+	out, err := validate("custodian \"aws\" {}\ncustodian \"tset\" {}\n")
+	require.EqualError(t, err, "the config is not valid: 2 errors, printed above")
+	assert.Contains(t, out, `custodian "aws": this custodian type is reserved for a later release; this release has: test`)
+	assert.Contains(t, out, `custodian "tset": unknown custodian type; this release has: test`)
+	assert.Equal(t, 2, strings.Count(out, "error: "))
+
+	const block = "custodian \"test\" {\n  badge \"token\" \"warden-seal\" {}\n}\n"
+	out, err = validate(block)
+	require.NoError(t, err)
+	assert.NotContains(t, out, "nothing names it", "no block of the config takes a token badge")
+
+	badgeConsumers = map[string][]badge.Type{"seal.transit": {badge.TypeToken}}
+	custodianTypes["test"] = testCustodian{checkErr: errors.New("token_file: no such file")}
+	out, err = validate(block)
+	require.NoError(t, err, "CI holds no token file")
+	assert.Contains(t, out, `custodian "test": badge "token" "warden-seal": nothing names it`)
+	assert.Contains(t, out, `custodian "test": token_file: no such file; it is checked again at start`)
+	assert.Equal(t, 0, strings.Count(out, "error: "))
 }
 
 // The seal -validate-config reads is the one setSeal would build: Shamir

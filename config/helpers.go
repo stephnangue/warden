@@ -10,6 +10,9 @@ func (c *Config) GetStorage() *StorageBlock {
 // are replaced wholesale when src defines them — there is no per-field
 // merge inside a block, which matches how operators typically split
 // secret vs non-secret HCL (one file owns each block entirely).
+//
+// Custodians are the exception: every file's are kept, and validateConfig
+// refuses two of one type.
 func mergeConfig(dst, src *Config) {
 	if src.LogLevel != "" {
 		dst.LogLevel = src.LogLevel
@@ -47,6 +50,7 @@ func mergeConfig(dst, src *Config) {
 	if src.Bootstrap != nil {
 		dst.Bootstrap = src.Bootstrap
 	}
+	dst.Custodians = append(dst.Custodians, src.Custodians...)
 	if src.APIAddr != "" {
 		dst.APIAddr = src.APIAddr
 	}

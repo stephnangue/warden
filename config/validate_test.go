@@ -874,6 +874,13 @@ func TestMergeConfig(t *testing.T) {
 		assert.Equal(t, ":8400", base.Listeners[0].Address)
 	})
 
+	t.Run("custodians of both are kept", func(t *testing.T) {
+		base := &Config{Custodians: []CustodianBlock{{Type: "vault"}}}
+		mergeConfig(base, &Config{Custodians: []CustodianBlock{{Type: "vault"}, {Type: "other"}}})
+		assert.Len(t, base.Custodians, 3, "validateConfig refuses the second of a type")
+		assert.Error(t, validateCustodians(base.Custodians))
+	})
+
 	t.Run("seals slice replaces wholesale", func(t *testing.T) {
 		base := &Config{Seals: []KMS{{Type: "static"}}}
 		overlay := &Config{Seals: []KMS{{Type: "transit"}, {Type: "static"}}}
