@@ -19,6 +19,7 @@ import (
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/helper/selector"
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -873,7 +874,9 @@ func (p *preflight) keyChannel(pa *preflightAuth, where string, rng hcl.Range) {
 // handshake checks that a certificate admitted through the auto_auth_path
 // cert mount reaches Warden in a TLS handshake, the only way it proves its
 // key. warden-root needs that proof: without it, a group granting it is an
-// error. The other operator roles don't: it is a warning.
+// error. The other operator roles don't: it is a warning, which says whether
+// the certificate reaches Warden in a trusted proxy's header instead, or in
+// no way at all.
 func (p *preflight) handshake(pa *preflightAuth) {
 	where := fmt.Sprintf("bootstrap: auth %q", pa.block.Path)
 	listenerCAs, spiffe, handshake, unreadable := listenerCAs(p.in.Listeners)
@@ -899,11 +902,25 @@ func (p *preflight) handshake(pa *preflightAuth) {
 	case pa.rootGrant && len(missing) > 0:
 		p.errorf(pa.block.DefRange, "%s: %s is granted through it, and the anchor %s is in no listener's tls_client_ca_file: "+
 			"such a certificate fails in the handshake", where, builtinRootRole, missing[0])
-	case !pa.rootGrant && (!handshake || len(missing) > 0):
+	case !pa.rootGrant && (!handshake || len(missing) > 0) && proxyCertHeader(p.in.Listeners):
 		p.warnf(pa.block.DefRange, "%s: the certificate proves no key: no listener takes it in a TLS handshake, or its anchor "+
 			"is in no listener's tls_client_ca_file, so it reaches Warden only in a trusted proxy's "+
 			"trusted_proxy_client_cert_header; it holds the operator roles without key proof", where)
+	case !pa.rootGrant && (!handshake || len(missing) > 0):
+		p.warnf(pa.block.DefRange, "%s: the certificate reaches Warden in no way: no listener takes it in a TLS handshake, "+
+			"or its anchor is in no listener's tls_client_ca_file, and no listener with trusted_proxies names a "+
+			"trusted_proxy_client_cert_header; no one holding it is admitted through this mount", where)
 	}
+}
+
+// proxyCertHeader reports whether some listener takes a certificate a trusted
+// proxy forwards: it has trusted_proxies and a trusted_proxy_client_cert_header
+// other than "none".
+func proxyCertHeader(listeners []config.ListenerBlock) bool {
+	return slices.ContainsFunc(listeners, func(l config.ListenerBlock) bool {
+		certs, err := listener.NewCertHeaders(l.TrustedProxyClientCertHeader, l.TrustedProxyClientCertFormat)
+		return err == nil && certs.Reads() && len(l.TrustedProxies) > 0
+	})
 }
 
 // listenerCAs returns the certificates of every listener's

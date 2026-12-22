@@ -206,6 +206,9 @@ func validHeaderName(s string) bool {
 // String is the header and its format, or "none", for the start-up summary.
 func (c CertHeaders) String() string { return c.display }
 
+// Reads reports whether a header is read: false for "none".
+func (c CertHeaders) Reads() bool { return c.decode != nil }
+
 // Take returns the certificate h carries, or nil, and removes every
 // certificate header from h, so none reaches an auth method or an upstream.
 // A header sent more than once carries no certificate: a proxy that sets it

@@ -620,8 +620,31 @@ func TestPreflight_CertHandshake(t *testing.T) {
 	errs, _ = errsOf(listener(`tls_client_ca_file = "`+link+`"`) + block("warden-root"))
 	assert.Empty(t, errs, "the listener names the anchor's file by another path")
 
-	_, warnings := errsOf(listener(`trusted_proxies = ["10.0.0.0/8"]`+"\n  tls_disable = true") + block("warden-admin"))
-	assert.True(t, slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "the certificate proves no key") }), "%q", warnings)
+	// Without warden-root, a certificate no handshake takes reaches Warden
+	// only in the header a trusted proxy forwards it in: with no listener
+	// naming one, in no way.
+	has := func(ws []string, want string) bool {
+		return slices.ContainsFunc(ws, func(w string) bool { return strings.Contains(w, want) })
+	}
+	const viaHeader, noWay = "the certificate proves no key", "the certificate reaches Warden in no way"
+	proxied := func(attrs string) string {
+		return listener(`trusted_proxies = ["10.0.0.0/8"]` + "\n  tls_disable = true\n  " + attrs)
+	}
+	for name, tc := range map[string]struct{ listeners, want, not string }{
+		"a header":  {proxied(`trusted_proxy_client_cert_header = "x-ssl-client-cert"`), viaHeader, noWay},
+		"no header": {proxied(""), noWay, viaHeader},
+		"none":      {proxied(`trusted_proxy_client_cert_header = "none"`), noWay, viaHeader},
+		"no anchor": {listener(`tls_client_ca_file = "`+otherPEMPath+`"`) + proxied(""), noWay, viaHeader},
+		"no anchor, a header": {listener(`tls_client_ca_file = "`+otherPEMPath+`"`) +
+			proxied(`trusted_proxy_client_cert_header = "x-ssl-client-cert"`), viaHeader, noWay},
+	} {
+		errs, warnings := errsOf(tc.listeners + block("warden-admin"))
+		assert.Empty(t, errs, name)
+		assert.True(t, has(warnings, tc.want), "%s: %q", name, warnings)
+		assert.False(t, has(warnings, tc.not), "%s: %q", name, warnings)
+	}
+	_, warnings := errsOf(listener(`tls_client_ca_file = "`+link+`"`) + block("warden-admin"))
+	assert.False(t, has(warnings, viaHeader) || has(warnings, noWay), "a listener takes it in the handshake: %q", warnings)
 
 	// -validate-config, in a CI job without the listener's files: whether
 	// the anchor is in them waits for the start.
