@@ -40,6 +40,7 @@ import (
 	wardenseal "github.com/stephnangue/warden/core/seal"
 	wardenhttp "github.com/stephnangue/warden/http"
 	"github.com/stephnangue/warden/internal/badge"
+	vaultbadge "github.com/stephnangue/warden/internal/badge/vault"
 	"github.com/stephnangue/warden/internal/configutil"
 	"github.com/stephnangue/warden/internal/playground"
 	"github.com/stephnangue/warden/listener"
@@ -265,7 +266,9 @@ Usage: warden server [options]
 	}
 
 	// custodianTypes are the types a custodian block may have.
-	custodianTypes = map[string]badge.CustodianType{}
+	custodianTypes = map[string]badge.CustodianType{
+		"vault": vaultbadge.CustodianType{},
+	}
 
 	// badgeConsumers are the blocks of the config that may name a badge, as
 	// "<block>.<type>", and the badge types each takes.
@@ -507,7 +510,7 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Before the seal and the storage, which sign in with a badge: a custodian
 	// that can't work stops the start before either is touched.
-	badges, err := buildBadges(conf)
+	badges, err := buildBadges(conf, logger.WithSystem("badge"))
 	if err != nil {
 		return err
 	}
@@ -517,6 +520,9 @@ func run(cmd *cobra.Command, args []string) error {
 	if err := badges.Check(cmd.Context()); err != nil {
 		return err
 	}
+	// Deferred before the storage's and the seals' own, so it runs after them:
+	// they may use a badge until they are closed.
+	defer badges.Forget()
 
 	// The signer's token is read when a node becomes active, so a later edit
 	// of its file is picked up; it must resolve on every node at start, as
@@ -899,10 +905,10 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 }
 
 // buildBadges builds the custodians conf declares, and their badges. It does
-// no I/O: -validate-config calls it too.
-func buildBadges(conf *config.Config) (*badge.Set, error) {
+// no I/O: -validate-config calls it too, with no logger.
+func buildBadges(conf *config.Config, logger *log.GatedLogger) (*badge.Set, error) {
 	// No block takes a badge yet, so there is no use to hand over.
-	return badge.NewSet(conf.Custodians, nil, custodianTypes)
+	return badge.NewSet(conf.Custodians, nil, custodianTypes, badge.Options{Log: logger})
 }
 
 // badgeWarnings returns the warnings of badges, given the badge types that
@@ -1022,7 +1028,7 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 			fmt.Fprintf(out, "warning: %v; it is resolved at start\n", err)
 		}
 	}
-	badges, err := buildBadges(conf)
+	badges, err := buildBadges(conf, nil)
 	if err != nil {
 		for _, e := range joinedErrors(err) {
 			errs++
