@@ -65,7 +65,7 @@ func TestCertForwardingMiddleware_TrustedProxyWithXSSLClientCert(t *testing.T) {
 	encodedPEM := url.QueryEscape(certPEM)
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "127.0.0.1/32"), certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -99,7 +99,7 @@ func TestCertForwardingMiddleware_TrustedProxyWithXFCC(t *testing.T) {
 	xfcc := "Hash=" + certHash + ";Cert=" + encodedPEM + ";Subject=\"CN=xfcc-client\""
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "x-forwarded-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, "x-forwarded-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -126,7 +126,7 @@ func TestCertForwardingMiddleware_UntrustedProxyStripsHeaders(t *testing.T) {
 	encodedPEM := url.QueryEscape(certPEM)
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "x-ssl-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -157,7 +157,7 @@ func TestCertForwardingMiddleware_NoTrustedProxies(t *testing.T) {
 	certPEM, _ := generateTestCert(t, "no-proxy-client")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware(nil, certHeaders(t, "", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t), certHeaders(t, "", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -178,7 +178,7 @@ func TestCertForwardingMiddleware_NoTrustedProxies(t *testing.T) {
 
 func TestCertForwardingMiddleware_TrustedProxyNoCertHeader(t *testing.T) {
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "127.0.0.1/32"), certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -233,7 +233,7 @@ func TestTrustedForwardingMiddleware_ClientIP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "", ""))(
+			handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, "", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.RemoteAddr }))
 			req := httptest.NewRequest("GET", "/test", nil)
 			req.RemoteAddr = tc.peer
@@ -263,7 +263,7 @@ func TestTrustedForwardingMiddleware_RequestIDHygiene(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var id, internal string
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "", ""))(
+			handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, "", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					id = middleware.GetReqID(r.Context())
 					internal = r.Header.Get(listener.ForwardedRequestIDHeader)
@@ -300,7 +300,7 @@ func TestTrustedForwardingMiddleware_RequestID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var id, header string
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "", ""))(
+			handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, "", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					id = middleware.GetReqID(r.Context())
 					header = r.Header.Get("X-Request-Id")
@@ -323,59 +323,54 @@ func TestTrustedForwardingMiddleware_RequestID(t *testing.T) {
 	}
 }
 
-func TestParseCIDRs(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    []string
-		expected int
-	}{
-		{"single CIDR", []string{"10.0.0.0/8"}, 1},
-		{"multiple CIDRs", []string{"10.0.0.0/8", "172.16.0.0/12"}, 2},
-		{"bare IP converted to /32", []string{"192.168.1.1"}, 1},
-		{"IPv4-mapped bare IP", []string{"::ffff:10.0.0.5"}, 1},
-		{"empty", nil, 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			result := parseCIDRs(tc.input)
-			if len(result) != tc.expected {
-				t.Fatalf("expected %d networks, got %d", tc.expected, len(result))
-			}
-			// Every bare address must match itself, including the
-			// IPv4-mapped form, which once parsed as ::/32.
-			for _, in := range tc.input {
-				if ip := net.ParseIP(in); ip != nil && !isTrustedProxy(ip, result) {
-					t.Fatalf("%s does not match its own network %v", in, result)
-				}
-			}
-		})
-	}
-}
-
-func TestValidateCIDRs(t *testing.T) {
+// trusted_proxies entries are CIDR ranges or bare addresses; anything else is
+// refused, every such entry named.
+func TestNewTrustedProxies(t *testing.T) {
 	tests := []struct {
 		name    string
 		input   []string
-		wantErr bool
+		match   []string // addresses the entries must contain
+		miss    []string // addresses they must not
+		wantErr string
 	}{
-		{"valid CIDR", []string{"10.0.0.0/8"}, false},
-		{"valid bare IP", []string{"192.168.1.1"}, false},
-		{"valid mixed", []string{"10.0.0.0/8", "127.0.0.1"}, false},
-		{"empty", nil, false},
-		{"invalid entry", []string{"not-a-cidr"}, true},
-		{"mixed valid and invalid", []string{"10.0.0.0/8", "garbage", "127.0.0.1"}, true},
-		{"multiple invalid", []string{"foo", "bar"}, true},
+		{name: "single CIDR", input: []string{"10.0.0.0/8"}, match: []string{"10.1.2.3"}, miss: []string{"11.0.0.1"}},
+		{name: "multiple CIDRs", input: []string{"10.0.0.0/8", "172.16.0.0/12"}, match: []string{"10.0.0.1", "172.20.0.1"}, miss: []string{"192.168.0.1"}},
+		{name: "a CIDR with host bits", input: []string{"10.0.0.5/8"}, match: []string{"10.9.9.9"}},
+		{name: "bare IPv4 address, itself alone", input: []string{"192.168.1.1"}, match: []string{"192.168.1.1"}, miss: []string{"192.168.1.2"}},
+		{name: "IPv4-mapped bare address", input: []string{"::ffff:10.0.0.5"}, match: []string{"10.0.0.5", "::ffff:10.0.0.5"}, miss: []string{"::1", "10.0.0.6"}},
+		{name: "bare IPv6 address, itself alone", input: []string{"2001:db8::7"}, match: []string{"2001:db8::7"}, miss: []string{"2001:db8::8"}},
+		{name: "valid mixed", input: []string{"10.0.0.0/8", "127.0.0.1"}, match: []string{"127.0.0.1"}},
+		{name: "empty", input: nil, miss: []string{"127.0.0.1"}},
+		{name: "invalid entry", input: []string{"not-a-cidr"}, wantErr: "invalid trusted_proxies entries: [not-a-cidr]"},
+		{name: "an empty string", input: []string{""}, wantErr: "invalid trusted_proxies entries: []"},
+		{name: "mixed valid and invalid", input: []string{"10.0.0.0/8", "garbage", "127.0.0.1"}, wantErr: "invalid trusted_proxies entries: [garbage]"},
+		{name: "multiple invalid", input: []string{"foo", "bar"}, wantErr: "invalid trusted_proxies entries: [foo bar]"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateCIDRs(tc.input)
-			if tc.wantErr && err == nil {
-				t.Fatal("expected error, got nil")
+			proxies, err := listener.NewTrustedProxies(tc.input)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("expected error %q, got %v", tc.wantErr, err)
+				}
+				return
 			}
-			if !tc.wantErr && err != nil {
+			if err != nil {
 				t.Fatalf("expected no error, got: %v", err)
+			}
+			if proxies.Empty() != (len(tc.input) == 0) {
+				t.Fatalf("Empty() = %v for %v", proxies.Empty(), tc.input)
+			}
+			for _, a := range tc.match {
+				if !proxies.Contains(net.ParseIP(a)) {
+					t.Errorf("%v does not contain %s", tc.input, a)
+				}
+			}
+			for _, a := range tc.miss {
+				if proxies.Contains(net.ParseIP(a)) {
+					t.Errorf("%v contains %s", tc.input, a)
+				}
 			}
 		})
 	}
@@ -411,7 +406,7 @@ func TestCertForwardingMiddleware_Handshake_NoProxies(t *testing.T) {
 	_, tlsCert := generateTestCert(t, "direct-tls-client")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware(nil, certHeaders(t, "", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t), certHeaders(t, "", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -443,7 +438,7 @@ func TestCertForwardingMiddleware_TrustedProxyTLSIsNotTheClients(t *testing.T) {
 	for _, header := range []string{"", "none", "x-ssl-client-cert"} {
 		t.Run("header="+header, func(t *testing.T) {
 			var extractedCert *x509.Certificate
-			handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, header, ""))(
+			handler := trustedForwardingMiddleware(trustedProxies(t, "127.0.0.1/32"), certHeaders(t, header, ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					extractedCert = listener.ForwardedClientCert(r.Context())
 					w.WriteHeader(http.StatusOK)
@@ -524,7 +519,7 @@ func TestCertForwardingMiddleware_NamedHeader(t *testing.T) {
 				var gotCN string
 				var gotHandshake bool
 				var left []string
-				handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, tc.header, tc.format))(
+				handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, tc.header, tc.format))(
 					http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						if cert := listener.ForwardedClientCert(r.Context()); cert != nil {
 							gotCN = cert.Subject.CommonName
@@ -574,7 +569,7 @@ func TestCertForwardingMiddleware_HeaderWinsOverTLS(t *testing.T) {
 	_, tlsCert := generateTestCert(t, "tls-cert")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "127.0.0.1/32"), certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -603,7 +598,7 @@ func TestCertForwardingMiddleware_Handshake_UntrustedPeerHeadersStripped(t *test
 	_, tlsCert := generateTestCert(t, "untrusted-tls-client")
 
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(t, "x-ssl-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "10.0.0.0/8"), certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -631,7 +626,7 @@ func TestCertForwardingMiddleware_Handshake_UntrustedPeerHeadersStripped(t *test
 
 func TestCertForwardingMiddleware_NoCertAnywhere(t *testing.T) {
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t, "127.0.0.1/32"), certHeaders(t, "x-ssl-client-cert", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -652,7 +647,7 @@ func TestCertForwardingMiddleware_NoCertAnywhere(t *testing.T) {
 
 func TestCertForwardingMiddleware_TLSWithEmptyPeerCerts(t *testing.T) {
 	var extractedCert *x509.Certificate
-	handler := trustedForwardingMiddleware(nil, certHeaders(t, "", ""))(
+	handler := trustedForwardingMiddleware(trustedProxies(t), certHeaders(t, "", ""))(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			extractedCert = listener.ForwardedClientCert(r.Context())
 			w.WriteHeader(http.StatusOK)
@@ -682,6 +677,16 @@ func certHeaders(t testing.TB, header, format string) listener.CertHeaders {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// trustedProxies is the listener's trusted_proxies, as entries configure it.
+func trustedProxies(t testing.TB, entries ...string) listener.TrustedProxies {
+	t.Helper()
+	p, err := listener.NewTrustedProxies(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 // takeForwardedCert is the certificate a trusted proxy forwards in header, as
@@ -1071,7 +1076,7 @@ func TestCertForwardingMiddleware_HandshakeProvenance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotCN, gotMarker string
 			var gotHandshake bool
-			handler := trustedForwardingMiddleware([]string{"127.0.0.1/32"}, certHeaders(t, "x-ssl-client-cert", ""))(
+			handler := trustedForwardingMiddleware(trustedProxies(t, "127.0.0.1/32"), certHeaders(t, "x-ssl-client-cert", ""))(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if cert := listener.ForwardedClientCert(r.Context()); cert != nil {
 						gotCN = cert.Subject.CommonName
@@ -1121,7 +1126,7 @@ func BenchmarkTrustedForwardingMiddleware(b *testing.B) {
 		{"trusted, X-Forwarded-Client-Cert", "x-forwarded-client-cert", "10.0.0.5:4000", "X-Forwarded-Client-Cert", "Cert=" + encodedPEM},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
-			handler := trustedForwardingMiddleware([]string{"10.0.0.0/8"}, certHeaders(b, bc.named, ""))(
+			handler := trustedForwardingMiddleware(trustedProxies(b, "10.0.0.0/8"), certHeaders(b, bc.named, ""))(
 				http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 			req := httptest.NewRequest(http.MethodGet, "/v1/sys/health", nil)
 			req.Header.Set("X-Forwarded-For", "203.0.113.7")

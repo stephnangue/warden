@@ -542,7 +542,7 @@ type ListenerBlock struct {
 	TLSClientCAFile      string   `hcl:"tls_client_ca_file,optional"`
 	TLSDisable           bool     `hcl:"tls_disable,optional"`             // default false => TLS on; requires tls_cert_file + tls_key_file
 	TLSRequireClientCert *bool    `hcl:"tls_require_client_cert,optional"` // nil = default (true when tls_client_ca_file set)
-	TrustedProxies       []string `hcl:"trusted_proxies,optional"`         // CIDR ranges of proxies whose forwarding headers are believed
+	TrustedProxies       []string `hcl:"trusted_proxies,optional"`         // proxies whose forwarding headers are believed (see listener.NewTrustedProxies)
 
 	// The header the trusted proxies forward the client certificate in, and
 	// its format: xfcc or urlencoded-pem, inferred for
@@ -820,6 +820,9 @@ func validateConfig(config *Config) error {
 			}
 		}
 
+		if _, err := listener.NewTrustedProxies(ln.TrustedProxies); err != nil {
+			return fmt.Errorf("listener[%d]: %w", i, err)
+		}
 		if err := listener.CertHeadersNeedProxies(ln.TrustedProxies, ln.TrustedProxyClientCertHeader, ln.TrustedProxyClientCertFormat); err != nil {
 			return fmt.Errorf("listener[%d]: %w", i, err)
 		}

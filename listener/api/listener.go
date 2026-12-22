@@ -47,7 +47,7 @@ type ApiListenerConfig struct {
 	TLSClientCAFile      string
 	TLSDisable           bool     // default false => TLS on; requires TLSCertFile + TLSKeyFile
 	TLSRequireClientCert *bool    // nil = default (true when TLSClientCAFile set)
-	TrustedProxies       []string // CIDR ranges of proxies whose forwarding headers are believed
+	TrustedProxies       []string // proxies whose forwarding headers are believed (see listener.NewTrustedProxies)
 
 	// TrustedProxyClientCertHeader and TrustedProxyClientCertFormat name the
 	// header a trusted proxy forwards the client certificate in, and its
@@ -80,8 +80,8 @@ type ApiListenerConfig struct {
 }
 
 func NewApiListener(cfg ApiListenerConfig, httpHandler http.Handler) (*ApiListener, error) {
-	// Validate trusted proxy CIDRs at startup to catch misconfigurations early
-	if err := ValidateCIDRs(cfg.TrustedProxies); err != nil {
+	proxies, err := listener.NewTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
 		return nil, fmt.Errorf("listener config: %w", err)
 	}
 	if err := listener.CertHeadersNeedProxies(cfg.TrustedProxies, cfg.TrustedProxyClientCertHeader, cfg.TrustedProxyClientCertFormat); err != nil {
@@ -93,7 +93,7 @@ func NewApiListener(cfg ApiListenerConfig, httpHandler http.Handler) (*ApiListen
 	}
 
 	var handler http.Handler = httpHandler
-	handler = trustedForwardingMiddleware(cfg.TrustedProxies, certs)(handler)
+	handler = trustedForwardingMiddleware(proxies, certs)(handler)
 	handler = middleware.Recoverer(handler)
 
 	readTimeout := cfg.ReadTimeout

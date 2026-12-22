@@ -1,7 +1,6 @@
 package api
 
 import (
-	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -44,22 +43,20 @@ import (
 //     only a forwarding node may set it. The cluster listener does not use
 //     this middleware, so standby-to-leader forwarding never picks up a
 //     node's certificate as the client's.
-func trustedForwardingMiddleware(trustedProxies []string, certs listener.CertHeaders) func(http.Handler) http.Handler {
-	networks := parseCIDRs(trustedProxies)
-
+func trustedForwardingMiddleware(proxies listener.TrustedProxies, certs listener.CertHeaders) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 			trusted := false
-			if len(networks) > 0 {
+			if !proxies.Empty() {
 				if peer := extractRemoteIP(r.RemoteAddr); peer != nil {
-					trusted = isTrustedProxy(peer, networks)
+					trusted = proxies.Contains(peer)
 				}
 			}
 
 			requestID := ""
 			if trusted {
-				if ip := forwardedClientIP(r, networks); ip != nil {
+				if ip := forwardedClientIP(r, proxies); ip != nil {
 					r.RemoteAddr = withHost(r.RemoteAddr, ip)
 				}
 				if cert := certs.Take(r.Header); cert != nil {
@@ -94,7 +91,7 @@ func trustedForwardingMiddleware(trustedProxies []string, certs listener.CertHea
 // trusted proxy — the entries to its left were sent by the client — or, when
 // every entry is trusted, the leftmost. Without X-Forwarded-For, X-Real-IP.
 // Nil when neither holds a valid address.
-func forwardedClientIP(r *http.Request, networks []*net.IPNet) net.IP {
+func forwardedClientIP(r *http.Request, proxies listener.TrustedProxies) net.IP {
 	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
 		entries := strings.Split(strings.Join(values, ","), ",")
 		var leftmost net.IP
@@ -106,7 +103,7 @@ func forwardedClientIP(r *http.Request, networks []*net.IPNet) net.IP {
 				// on to one the client wrote.
 				return nil
 			}
-			if !isTrustedProxy(ip, networks) {
+			if !proxies.Contains(ip) {
 				return ip
 			}
 			leftmost = ip
@@ -164,59 +161,4 @@ func extractRemoteIP(remoteAddr string) net.IP {
 		return net.ParseIP(remoteAddr)
 	}
 	return net.ParseIP(host)
-}
-
-func isTrustedProxy(ip net.IP, networks []*net.IPNet) bool {
-	for _, network := range networks {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
-// ValidateCIDRs checks that all entries are valid CIDR notations or bare IPs.
-// Returns an error listing any unparseable entries, so misconfigurations are
-// caught at startup rather than silently ignored.
-func ValidateCIDRs(cidrs []string) error {
-	var invalid []string
-	for _, cidr := range cidrs {
-		_, _, err := net.ParseCIDR(cidr)
-		if err != nil {
-			// Allow bare IPs (they get /32 or /128 in parseCIDRs)
-			if net.ParseIP(cidr) == nil {
-				invalid = append(invalid, cidr)
-			}
-		}
-	}
-	if len(invalid) > 0 {
-		return fmt.Errorf("invalid trusted_proxies entries: %v", invalid)
-	}
-	return nil
-}
-
-func parseCIDRs(cidrs []string) []*net.IPNet {
-	networks := make([]*net.IPNet, 0, len(cidrs))
-	for _, cidr := range cidrs {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			// Try as single IP (add /32 or /128)
-			ip := net.ParseIP(cidr)
-			if ip != nil {
-				if v4 := ip.To4(); v4 != nil {
-					// From v4's own text: an IPv4-mapped form such as
-					// "::ffff:10.0.0.5" would otherwise parse as ::/32.
-					_, network, _ = net.ParseCIDR(v4.String() + "/32")
-				} else {
-					_, network, _ = net.ParseCIDR(cidr + "/128")
-				}
-				if network != nil {
-					networks = append(networks, network)
-				}
-			}
-			continue
-		}
-		networks = append(networks, network)
-	}
-	return networks
 }
