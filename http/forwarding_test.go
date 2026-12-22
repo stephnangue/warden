@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/middleware"
@@ -235,7 +237,7 @@ func TestGetProxy_NoCertsButTLSConfigPresent(t *testing.T) {
 // forwardToActive Tests
 // =============================================================================
 
-func TestGetProxy_DirectorAndErrorHandler(t *testing.T) {
+func TestGetProxy_ErrorHandlerRedirects(t *testing.T) {
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	cert := &x509.Certificate{}
 	cert.Subject.CommonName = "fw-test"
@@ -249,7 +251,7 @@ func TestGetProxy_DirectorAndErrorHandler(t *testing.T) {
 	proxy := f.getProxy("https://127.0.0.1:1", "https://leader:8200")
 	require.NotNil(t, proxy)
 
-	// Test with prior X-Forwarded-For and TLS to cover Director branches
+	// The active node is unreachable: the client is redirected to it.
 	req := httptest.NewRequest(http.MethodGet, "/v1/test?key=val", nil)
 	req.Host = "standby.example.com:8200"
 	req.RemoteAddr = "10.0.0.5:12345"
@@ -332,7 +334,10 @@ func TestGetProxy_ErrorHandler_ConnectionError_NoLeader(t *testing.T) {
 // — and audit — the request with none. The client's own X-Request-Id is left
 // as sent, a client-sent copy of the internal header never goes on, and a
 // request with no id is not given an invented one here.
-func TestGetProxy_DirectorCarriesRequestID(t *testing.T) {
+// wireProxy is a standby's forwarder whose transport records the request
+// it sends, as it goes out, instead of sending it.
+func wireProxy(t testing.TB) (*httputil.ReverseProxy, *capturingTransport) {
+	t.Helper()
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
 	cert := &x509.Certificate{}
 	cert.Subject.CommonName = "fw-test"
@@ -340,45 +345,55 @@ func TestGetProxy_DirectorCarriesRequestID(t *testing.T) {
 	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
 	proxy := f.getProxy("https://leader:8201", "https://leader:8200")
 	require.NotNil(t, proxy)
+	capture := &capturingTransport{}
+	proxy.Transport = capture
+	return proxy, capture
+}
+
+// send runs req through proxy and returns the request it sent.
+func send(t *testing.T, proxy *httputil.ReverseProxy, capture *capturingTransport, req *http.Request) *http.Request {
+	t.Helper()
+	capture.sent = nil
+	proxy.ServeHTTP(httptest.NewRecorder(), req)
+	require.NotNil(t, capture.sent, "the proxy sent nothing")
+	return capture.sent
+}
+
+func TestGetProxy_CarriesRequestID(t *testing.T) {
+	proxy, capture := wireProxy(t)
 
 	withID := httptest.NewRequest(http.MethodGet, "https://standby:8200/v1/aws/gateway", nil)
 	withID.Header.Set("X-Request-Id", "the-clients-own")
 	withID.Header.Set(listener.ForwardedRequestIDHeader, "forged")
 	withID = withID.WithContext(context.WithValue(withID.Context(), middleware.RequestIDKey, "standby-7/abc-000042"))
-	proxy.Director(withID)
-	assert.Equal(t, "standby-7/abc-000042", withID.Header.Get(listener.ForwardedRequestIDHeader))
-	assert.Equal(t, "the-clients-own", withID.Header.Get("X-Request-Id"))
+	sent := send(t, proxy, capture, withID)
+	assert.Equal(t, "standby-7/abc-000042", sent.Header.Get(listener.ForwardedRequestIDHeader))
+	assert.Equal(t, "the-clients-own", sent.Header.Get("X-Request-Id"))
 
 	without := httptest.NewRequest(http.MethodGet, "https://standby:8200/v1/aws/gateway", nil)
 	without.Header.Set(listener.ForwardedRequestIDHeader, "forged")
-	proxy.Director(without)
-	assert.Empty(t, without.Header.Values(listener.ForwardedRequestIDHeader))
+	sent = send(t, proxy, capture, without)
+	assert.Empty(t, sent.Header.Values(listener.ForwardedRequestIDHeader))
 }
 
 // The standby passes the client's selectors on as sent, so the active node
 // gives them the same meaning: the namespace, the role, and the namespace a
 // raw credential is checked in.
-func TestGetProxy_DirectorKeepsSelectors(t *testing.T) {
-	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
-	cert := &x509.Certificate{}
-	cert.Subject.CommonName = "fw-test"
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{{Leaf: cert}}}
-	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
-	proxy := f.getProxy("https://leader:8201", "https://leader:8200")
-	require.NotNil(t, proxy)
+func TestGetProxy_KeepsSelectors(t *testing.T) {
+	proxy, capture := wireProxy(t)
 
 	req := httptest.NewRequest(http.MethodPost, "https://standby:8200/v1/sys/namespaces/team", nil)
-	sent := map[string]string{
+	selectors := map[string]string{
 		"X-Warden-Namespace":      "acme",
 		"X-Warden-Role":           "warden-admin",
 		"X-Warden-Auth-Namespace": "/",
 	}
-	for k, v := range sent {
+	for k, v := range selectors {
 		req.Header.Set(k, v)
 	}
-	proxy.Director(req)
-	for k, v := range sent {
-		assert.Equal(t, v, req.Header.Get(k), k)
+	sent := send(t, proxy, capture, req)
+	for k, v := range selectors {
+		assert.Equal(t, v, sent.Header.Get(k), k)
 	}
 }
 
@@ -386,14 +401,8 @@ func TestGetProxy_DirectorKeepsSelectors(t *testing.T) {
 // certificate from its own handshake with the client, and only from what its
 // listener recorded: a marker or a certificate header the request still
 // carries never goes on, since the active node reads XFCC first.
-func TestGetProxy_DirectorCarriesCertProvenance(t *testing.T) {
-	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
-	leaf := &x509.Certificate{}
-	leaf.Subject.CommonName = "fw-test"
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{{Leaf: leaf}}}
-	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
-	proxy := f.getProxy("https://leader:8201", "https://leader:8200")
-	require.NotNil(t, proxy)
+func TestGetProxy_CarriesCertProvenance(t *testing.T) {
+	proxy, capture := wireProxy(t)
 
 	clientCert := &x509.Certificate{Raw: []byte("client-der")}
 	tests := []struct {
@@ -430,14 +439,14 @@ func TestGetProxy_DirectorCarriesCertProvenance(t *testing.T) {
 			req.Header.Set("X-SSL-Client-Cert", "forged")
 			req = req.WithContext(tc.ctx(req.Context()))
 
-			proxy.Director(req)
+			sent := send(t, proxy, capture, req)
 
-			assert.Empty(t, req.Header.Get("X-Forwarded-Client-Cert"))
-			assert.Equal(t, tc.wantMarker, req.Header.Get(listener.ForwardedCertHandshakeHeader))
+			assert.Empty(t, sent.Header.Get("X-Forwarded-Client-Cert"))
+			assert.Equal(t, tc.wantMarker, sent.Header.Get(listener.ForwardedCertHandshakeHeader))
 			if tc.wantCert {
-				assert.Contains(t, req.Header.Get("X-SSL-Client-Cert"), "BEGIN+CERTIFICATE")
+				assert.Contains(t, sent.Header.Get("X-SSL-Client-Cert"), "BEGIN+CERTIFICATE")
 			} else {
-				assert.Empty(t, req.Header.Get("X-SSL-Client-Cert"))
+				assert.Empty(t, sent.Header.Get("X-SSL-Client-Cert"))
 			}
 		})
 	}
@@ -454,18 +463,10 @@ func (c *capturingTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 // The active node takes the client's address from the rightmost
 // X-Forwarded-For entry, so what the standby sends must end with the address
 // this node resolved — exactly once — after whatever the client sent, or carry
-// no chain at all. Checked on the wire, through ServeHTTP: ReverseProxy
-// appends to the header itself after the Director runs.
+// no chain at all. Checked on the wire, through ServeHTTP, and the same when
+// the client's Connection header names X-Forwarded-For.
 func TestGetProxy_ForwardedChainEndsWithTheClient(t *testing.T) {
-	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
-	cert := &x509.Certificate{}
-	cert.Subject.CommonName = "fw-test"
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{{Leaf: cert}}}
-	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
-	proxy := f.getProxy("https://leader:8201", "https://leader:8200")
-	require.NotNil(t, proxy)
-	capture := &capturingTransport{}
-	proxy.Transport = capture
+	proxy, capture := wireProxy(t)
 
 	for _, tc := range []struct {
 		name, remoteAddr string
@@ -482,32 +483,124 @@ func TestGetProxy_ForwardedChainEndsWithTheClient(t *testing.T) {
 			[]string{"10.9.9.9, 10.9.9.8, 203.0.113.7"}},
 		{"no address", "not-an-address", []string{"10.9.9.9"}, nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "https://standby:8200/v1/aws/gateway", nil)
-			req.RemoteAddr = tc.remoteAddr
-			req.Header["X-Forwarded-For"] = tc.chain
-			req.Header.Set("X-Real-IP", "10.8.8.8")
-			proxy.ServeHTTP(httptest.NewRecorder(), req)
+		for _, connection := range []string{"", "X-Forwarded-For"} {
+			t.Run(tc.name+"/Connection "+connection, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "https://standby:8200/v1/aws/gateway", nil)
+				req.RemoteAddr = tc.remoteAddr
+				req.Header["X-Forwarded-For"] = tc.chain
+				req.Header.Set("X-Real-IP", "10.8.8.8")
+				if connection != "" {
+					req.Header.Set("Connection", connection)
+				}
+				sent := send(t, proxy, capture, req)
 
-			require.NotNil(t, capture.sent)
-			assert.Equal(t, tc.want, capture.sent.Header.Values("X-Forwarded-For"))
-			assert.Empty(t, capture.sent.Header.Values("X-Real-IP"), "the client's X-Real-IP must not reach the active node")
+				assert.Equal(t, tc.want, sent.Header.Values("X-Forwarded-For"))
+				assert.Empty(t, sent.Header.Values("X-Real-IP"), "the client's X-Real-IP must not reach the active node")
+			})
+		}
+	}
+}
+
+// The headers a standby sets for the active node survive a client's
+// Connection header naming them, on one line or on two: they are set after
+// ReverseProxy removes the headers it names.
+func TestGetProxy_ConnectionHeaderKeepsHopHeaders(t *testing.T) {
+	proxy, capture := wireProxy(t)
+	hop := []string{
+		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-SSL-Client-Cert",
+		listener.ForwardedCertHandshakeHeader, listener.ForwardedRequestIDHeader,
+	}
+
+	for name, connection := range map[string][]string{
+		"none":      nil,
+		"one line":  {strings.Join(hop, ", ")},
+		"two lines": {"keep-alive, " + strings.Join(hop[:3], ", "), strings.Join(hop[3:], ",")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://standby:8200/v1/vault-cert/role/reader/gateway/v1/secret/data/app", nil)
+			req.RemoteAddr = "203.0.113.7:5000"
+			req.Header["Connection"] = connection
+			ctx := listener.WithHandshakeClientCert(req.Context(), &x509.Certificate{Raw: []byte("client-der")})
+			req = req.WithContext(context.WithValue(ctx, middleware.RequestIDKey, "standby-7/abc-000042"))
+			sent := send(t, proxy, capture, req)
+
+			assert.Equal(t, "203.0.113.7", sent.Header.Get("X-Forwarded-For"))
+			assert.Equal(t, "standby:8200", sent.Header.Get("X-Forwarded-Host"))
+			assert.Equal(t, "https", sent.Header.Get("X-Forwarded-Proto"))
+			assert.Contains(t, sent.Header.Get("X-SSL-Client-Cert"), "BEGIN+CERTIFICATE")
+			assert.Equal(t, listener.ForwardedCertHandshakeTrue, sent.Header.Get(listener.ForwardedCertHandshakeHeader))
+			assert.Equal(t, "standby-7/abc-000042", sent.Header.Get(listener.ForwardedRequestIDHeader))
 		})
+	}
+}
+
+// The standby sends the active node the Host header the client sent, which
+// a SigV4 signature covers, and names it in X-Forwarded-Host; the connection
+// goes to the active node's cluster address.
+func TestGetProxy_KeepsTheHostHeader(t *testing.T) {
+	proxy, capture := wireProxy(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/aws/gateway", nil)
+	req.Host = "standby.example.com:8510"
+	sent := send(t, proxy, capture, req)
+
+	assert.Equal(t, "standby.example.com:8510", sent.Host)
+	assert.Equal(t, "standby.example.com:8510", sent.Header.Get("X-Forwarded-Host"))
+	assert.Equal(t, "leader:8201", sent.URL.Host)
+}
+
+// X-Forwarded-Proto is https when the client reached this node over TLS, else
+// what the client's proxy said, else http; Forwarded goes on as sent.
+func TestGetProxy_ForwardedProto(t *testing.T) {
+	proxy, capture := wireProxy(t)
+
+	for _, tc := range []struct {
+		name      string
+		tls       bool
+		sentProto string
+		want      string
+	}{
+		{"TLS", true, "http", "https"},
+		{"plain, from a proxy that terminated TLS", false, "https", "https"},
+		{"plain", false, "", "http"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/aws/gateway", nil)
+			if tc.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if tc.sentProto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.sentProto)
+			}
+			req.Header.Add("Forwarded", "for=198.51.100.4")
+			req.Header.Add("Forwarded", "proto=https")
+			sent := send(t, proxy, capture, req)
+
+			assert.Equal(t, tc.want, sent.Header.Get("X-Forwarded-Proto"))
+			assert.Equal(t, []string{"for=198.51.100.4", "proto=https"}, sent.Header.Values("Forwarded"))
+		})
+	}
+}
+
+// The standby forwards the query byte for byte, though ReverseProxy would
+// re-encode one it finds unparsable: a SigV4 signature covers it, and the
+// active node judges it again.
+func TestGetProxy_ForwardsTheClientsQuery(t *testing.T) {
+	proxy, capture := wireProxy(t)
+
+	for _, query := range []string{"a=1;b=2&c=%zz&z=1&b=0", "list-type=2&prefix=logs%2F", ""} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/aws/role/reader/gateway/bucket", nil)
+		req.URL.RawQuery = query
+		req.RequestURI = "/v1/aws/role/reader/gateway/bucket?" + query
+		sent := send(t, proxy, capture, req)
+		assert.Equal(t, query, sent.URL.RawQuery)
 	}
 }
 
 // A standby forwards the path the client sent, not the one it rewrote: the
 // active node rewrites it again, and a DPoP proof signs the client's.
 func TestGetProxy_ForwardsTheClientsPath(t *testing.T) {
-	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
-	cert := &x509.Certificate{}
-	cert.Subject.CommonName = "fw-test"
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{{Leaf: cert}}}
-	f := newStandbyForwarder(log, func() *tls.Config { return tlsCfg }, 30)
-	proxy := f.getProxy("https://leader:8201", "https://leader:8200")
-	require.NotNil(t, proxy)
-	capture := &capturingTransport{}
-	proxy.Transport = capture
+	proxy, capture := wireProxy(t)
 
 	for _, tc := range []struct {
 		name, target, rewritten, wantPath, wantQuery string
@@ -526,6 +619,33 @@ func TestGetProxy_ForwardsTheClientsPath(t *testing.T) {
 			assert.Equal(t, tc.wantPath, capture.sent.URL.EscapedPath())
 			assert.Equal(t, tc.wantQuery, capture.sent.URL.RawQuery)
 			assert.Equal(t, "leader:8201", capture.sent.URL.Host)
+		})
+	}
+}
+
+// The standby's cost per forwarded request, up to the transport: a gateway
+// call behind a load balancer, without and with a forwarded certificate.
+func BenchmarkStandbyForward(b *testing.B) {
+	proxy, _ := wireProxy(b)
+
+	req := httptest.NewRequest(http.MethodGet, "https://standby:8200/v1/aws/role/reader/gateway/?list-type=2&prefix=logs%2F", nil)
+	req.RemoteAddr = "203.0.113.7:5000"
+	req.Header.Set("X-Forwarded-For", "198.51.100.4")
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIA/20261222/us-east-1/s3/aws4_request")
+	req.Header.Set("X-Amz-Date", "20261222T000000Z")
+	req = req.WithContext(context.WithValue(req.Context(), middleware.RequestIDKey, "standby-7/abc-000042"))
+	withCert := req.WithContext(listener.WithForwardedClientCert(req.Context(), &x509.Certificate{Raw: []byte("client-der")}))
+
+	for _, bc := range []struct {
+		name string
+		req  *http.Request
+	}{{"no certificate", req}, {"forwarded certificate", withCert}} {
+		b.Run(bc.name, func(b *testing.B) {
+			w := &discardResponseWriter{h: http.Header{}}
+			b.ReportAllocs()
+			for b.Loop() {
+				proxy.ServeHTTP(w, bc.req)
+			}
 		})
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -261,57 +262,69 @@ func (f *standbyForwarder) getProxy(clusterAddr, redirectAddr string) *httputil.
 		// Every forwarded response is copied through a buffer; pooled, it is
 		// not allocated per response.
 		BufferPool: copybuf.ProxyPool,
-		Director: func(req *http.Request) {
-			req.URL.Scheme = target.Scheme
-			req.URL.Host = target.Host
-			restoreClientPath(req)
-			// Do NOT rewrite req.Host — preserve the original Host header
+		// Rewrite, not Director: it runs after ReverseProxy has removed the
+		// hop-by-hop headers, the ones the client's Connection header names
+		// among them, so a client cannot remove the headers set here. It
+		// reads the client's request, in, and writes the one sent, out.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			in, out := pr.In, pr.Out
+			out.URL.Scheme = target.Scheme
+			out.URL.Host = target.Host
+			restoreClientPath(out)
+			// ReverseProxy re-encodes, before Rewrite, a query it finds
+			// unparsable. The active node gets the query the client sent:
+			// a SigV4 signature covers it, and the active node checks it
+			// again.
+			out.URL.RawQuery = in.URL.RawQuery
+			// Do NOT rewrite out.Host — preserve the original Host header
 			// so signature-sensitive protocols (e.g., AWS SigV4) that sign
-			// the Host header are not broken by forwarding. req.URL.Host
-			// handles connection routing; req.Host is the Host header sent
+			// the Host header are not broken by forwarding. out.URL.Host
+			// handles connection routing; out.Host is the Host header sent
 			// over the wire.
 
+			// ReverseProxy removed Forwarded and the X-Forwarded headers
+			// before Rewrite: each is set again below.
+			//
 			// Standard proxy header: original Host for backend awareness.
-			req.Header.Set("X-Forwarded-Host", req.Host)
+			out.Header.Set("X-Forwarded-Host", in.Host)
 
 			// The active node takes the client's address from the rightmost
 			// X-Forwarded-For entry: the address this node resolved, which
-			// must therefore always be the last one added, or the chain
-			// dropped — otherwise the rightmost entry would be whatever the
-			// client sent. ReverseProxy appends it itself, after this
-			// Director, when RemoteAddr is host:port, as the listener leaves
-			// it; only a bare address has to be appended here.
-			if _, _, err := net.SplitHostPort(req.RemoteAddr); err != nil {
-				if ip := net.ParseIP(req.RemoteAddr); ip != nil {
-					chain := append(req.Header.Values("X-Forwarded-For"), ip.String())
-					req.Header.Set("X-Forwarded-For", strings.Join(chain, ", "))
-				} else {
-					req.Header.Del("X-Forwarded-For")
-				}
+			// must therefore always be the last one, or the chain dropped —
+			// otherwise the rightmost entry would be whatever the client
+			// sent.
+			if chain := forwardedFor(in.Header.Values("X-Forwarded-For"), in.RemoteAddr); chain != "" {
+				out.Header.Set("X-Forwarded-For", chain)
+			}
+			// Forwarded goes on as the client sent it, as it did.
+			if v := in.Header["Forwarded"]; len(v) > 0 {
+				out.Header["Forwarded"] = slices.Clone(v)
 			}
 			// X-Real-IP is the client's own, never this node's view: a node
 			// from before the address was resolved at the listener would
 			// read it first.
-			req.Header.Del("X-Real-IP")
-			if req.TLS != nil {
-				req.Header.Set("X-Forwarded-Proto", "https")
-			} else if req.Header.Get("X-Forwarded-Proto") == "" {
-				req.Header.Set("X-Forwarded-Proto", "http")
+			out.Header.Del("X-Real-IP")
+			if in.TLS != nil {
+				out.Header.Set("X-Forwarded-Proto", "https")
+			} else if proto := in.Header.Get("X-Forwarded-Proto"); proto != "" {
+				out.Header.Set("X-Forwarded-Proto", proto)
+			} else {
+				out.Header.Set("X-Forwarded-Proto", "http")
 			}
 
 			// Re-inject any forwarded client certificate that the API
 			// middleware extracted and stripped: the active node's cluster
 			// listener reads it from the hop's header.
-			listener.SetClusterClientCert(req.Context(), req.Header)
+			listener.SetClusterClientCert(in.Context(), out.Header)
 
 			// Carry the request id this node assigned, so the active node
 			// audits and answers the request under the same id rather than
 			// none. It travels in an internal header, which the cluster
 			// listener consumes: the client's own X-Request-Id is left as
 			// sent. A client-sent copy of the internal header never goes on.
-			req.Header.Del(listener.ForwardedRequestIDHeader)
-			if id := middleware.GetReqID(req.Context()); id != "" {
-				req.Header.Set(listener.ForwardedRequestIDHeader, id)
+			out.Header.Del(listener.ForwardedRequestIDHeader)
+			if id := middleware.GetReqID(in.Context()); id != "" {
+				out.Header.Set(listener.ForwardedRequestIDHeader, id)
 			}
 		},
 		Transport: transport,
@@ -509,6 +522,36 @@ func isForwardedGatewayRequest(r *http.Request) bool {
 	}
 	_, ok := framework.AfterGatewaySegment(r.URL.Path)
 	return ok
+}
+
+// forwardedFor is the X-Forwarded-For a standby sends: the chain the request
+// arrived with, then the address this node resolved for the client, last.
+// remoteAddr is that address, with a port or bare; when it is neither, the
+// chain is dropped and forwardedFor is empty.
+func forwardedFor(chain []string, remoteAddr string) string {
+	client, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		ip := net.ParseIP(remoteAddr)
+		if ip == nil {
+			return ""
+		}
+		client = ip.String()
+	}
+	if len(chain) == 0 {
+		return client
+	}
+	n := len(client)
+	for _, entry := range chain {
+		n += len(entry) + len(", ")
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for _, entry := range chain {
+		b.WriteString(entry)
+		b.WriteString(", ")
+	}
+	b.WriteString(client)
+	return b.String()
 }
 
 // restoreClientPath puts back the path req's request line carried, which this
