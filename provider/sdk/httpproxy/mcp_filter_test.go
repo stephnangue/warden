@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
@@ -153,17 +154,17 @@ func newProxyToUpstream(t *testing.T, upstreamURL string) *proxyBackend {
 	t.Helper()
 	b := &proxyBackend{StreamingBackend: &framework.StreamingBackend{}}
 	b.InitProxy(http.DefaultTransport)
-	// The proxy uses an empty Director, so point every request at the upstream.
+	// The proxy sends the request as built, so point every request at the upstream.
 	target, err := url.Parse(upstreamURL)
 	if err != nil {
 		t.Fatalf("parse upstream: %v", err)
 	}
-	inner := b.Proxy.Director
-	b.Proxy.Director = func(r *http.Request) {
-		inner(r)
-		r.URL.Scheme = target.Scheme
-		r.URL.Host = target.Host
-		r.Host = target.Host
+	inner := b.Proxy.Rewrite
+	b.Proxy.Rewrite = func(pr *httputil.ProxyRequest) {
+		inner(pr)
+		pr.Out.URL.Scheme = target.Scheme
+		pr.Out.URL.Host = target.Host
+		pr.Out.Host = target.Host
 	}
 	b.installMCPListFilter()
 	return b

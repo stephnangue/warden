@@ -831,6 +831,63 @@ func TestCertificateHeadersAreReadOnlyByTheListener(t *testing.T) {
 	})
 }
 
+// A ReverseProxy in the server is built with Rewrite, never a Director:
+// ReverseProxy removes the headers a client's Connection header names after a
+// Director runs but before Rewrite runs, so a client could remove a header a
+// Director sets, as it could the client certificate a standby forwards. This
+// fails on a Director in a ReverseProxy literal, an assignment to a Director
+// field, and NewSingleHostReverseProxy, which sets one.
+func TestNoReverseProxyHasADirector(t *testing.T) {
+	fset := token.NewFileSet()
+	eachModuleGoFile(t, fset, func(rel string, file *ast.File) {
+		httputil := ""
+		for _, imp := range file.Imports {
+			if imp.Path.Value == `"net/http/httputil"` {
+				httputil = "httputil"
+				if imp.Name != nil {
+					httputil = imp.Name.Name
+				}
+			}
+		}
+		isHTTPUtil := func(e ast.Expr, name string) bool {
+			sel, ok := e.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != name {
+				return false
+			}
+			x, ok := sel.X.(*ast.Ident)
+			return ok && httputil != "" && x.Name == httputil
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			line := func() int { return fset.Position(n.Pos()).Line }
+			switch n := n.(type) {
+			case *ast.CompositeLit:
+				if !isHTTPUtil(n.Type, "ReverseProxy") {
+					return true
+				}
+				for _, elt := range n.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Director" {
+							t.Errorf("%s:%d builds a ReverseProxy with a Director: use Rewrite", rel, line())
+						}
+					}
+				}
+			case *ast.AssignStmt:
+				for _, lhs := range n.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "Director" {
+						t.Errorf("%s:%d sets a Director: build the ReverseProxy with Rewrite", rel, line())
+					}
+				}
+			case *ast.CallExpr:
+				if isHTTPUtil(n.Fun, "NewSingleHostReverseProxy") {
+					t.Errorf("%s:%d calls NewSingleHostReverseProxy, which sets a Director: build the ReverseProxy with Rewrite",
+						rel, line())
+				}
+			}
+			return true
+		})
+	})
+}
+
 // A listener's trusted proxies cannot forward the certificate in a header the
 // server reads for something else: that header would be removed from every
 // request before its reader sees it. NewCertHeaders must refuse every header
