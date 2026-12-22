@@ -11,6 +11,8 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+
 	"github.com/stephnangue/warden/listener"
 )
 
@@ -461,6 +463,13 @@ type StorageBlock struct {
 	HATable            string `hcl:"ha_table,optional"` // The name of the table to use for storing High Availability information
 	SkipCreateTable    string `hcl:"skip_create_table,optional"`
 	MaxConnectRetries  string `hcl:"max_connect_retries,optional"` // The maximum number of retries to perform when waiting for the database to be active
+
+	// Badge names the badge the storage signs in to its database with, in
+	// place of a user and a password in ConnectionUrl. It isn't in Config: the
+	// server looks it up, not the backend.
+	Badge string `hcl:"badge,optional"`
+
+	DefRange hcl.Range `hcl:",def_range"`
 }
 
 // Config returns the storage configuration as a map

@@ -23,6 +23,7 @@ import (
 	wardenhttp "github.com/stephnangue/warden/http"
 	"github.com/stephnangue/warden/internal/playground"
 	log "github.com/stephnangue/warden/logger"
+	"github.com/stephnangue/warden/physical"
 )
 
 func TestIsLoopbackListenAddr(t *testing.T) {
@@ -163,7 +164,7 @@ func devCore(t *testing.T, ln config.ListenerBlock, issuer string) *core.Core {
 	access, _ := core.NewTestSeal(nil)
 	seal, err := core.NewAutoSeal(access)
 	require.NoError(t, err)
-	phys, err := storageBackends["inmem"](nil, nil)
+	phys, err := storageBackends["inmem"](nil, nil, physical.Options{})
 	require.NoError(t, err)
 	logger, _ := log.NewGatedLogger(log.DefaultConfig(), log.GatedWriterConfig{})
 	cc := createCoreConfig(logger, conf, phys, seal, nil, rand.Reader)

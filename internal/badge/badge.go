@@ -57,6 +57,10 @@ type Options struct {
 
 // Custodian is one custodian block, checked.
 type Custodian interface {
+	// Describe says in one line how the server signs in and where, for the
+	// banner. It holds no secret.
+	Describe() string
+
 	// Check runs the local checks on what the server proves itself with, and
 	// returns what is likely a mistake as warnings. It uses no network.
 	Check(ctx context.Context) (warnings []string, err error)
@@ -71,6 +75,15 @@ type Custodian interface {
 type Badge interface {
 	Type() Type
 	Name() string
+
+	// Describe says in a few words what the badge signs in as and obtains, for
+	// the banner. It holds no secret.
+	Describe() string
+
+	// SignIn signs in and obtains once what the badge yields, to prove that it
+	// works, and returns what is likely a mistake as warnings. Its error names
+	// the badge.
+	SignIn(ctx context.Context) (warnings []string, err error)
 
 	// Forget drops what the badge holds, and revokes it when it can. The badge
 	// signs in again at its next use.
@@ -94,12 +107,36 @@ type TokenSession interface {
 	TokenRefused(ctx context.Context, token string) (string, error)
 }
 
+// DatabaseLogin is what a database badge yields: the user and the password of
+// one database user, whose password the custodian rotates. The user never
+// changes: once the custodian answers with another, both methods fail.
+type DatabaseLogin interface {
+	// Login returns what a new connection signs in with.
+	Login(ctx context.Context) (Login, error)
+
+	// LoginRefused reports that the database refused a login, and returns the
+	// one to try instead: refused itself when there is none better.
+	LoginRefused(ctx context.Context, refused Login) (Login, error)
+}
+
+// Login is a database user and its password.
+type Login struct{ User, Password string }
+
+// String leaves the password out, for whatever prints a Login.
+func (l Login) String() string { return l.User }
+
+// GoString is String, for %#v.
+func (l Login) GoString() string { return l.User }
+
 // yields reports whether b implements the interface of typ, so that a consumer
 // may assert it without a check.
 func yields(typ Type, b Badge) bool {
 	switch typ {
 	case TypeToken:
 		_, ok := b.(TokenSession)
+		return ok
+	case TypeDatabase:
+		_, ok := b.(DatabaseLogin)
 		return ok
 	default:
 		// No custodian issues the other types yet, and they have no interface.

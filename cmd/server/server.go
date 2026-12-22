@@ -259,9 +259,9 @@ Usage: warden server [options]
 	}
 
 	storageBackends = map[string]physical.Factory{
-		"inmem_ha": physical.NewInmemHA,
-		"inmem":    physInmem.NewInmem,
-		"pebbledb": physPebble.NewBackend,
+		"inmem_ha": physical.WithoutOptions(physical.NewInmemHA),
+		"inmem":    physical.WithoutOptions(physInmem.NewInmem),
+		"pebbledb": physical.WithoutOptions(physPebble.NewBackend),
 		"postgres": physPostgresql.NewPostgreSQLBackend,
 	}
 
@@ -272,8 +272,13 @@ Usage: warden server [options]
 
 	// badgeConsumers are the blocks of the config that may name a badge, as
 	// "<block>.<type>", and the badge types each takes.
-	badgeConsumers = map[string][]badge.Type{}
+	badgeConsumers = map[string][]badge.Type{
+		"storage.postgres": {badge.TypeDatabase},
+	}
 )
+
+// kindStorage is the storage as a consumer of a badge, the block's name.
+const kindStorage = "storage"
 
 func init() {
 	ServerCmd.Flags().StringVarP(&configPath, "config", "c", "", "Path to configuration file (e.g., path/to/warden.hcl)")
@@ -515,7 +520,7 @@ func run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	warnings, err := badges.Check(cmd.Context())
-	for _, msg := range append(badgeWarnings(badges), warnings...) {
+	for _, msg := range append(badgeWarnings(conf, badges), warnings...) {
 		logger.Warn(msg)
 	}
 	if err != nil {
@@ -524,6 +529,14 @@ func run(cmd *cobra.Command, args []string) error {
 	// Deferred before the storage's and the seals' own, so it runs after them:
 	// they may use a badge until they are closed.
 	defer badges.Forget()
+	warnings, err = badges.SignIn(cmd.Context(), kindStorage)
+	for _, msg := range warnings {
+		logger.Warn(msg)
+	}
+	if err != nil {
+		return err
+	}
+	infoKeys = append(infoKeys, badgeInfo(badges, info)...)
 
 	// The signer's token is read when a node becomes active, so a later edit
 	// of its file is picked up; it must resolve on every node at start, as
@@ -569,7 +582,7 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 
 	// craft the storage
-	storage, err := buildStorage(conf, logger)
+	storage, err := buildStorage(conf, badges, logger)
 	if err != nil {
 		return fmt.Errorf("failed to construct the storage: %w", err)
 	}
@@ -908,18 +921,51 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 // buildBadges builds the custodians conf declares, and their badges. It does
 // no I/O: -validate-config calls it too, with no logger.
 func buildBadges(conf *config.Config, logger *log.GatedLogger) (*badge.Set, error) {
-	// No block takes a badge yet, so there is no use to hand over.
-	return badge.NewSet(conf.Custodians, nil, custodianTypes, badge.Options{Log: logger})
+	var uses []badge.Use
+	if s := conf.Storage; s != nil && s.Badge != "" {
+		uses = append(uses, badge.Use{Consumer: badgeConsumer(kindStorage, s.Type), Badge: s.Badge, DefRange: s.DefRange})
+	}
+	return badge.NewSet(conf.Custodians, uses, custodianTypes, badge.Options{Log: logger})
+}
+
+// badgeConsumer is the block of the config of that kind and type, as a
+// consumer of a badge.
+func badgeConsumer(kind, typ string) badge.Consumer {
+	return badge.Consumer{Kind: kind, Type: typ, Takes: badgeConsumers[kind+"."+typ]}
 }
 
 // badgeWarnings returns the warnings of badges, given the badge types that
-// the config's own blocks take.
-func badgeWarnings(badges *badge.Set) []string {
+// the config's own blocks take, and those of the blocks that name one.
+func badgeWarnings(conf *config.Config, badges *badge.Set) []string {
 	var inConfig []badge.Type
 	for _, types := range badgeConsumers {
 		inConfig = append(inConfig, types...)
 	}
-	return badges.Warnings(inConfig)
+	warnings := badges.Warnings(inConfig)
+	if s := conf.Storage; s != nil && s.Badge != "" && s.MaxIdleConnections == 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%s: storage %q: max_idle_connections is not set, so 2 connections are kept open; a new one may need the custodian, and a larger pool rides out its outage",
+			s.DefRange, s.Type))
+	}
+	return warnings
+}
+
+// badgeInfo adds a banner line for each custodian and each of its badges to
+// info, and returns their keys.
+func badgeInfo(badges *badge.Set, info map[string]string) []string {
+	var keys []string
+	add := func(key, value string) {
+		info[key] = value
+		keys = append(keys, key)
+	}
+	for _, d := range badges.Describe() {
+		key := "custodian " + d.Type
+		add(key, d.Custodian)
+		for i, b := range d.Badges {
+			add(fmt.Sprintf("%s badge %d", key, i+1), b)
+		}
+	}
+	return keys
 }
 
 // joinedErrors returns the errors that err joins, or err alone.
@@ -1037,7 +1083,7 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 		}
 	} else {
 		warnings, err := badges.Check(context.Background())
-		for _, msg := range append(badgeWarnings(badges), warnings...) {
+		for _, msg := range append(badgeWarnings(conf, badges), warnings...) {
 			fmt.Fprintf(out, "warning: %s\n", msg)
 		}
 		// What a custodian signs in with is on the server, not in CI.
@@ -1048,8 +1094,14 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 		}
 	}
 	if conf.Storage != nil {
-		_, err := conf.Storage.ResolvedConfig()
+		storageConfig, err := conf.Storage.ResolvedConfig()
 		checkReference(err)
+		if err == nil && conf.Storage.Type == "postgres" && conf.Storage.Badge != "" {
+			if err := physPostgresql.CheckLoginURL(storageConfig); err != nil {
+				errs++
+				fmt.Fprintf(out, "error: %s: storage \"postgres\": %v\n", conf.Storage.DefRange, err)
+			}
+		}
 	}
 	// Each seal as a start builds it: its effective type picks the fields
 	// resolved.
@@ -1082,7 +1134,9 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 	return nil
 }
 
-func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, error) {
+// buildStorage builds the storage config declares. badges, which may be nil
+// when the storage names none, holds the badge it signs in with.
+func buildStorage(config *config.Config, badges *badge.Set, logger *log.GatedLogger) (phy.Backend, error) {
 	// Ensure that a storage is provided
 	if config.Storage == nil {
 		return nil, errors.New("a storage backend must be specified")
@@ -1100,9 +1154,18 @@ func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, 
 		return nil, err
 	}
 
+	var opts physical.Options
+	if config.Storage.Badge != "" {
+		b, err := badges.Lookup(config.Storage.Badge, badgeConsumer(kindStorage, config.Storage.Type))
+		if err != nil {
+			return nil, err
+		}
+		opts.Login = databaseLogin(b.(badge.DatabaseLogin))
+	}
+
 	hclogLogger := log.NewHCLogAdapter(logger.WithSubsystem("storage." + config.Storage.Type))
 
-	storage, err := factory(storageConfig, hclogLogger)
+	storage, err := factory(storageConfig, hclogLogger, opts)
 
 	if err != nil {
 		return nil, fmt.Errorf("error initializing storage of type %s: %w", config.Storage.Type, err)
@@ -1115,6 +1178,19 @@ func buildStorage(config *config.Config, logger *log.GatedLogger) (phy.Backend, 
 	}
 
 	return storage, nil
+}
+
+// databaseLogin gives a storage the logins of b: a storage knows nothing of
+// badges.
+func databaseLogin(b badge.DatabaseLogin) func(context.Context, *physical.Login) (physical.Login, error) {
+	return func(ctx context.Context, refused *physical.Login) (physical.Login, error) {
+		if refused == nil {
+			login, err := b.Login(ctx)
+			return physical.Login(login), err
+		}
+		login, err := b.LoginRefused(ctx, badge.Login(*refused))
+		return physical.Login(login), err
+	}
 }
 
 // closeStorage closes a storage that can be: it holds a directory's lock, or

@@ -25,6 +25,8 @@ import (
 	"github.com/hashicorp/go-uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/openbao/openbao/sdk/v2/physical"
+
+	wardenphysical "github.com/stephnangue/warden/physical"
 )
 
 const (
@@ -162,8 +164,10 @@ func parseHAEnabled(conf map[string]string) (bool, error) {
 }
 
 // NewPostgreSQLBackend constructs a PostgreSQL backend using the given
-// API client, server address, credentials, and database.
-func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.Backend, error) {
+// API client, server address, credentials, and database. With opts.Login set,
+// each new connection signs in with what it returns, and the connection URL
+// holds no password.
+func NewPostgreSQLBackend(conf map[string]string, logger log.Logger, opts wardenphysical.Options) (physical.Backend, error) {
 	// Get the PostgreSQL credentials to perform read/write operations.
 	connURL := connectionURL(conf)
 
@@ -234,7 +238,7 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 	}
 
 	// Create PostgreSQL handle for the database.
-	db, err := doRetryConnect(logger, connURL, uint(maxRetriesInt))
+	db, err := doRetryConnect(logger, connURL, opts.Login, uint(maxRetriesInt))
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 	}
@@ -334,19 +338,22 @@ func NewPostgreSQLBackend(conf map[string]string, logger log.Logger) (physical.B
 	return m, nil
 }
 
+// connectionURLEnv overrides the config file's connection_url.
+const connectionURLEnv = "WARDEN_PG_CONNECTION_URL"
+
 // connectionURL first checks the WARDEN_PG_CONNECTION_URL environment variable
 // for a connection URL. If not set, falls back to the config file's connection_url.
 func connectionURL(conf map[string]string) string {
 	connURL := conf["connection_url"]
-	if envURL := os.Getenv("WARDEN_PG_CONNECTION_URL"); envURL != "" {
+	if envURL := os.Getenv(connectionURLEnv); envURL != "" {
 		connURL = envURL
 	}
 
 	return connURL
 }
 
-func doRetryConnect(logger log.Logger, connURL string, retries uint) (*sql.DB, error) {
-	db, err := sql.Open("pgx", connURL)
+func doRetryConnect(logger log.Logger, connURL string, login loginFunc, retries uint) (*sql.DB, error) {
+	db, err := openDB(connURL, login)
 	if err != nil {
 		return nil, err
 	}

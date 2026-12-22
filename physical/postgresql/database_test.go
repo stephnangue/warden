@@ -4,8 +4,11 @@ package postgresql_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	wardenphysical "github.com/stephnangue/warden/physical"
 	"github.com/stephnangue/warden/physical/postgresql"
 	"github.com/stephnangue/warden/physical/postgresql/pgtest"
 )
@@ -133,7 +137,7 @@ func TestCreateTables_NodesStartedTogether(t *testing.T) {
 				wg.Go(func() {
 					<-start
 					time.Sleep(time.Duration(rand.IntN(40)) * time.Millisecond)
-					backends[i], errs[i] = postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger())
+					backends[i], errs[i] = postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger(), wardenphysical.Options{})
 				})
 			}
 			close(start)
@@ -163,12 +167,175 @@ func TestCreateTables_NodesStartedTogether(t *testing.T) {
 	}
 }
 
+// rotatingUser is a database user whose password the tests change, and the
+// login a storage is given for it.
+type rotatingUser struct {
+	name  string
+	admin *sql.DB
+
+	mu       sync.Mutex
+	password string // what the login holds, right or not
+	next     string // what it holds after a refusal, "" for no other
+	calls    int
+	refusals int
+}
+
+func newRotatingUser(t testing.TB, adminURL string) *rotatingUser {
+	t.Helper()
+	admin, err := sql.Open("pgx", adminURL)
+	require.NoError(t, err)
+	u := &rotatingUser{name: pgtest.TableName(t) + "_user", admin: admin, password: "pw-1"}
+	u.exec(t, `CREATE ROLE "`+u.name+`" LOGIN PASSWORD 'pw-1'`)
+	u.exec(t, `GRANT CREATE ON SCHEMA public TO "`+u.name+`"`)
+	// Before the storage's own cleanup, which drops the tables this one holds.
+	t.Cleanup(func() {
+		u.exec(t, `DROP OWNED BY "`+u.name+`"`)
+		u.exec(t, `DROP ROLE "`+u.name+`"`)
+		admin.Close()
+	})
+	return u
+}
+
+func (u *rotatingUser) exec(t testing.TB, stmt string) {
+	t.Helper()
+	_, err := u.admin.Exec(stmt)
+	require.NoError(t, err, stmt)
+}
+
+func (u *rotatingUser) alter(t testing.TB, password string) {
+	t.Helper()
+	u.exec(t, `ALTER ROLE "`+u.name+`" PASSWORD '`+password+`'`)
+}
+
+func (u *rotatingUser) login(_ context.Context, refused *wardenphysical.Login) (wardenphysical.Login, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if refused == nil {
+		u.calls++
+	} else {
+		u.refusals++
+		if u.next != "" {
+			u.password = u.next
+		}
+	}
+	return wardenphysical.Login{User: u.name, Password: u.password}, nil
+}
+
+// counts returns the logins asked for and the refusals since the last call.
+func (u *rotatingUser) counts() (calls, refusals int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	calls, refusals = u.calls, u.refusals
+	u.calls, u.refusals = 0, 0
+	return calls, refusals
+}
+
+// urlWithout returns rawURL with user as its only userinfo, none when empty.
+func urlWithout(t testing.TB, rawURL, user string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	u.User = nil
+	if user != "" {
+		u.User = url.User(user)
+	}
+	return u.String()
+}
+
+// With a login, each new connection signs in with what it gives then: a
+// password changed under an open pool breaks no connection that is open, and a
+// new one that is refused is tried once more, with another login only.
+func TestLogin_EachNewConnection(t *testing.T) {
+	// Neither may apply.
+	t.Setenv("PGUSER", "env-user")
+	t.Setenv("PGPASSWORD", "env-password")
+	conf := pgtest.Config(t, map[string]string{"max_idle_connections": "2"})
+	user := newRotatingUser(t, conf["connection_url"])
+	conf["connection_url"] = urlWithout(t, conf["connection_url"], "")
+
+	opened, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger(), wardenphysical.Options{Login: user.login})
+	require.NoError(t, err)
+	backend := opened.(*postgresql.PostgreSQLBackend)
+	t.Cleanup(func() { _ = backend.Close() })
+	ctx := context.Background()
+	require.NoError(t, backend.Put(ctx, &physical.Entry{Key: "k", Value: []byte("v")}))
+	calls, refusals := user.counts()
+	assert.Equal(t, 1, calls, "one connection served it all")
+	assert.Zero(t, refusals)
+
+	// Each transaction holds a connection of its own.
+	begin := func() (physical.Transaction, error) { return backend.BeginReadOnlyTx(ctx) }
+	held, err := begin()
+	require.NoError(t, err)
+	defer held.Rollback(ctx) //nolint:errcheck
+
+	user.alter(t, "pw-2")
+	got, err := held.Get(ctx, "k")
+	require.NoError(t, err, "an open connection survives the change")
+	require.NotNil(t, got)
+
+	// The login still holds the old password, and has no other.
+	user.counts()
+	_, err = begin()
+	require.ErrorContains(t, err, "28P01")
+	assert.NotContains(t, err.Error(), "pw-1")
+	calls, refusals = user.counts()
+	assert.Equal(t, [2]int{1, 1}, [2]int{calls, refusals})
+
+	// Told of the refusal, it has the new one.
+	user.mu.Lock()
+	user.next = "pw-2"
+	user.mu.Unlock()
+	second, err := begin()
+	require.NoError(t, err)
+	defer second.Rollback(ctx) //nolint:errcheck
+	calls, refusals = user.counts()
+	assert.Equal(t, [2]int{1, 1}, [2]int{calls, refusals})
+
+	// Another wrong one is tried once, not for ever.
+	user.mu.Lock()
+	user.password, user.next = "wrong", "wrong-too"
+	user.mu.Unlock()
+	_, err = begin()
+	require.ErrorContains(t, err, "28P01")
+	calls, refusals = user.counts()
+	assert.Equal(t, [2]int{1, 1}, [2]int{calls, refusals})
+}
+
+// A user in the URL must be the login's own.
+func TestLogin_UserInTheURL(t *testing.T) {
+	conf := pgtest.Config(t, nil)
+	user := newRotatingUser(t, conf["connection_url"])
+	base := conf["connection_url"]
+
+	conf["connection_url"] = urlWithout(t, base, "someone")
+	_, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger(), wardenphysical.Options{Login: user.login})
+	require.ErrorContains(t, err, `connection_url names the user "someone", and the storage's badge signs in as "`+user.name+`"`)
+
+	conf["connection_url"] = urlWithout(t, base, user.name)
+	backend, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger(), wardenphysical.Options{Login: user.login})
+	require.NoError(t, err)
+	_ = backend.(*postgresql.PostgreSQLBackend).Close()
+}
+
+// A login that can't be had is the connection's error.
+func TestLogin_Fails(t *testing.T) {
+	conf := pgtest.Config(t, nil)
+	conf["connection_url"] = urlWithout(t, conf["connection_url"], "")
+	down := errors.New("the custodian is down")
+	_, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger(), wardenphysical.Options{
+		Login: func(context.Context, *wardenphysical.Login) (wardenphysical.Login, error) {
+			return wardenphysical.Login{}, down
+		}})
+	require.ErrorIs(t, err, down)
+}
+
 // A node on a read-only database starts, creating nothing: the lock nodes
 // take to create the tables is granted in a read-only transaction.
 func TestCreateTables_ReadOnlyDatabase(t *testing.T) {
 	conf := pgtest.Config(t, nil)
 	conf["connection_url"] += "&default_transaction_read_only=on"
-	backend, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger())
+	backend, err := postgresql.NewPostgreSQLBackend(conf, log.NewNullLogger(), wardenphysical.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = backend.(*postgresql.PostgreSQLBackend).Close() })
 
