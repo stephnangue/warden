@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1038,6 +1039,71 @@ func TestHandleGateway_Success(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	body, _ := io.ReadAll(rec.Result().Body)
 	assert.Contains(t, string(body), `"ok":true`)
+}
+
+// The gateway removes what the client's Connection lines name before it sets
+// its own headers, so the credential and the headers Warden sets reach the
+// upstream, and a name on the second line is removed too.
+func TestHandleGateway_ConnectionCannotDropWardenHeaders(t *testing.T) {
+	var got http.Header
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer upstream.Close()
+
+	spec := testSpec()
+	spec.DefaultHeaders = map[string]string{"X-Default": "warden"}
+	spec.DynamicHeaders = func(map[string]any) map[string]string { return map[string]string{"X-Api-Version": "v2"} }
+	pb := setupBackend(t, spec).(*proxyBackend)
+	pb.providerURL = upstream.URL
+	pb.StreamingBackend.InitProxy(upstream.Client().Transport)
+
+	httpReq := httptest.NewRequest("GET", "/test/gateway/v1/endpoint", nil)
+	httpReq.Header["Connection"] = []string{"Authorization, X-Default", "X-Api-Version, X-Second-Line"}
+	httpReq.Header.Set("X-Second-Line", "client")
+	rec := httptest.NewRecorder()
+	pb.handleGateway(context.Background(), &logical.Request{
+		HTTPRequest:    httpReq,
+		ResponseWriter: rec,
+		Credential:     &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "sk-test"}},
+	})
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "Bearer sk-test", got.Get("Authorization"))
+	assert.Equal(t, "warden", got.Get("X-Default"))
+	assert.Equal(t, "v2", got.Get("X-Api-Version"))
+	assert.Empty(t, got.Values("X-Second-Line"))
+}
+
+// The cost of removing a request's inbound headers, on a request as an agent
+// sends one: without a Connection header, and with one naming a header.
+func BenchmarkStripInboundHeaders(b *testing.B) {
+	spec := testSpec()
+	base := http.Header{
+		"Authorization":   {"Bearer warden-jwt"},
+		"Content-Type":    {"application/json"},
+		"Accept":          {"application/json"},
+		"User-Agent":      {"agent/1.0"},
+		"X-Forwarded-For": {"203.0.113.7"},
+		"X-Warden-Role":   {"reader"},
+	}
+	for _, bc := range []struct {
+		name  string
+		extra http.Header
+	}{
+		{"no Connection header", nil},
+		{"Connection names a header", http.Header{"Connection": {"keep-alive, X-Hop"}, "X-Hop": {"1"}}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			h := make(http.Header, len(base)+len(bc.extra))
+			b.ReportAllocs()
+			for b.Loop() {
+				maps.Copy(h, base)
+				maps.Copy(h, bc.extra)
+				spec.StripInboundHeaders(h)
+			}
+		})
+	}
 }
 
 func TestHandleGateway_NoCredential(t *testing.T) {

@@ -256,6 +256,34 @@ func TestHandleGateway_ForwardsSignedRequest(t *testing.T) {
 	assert.Equal(t, body, receivedBody, "body must be forwarded unchanged")
 }
 
+// The client's Connection lines cannot remove the signature Warden sets, and
+// the headers they name, on either line, do not reach Alicloud.
+func TestHandleGateway_ConnectionCannotDropTheSignature(t *testing.T) {
+	var got http.Header
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer upstream.Close()
+
+	b := setupBackend(t)
+	b.SetTransport(upstream.Client().Transport)
+	rec := httptest.NewRecorder()
+	req := signedGatewayRequest(t, rec)
+	u, _ := url.Parse(upstream.URL)
+	req.HTTPRequest.URL.Scheme, req.HTTPRequest.URL.Host = u.Scheme, u.Host
+	// Connection is not signed, so it is added after signing.
+	req.HTTPRequest.Header["Connection"] = []string{"Authorization, X-Acs-Date", "X-Acs-Content-Sha256, X-Acs-Signature-Nonce, X-Second-Line"}
+	req.HTTPRequest.Header.Set("X-Second-Line", "client")
+	b.handleGateway(context.Background(), req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, got.Get("Authorization"), "Credential=LTAI-real-id")
+	for _, name := range []string{HeaderACSDate, HeaderACSContentSHA256, HeaderACSSignatureNonce} {
+		assert.NotEmpty(t, got.Get(name), name)
+	}
+	assert.Empty(t, got.Values("X-Second-Line"))
+}
+
 // silentUpstream never answers: it waits for the request's context to end.
 var silentUpstream = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 	<-r.Context().Done()

@@ -14,21 +14,13 @@ import (
 	"github.com/stephnangue/warden/provider/sdk/upstream"
 )
 
-// Headers to remove before proxying
+// Headers to remove before proxying, besides the hop-by-hop ones
+// upstream.StripHopByHop removes
 var headersToRemove = append(logical.WardenRequestHeaders(),
 	// Security headers (will be replaced with real values)
 	"Authorization",   // Remove Warden auth token to prevent leakage
 	"X-Vault-Token",   // Will be replaced with real Vault token
 	"X-Vault-Request", // Internal Vault header
-	// Hop-by-hop headers
-	"Connection",
-	"Keep-Alive",
-	"Proxy-Authenticate",
-	"Proxy-Authorization",
-	"Te",
-	"Trailers",
-	"Transfer-Encoding",
-	"Upgrade",
 	// Proxy headers
 	"X-Forwarded-For",
 	"X-Forwarded-Host",
@@ -141,21 +133,9 @@ func targetURLFor(address, path, rawQuery string) (*url.URL, error) {
 
 // prepareHeaders removes unwanted headers and injects the Vault token (if provided)
 func (b *vaultBackend) prepareHeaders(r *http.Request, vaultToken string) {
-	// Read Connection header before removing it to handle listed headers
-	conn := r.Header.Get("Connection")
-
-	// Remove headers in single pass
+	upstream.StripHopByHop(r.Header)
 	for _, h := range headersToRemove {
 		r.Header.Del(h)
-	}
-
-	// Handle Connection header's listed headers
-	if conn != "" {
-		for _, h := range strings.Split(conn, ",") {
-			if h = strings.TrimSpace(h); h != "" {
-				r.Header.Del(h)
-			}
-		}
 	}
 
 	// Inject the real Vault token (if provided)

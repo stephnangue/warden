@@ -530,6 +530,37 @@ func TestForwardDirect(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "response body")
 }
 
+// A gateway normalizes a request before it re-signs it, so the client's
+// Connection lines cannot remove the signature Warden sets, and a name on the
+// second line is removed too.
+func TestForwardDirect_ConnectionCannotDropTheSignature(t *testing.T) {
+	log := createTestLogger()
+	var got http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer upstream.Close()
+
+	r, _ := http.NewRequest("GET", upstream.URL+"/bucket/key", nil)
+	r.RequestURI = ""
+	r.Header["Connection"] = []string{"Authorization, X-Amz-Date", "X-Amz-Content-Sha256, X-Amz-Security-Token, X-Second-Line"}
+	r.Header.Set("X-Second-Line", "client")
+	body := NormalizeRequest(log, r, []byte{})
+	creds := aws.Credentials{AccessKeyID: "AKIDWARDEN", SecretAccessKey: "secret", SessionToken: "session"}
+	require.NoError(t, ResignRequest(context.Background(), v4.NewSigner(), r, creds, "s3", "us-east-1", body))
+	signed := r.Header.Clone()
+
+	rec := httptest.NewRecorder()
+	ForwardDirect(log, rec, r, body, upstream.Client().Transport)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	for _, name := range []string{"Authorization", "X-Amz-Date", "X-Amz-Content-Sha256", "X-Amz-Security-Token"} {
+		assert.NotEmpty(t, got.Get(name), name)
+		assert.Equal(t, signed.Get(name), got.Get(name), name)
+	}
+	assert.Empty(t, got.Values("X-Second-Line"))
+}
+
 func TestForwardDirect_UpstreamError(t *testing.T) {
 	log := createTestLogger()
 

@@ -107,6 +107,29 @@ func TestHandleAPIRequest_HeaderAuth(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "servers")
 }
 
+// The client's Connection lines cannot remove the headers Warden sets, and a
+// name on the second line is removed too.
+func TestHandleAPIRequest_ConnectionCannotDropWardenHeaders(t *testing.T) {
+	var got http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer upstream.Close()
+
+	b := createBackend(t, headerAuthSpec)
+	b.providerURL = upstream.URL
+	rec := httptest.NewRecorder()
+	req := apiRequest(rec)
+	req.HTTPRequest.Header["Connection"] = []string{"X-Auth-Token, User-Agent", "X-Second-Line"}
+	req.HTTPRequest.Header.Set("X-Second-Line", "client")
+	b.handleAPIRequest(context.Background(), req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "val", got.Get("X-Auth-Token"))
+	assert.Equal(t, "warden-test-proxy", got.Get("User-Agent"))
+	assert.Empty(t, got.Values("X-Second-Line"))
+}
+
 // --- handleAPIRequest: bearer auth (OVH-like) ---
 
 func TestHandleAPIRequest_BearerAuth(t *testing.T) {
