@@ -667,11 +667,6 @@ func GetBothStandbyPorts(t *testing.T) (int, int) {
 	return ports[0], ports[1]
 }
 
-// PortForNode maps node number to port (1→8500, 2→8510, 3→8520).
-func PortForNode(nodeNum int) int {
-	return 8500 + (nodeNum-1)*10
-}
-
 // GetNodePID reads the PID file for a node.
 func GetNodePID(t *testing.T, nodeNum int) int {
 	t.Helper()
@@ -812,19 +807,10 @@ func AuditHash(t *testing.T, port int, path, input string) string {
 // group grants it.
 func LoginJWT(t *testing.T, jwt string, port int) (int, string) {
 	t.Helper()
-	return loginJWTOnMount(t, "auth/jwt", jwt, port, nil)
-}
-
-func loginJWTOnMount(t *testing.T, mount, jwt string, port int, extraHeaders map[string]string) (int, string) {
-	t.Helper()
 	loginBody := fmt.Sprintf(`{"jwt":"%s"}`, jwt)
-	headers := map[string]string{"Content-Type": "application/json"}
-	for k, v := range extraHeaders {
-		headers[k] = v
-	}
 	status, body := DoRequest(t, "POST",
-		fmt.Sprintf("%s/v1/%s/login", NodeURL(port), mount),
-		headers,
+		fmt.Sprintf("%s/v1/auth/jwt/login", NodeURL(port)),
+		map[string]string{"Content-Type": "application/json"},
 		loginBody,
 	)
 	if status != 200 && status != 201 {
@@ -838,35 +824,12 @@ func loginJWTOnMount(t *testing.T, mount, jwt string, port int, extraHeaders map
 	return status, token
 }
 
-// LoginJWTInNS logs in with a JWT in a namespace.
-func LoginJWTInNS(t *testing.T, jwt, namespace string, port int) (int, string) {
-	t.Helper()
-	return loginJWTOnMount(t, "auth/jwt", jwt, port, map[string]string{
-		"X-Warden-Namespace": namespace,
-	})
-}
-
 // VaultDirectRequest makes a request directly to Vault (port 8200).
 func VaultDirectRequest(t *testing.T, method, vaultPath, body string) (int, []byte) {
 	t.Helper()
 	u := fmt.Sprintf("http://127.0.0.1:8200/v1/%s", vaultPath)
 	headers := map[string]string{"X-Vault-Token": "e2e-vault-root-token"}
 	return DoRequest(t, method, u, headers, body)
-}
-
-// JSONFloat extracts a float64 from nested JSON.
-func JSONFloat(t *testing.T, body []byte, path string) float64 {
-	t.Helper()
-	data := ParseJSON(t, body)
-	val := JSONPath(data, path)
-	if val == nil {
-		t.Fatalf("JSON path %q not found in: %s", path, string(body))
-	}
-	f, ok := val.(float64)
-	if !ok {
-		t.Fatalf("JSON path %q is not a number: %v", path, val)
-	}
-	return f
 }
 
 // --- Load Balancer Helpers ---
@@ -981,52 +944,6 @@ func VaultCertTransparentRequestViaLB(t *testing.T, method, vaultPath, role, cli
 	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)
 	u := fmt.Sprintf("%s/v1/vault-cert/role/%s/gateway/v1/%s", LBNodeURL(), role, vaultPath)
 	return DoLBRequest(t, method, u, nil, "", &cert)
-}
-
-// LoginJWTViaLB logs in with a JWT through the load balancer.
-func LoginJWTViaLB(t *testing.T, jwt string) (int, string) {
-	t.Helper()
-	return loginJWTViaLBOnMount(t, "auth/jwt", jwt)
-}
-
-func loginJWTViaLBOnMount(t *testing.T, mount, jwt string) (int, string) {
-	t.Helper()
-	loginBody := fmt.Sprintf(`{"jwt":"%s"}`, jwt)
-	status, body := DoLBRequest(t, "POST",
-		fmt.Sprintf("%s/v1/%s/login", LBNodeURL(), mount),
-		map[string]string{"Content-Type": "application/json"},
-		loginBody, nil,
-	)
-	if status != 200 && status != 201 {
-		return status, ""
-	}
-	data := ParseJSON(t, body)
-	token, _ := JSONPath(data, "data.data.token").(string)
-	if token == "" {
-		token, _ = JSONPath(data, "data.token_id").(string)
-	}
-	return status, token
-}
-
-// CertLoginRequestViaLB performs a cert auth login through the load balancer.
-// The client presents its TLS certificate to nginx for forwarding.
-func CertLoginRequestViaLB(t *testing.T, clientCertPEM, clientKeyPEM string) (int, []byte) {
-	t.Helper()
-	return certLoginRequestViaLBOnMount(t, "auth/cert", clientCertPEM, clientKeyPEM)
-}
-
-// CertNTLoginRequestViaLB performs a cert auth login on auth/cert-nt/ through the LB.
-func CertNTLoginRequestViaLB(t *testing.T, clientCertPEM, clientKeyPEM string) (int, []byte) {
-	t.Helper()
-	return certLoginRequestViaLBOnMount(t, "auth/cert-nt", clientCertPEM, clientKeyPEM)
-}
-
-func certLoginRequestViaLBOnMount(t *testing.T, mount, clientCertPEM, clientKeyPEM string) (int, []byte) {
-	t.Helper()
-	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)
-	u := fmt.Sprintf("%s/v1/%s/login", LBNodeURL(), mount)
-	headers := map[string]string{"Content-Type": "application/json"}
-	return DoLBRequest(t, "POST", u, headers, "{}", &cert)
 }
 
 // --- LB Passthrough Helpers ---

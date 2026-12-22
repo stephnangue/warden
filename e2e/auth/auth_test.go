@@ -29,7 +29,9 @@ func findAuditedCondition(t *testing.T, nodeNum int, marker string) *logical.Con
 	return nil
 }
 
-// TestJWTLoginExpiredJWT verifies expired JWT is rejected (T-058).
+// TestJWTLoginExpiredJWT verifies expired JWT is rejected (T-058). A 400 is
+// no rejection: a valid JWT gets it, an explicit login being refused for a
+// transparent method once the JWT is admitted.
 func TestJWTLoginExpiredJWT(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	jwt := h.GetJWT(t, "e2e-ephemeral", "ephemeral-secret")
@@ -37,21 +39,22 @@ func TestJWTLoginExpiredJWT(t *testing.T) {
 	time.Sleep(3 * time.Second)
 
 	status, _ := h.LoginJWT(t, jwt, port)
-	if status != 401 && status != 403 && status != 400 {
-		t.Fatalf("expected 401, 403, or 400 for expired JWT, got %d", status)
+	if status != 401 && status != 403 {
+		t.Fatalf("expected 401 or 403 for expired JWT, got %d", status)
 	}
 }
 
 // TestJWTLoginWrongAudience verifies a JWT not issued for the mount's bound
 // audience is rejected, at login and on the gateway (T-059). The issuer signs
-// it; only the audience is wrong.
+// it; only the audience is wrong. A 400 at login is no rejection, as in
+// TestJWTLoginExpiredJWT.
 func TestJWTLoginWrongAudience(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
 	jwt := h.GetJWTForAudience(t, "e2e-agent", "agent-secret", "")
 	status, _ := h.LoginJWT(t, jwt, port)
-	if status != 401 && status != 403 && status != 400 {
-		t.Fatalf("expected 401, 403, or 400 for wrong audience, got %d", status)
+	if status != 401 && status != 403 {
+		t.Fatalf("expected 401 or 403 for wrong audience, got %d", status)
 	}
 
 	status, _ = h.VaultTransparentRequest(t, "GET", "secret/data/e2e/app-config", "e2e-reader", port, jwt)
@@ -67,6 +70,7 @@ func TestJWTLoginWrongAudience(t *testing.T) {
 }
 
 // TestJWTLoginWrongIssuer verifies JWT with wrong issuer is rejected (T-060).
+// A 400 is no rejection, as in TestJWTLoginExpiredJWT.
 func TestJWTLoginWrongIssuer(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
@@ -76,8 +80,8 @@ func TestJWTLoginWrongIssuer(t *testing.T) {
 
 	status, _ := h.DoRequest(t, "POST", u,
 		map[string]string{"Content-Type": "application/json"}, loginBody)
-	if status != 401 && status != 403 && status != 400 {
-		t.Fatalf("expected 401, 403, or 400 for wrong issuer, got %d", status)
+	if status != 401 && status != 403 {
+		t.Fatalf("expected 401 or 403 for wrong issuer, got %d", status)
 	}
 }
 

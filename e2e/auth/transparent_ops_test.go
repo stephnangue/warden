@@ -312,8 +312,8 @@ func TestTransparentOps_ExpiredJWTRejected(t *testing.T) {
 		"vault/gateway/v1/secret/data/e2e/app-config",
 		port, jwt, "e2e-reader")
 
-	if status != 401 && status != 403 && status != 400 {
-		t.Fatalf("T-TO12: expected 401/403/400 for expired JWT, got %d", status)
+	if status != 401 && status != 403 {
+		t.Fatalf("T-TO12: expected 401/403 for expired JWT, got %d", status)
 	}
 }
 

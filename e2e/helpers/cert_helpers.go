@@ -20,63 +20,6 @@ import (
 	"time"
 )
 
-// CertOption configures optional fields on a generated client certificate.
-type CertOption func(*x509.Certificate)
-
-// WithDNSSANs adds DNS SANs to the certificate.
-func WithDNSSANs(names ...string) CertOption {
-	return func(tmpl *x509.Certificate) {
-		tmpl.DNSNames = names
-	}
-}
-
-// WithEmailSANs adds email SANs to the certificate.
-func WithEmailSANs(emails ...string) CertOption {
-	return func(tmpl *x509.Certificate) {
-		tmpl.EmailAddresses = emails
-	}
-}
-
-// WithURISANs adds URI SANs to the certificate.
-func WithURISANs(uris ...string) CertOption {
-	return func(tmpl *x509.Certificate) {
-		for _, u := range uris {
-			parsed, err := url.Parse(u)
-			if err == nil {
-				tmpl.URIs = append(tmpl.URIs, parsed)
-			}
-		}
-	}
-}
-
-// WithOUs sets the organizational units.
-func WithOUs(ous ...string) CertOption {
-	return func(tmpl *x509.Certificate) {
-		tmpl.Subject.OrganizationalUnit = ous
-	}
-}
-
-// WithOrganizations sets the organizations.
-func WithOrganizations(orgs ...string) CertOption {
-	return func(tmpl *x509.Certificate) {
-		tmpl.Subject.Organization = orgs
-	}
-}
-
-// WithExpiry sets a custom validity duration.
-func WithExpiry(d time.Duration) CertOption {
-	return func(tmpl *x509.Certificate) {
-		tmpl.NotAfter = time.Now().Add(d)
-	}
-}
-
-// WithNotBefore sets the certificate's NotBefore field.
-func WithNotBefore(t time.Time) CertOption {
-	return func(tmpl *x509.Certificate) {
-		tmpl.NotBefore = t
-	}
-}
-
 // GenerateTestCA creates a self-signed CA certificate and private key for testing.
 func GenerateTestCA(t *testing.T) (certPEM string, key *ecdsa.PrivateKey) {
 	t.Helper()
@@ -111,52 +54,8 @@ func GenerateTestCA(t *testing.T) (certPEM string, key *ecdsa.PrivateKey) {
 	return certPEM, key
 }
 
-// GenerateIntermediateCA creates an intermediate CA signed by the given root CA.
-func GenerateIntermediateCA(t *testing.T, rootCertPEM string, rootKey *ecdsa.PrivateKey) (certPEM string, key *ecdsa.PrivateKey) {
-	t.Helper()
-
-	// Parse root CA cert
-	block, _ := pem.Decode([]byte(rootCertPEM))
-	if block == nil {
-		t.Fatal("failed to decode root CA cert PEM")
-	}
-	rootCert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatalf("failed to parse root CA certificate: %v", err)
-	}
-
-	key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("failed to generate intermediate CA key: %v", err)
-	}
-
-	serialNumber, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-
-	template := &x509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			CommonName:   "Test Intermediate CA",
-			Organization: []string{"Warden E2E Tests"},
-		},
-		NotBefore:             time.Now().Add(-1 * time.Minute),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		MaxPathLen:            0,
-	}
-
-	certDER, err := x509.CreateCertificate(rand.Reader, template, rootCert, &key.PublicKey, rootKey)
-	if err != nil {
-		t.Fatalf("failed to create intermediate CA certificate: %v", err)
-	}
-
-	certPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
-	return certPEM, key
-}
-
 // GenerateClientCert creates a client certificate signed by the given CA.
-func GenerateClientCert(t *testing.T, caCertPEM string, caKey *ecdsa.PrivateKey, cn string, opts ...CertOption) (certPEM string, keyPEM string) {
+func GenerateClientCert(t *testing.T, caCertPEM string, caKey *ecdsa.PrivateKey, cn string) (certPEM string, keyPEM string) {
 	t.Helper()
 
 	// Parse CA cert
@@ -189,10 +88,6 @@ func GenerateClientCert(t *testing.T, caCertPEM string, caKey *ecdsa.PrivateKey,
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
 	}
 
-	for _, opt := range opts {
-		opt(template)
-	}
-
 	certDER, err := x509.CreateCertificate(rand.Reader, template, caCert, &clientKey.PublicKey, caKey)
 	if err != nil {
 		t.Fatalf("failed to create client certificate: %v", err)
@@ -218,34 +113,6 @@ func URLEncodePEM(pemStr string) string {
 func BuildXFCCHeader(certPEM string) string {
 	encoded := url.QueryEscape(certPEM)
 	return fmt.Sprintf("Cert=%s", encoded)
-}
-
-// CertLoginRequest performs a cert auth login request with a forwarded client
-// cert. A login admits the certificate and selects no role.
-func CertLoginRequest(t *testing.T, port int, clientCertPEM string) (int, []byte) {
-	t.Helper()
-	return certLoginRequestOnMount(t, port, "auth/cert", clientCertPEM)
-}
-
-func certLoginRequestOnMount(t *testing.T, port int, mount, clientCertPEM string) (int, []byte) {
-	t.Helper()
-	u := fmt.Sprintf("%s/v1/%s/login", NodeURL(port), mount)
-	headers := map[string]string{
-		"Content-Type":      "application/json",
-		"X-SSL-Client-Cert": URLEncodePEM(clientCertPEM),
-	}
-	return DoRequest(t, "POST", u, headers, "{}")
-}
-
-// CertLoginRequestWithXFCC performs a cert auth login using XFCC header format.
-func CertLoginRequestWithXFCC(t *testing.T, port int, clientCertPEM string) (int, []byte) {
-	t.Helper()
-	u := fmt.Sprintf("%s/v1/auth/cert/login", NodeURL(port))
-	headers := map[string]string{
-		"Content-Type":            "application/json",
-		"X-Forwarded-Client-Cert": BuildXFCCHeader(clientCertPEM),
-	}
-	return DoRequest(t, "POST", u, headers, "{}")
 }
 
 // CertReaderRole is the role the cert vault environments grant to agent-*
@@ -477,34 +344,6 @@ func LoadMTLSClientCA(t *testing.T) (caCertPEM string, caKey *ecdsa.PrivateKey) 
 
 // --- mTLS Request Helpers ---
 
-// CertLoginRequestViaMTLS performs a cert auth login via direct mTLS connection.
-// The client cert is presented during the TLS handshake (not via headers).
-// Warden reads it only on a listener without trusted_proxies: pass
-// DirectPort(port).
-func CertLoginRequestViaMTLS(t *testing.T, port int, clientCertPEM, clientKeyPEM string) (int, []byte) {
-	t.Helper()
-	return certLoginRequestViaMTLSOnMount(t, port, "auth/cert", clientCertPEM, clientKeyPEM)
-}
-
-func certLoginRequestViaMTLSOnMount(t *testing.T, port int, mount, clientCertPEM, clientKeyPEM string) (int, []byte) {
-	t.Helper()
-	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)
-	u := fmt.Sprintf("%s/v1/%s/login", NodeURL(port), mount)
-	headers := map[string]string{"Content-Type": "application/json"}
-	return DoMTLSRequest(t, "POST", u, headers, "{}", cert)
-}
-
-// CertLoginRequestViaLBPassthrough performs a cert auth login through the nginx
-// TLS passthrough port. The TLS handshake goes end-to-end to Warden, so
-// r.TLS.PeerCertificates contains the client cert.
-func CertLoginRequestViaLBPassthrough(t *testing.T, clientCertPEM, clientKeyPEM string) (int, []byte) {
-	t.Helper()
-	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)
-	u := fmt.Sprintf("%s/v1/auth/cert/login", LBPassthroughURL())
-	headers := map[string]string{"Content-Type": "application/json"}
-	return DoMTLSRequest(t, "POST", u, headers, "{}", cert)
-}
-
 // VaultCertTransparentRequestViaMTLS makes a transparent vault gateway request
 // via direct mTLS connection. The client cert is presented during the TLS
 // handshake, which Warden reads only on a listener without trusted_proxies:
@@ -532,28 +371,6 @@ func VaultCertTransparentRequestViaLBPassthrough(t *testing.T, method, vaultPath
 	cert := parseTLSCert(t, clientCertPEM, clientKeyPEM)
 	u := fmt.Sprintf("%s/v1/vault-cert/role/%s/gateway/v1/%s", LBPassthroughURL(), role, vaultPath)
 	return DoMTLSRequest(t, method, u, nil, "", cert)
-}
-
-// LoginJWTViaLBPassthrough logs in with a JWT through the LB passthrough port.
-// No client cert — just HTTPS with InsecureSkipVerify.
-func LoginJWTViaLBPassthrough(t *testing.T, jwt string) (int, string) {
-	t.Helper()
-	loginBody := fmt.Sprintf(`{"jwt":"%s"}`, jwt)
-	// Use doLBHTTP (which has InsecureSkipVerify) with no client cert
-	status, body := DoLBRequest(t, "POST",
-		fmt.Sprintf("%s/v1/auth/jwt/login", LBPassthroughURL()),
-		map[string]string{"Content-Type": "application/json"},
-		loginBody, nil,
-	)
-	if status != 200 && status != 201 {
-		return status, ""
-	}
-	data := ParseJSON(t, body)
-	token, _ := JSONPath(data, "data.data.token").(string)
-	if token == "" {
-		token, _ = JSONPath(data, "data.token_id").(string)
-	}
-	return status, token
 }
 
 // VaultTransparentRequestViaLBPassthrough makes a JWT transparent vault gateway
