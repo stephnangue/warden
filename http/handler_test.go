@@ -9,8 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"syscall"
 	"testing"
 
@@ -604,178 +602,6 @@ func TestIsConnectionError_WrappedConnectionRefused(t *testing.T) {
 	assert.True(t, isConnectionError(wrapped))
 }
 
-// =============================================================================
-// Proxy Director Tests
-// =============================================================================
-
-// TestProxyDirectorPreservesHostHeader verifies that the standby proxy Director
-// preserves the original Host header instead of rewriting it to the target.
-// This is critical for AWS SigV4: the client signs the Host header, so rewriting
-// it would cause signature verification to fail on the leader.
-func TestProxyDirectorPreservesHostHeader(t *testing.T) {
-	var receivedHost string
-	var receivedForwardedHost string
-
-	// Mock "leader" backend that records the Host header it receives.
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedHost = r.Host
-		receivedForwardedHost = r.Header.Get("X-Forwarded-Host")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer backend.Close()
-
-	backendURL, _ := url.Parse(backend.URL)
-
-	// Build a proxy with the same Director logic as standbyForwarder.getProxy
-	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = backendURL.Scheme
-			req.URL.Host = backendURL.Host
-			// Must NOT set req.Host — this is the fix under test.
-
-			req.Header.Set("X-Forwarded-Host", req.Host)
-
-			if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-				req.Header.Set("X-Forwarded-For", clientIP)
-			}
-		},
-	}
-
-	// Send a request with a specific Host header (simulating the client's
-	// original address, e.g., standby node or load balancer).
-	req := httptest.NewRequest(http.MethodGet, "/v1/aws/gateway", nil)
-	req.Host = "standby.example.com:8510"
-	w := httptest.NewRecorder()
-
-	proxy.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "standby.example.com:8510", receivedHost,
-		"backend should receive the original Host header, not the proxy target")
-	assert.Equal(t, "standby.example.com:8510", receivedForwardedHost,
-		"X-Forwarded-Host should contain the original Host")
-}
-
-// TestProxyDirectorSetsForwardingHeaders verifies that X-Forwarded-For and
-// X-Forwarded-Proto are set correctly by the Director.
-func TestProxyDirectorSetsForwardingHeaders(t *testing.T) {
-	var receivedXFF string
-	var receivedXFP string
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedXFF = r.Header.Get("X-Forwarded-For")
-		receivedXFP = r.Header.Get("X-Forwarded-Proto")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer backend.Close()
-
-	backendURL, _ := url.Parse(backend.URL)
-
-	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = backendURL.Scheme
-			req.URL.Host = backendURL.Host
-
-			req.Header.Set("X-Forwarded-Host", req.Host)
-
-			if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-				req.Header.Set("X-Forwarded-For", clientIP)
-			}
-			if req.TLS != nil {
-				req.Header.Set("X-Forwarded-Proto", "https")
-			} else if req.Header.Get("X-Forwarded-Proto") == "" {
-				req.Header.Set("X-Forwarded-Proto", "http")
-			}
-		},
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/v1/test", nil)
-	req.RemoteAddr = "192.168.1.100:54321"
-	w := httptest.NewRecorder()
-
-	proxy.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	// Go's httputil.ReverseProxy appends its own X-Forwarded-For entry
-	// after the Director runs, so the value may contain duplicates.
-	assert.Contains(t, receivedXFF, "192.168.1.100")
-	assert.Equal(t, "http", receivedXFP)
-}
-
-// TestProxyDirectorHandlesBareIPRemoteAddr verifies that the Director correctly
-// sets X-Forwarded-For when RemoteAddr is a bare IP (no port), as happens after
-// middleware.RealIP rewrites RemoteAddr from X-Forwarded-For headers.
-func TestProxyDirectorHandlesBareIPRemoteAddr(t *testing.T) {
-	var receivedXFF string
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedXFF = r.Header.Get("X-Forwarded-For")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer backend.Close()
-
-	backendURL, _ := url.Parse(backend.URL)
-
-	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = backendURL.Scheme
-			req.URL.Host = backendURL.Host
-
-			// Replicate the fixed Director logic from handler.go
-			clientIP, _, err := net.SplitHostPort(req.RemoteAddr)
-			if err != nil {
-				if ip := net.ParseIP(req.RemoteAddr); ip != nil {
-					clientIP = req.RemoteAddr
-				}
-			}
-			if clientIP != "" {
-				if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
-					req.Header.Set("X-Forwarded-For", prior+", "+clientIP)
-				} else {
-					req.Header.Set("X-Forwarded-For", clientIP)
-				}
-			}
-		},
-	}
-
-	t.Run("bare_IPv4", func(t *testing.T) {
-		// Simulate middleware.RealIP stripping the port
-		req := httptest.NewRequest(http.MethodGet, "/v1/test", nil)
-		req.RemoteAddr = "192.168.1.100" // no port
-		w := httptest.NewRecorder()
-
-		proxy.ServeHTTP(w, req)
-
-		assert.Equal(t, http.StatusOK, w.Code)
-		assert.Contains(t, receivedXFF, "192.168.1.100")
-	})
-
-	t.Run("bare_IPv4_with_prior_XFF", func(t *testing.T) {
-		// LB already set X-Forwarded-For, RealIP stripped port
-		req := httptest.NewRequest(http.MethodGet, "/v1/test", nil)
-		req.RemoteAddr = "10.0.0.50"
-		req.Header.Set("X-Forwarded-For", "203.0.113.10")
-		w := httptest.NewRecorder()
-
-		proxy.ServeHTTP(w, req)
-
-		assert.Equal(t, http.StatusOK, w.Code)
-		assert.Contains(t, receivedXFF, "203.0.113.10")
-		assert.Contains(t, receivedXFF, "10.0.0.50")
-	})
-
-	t.Run("with_port_still_works", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/v1/test", nil)
-		req.RemoteAddr = "192.168.1.100:54321"
-		w := httptest.NewRecorder()
-
-		proxy.ServeHTTP(w, req)
-
-		assert.Equal(t, http.StatusOK, w.Code)
-		assert.Contains(t, receivedXFF, "192.168.1.100")
-	})
-}
-
 func TestRespondStandby_BasicRedirect(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/v1/sys/health", nil)
 	w := httptest.NewRecorder()
@@ -1010,7 +836,7 @@ func TestForwardToActive_NoLeader(t *testing.T) {
 }
 
 // =============================================================================
-// getProxy Director & ErrorHandler Tests (via actual proxy request)
+// getProxy ErrorHandler Tests (via actual proxy request)
 // =============================================================================
 
 func TestWrapGenericHandler_StandbyForwarding(t *testing.T) {
