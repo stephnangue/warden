@@ -476,6 +476,44 @@ listener "tcp" {
 	assert.Zero(t, idle, "an unset field must not manufacture a deadline")
 }
 
+// trusted_proxies entries are checked at load, with the rule the listener
+// applies at start: so -validate-config refuses what would not start.
+func TestLoadConfig_ListenerTrustedProxies(t *testing.T) {
+	listenerWith := func(proxies string) string {
+		return minimalConfigHCL + `
+listener "tcp" {
+  address         = ":8540"
+  tls_disable     = true
+  trusted_proxies = ` + proxies + `
+}
+`
+	}
+	tests := []struct {
+		name    string
+		proxies string
+		wantErr string // "" means expect success
+	}{
+		{name: "CIDR ranges", proxies: `["10.0.0.0/8", "172.16.0.0/12"]`},
+		{name: "bare addresses", proxies: `["127.0.0.1", "2001:db8::7"]`},
+		{name: "an IPv4-mapped address", proxies: `["::ffff:10.0.0.5"]`},
+		{name: "empty", proxies: `[]`},
+		{name: "a bogus entry", proxies: `["10.42.0.0/24", "bogus"]`, wantErr: "listener[1]: invalid trusted_proxies entries: [bogus]"},
+		{name: "an empty string", proxies: `[""]`, wantErr: "listener[1]: invalid trusted_proxies entries: []"},
+		{name: "several bogus entries", proxies: `["foo", "10.0.0.0/8", "bar"]`, wantErr: "listener[1]: invalid trusted_proxies entries: [foo bar]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadFromHCL(t, listenerWith(tt.proxies))
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
 // The header a listener's trusted proxies forward the client certificate in
 // is checked at load, with the same rules the listener applies.
 func TestLoadConfig_ListenerTrustedProxyClientCertHeader(t *testing.T) {
