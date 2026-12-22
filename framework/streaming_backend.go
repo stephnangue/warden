@@ -9,10 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -787,15 +789,15 @@ func (b *StreamingBackend) SetTransparentConfig(config *TransparentConfig) {
 //   - Transport() returns the same swappable, with the initial transport
 //     installed atomically.
 //
-// The proxy uses an empty Director (providers prepare requests before ServeHTTP)
-// and a standard error handler that logs and returns 502, or 504 when the
-// request's deadline passed first.
+// The proxy sends the request as the provider built it before ServeHTTP (see
+// sendAsBuilt), and has a standard error handler that logs and returns 502, or
+// 504 when the request's deadline passed first.
 // Logger must be set on the StreamingBackend before calling this method.
 func (b *StreamingBackend) InitProxy(transport http.RoundTripper) {
 	swap := b.ensureTransport()
 	swap.store(transport)
 	b.Proxy = &httputil.ReverseProxy{
-		Director:  func(req *http.Request) {},
+		Rewrite:   sendAsBuilt,
 		Transport: swap,
 		// Every proxied response is copied through a buffer; pooled, it is
 		// not allocated per response.
@@ -830,6 +832,38 @@ func (b *StreamingBackend) InitProxy(transport http.RoundTripper) {
 			)
 			b.writeProxyError(w, r, http.StatusBadGateway)
 		},
+	}
+}
+
+// sendAsBuilt is the provider proxy's Rewrite. The provider built the request
+// before ServeHTTP, so it goes out as built, without the hop-by-hop headers.
+// Before Rewrite, ReverseProxy re-encodes a query it finds unparsable and
+// removes the forwarding headers: the query and the forwarding headers the
+// request carries are put back, and X-Forwarded-For ends with the client's
+// address, as ReverseProxy writes it for a Director. A nil X-Forwarded-For
+// asks that none be sent, as it does for a Director.
+func sendAsBuilt(pr *httputil.ProxyRequest) {
+	in, out := pr.In, pr.Out
+	out.URL.RawQuery = in.URL.RawQuery
+	for _, name := range []string{"Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+		if v := in.Header[name]; len(v) > 0 {
+			out.Header[name] = slices.Clone(v)
+		}
+	}
+	prior, ok := in.Header["X-Forwarded-For"]
+	if ok && prior == nil {
+		return
+	}
+	client, _, err := net.SplitHostPort(in.RemoteAddr)
+	switch {
+	case err != nil:
+		if len(prior) > 0 {
+			out.Header["X-Forwarded-For"] = slices.Clone(prior)
+		}
+	case len(prior) > 0:
+		out.Header.Set("X-Forwarded-For", strings.Join(prior, ", ")+", "+client)
+	default:
+		out.Header.Set("X-Forwarded-For", client)
 	}
 }
 

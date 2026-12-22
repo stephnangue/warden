@@ -329,6 +329,72 @@ type proxyRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f proxyRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// sentThrough runs req through InitProxy's proxy and returns the request it
+// sent upstream.
+func sentThrough(t *testing.T, req *http.Request) *http.Request {
+	t.Helper()
+	var sent *http.Request
+	sb := &StreamingBackend{Backend: &Backend{}}
+	sb.InitProxy(proxyRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent = r
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	}))
+	sb.Proxy.ServeHTTP(httptest.NewRecorder(), req)
+	require.NotNil(t, sent, "the proxy sent nothing")
+	return sent
+}
+
+// The query goes upstream as the provider built it, byte for byte, though
+// ReverseProxy would re-encode one it finds unparsable: a signature may cover
+// it.
+func TestInitProxy_ForwardsTheQueryAsBuilt(t *testing.T) {
+	for _, query := range []string{"a=1;b=2&c=%zz&z=1&b=0", "prefix=logs%2F&list-type=2", ""} {
+		req := httptest.NewRequest(http.MethodGet, "http://upstream.example/v1/data", nil)
+		req.URL.RawQuery = query
+		assert.Equal(t, query, sentThrough(t, req).URL.RawQuery)
+	}
+}
+
+// The upstream gets X-Forwarded-For as ReverseProxy writes it for a Director:
+// the chain the request carries, then the client's address when it has a
+// port; the other forwarding headers as the provider left them; and none of
+// the headers a Connection header names.
+func TestInitProxy_UpstreamSeesTheClientAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, remoteAddr string
+		chain            []string // set as X-Forwarded-For when hasChain
+		hasChain         bool
+		want             []string
+	}{
+		{"address with port", "203.0.113.7:5000", nil, false, []string{"203.0.113.7"}},
+		{"IPv6 address with port", "[2001:db8::7]:443", nil, false, []string{"2001:db8::7"}},
+		{"a chain", "203.0.113.7:5000", []string{"10.9.9.9", "10.9.9.8"}, true, []string{"10.9.9.9, 10.9.9.8, 203.0.113.7"}},
+		{"bare address", "203.0.113.7", nil, false, nil},
+		{"bare address, a chain", "203.0.113.7", []string{"10.9.9.9"}, true, []string{"10.9.9.9"}},
+		{"nil, none asked for", "203.0.113.7:5000", nil, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://upstream.example/v1/data", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.hasChain {
+				req.Header["X-Forwarded-For"] = tc.chain
+			}
+			req.Header.Set("Forwarded", "for=198.51.100.4")
+			req.Header.Set("X-Forwarded-Host", "api.example.com")
+			req.Header.Set("X-Forwarded-Proto", "https")
+			req.Header.Set("Connection", "X-Hop")
+			req.Header.Set("X-Hop", "1")
+			sent := sentThrough(t, req)
+
+			assert.Equal(t, tc.want, sent.Header.Values("X-Forwarded-For"))
+			assert.Equal(t, "for=198.51.100.4", sent.Header.Get("Forwarded"))
+			assert.Equal(t, "api.example.com", sent.Header.Get("X-Forwarded-Host"))
+			assert.Equal(t, "https", sent.Header.Get("X-Forwarded-Proto"))
+			assert.Empty(t, sent.Header.Values("X-Hop"))
+		})
+	}
+}
+
 // The proxy's own failures: an upstream it cannot reach is a 502, and one that
 // has not answered when the request's deadline — a mount's timeout — passes is
 // a 504, where it used to write nothing and so send an empty 200. A client
