@@ -79,3 +79,43 @@ func TestEscapedURL(t *testing.T) {
 		assert.Error(t, err, escaped)
 	}
 }
+
+// StripHopByHop removes what every Connection line names, whatever the case
+// and spacing, then the hop-by-hop headers, and nothing else.
+func TestStripHopByHop(t *testing.T) {
+	h := http.Header{
+		"Connection":          {"X-First, x-second", " ,X-Third,, ", "keep-alive"},
+		"X-First":             {"1"},
+		"X-Second":            {"2"},
+		"X-Third":             {"3"},
+		"Proxy-Connection":    {"keep-alive"},
+		"Keep-Alive":          {"timeout=5"},
+		"Proxy-Authenticate":  {"Basic"},
+		"Proxy-Authorization": {"Basic eDp5"},
+		"Te":                  {"trailers"},
+		"Trailer":             {"X-Checksum"},
+		"Trailers":            {"X-Checksum"},
+		"Transfer-Encoding":   {"chunked"},
+		"Upgrade":             {"websocket"},
+		"Authorization":       {"Bearer client"},
+		"X-Kept":              {"kept"},
+	}
+	StripHopByHop(h)
+	assert.Equal(t, http.Header{"Authorization": {"Bearer client"}, "X-Kept": {"kept"}}, h)
+
+	StripHopByHop(nil) // reads and deletes on a nil header are no-ops
+}
+
+func TestStripHopByHop_AllocatesNothing(t *testing.T) {
+	h := http.Header{"Authorization": {"Bearer client"}}
+	lines, v := []string{"X-First, X-Second", "Keep-Alive"}, []string{"1"}
+	allocs := testing.AllocsPerRun(100, func() {
+		h["Connection"], h["X-First"], h["X-Second"], h["Keep-Alive"] = lines, v, v, v
+		StripHopByHop(h)
+	})
+	assert.Zero(t, allocs)
+	assert.Equal(t, http.Header{"Authorization": {"Bearer client"}}, h)
+
+	delete(h, "Connection")
+	assert.Zero(t, testing.AllocsPerRun(100, func() { StripHopByHop(h) }))
+}

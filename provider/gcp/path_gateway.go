@@ -17,19 +17,11 @@ import (
 // maxGatewayBodySize is the default max body size if not configured
 const maxGatewayBodySize = int64(10 << 20) // 10MB
 
-// Headers to remove before proxying
+// Headers to remove before proxying, besides the hop-by-hop ones
+// upstream.StripHopByHop removes
 var headersToRemove = append(logical.WardenRequestHeaders(),
 	// Security headers (will be replaced with GCP Bearer token)
 	"Authorization",
-	// Hop-by-hop headers
-	"Connection",
-	"Keep-Alive",
-	"Proxy-Authenticate",
-	"Proxy-Authorization",
-	"Te",
-	"Trailers",
-	"Transfer-Encoding",
-	"Upgrade",
 	// Proxy headers
 	"X-Forwarded-For",
 	"X-Forwarded-Host",
@@ -180,21 +172,9 @@ func (b *gcpBackend) buildTargetURL(host, path, rawQuery string) (*url.URL, erro
 
 // prepareHeaders removes unwanted headers and injects the GCP Bearer token
 func (b *gcpBackend) prepareHeaders(r *http.Request, bearerToken string) {
-	// Read Connection header before removing it to handle listed headers
-	conn := r.Header.Get("Connection")
-
-	// Remove headers in single pass
+	upstream.StripHopByHop(r.Header)
 	for _, h := range headersToRemove {
 		r.Header.Del(h)
-	}
-
-	// Handle Connection header's listed headers
-	if conn != "" {
-		for _, h := range strings.Split(conn, ",") {
-			if h = strings.TrimSpace(h); h != "" {
-				r.Header.Del(h)
-			}
-		}
 	}
 
 	// Inject the GCP Bearer token

@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/chi/middleware"
 	"github.com/stephnangue/warden/helper/copybuf"
 	"github.com/stephnangue/warden/logger"
+	"github.com/stephnangue/warden/provider/sdk/upstream"
 )
 
 // maxChunkSize caps individual chunk allocation when decoding aws-chunked bodies
@@ -159,23 +160,11 @@ func NormalizeRequest(log *logger.GatedLogger, r *http.Request, bodyBytes []byte
 		}
 	}
 
-	// Read before Connection itself is removed below: the headers it names are
-	// hop-by-hop too (RFC 9110 §7.6.1).
-	connectionHeaders := r.Header.Get("Connection")
-
-	// Remove hop-by-hop headers (RFC 2616 Section 13.5.1)
-	removedHeaders := []string{}
-	for _, h := range []string{
-		"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
-		"Te", "Trailer", "Trailers", "Transfer-Encoding", "Upgrade",
-	} {
-		if r.Header.Get(h) != "" {
-			removedHeaders = append(removedHeaders, h)
-			r.Header.Del(h)
-		}
-	}
+	// The hop-by-hop headers, and every header a Connection line names.
+	upstream.StripHopByHop(r.Header)
 
 	// Remove proxy-specific headers
+	removedHeaders := []string{}
 	for _, h := range []string{
 		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
 		"X-Forwarded-Port", "X-Real-Ip", "Forwarded",
@@ -183,17 +172,6 @@ func NormalizeRequest(log *logger.GatedLogger, r *http.Request, bodyBytes []byte
 		if r.Header.Get(h) != "" {
 			removedHeaders = append(removedHeaders, h)
 			r.Header.Del(h)
-		}
-	}
-
-	// Remove headers listed in Connection header
-	if connectionHeaders != "" {
-		for _, connHeader := range strings.Split(connectionHeaders, ",") {
-			trimmed := strings.TrimSpace(connHeader)
-			if trimmed != "" {
-				removedHeaders = append(removedHeaders, trimmed)
-				r.Header.Del(trimmed)
-			}
 		}
 	}
 

@@ -560,3 +560,32 @@ func TestHandleGateway_UpstreamReceivesTheAuthorizedPath(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, "/v1/secret/data/app/%252e%252e/admin", gotRequestURI)
 }
+
+// The client's Connection lines cannot remove the token Warden sets, and a
+// name on the second line is removed too.
+func TestHandleGateway_ConnectionCannotDropTheToken(t *testing.T) {
+	var got http.Header
+	mockVault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer mockVault.Close()
+
+	b := &vaultBackend{
+		vaultAddress:     mockVault.URL,
+		StreamingBackend: &framework.StreamingBackend{Logger: createTestLogger()},
+	}
+	b.InitProxy(http.DefaultTransport)
+	httpReq := httptest.NewRequest(http.MethodGet, "/v1/vault/gateway/v1/secret/data/app", nil)
+	httpReq.Header["Connection"] = []string{"X-Vault-Token", "X-Second-Line"}
+	httpReq.Header.Set("X-Second-Line", "client")
+	rr := httptest.NewRecorder()
+	b.handleGateway(t.Context(), &logical.Request{
+		HTTPRequest:    httpReq,
+		ResponseWriter: rr,
+		Credential:     &credential.Credential{Type: credential.TypeVaultToken, Data: map[string]string{"token": "hvs.warden"}},
+	})
+
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "hvs.warden", got.Get("X-Vault-Token"))
+	assert.Empty(t, got.Values("X-Second-Line"))
+}
