@@ -99,7 +99,7 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 	var raw string
 	switch scheme {
 	case "file":
-		b, err := readReferencedFile(target)
+		b, err := ReadBoundedFile(target, maxReferencedFile)
 		if err != nil {
 			return "", true, fmt.Errorf("%s: file %s: %w", field, target, err)
 		}
@@ -118,10 +118,11 @@ func ResolveValue(field, value string) (resolved string, ok bool, err error) {
 	return resolved, true, nil
 }
 
-// readReferencedFile reads the file at path, checked first: an absolute
-// path, a regular file (checked before it is opened, since opening a FIFO
-// blocks), at most maxReferencedFile bytes. Its error is the reason alone.
-func readReferencedFile(path string) ([]byte, error) {
+// ReadBoundedFile reads the file at path, checked first: an absolute path, a
+// regular file once symlinks are followed (checked before it is opened, since
+// opening a FIFO blocks), at most limit bytes. Its error is the reason alone,
+// with neither the path nor the operating system's own text.
+func ReadBoundedFile(path string, limit int64) ([]byte, error) {
 	if !filepath.IsAbs(path) {
 		return nil, ErrReferenceNotAbsolute
 	}
@@ -137,12 +138,15 @@ func readReferencedFile(path string) ([]byte, error) {
 		return nil, errors.New(fileErrorReason(err))
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxReferencedFile+1))
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, errors.New(fileErrorReason(err))
 	}
-	if len(b) > maxReferencedFile {
-		return nil, errors.New("larger than 1 MiB")
+	if int64(len(b)) > limit {
+		if limit%(1<<20) == 0 {
+			return nil, fmt.Errorf("larger than %d MiB", limit>>20)
+		}
+		return nil, fmt.Errorf("larger than %d KiB", limit>>10)
 	}
 	return b, nil
 }
