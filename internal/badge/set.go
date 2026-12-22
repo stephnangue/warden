@@ -200,15 +200,21 @@ func (s *Set) Warnings(inConfig []Type) []string {
 	return warnings
 }
 
-// Check runs every custodian's local checks. The error joins every finding.
-func (s *Set) Check(ctx context.Context) error {
+// Check runs every custodian's local checks, and returns their warnings. The
+// error joins every finding.
+func (s *Set) Check(ctx context.Context) (warnings []string, err error) {
 	var errs []error
 	for _, c := range s.custodians {
-		if err := c.Check(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("%s: custodian %q: %w", c.block.DefRange, c.block.Type, err))
+		at := fmt.Sprintf("%s: custodian %q", c.block.DefRange, c.block.Type)
+		found, err := c.Check(ctx)
+		for _, w := range found {
+			warnings = append(warnings, at+": "+w)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", at, err))
 		}
 	}
-	return errors.Join(errs...)
+	return warnings, errors.Join(errs...)
 }
 
 // Forget drops what every badge holds. It is for the server's shutdown, once

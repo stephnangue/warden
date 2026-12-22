@@ -57,9 +57,9 @@ type Options struct {
 
 // Custodian is one custodian block, checked.
 type Custodian interface {
-	// Check runs the local checks on what the server proves itself with. It
-	// uses no network.
-	Check(ctx context.Context) error
+	// Check runs the local checks on what the server proves itself with, and
+	// returns what is likely a mistake as warnings. It uses no network.
+	Check(ctx context.Context) (warnings []string, err error)
 
 	// NewBadge checks a badge block's attributes for its type, refusing any it
 	// doesn't know. typ is one the custodian's type issues. It does no I/O.

@@ -133,9 +133,17 @@ func TestNewCustodian_Attributes(t *testing.T) {
 		attrs map[string]string
 		want  string
 	}{
-		"no auth_method":          {with("auth_method", ""), "auth_method is required; this release has: token_file"},
-		"an unknown auth_method":  {with("auth_method", "approle"), `unknown auth_method "approle"; this release has: token_file`},
-		"an unknown attribute":    {with("tls_skip_verify", "true"), "unknown attribute tls_skip_verify; a custodian with auth_method token_file takes address, audience, auth_method, auth_mount, namespace, tls_ca_cert, tls_server_name, token_file"},
+		"no auth_method":         {with("auth_method", ""), "auth_method is required; this release has: client_cert, token_file"},
+		"an unknown auth_method": {with("auth_method", "approle"), `unknown auth_method "approle"; this release has: client_cert, token_file`},
+		"an unknown attribute":   {with("tls_skip_verify", "true"), "unknown attribute tls_skip_verify; a custodian with auth_method token_file takes address, audience, auth_method, auth_mount, namespace, tls_ca_cert, tls_client_cert, tls_client_key, tls_server_name, token_file"},
+		"a certificate alone":    {with("tls_client_cert", "/tls.crt"), "tls_client_cert and tls_client_key go together"},
+		"a key alone":            {with("tls_client_key", "/tls.key"), "tls_client_cert and tls_client_key go together"},
+		"a relative certificate": {with("tls_client_cert", "tls.crt", "tls_client_key", "/tls.key"), "tls_client_cert: not an absolute path"},
+		"a relative key":         {with("tls_client_cert", "/tls.crt", "tls_client_key", "tls.key"), "tls_client_key: not an absolute path"},
+		"the key itself":         {with("tls_client_cert", "/tls.crt", "tls_client_key", "-----BEGIN s3cr3t"), "tls_client_key: not an absolute path"},
+		"the token itself":       {with("token_file", "eyJ.s3cr3t"), "token_file: not an absolute path"},
+		"a token file beside client_cert": {with("auth_method", "client_cert", "tls_client_cert", "/tls.crt", "tls_client_key", "/tls.key"),
+			"unknown attribute audience; a custodian with auth_method client_cert takes address, auth_method, auth_mount, namespace, tls_ca_cert, tls_client_cert, tls_client_key, tls_server_name"},
 		"no address":              {with("address", ""), "address is required"},
 		"no address and no mount": {with("address", "", "auth_mount", ""), "address, auth_mount are required"},
 		"no audience":             {with("audience", ""), "audience is required"},
@@ -151,13 +159,14 @@ func TestNewCustodian_Attributes(t *testing.T) {
 		"a mount with a query":    {with("auth_mount", "k?x"), `auth_mount "k?x": want a path`},
 		"a namespace that breaks": {with("namespace", "a\nb"), `namespace "a\nb": want a path`},
 		"a relative CA":           {with("tls_ca_cert", "ca.pem"), "tls_ca_cert: not an absolute path"},
-		"a CA over http":          {with("address", "http://127.0.0.1:8200", "tls_ca_cert", "/ca.pem"), "need an https address"},
+		"a CA over http":          {with("address", "http://127.0.0.1:8200", "tls_ca_cert", "/ca.pem"), "tls_ca_cert needs an https address"},
 		"the pod's default token": {with("token_file", "/var/run/secrets/kubernetes.io/serviceaccount/token"), "this is the pod's default token"},
 	} {
 		c, err := CustodianType{}.NewCustodian(tc.attrs, badge.Options{})
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), tc.want, name)
 		assert.NotContains(t, err.Error(), "root:pw", name)
+		assert.NotContains(t, err.Error(), "s3cr3t", name)
 		assert.Nil(t, c, name)
 	}
 
@@ -376,7 +385,9 @@ func TestCustodian_Check(t *testing.T) {
 	check := func(attrs map[string]string) error {
 		c, err := CustodianType{}.NewCustodian(attrs, badge.Options{})
 		require.NoError(t, err)
-		return c.Check(context.Background())
+		warnings, err := c.Check(context.Background())
+		assert.Empty(t, warnings)
+		return err
 	}
 	attrs := attrsFor(t, "https://127.0.0.1:1")
 	require.NoError(t, check(attrs))
