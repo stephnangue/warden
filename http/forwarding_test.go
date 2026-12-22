@@ -1,15 +1,28 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/middleware"
 	"github.com/stephnangue/warden/listener"
@@ -647,5 +660,208 @@ func BenchmarkStandbyForward(b *testing.B) {
 				proxy.ServeHTTP(w, bc.req)
 			}
 		})
+	}
+}
+
+// The hop from a standby to the active node over loopback: as the standby
+// builds it, and with each change that would spare a burst of forwarded
+// requests a new handshake per request — a larger idle pool, TLS session
+// resumption, HTTP/2. The active node answers at once, so what is measured is
+// the hop: the standby's proxy, the connections and their protocol, and the
+// handshakes, which cost what the cluster key makes them cost. Allocations are
+// both nodes'.
+//
+// conns/op and full-handshakes/op count what the active node accepted once a
+// warm-up opened a connection per worker; a resumed handshake is not a full
+// one. p50-ns and p99-ns are single requests' latencies. To compare the hops
+// side by side: benchstat -col /hop.
+func BenchmarkForwardingHop(b *testing.B) {
+	identity := benchClusterIdentity(b)
+	answer := bytes.Repeat([]byte("a"), 256)
+	for _, rq := range []struct {
+		name   string
+		method string
+		body   []byte
+	}{
+		{"get", http.MethodGet, nil},
+		{"put-1MiB", http.MethodPut, bytes.Repeat([]byte("x"), 1<<20)},
+	} {
+		for _, workers := range []int{1, 10, 50} {
+			for _, hop := range []struct {
+				name        string
+				idlePerHost int // 0 keeps the standby's
+				resume      bool
+				http2       bool
+			}{
+				{name: "today"},
+				{name: "idle-pool-64", idlePerHost: 64},
+				{name: "tls-resumption", resume: true},
+				{name: "http2", http2: true},
+			} {
+				name := fmt.Sprintf("req=%s/workers=%d/hop=%s", rq.name, workers, hop.name)
+				b.Run(name, func(b *testing.B) {
+					wantProto := 1
+					if hop.http2 {
+						wantProto = 2
+					}
+					var served, wrongProto atomic.Int64
+					addr, counts := benchActiveNode(b, identity, hop.http2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.ProtoMajor != wantProto {
+							wrongProto.Add(1)
+						}
+						_, _ = io.Copy(io.Discard, r.Body)
+						served.Add(1)
+						_, _ = w.Write(answer)
+					}))
+
+					log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+					proxy := newStandbyForwarder(log, identity, defaultForwardingTimeout).getProxy("https://"+addr, "https://"+addr)
+					require.NotNil(b, proxy)
+					// The transport is the standby's: only the setting under
+					// test changes, before its first request.
+					transport := proxy.Transport.(*http.Transport)
+					if hop.idlePerHost > 0 {
+						transport.MaxIdleConnsPerHost = hop.idlePerHost
+					}
+					if hop.resume {
+						transport.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(0)
+					}
+					transport.ForceAttemptHTTP2 = hop.http2
+					b.Cleanup(transport.CloseIdleConnections)
+
+					ctx := context.WithValue(context.Background(), middleware.RequestIDKey, "standby-7/abc-000042")
+					// run forwards n requests from the workers, recording
+					// request i's latency at lat[i] when lat is given.
+					run := func(n int, lat []time.Duration) {
+						var next atomic.Int64
+						var wg sync.WaitGroup
+						for range workers {
+							wg.Go(func() {
+								w := &discardResponseWriter{h: http.Header{}}
+								for i := next.Add(1) - 1; i < int64(n); i = next.Add(1) - 1 {
+									var body io.Reader
+									if rq.body != nil {
+										body = bytes.NewReader(rq.body)
+									}
+									req := httptest.NewRequestWithContext(ctx, rq.method, "https://standby:8200/v1/aws/role/reader/gateway/bucket/key", body)
+									clear(w.h)
+									start := time.Now()
+									proxy.ServeHTTP(w, req)
+									if lat != nil {
+										lat[i] = time.Since(start)
+									}
+								}
+							})
+						}
+						wg.Wait()
+					}
+
+					run(workers, nil)
+					served.Store(0)
+					counts.conns.Store(0)
+					counts.fullHandshakes.Store(0)
+					lat := make([]time.Duration, b.N)
+					b.SetBytes(int64(len(rq.body)))
+					b.ReportAllocs()
+					b.ResetTimer()
+					run(b.N, lat)
+					b.StopTimer()
+
+					require.Equal(b, int64(b.N), served.Load(), "the active node did not serve every request")
+					require.Zero(b, wrongProto.Load(), "requests reached the active node over another protocol than HTTP/%d", wantProto)
+					slices.Sort(lat)
+					b.ReportMetric(float64(counts.conns.Load())/float64(b.N), "conns/op")
+					b.ReportMetric(float64(counts.fullHandshakes.Load())/float64(b.N), "full-handshakes/op")
+					b.ReportMetric(float64(lat[b.N/2]), "p50-ns")
+					b.ReportMetric(float64(lat[b.N*99/100]), "p99-ns")
+				})
+			}
+		}
+	}
+}
+
+// hopCounts are the connections the active node accepted, and the full
+// handshakes among them: a resumed one verifies no certificate and signs
+// nothing.
+type hopCounts struct{ conns, fullHandshakes atomic.Int64 }
+
+// benchActiveNode serves handler as the cluster listener does: on a TLS
+// listener that takes its config at each handshake, with the listener's
+// default timeouts. With http2 it offers HTTP/2 as well, which the cluster
+// listener does not: its server config names no protocol, so Serve leaves
+// HTTP/2 off, and the config it hands each handshake names none either.
+func benchActiveNode(tb testing.TB, identity func() *tls.Config, http2 bool, handler http.Handler) (string, *hopCounts) {
+	tb.Helper()
+	var protos []string
+	if http2 {
+		protos = []string{"h2", "http/1.1"}
+	}
+	counts := &hopCounts{}
+	srv := &http.Server{
+		Handler:      handler,
+		IdleTimeout:  time.Minute,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		// A connection the standby opens and drops, or one still in its
+		// handshake when the server closes, is logged as a handshake error.
+		// A request it costs shows as one the active node did not serve.
+		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: protos,
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				counts.conns.Add(1)
+				cfg := identity()
+				cfg.NextProtos = protos
+				cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+					if !cs.DidResume {
+						counts.fullHandshakes.Add(1)
+					}
+					return nil
+				}
+				return cfg, nil
+			},
+		},
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(tb, err)
+	go func() { _ = srv.Serve(tls.NewListener(ln, srv.TLSConfig)) }()
+	tb.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String(), counts
+}
+
+// benchClusterIdentity returns what Core.ClusterTLSConfig returns: a new
+// config at each call, over a self-signed P-521 certificate made as
+// setupCluster makes it, so a handshake costs what it costs between nodes.
+func benchClusterIdentity(tb testing.TB) func() *tls.Config {
+	tb.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(tb, err)
+	host := "fw-bench"
+	template := &x509.Certificate{
+		Subject:               pkix.Name{CommonName: host},
+		DNSNames:              []string{host},
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageKeyAgreement | x509.KeyUsageCertSign,
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	require.NoError(tb, err)
+	leaf, err := x509.ParseCertificate(der)
+	require.NoError(tb, err)
+	return func() *tls.Config {
+		pool := x509.NewCertPool()
+		pool.AddCert(leaf)
+		return &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}},
+			RootCAs:      pool,
+			ClientCAs:    pool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		}
 	}
 }
