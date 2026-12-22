@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"testing"
 
 	"github.com/stephnangue/warden/credential"
@@ -435,11 +434,9 @@ func TestHandleGateway_StreamUnauthenticated(t *testing.T) {
 		vaultAddress: mockVault.URL,
 		StreamingBackend: &framework.StreamingBackend{
 			Logger: createTestLogger(),
-			Proxy: &httputil.ReverseProxy{
-				Director: func(req *http.Request) {},
-			},
 		},
 	}
+	b.InitProxy(http.DefaultTransport)
 
 	tests := []struct {
 		name                       string
@@ -550,9 +547,9 @@ func TestHandleGateway_UpstreamReceivesTheAuthorizedPath(t *testing.T) {
 		vaultAddress: mockVault.URL,
 		StreamingBackend: &framework.StreamingBackend{
 			Logger: createTestLogger(),
-			Proxy:  &httputil.ReverseProxy{Director: func(req *http.Request) {}},
 		},
 	}
+	b.InitProxy(http.DefaultTransport)
 	rr := httptest.NewRecorder()
 	b.handleGateway(t.Context(), &logical.Request{
 		HTTPRequest:           httptest.NewRequest(http.MethodGet, "/v1/vault/gateway/v1/secret/data/app/%252e%252e/admin", nil),
