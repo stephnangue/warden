@@ -602,6 +602,7 @@ func TestNewApiListener_ProxyClientCertHeader(t *testing.T) {
 		ln, err := build(tc.proxies, tc.header, tc.format)
 		require.NoError(t, err, "%q %q", tc.header, tc.format)
 		assert.Equal(t, tc.want, ln.ProxyClientCertHeader())
+		assert.Equal(t, tc.want != "none", ln.proxyCerts.Reads(), "%q %q", tc.header, tc.format)
 	}
 
 	for _, tc := range []struct {
