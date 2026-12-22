@@ -164,6 +164,9 @@ func (s *Set) find(name string, c Consumer) (setBadge, error) {
 		}
 		return setBadge{}, fmt.Errorf("%s: no badge named %q in this server's config; declared: %s", c, name, declared)
 	}
+	if len(c.Takes) == 0 {
+		return setBadge{}, fmt.Errorf("%s takes no badge", c)
+	}
 	if !slices.Contains(c.Takes, Type(b.block.Type)) {
 		return setBadge{}, fmt.Errorf("%s: badge %q is %s; this %s takes %s", c, name, aBadge(Type(b.block.Type)), c.Kind, aBadge(c.Takes...))
 	}
@@ -215,6 +218,51 @@ func (s *Set) Check(ctx context.Context) (warnings []string, err error) {
 		}
 	}
 	return warnings, errors.Join(errs...)
+}
+
+// SignIn signs in, once, with the badge each use of a consumer of one of kinds
+// names, and returns the badges' warnings. The error joins every finding.
+func (s *Set) SignIn(ctx context.Context, kinds ...string) (warnings []string, err error) {
+	var errs []error
+	for _, name := range slices.Sorted(maps.Keys(s.badges)) {
+		b := s.badges[name]
+		if b.user == nil || !slices.Contains(kinds, b.user.Consumer.Kind) {
+			continue
+		}
+		found, err := b.SignIn(ctx)
+		for _, w := range found {
+			warnings = append(warnings, fmt.Sprintf("%s: %s: %s", b.block.DefRange, b, w))
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return warnings, errors.Join(errs...)
+}
+
+// Description is one custodian and its badges in words, for the banner.
+type Description struct {
+	Type      string
+	Custodian string
+	Badges    []string
+}
+
+// Describe describes every custodian, in the order of the config.
+func (s *Set) Describe() []Description {
+	all := make([]Description, 0, len(s.custodians))
+	for _, c := range s.custodians {
+		d := Description{Type: c.block.Type, Custodian: c.Describe()}
+		for _, bb := range c.block.Badges {
+			b := s.badges[bb.Name]
+			user := "nothing in this config"
+			if b.user != nil {
+				user = b.user.Consumer.String()
+			}
+			d.Badges = append(d.Badges, fmt.Sprintf("%s %q (%s, used by: %s)", bb.Type, bb.Name, b.Describe(), user))
+		}
+		all = append(all, d)
+	}
+	return all
 }
 
 // Forget drops what every badge holds. It is for the server's shutdown, once

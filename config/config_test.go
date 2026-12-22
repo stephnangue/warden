@@ -883,6 +883,17 @@ func TestStorageBlock_ResolvedConfig(t *testing.T) {
 	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
 }
 
+// The badge a storage names is kept with the block's position, for findings,
+// and isn't part of what the backend is given.
+func TestStorageBlock_Badge(t *testing.T) {
+	conf, err := LoadConfig(writeFile(t, t.TempDir(), "warden.hcl",
+		"\nstorage \"postgres\" {\n  badge = \"warden-storage\"\n}\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "warden-storage", conf.Storage.Badge)
+	assert.Contains(t, conf.Storage.DefRange.String(), "warden.hcl:2,1-")
+	assert.Equal(t, map[string]string{"type": "postgres"}, conf.Storage.Config())
+}
+
 // A seal's single-line credentials are resolved and trimmed, as every other
 // reference Warden reads; the seal's library would keep a token file's
 // trailing newline. A static key, a TLS key and a literal reach the seal as

@@ -12,6 +12,7 @@ import (
 
 	log "github.com/hashicorp/go-hclog"
 
+	"github.com/stephnangue/warden/physical"
 	"github.com/stephnangue/warden/physical/postgresql"
 )
 
@@ -29,7 +30,7 @@ func NewBackend(t testing.TB, conf map[string]string) *postgresql.PostgreSQLBack
 	t.Helper()
 
 	config := Config(t, conf)
-	backend, err := postgresql.NewPostgreSQLBackend(config, log.NewNullLogger())
+	backend, err := postgresql.NewPostgreSQLBackend(config, log.NewNullLogger(), physical.Options{})
 	if err != nil {
 		t.Fatalf("open the PostgreSQL storage %s names: %v", URLEnv, err)
 	}

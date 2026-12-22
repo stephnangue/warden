@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,9 +25,9 @@ const (
 	// shutdown waits on.
 	revokeTimeout = 3 * time.Second
 
-	// maxTokenLifetime caps the lifetime the server gives a token, so that no
-	// answer overflows.
-	maxTokenLifetime = 365 * 24 * time.Hour
+	// maxLifetime caps the lifetime the server gives a token or a password, so
+	// that no answer overflows.
+	maxLifetime = 365 * 24 * time.Hour
 )
 
 // session is one sign-in to the server as one role, and the token it holds.
@@ -62,7 +63,7 @@ func (s *session) TokenRefused(ctx context.Context, token string) (string, error
 
 func (s *session) named(token string, err error) (string, error) {
 	if err != nil {
-		return "", fmt.Errorf("%s: sign-in failed: %w", s.name, err)
+		return "", s.wrap(signInFailed(err))
 	}
 	return token, nil
 }
@@ -83,9 +84,8 @@ func (s *session) login(ctx context.Context) (string, time.Duration, error) {
 			LeaseDuration int64  `json:"lease_duration"`
 		} `json:"auth"`
 	}
-	if err := s.custodian.call(ctx, path, "", proof, &answer); err != nil {
-		var refused *statusError
-		if errors.As(err, &refused) && (refused.code == http.StatusBadRequest || refused.code == http.StatusForbidden) {
+	if err := s.custodian.call(ctx, http.MethodPost, path, "", proof, &answer); err != nil {
+		if isStatus(err, http.StatusBadRequest, http.StatusForbidden) {
 			return "", 0, fmt.Errorf("%w; %s", err, s.custodian.refusedHint(s.role))
 		}
 		return "", 0, err
@@ -96,7 +96,7 @@ func (s *session) login(ctx context.Context) (string, time.Duration, error) {
 	if answer.Auth.LeaseDuration <= 0 {
 		return "", 0, fmt.Errorf("%s: the token has no lifetime; set one on the role %q", path, s.role)
 	}
-	seconds := min(answer.Auth.LeaseDuration, int64(maxTokenLifetime/time.Second))
+	seconds := min(answer.Auth.LeaseDuration, int64(maxLifetime/time.Second))
 	return answer.Auth.ClientToken, time.Duration(seconds) * time.Second, nil
 }
 
@@ -111,14 +111,51 @@ func (s *session) release(token string, refused bool) {
 	// Whoever forgets the badge may be stopping, its own context done.
 	ctx, cancel := context.WithTimeout(context.Background(), revokeTimeout)
 	defer cancel()
-	err := s.custodian.call(ctx, "auth/token/revoke-self", token, nil, nil)
-	var status *statusError
-	if refused && errors.As(err, &status) && status.code == http.StatusForbidden {
+	err := s.custodian.call(ctx, http.MethodPost, "auth/token/revoke-self", token, nil, nil)
+	if refused && isStatus(err, http.StatusForbidden) {
 		return
 	}
 	if err != nil && s.custodian.log != nil {
 		s.custodian.log.Warn("could not revoke a token; it is valid until it expires", logger.String("badge", s.name), logger.Err(err))
 	}
+}
+
+// read reads path into out with the session's token. A token the server refuses
+// is replaced once: it may have been revoked. A second refusal is the policy's.
+// The error doesn't name the badge.
+func (s *session) read(ctx context.Context, path string, out any) error {
+	token, err := s.cache.Get(ctx)
+	if err != nil {
+		return signInFailed(err)
+	}
+	err = s.custodian.call(ctx, http.MethodGet, path, token, nil, out)
+	// A read that has ended signs in no more: Forget, which ends it, revokes the
+	// token.
+	if !isStatus(err, http.StatusForbidden) || ctx.Err() != nil {
+		return err
+	}
+	next, refusedErr := s.cache.Refused(ctx, token)
+	if refusedErr != nil {
+		return signInFailed(refusedErr)
+	}
+	// A token obtained moments ago comes back as it is.
+	if next != token {
+		if err = s.custodian.call(ctx, http.MethodGet, path, next, nil, out); !isStatus(err, http.StatusForbidden) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w; the policy of the auth role %q must allow reading this path", err, s.role)
+}
+
+func signInFailed(err error) error { return fmt.Errorf("sign-in failed: %w", err) }
+
+// wrap names the badge in err.
+func (s *session) wrap(err error) error { return fmt.Errorf("%s: %w", s.name, err) }
+
+// isStatus reports whether err is an answer with one of codes.
+func isStatus(err error, codes ...int) bool {
+	var answered *statusError
+	return errors.As(err, &answered) && slices.Contains(codes, answered.code)
 }
 
 // statusError is an answer that isn't a success. It holds the status alone:
@@ -135,9 +172,9 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("%s: the server answered %d", e.path, e.code)
 }
 
-// call posts body to path, with token when it isn't empty, and decodes the
-// answer into out unless it is nil.
-func (c *custodian) call(ctx context.Context, path, token string, body, out any) error {
+// call sends body, unless it is nil, to path, with token when it isn't empty,
+// and decodes the answer into out unless it is nil.
+func (c *custodian) call(ctx context.Context, method, path, token string, body, out any) error {
 	conn, err := c.connect()
 	if err != nil {
 		return err
@@ -148,7 +185,7 @@ func (c *custodian) call(ctx context.Context, path, token string, body, out any)
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.address.JoinPath("v1", path).String(), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, c.address.JoinPath("v1", path).String(), bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
@@ -156,7 +193,9 @@ func (c *custodian) call(ctx context.Context, path, token string, body, out any)
 	// sign-in to the next, it would show the server one that has been renewed
 	// since, and go on doing so once that has expired.
 	req.Close = c.clientCert != nil
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	// An agent in front of the server may ask for it, against forged requests.
 	req.Header.Set("X-Vault-Request", "true")
 	if c.namespace != "" {
@@ -202,6 +241,15 @@ func newTokenBadge(c *custodian, name, role string) *tokenBadge {
 
 func (b *tokenBadge) Type() badge.Type { return badge.TypeToken }
 func (b *tokenBadge) Name() string     { return b.badgeName }
+
+// Describe implements badge.Badge.
+func (b *tokenBadge) Describe() string { return "auth role: " + b.role }
+
+// SignIn implements badge.Badge.
+func (b *tokenBadge) SignIn(ctx context.Context) ([]string, error) {
+	_, err := b.Token(ctx)
+	return nil, err
+}
 
 // Address implements badge.TokenSession.
 func (b *tokenBadge) Address() string { return b.custodian.address.String() }

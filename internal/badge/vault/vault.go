@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	// requestTimeout bounds one call to the server. A badge's fetch, which
-	// makes one call, is bounded above it.
+	// requestTimeout bounds one call to the server. What makes a call has a
+	// bound of its own too, on all it does.
 	requestTimeout = 10 * time.Second
 
 	// maxCAFile bounds the CA bundle.
@@ -41,7 +41,9 @@ const (
 type CustodianType struct{}
 
 // Issues implements badge.CustodianType.
-func (CustodianType) Issues() []badge.Type { return []badge.Type{badge.TypeToken} }
+func (CustodianType) Issues() []badge.Type {
+	return []badge.Type{badge.TypeToken, badge.TypeDatabase}
+}
 
 // The values of auth_method: what the server signs in with.
 const (
@@ -301,14 +303,33 @@ func (c *custodian) connect() (*connection, error) {
 	return c.conn, nil
 }
 
+// Describe implements badge.Custodian.
+func (c *custodian) Describe() string {
+	if c.tokenFile == nil {
+		return fmt.Sprintf("%s (auth mount: %s, client certificate: %s)", c.address, c.authMount, c.clientCert.certFile)
+	}
+	return fmt.Sprintf("%s (auth mount: %s, token file: %s)", c.address, c.authMount, c.tokenFile.Path())
+}
+
+// badgeAttrs are the attributes of a badge block by its type, beside
+// auth_role, which every type requires.
+var badgeAttrs = map[badge.Type]struct{ required, optional []string }{
+	badge.TypeToken:    {},
+	badge.TypeDatabase: {required: []string{"static_role"}, optional: []string{"database_mount"}},
+}
+
 // NewBadge implements badge.Custodian.
 func (c *custodian) NewBadge(typ badge.Type, name string, attrs map[string]string) (badge.Badge, error) {
-	if err := checkAttrs(attrs, fmt.Sprintf("a %s badge", typ), []string{"auth_role"}, nil); err != nil {
+	takes := badgeAttrs[typ]
+	required := slices.Concat([]string{"auth_role"}, takes.required)
+	if err := checkAttrs(attrs, fmt.Sprintf("a %s badge", typ), required, takes.optional); err != nil {
 		return nil, err
 	}
 	switch typ {
 	case badge.TypeToken:
 		return newTokenBadge(c, name, attrs["auth_role"]), nil
+	case badge.TypeDatabase:
+		return newDatabaseBadge(c, name, attrs)
 	default:
 		return nil, fmt.Errorf("internal: no %s badge", typ)
 	}

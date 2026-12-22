@@ -19,6 +19,7 @@ import (
 
 	"github.com/stephnangue/warden/core"
 	"github.com/stephnangue/warden/core/seal"
+	"github.com/stephnangue/warden/physical"
 	"github.com/stephnangue/warden/physical/postgresql"
 )
 
@@ -74,7 +75,7 @@ func OpenClusterStorage(t *testing.T) *ClusterStorage {
 	backend, err := postgresql.NewPostgreSQLBackend(map[string]string{
 		"connection_url": e2eStorageURL,
 		"table":          e2eStorageTable,
-	}, hclog.NewNullLogger())
+	}, hclog.NewNullLogger(), physical.Options{})
 	if err != nil {
 		t.Fatalf("open the cluster's storage: %v", err)
 	}

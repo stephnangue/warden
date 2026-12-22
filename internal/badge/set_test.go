@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -28,6 +29,8 @@ func (f fakeType) NewCustodian(attrs map[string]string, _ Options) (Custodian, e
 }
 
 type fakeCustodian struct{ checkErr, warning string }
+
+func (f fakeCustodian) Describe() string { return "https://vault.example.com" }
 
 func (f fakeCustodian) Check(context.Context) (warnings []string, err error) {
 	if f.warning != "" {
@@ -59,13 +62,24 @@ func (b bareBadge) Type() Type   { return b.typ }
 func (b bareBadge) Name() string { return b.name }
 func (b bareBadge) Forget()      { forgotten.Store(b.name, true) }
 
+func (b bareBadge) Describe() string { return "auth role: " + b.name }
+
+func (b bareBadge) SignIn(context.Context) ([]string, error) {
+	if strings.HasPrefix(b.name, "refused-") {
+		return nil, fmt.Errorf("badge %q: sign-in failed", b.name)
+	}
+	return []string{"signed in"}, nil
+}
+
 // forgotten holds the names of the badges forgotten.
 var forgotten sync.Map
 
-// fakeBadge has the methods of a token badge, which no test here calls.
+// fakeBadge has the methods of every type's interface, which no test here
+// calls.
 type fakeBadge struct {
 	bareBadge
 	TokenSession
+	DatabaseLogin
 }
 
 var (
@@ -156,6 +170,8 @@ func TestNewSet_Blocks(t *testing.T) {
 	noRole.Attrs = nil
 	bare := badgeBlock(2, TypeToken, "x")
 	bare.Attrs["yields"] = "nothing"
+	bareDatabase := badgeBlock(2, TypeDatabase, "x")
+	bareDatabase.Attrs["yields"] = "nothing"
 	badAddress := custodianBlock(1, "vault")
 	badAddress.Attrs = map[string]string{"address": "bad"}
 	for name, tc := range map[string]struct {
@@ -170,6 +186,8 @@ func TestNewSet_Blocks(t *testing.T) {
 			`warden.hcl:2,1-1: custodian "vault": badge "aws" "x": this custodian issues no badge of that type; it issues a token or a database or a kv badge`},
 		"a badge that yields nothing": {custodianBlock(1, "vault", bare),
 			`warden.hcl:2,1-1: custodian "vault": badge "token" "x": internal: badge.bareBadge doesn't yield what a token badge does`},
+		"a database badge that yields nothing": {custodianBlock(1, "vault", bareDatabase),
+			`warden.hcl:2,1-1: custodian "vault": badge "database" "x": internal: badge.bareBadge doesn't yield what a database badge does`},
 		"a badge's attributes": {custodianBlock(1, "vault", noRole), `warden.hcl:2,1-1: custodian "vault": badge "token" "x": auth_role is required`},
 	} {
 		s, err := NewSet([]config.CustodianBlock{tc.block}, nil, fakeTypes, Options{})
@@ -202,10 +220,12 @@ func TestNewSet_Uses(t *testing.T) {
 		use(20, seal, "warden-seal"),
 		use(30, signer, "warden-seal"),
 		use(40, signer, "nope"),
+		use(50, Consumer{Kind: "storage", Type: "inmem"}, "warden-storage"),
 	}, fakeTypes, Options{})
 	assert.EqualError(t, err, `warden.hcl:10,1-1: storage "postgres": badge "warden-seal" is a token badge; this storage takes a database badge
 warden.hcl:30,1-1: signer "transit": badge "warden-seal" is already named by seal "transit" at warden.hcl:20,1-1; a badge has one consumer
-warden.hcl:40,1-1: signer "transit": no badge named "nope" in this server's config; declared: warden-seal, warden-storage`)
+warden.hcl:40,1-1: signer "transit": no badge named "nope" in this server's config; declared: warden-seal, warden-storage
+warden.hcl:50,1-1: storage "inmem" takes no badge`)
 
 	// The two seal blocks of a migration are one consumer.
 	_, err = NewSet(blocks, []Use{use(20, seal, "warden-seal"), use(25, seal, "warden-seal")}, fakeTypes, Options{})
@@ -247,6 +267,49 @@ func TestSet_Check(t *testing.T) {
 	assert.EqualError(t, err,
 		"warden.hcl:1,1-1: custodian \"vault\": no token file 0\nwarden.hcl:3,1-1: custodian \"other\": no token file 1")
 	assert.Equal(t, []string{`warden.hcl:3,1-1: custodian "other": its key lives long`}, warnings)
+}
+
+// Only the badges of the kinds asked for sign in, and each finding says which.
+func TestSet_SignIn(t *testing.T) {
+	s, err := NewSet([]config.CustodianBlock{custodianBlock(1, "vault",
+		badgeBlock(2, TypeDatabase, "warden-storage"),
+		badgeBlock(3, TypeToken, "refused-seal"),
+		badgeBlock(4, TypeKV, "refused-jwks"))},
+		[]Use{use(10, storage, "warden-storage"), use(20, seal, "refused-seal")}, fakeTypes, Options{})
+	require.NoError(t, err)
+
+	want := []string{`warden.hcl:2,1-1: custodian "vault": badge "database" "warden-storage": signed in`}
+	warnings, err := s.SignIn(t.Context(), "storage")
+	require.NoError(t, err)
+	assert.Equal(t, want, warnings)
+
+	warnings, err = s.SignIn(t.Context(), "storage", "seal")
+	assert.EqualError(t, err, `badge "refused-seal": sign-in failed`, "a badge no use names isn't signed in with")
+	assert.Equal(t, want, warnings)
+}
+
+func TestSet_Describe(t *testing.T) {
+	s, err := NewSet([]config.CustodianBlock{
+		custodianBlock(1, "vault", badgeBlock(2, TypeDatabase, "warden-storage"), badgeBlock(3, TypeKV, "warden-jwks")),
+		custodianBlock(5, "other"),
+	}, []Use{use(10, storage, "warden-storage")}, fakeTypes, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Description{
+		{Type: "vault", Custodian: "https://vault.example.com", Badges: []string{
+			`database "warden-storage" (auth role: warden-storage, used by: storage "postgres")`,
+			`kv "warden-jwks" (auth role: warden-jwks, used by: nothing in this config)`,
+		}},
+		{Type: "other", Custodian: "https://vault.example.com"},
+	}, s.Describe())
+}
+
+// Whatever prints a login leaves its password out.
+func TestLogin_PrintsNoPassword(t *testing.T) {
+	login := Login{User: "warden", Password: "s3cret"}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		assert.NotContains(t, fmt.Sprintf(verb, login), "s3cret", verb)
+		assert.NotContains(t, fmt.Sprintf(verb, &login), "s3cret", verb)
+	}
 }
 
 func TestSet_Forget(t *testing.T) {
