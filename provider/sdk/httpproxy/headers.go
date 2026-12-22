@@ -5,22 +5,15 @@ import (
 	"strings"
 
 	"github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/provider/sdk/upstream"
 )
 
-// BaseHeadersToRemove is the standard set of headers stripped from all proxied requests.
+// BaseHeadersToRemove is the standard set of headers stripped from all proxied
+// requests, besides the hop-by-hop ones upstream.StripHopByHop removes.
 // Provider specs can add extra headers via ExtraHeadersToRemove.
 var BaseHeadersToRemove = append(logical.WardenRequestHeaders(),
 	// Security headers (replaced with provider credentials)
 	"Authorization",
-	// Hop-by-hop headers
-	"Connection",
-	"Keep-Alive",
-	"Proxy-Authenticate",
-	"Proxy-Authorization",
-	"Te",
-	"Trailers",
-	"Transfer-Encoding",
-	"Upgrade",
 	// Proxy headers
 	"X-Forwarded-For",
 	"X-Forwarded-Host",
@@ -31,12 +24,11 @@ var BaseHeadersToRemove = append(logical.WardenRequestHeaders(),
 )
 
 // StripInboundHeaders removes from h every inbound header that must not reach the
-// upstream: BaseHeadersToRemove, the spec's ExtraHeadersToRemove and
-// ExtraHeaderPrefixesToRemove, and the headers the request's Connection header
-// names as hop-by-hop — read before Connection itself is removed.
+// upstream: the hop-by-hop headers and the ones the request's Connection lines
+// name (upstream.StripHopByHop), BaseHeadersToRemove, and the spec's
+// ExtraHeadersToRemove and ExtraHeaderPrefixesToRemove.
 func (s *ProviderSpec) StripInboundHeaders(h http.Header) {
-	conn := h.Get("Connection")
-
+	upstream.StripHopByHop(h)
 	for _, name := range BaseHeadersToRemove {
 		h.Del(name)
 	}
@@ -45,14 +37,6 @@ func (s *ProviderSpec) StripInboundHeaders(h http.Header) {
 	}
 	if len(s.ExtraHeaderPrefixesToRemove) > 0 {
 		removeHeaderPrefixes(h, s.ExtraHeaderPrefixesToRemove)
-	}
-
-	if conn != "" {
-		for _, name := range strings.Split(conn, ",") {
-			if name = strings.TrimSpace(name); name != "" {
-				h.Del(name)
-			}
-		}
 	}
 }
 

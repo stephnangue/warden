@@ -31,13 +31,11 @@ import (
 // untouched, which is how a caller's Warden token reached the vendor.
 var wardenCredentialHeaders = append(logical.WardenRequestHeaders(), "Authorization")
 
-// hopByHopHeaders do not survive a proxy hop by definition, plus the forwarding
-// metadata this hop has no reason to pass on.
-var hopByHopHeaders = []string{
-	"Connection", "Keep-Alive", "Transfer-Encoding", "Upgrade",
+// forwardingHeaders are the forwarding metadata this hop has no reason to pass
+// on. The hop-by-hop headers go with upstream.StripHopByHop.
+var forwardingHeaders = []string{
 	"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
 	"X-Forwarded-Port", "X-Real-Ip", "Forwarded",
-	"Proxy-Authenticate", "Proxy-Authorization",
 }
 
 // stripInboundCredentials removes every channel that carried a Warden
@@ -189,14 +187,8 @@ func (b *dualgatewayBackend) handleAPIRequest(ctx context.Context, req *logical.
 	}
 
 	stripInboundCredentials(outReq.Header)
-	// The headers Connection names are hop-by-hop too (RFC 9110 §7.6.1), so they
-	// go with it; read it before it is removed.
-	for _, h := range strings.Split(outReq.Header.Get("Connection"), ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			outReq.Header.Del(h)
-		}
-	}
-	for _, h := range hopByHopHeaders {
+	upstream.StripHopByHop(outReq.Header)
+	for _, h := range forwardingHeaders {
 		outReq.Header.Del(h)
 	}
 

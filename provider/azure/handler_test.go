@@ -89,6 +89,25 @@ func TestHandleGateway(t *testing.T) {
 	})
 }
 
+// The client's Connection lines cannot remove the token Warden sets, and a
+// name on the second line is removed too.
+func TestHandleGateway_ConnectionCannotDropTheToken(t *testing.T) {
+	var got http.Header
+	b := setupBackend(t)
+	b.StreamingBackend.InitProxy(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Header.Clone()
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+	}))
+	req, rec := gatewayRequest("/azure/gateway/management.azure.com/subscriptions")
+	req.HTTPRequest.Header["Connection"] = []string{"Authorization", "X-Second-Line"}
+	req.HTTPRequest.Header.Set("X-Second-Line", "client")
+	b.handleGateway(context.Background(), req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, "Bearer eyJ.entra.token", got.Get("Authorization"))
+	assert.Empty(t, got.Values("X-Second-Line"))
+}
+
 func TestHandleGatewayStreaming(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

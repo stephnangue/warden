@@ -1,4 +1,5 @@
-// Package upstream builds the URL a gateway request is forwarded to.
+// Package upstream builds the URL a gateway request is forwarded to, and
+// removes the client's hop-by-hop headers from it (StripHopByHop).
 //
 // The path a request is authorized on is the decoded request path. Forwarding
 // must send that same path, re-escaped, and nothing else. Concatenating it into

@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -57,58 +58,37 @@ var urlParsers = map[string]int{
 // on a *url.URL or *http.Client is seen, and every top-level declaration is
 // walked, function literals in package-level variables included.
 func TestProvidersParseOnlyReviewedURLs(t *testing.T) {
-	root := moduleRoot(t)
-	cfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
-			packages.NeedTypes | packages.NeedTypesInfo,
-		Dir: root,
-	}
-	pkgs, err := packages.Load(cfg, "./provider/...")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := packages.PrintErrors(pkgs); n > 0 {
-		t.Fatalf("%d errors loading the providers", n)
-	}
-
-	providerDir := filepath.Join(root, "provider")
 	seen := map[string]bool{}
 	files := 0
-	for _, pkg := range pkgs {
-		for _, f := range pkg.Syntax {
-			path := pkg.Fset.File(f.Pos()).Name()
-			rel, err := filepath.Rel(providerDir, path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			rel = filepath.ToSlash(rel)
-			if strings.HasSuffix(rel, "_test.go") || strings.HasPrefix(rel, "sdk/upstream/") {
-				continue
-			}
-			files++
-			for _, decl := range f.Decls {
-				owner := declOwner(decl)
-				ast.Inspect(decl, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					arg := urlArgument(pkg.TypesInfo, call)
-					if arg == nil {
-						return true
-					}
-					if tv, ok := pkg.TypesInfo.Types[arg]; ok && tv.Value != nil {
-						return true // a constant
-					}
-					key := rel + ":" + owner
-					if _, ok := parseAllowed[key]; !ok {
-						t.Errorf("%s: %s parses a URL from a string; build it with upstream.URL, or list %q in parseAllowed with the reason it is safe",
-							pkg.Fset.Position(call.Pos()), owner, key)
-					}
-					seen[key] = true
+	for _, sf := range sourceFiles(t, "./provider/...") {
+		rel := strings.TrimPrefix(sf.rel, "provider/")
+		if strings.HasPrefix(rel, "sdk/upstream/") {
+			continue
+		}
+		files++
+		info := sf.pkg.TypesInfo
+		for _, decl := range sf.file.Decls {
+			owner := declOwner(decl)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
 					return true
-				})
-			}
+				}
+				arg := urlArgument(info, call)
+				if arg == nil {
+					return true
+				}
+				if tv, ok := info.Types[arg]; ok && tv.Value != nil {
+					return true // a constant
+				}
+				key := rel + ":" + owner
+				if _, ok := parseAllowed[key]; !ok {
+					t.Errorf("%s: %s parses a URL from a string; build it with upstream.URL, or list %q in parseAllowed with the reason it is safe",
+						sf.pkg.Fset.Position(call.Pos()), owner, key)
+				}
+				seen[key] = true
+				return true
+			})
 		}
 	}
 	if files < 50 {
@@ -119,6 +99,209 @@ func TestProvidersParseOnlyReviewedURLs(t *testing.T) {
 			t.Errorf("parseAllowed lists %q, which parses no URL from a string any more; remove it", key)
 		}
 	}
+}
+
+// headerReaders are the methods that read a header by name.
+var headerReaders = map[string]bool{
+	"(net/http.Header).Get":             true,
+	"(net/http.Header).Values":          true,
+	"(net/textproto.MIMEHeader).Get":    true,
+	"(net/textproto.MIMEHeader).Values": true,
+}
+
+// TestOnlyStripHopByHopReadsConnection guards the order every gateway
+// depends on: the headers a client's Connection lines name are removed before
+// Warden sets its own, so a client cannot name, and so remove, a credential or
+// a scope header Warden set. StripHopByHop is the one place that reads
+// Connection; a second reader, run after Warden set its headers, could remove
+// them.
+//
+// A read is a Get or Values call, or an index into a header, with a constant
+// equal to Connection in any case.
+func TestOnlyStripHopByHopReadsConnection(t *testing.T) {
+	const allowed = "provider/sdk/upstream/headers.go:StripHopByHop"
+	seen := false
+	files := 0
+	for _, sf := range sourceFiles(t, "./provider/...", "./framework/...") {
+		files++
+		info := sf.pkg.TypesInfo
+		for _, decl := range sf.file.Decls {
+			owner := sf.rel + ":" + declOwner(decl)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				var name ast.Expr
+				switch n := n.(type) {
+				case *ast.IndexExpr:
+					if isHeader(info.TypeOf(n.X)) {
+						name = n.Index
+					}
+				case *ast.CallExpr:
+					if f := calledFunc(info, n.Fun); f != nil && headerReaders[f.FullName()] && len(n.Args) == 1 {
+						name = n.Args[0]
+					}
+				}
+				if name == nil || !isConstant(info, name, "Connection") {
+					return true
+				}
+				if owner == allowed {
+					seen = true
+					return true
+				}
+				t.Errorf("%s: %s reads the Connection header; remove what it names with upstream.StripHopByHop, before any header is set",
+					sf.pkg.Fset.Position(n.Pos()), declOwner(decl))
+				return true
+			})
+		}
+	}
+	if files < 80 {
+		t.Fatalf("checked %d files; the load is broken", files)
+	}
+	if !seen {
+		t.Errorf("%s reads no Connection header any more; the guard is checking the wrong function", allowed)
+	}
+}
+
+// forwardSites lists the provider code that sends a client's request on to an
+// upstream, keyed by "<path under provider/>:<owner>". Each names the
+// function that removes the client's hop-by-hop headers from that request,
+// with upstream.StripHopByHop, before Warden sets its own. A reviewer checks
+// that it runs first; the guard checks that it calls StripHopByHop.
+var forwardSites = map[string]string{
+	"sdk/httpproxy/gateway.go:handleGateway":      "sdk/httpproxy/headers.go:StripInboundHeaders",
+	"vault/path_gateway.go:handleGateway":         "vault/path_gateway.go:prepareHeaders",
+	"gcp/path_gateway.go:handleGateway":           "gcp/path_gateway.go:prepareHeaders",
+	"azure/path_gateway.go:handleGateway":         "azure/path_gateway.go:prepareHeaders",
+	"sdk/dualgateway/gateway.go:handleAPIRequest": "sdk/dualgateway/gateway.go:handleAPIRequest",
+	"sdk/sigv4/sigv4.go:ForwardDirectOpts":        "sdk/sigv4/sigv4.go:NormalizeRequest", // each caller normalizes before it signs
+	"alicloud/path_gateway.go:forward":            "alicloud/path_gateway.go:handleAPIRequest",
+}
+
+// forwarders are the methods that send a request on.
+var forwarders = map[string]bool{
+	"(*net/http/httputil.ReverseProxy).ServeHTTP": true,
+	"(net/http.RoundTripper).RoundTrip":           true,
+	"(*net/http.Transport).RoundTrip":             true,
+}
+
+// TestGatewaysForwardFromReviewedSites keeps every place a provider sends a
+// request on in forwardSites, so a new gateway is reviewed for the order
+// TestOnlyStripHopByHopReadsConnection depends on. A use of a forwarder,
+// called or taken as a method value, is matched by type.
+func TestGatewaysForwardFromReviewedSites(t *testing.T) {
+	seen := map[string]bool{}
+	strips := map[string]bool{}
+	files := 0
+	for _, sf := range sourceFiles(t, "./provider/...") {
+		files++
+		rel := strings.TrimPrefix(sf.rel, "provider/")
+		info := sf.pkg.TypesInfo
+		for _, decl := range sf.file.Decls {
+			key := rel + ":" + declOwner(decl)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					if f := calledFunc(info, n.Fun); f != nil && f.FullName() == "github.com/stephnangue/warden/provider/sdk/upstream.StripHopByHop" {
+						strips[key] = true
+					}
+				case *ast.SelectorExpr:
+					if f := calledFunc(info, n); f != nil && forwarders[f.FullName()] {
+						if _, ok := forwardSites[key]; !ok {
+							t.Errorf("%s: %s sends a request on; list %q in forwardSites with the function that removes its hop-by-hop headers",
+								sf.pkg.Fset.Position(n.Pos()), key, key)
+						}
+						seen[key] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	if files < 50 {
+		t.Fatalf("checked %d files; the provider load is broken", files)
+	}
+	for site, stripper := range forwardSites {
+		if !seen[site] {
+			t.Errorf("forwardSites lists %q, which sends no request on any more; remove it", site)
+		}
+		if !strips[stripper] {
+			t.Errorf("forwardSites says %q removes the hop-by-hop headers for %q, but it does not call upstream.StripHopByHop", stripper, site)
+		}
+	}
+}
+
+// sourceFile is a non-test Go file of a loaded package.
+type sourceFile struct {
+	rel  string // slash-separated, from the module root
+	file *ast.File
+	pkg  *packages.Package
+}
+
+// sourceFiles loads the packages matching patterns from the module root, with
+// their types, and returns their non-test files.
+func sourceFiles(t *testing.T, patterns ...string) []sourceFile {
+	t.Helper()
+	root := moduleRoot(t)
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
+			packages.NeedTypes | packages.NeedTypesInfo,
+		Dir: root,
+	}
+	pkgs, err := packages.Load(cfg, patterns...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := packages.PrintErrors(pkgs); n > 0 {
+		t.Fatalf("%d errors loading %v", n, patterns)
+	}
+	var files []sourceFile
+	for _, pkg := range pkgs {
+		for _, f := range pkg.Syntax {
+			rel, err := filepath.Rel(root, pkg.Fset.File(f.Pos()).Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rel = filepath.ToSlash(rel); !strings.HasSuffix(rel, "_test.go") {
+				files = append(files, sourceFile{rel: rel, file: f, pkg: pkg})
+			}
+		}
+	}
+	return files
+}
+
+// calledFunc returns the function or method expr names, as a selector or a
+// bare (dot-imported) name, or nil.
+func calledFunc(info *types.Info, expr ast.Expr) *types.Func {
+	var id *ast.Ident
+	switch e := expr.(type) {
+	case *ast.SelectorExpr:
+		id = e.Sel
+	case *ast.Ident:
+		id = e
+	default:
+		return nil
+	}
+	f, _ := info.Uses[id].(*types.Func)
+	return f
+}
+
+// isHeader reports whether t is http.Header or textproto.MIMEHeader.
+func isHeader(t types.Type) bool {
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	switch named.Obj().Pkg().Path() + "." + named.Obj().Name() {
+	case "net/http.Header", "net/textproto.MIMEHeader":
+		return true
+	}
+	return false
+}
+
+// isConstant reports whether expr is a string constant equal to want in any
+// case.
+func isConstant(info *types.Info, expr ast.Expr, want string) bool {
+	tv, ok := info.Types[expr]
+	return ok && tv.Value != nil && tv.Value.Kind() == constant.String &&
+		strings.EqualFold(constant.StringVal(tv.Value), want)
 }
 
 // declOwner names a top-level declaration: a function by its name, a variable
@@ -139,17 +322,8 @@ func declOwner(decl ast.Decl) string {
 
 // urlArgument returns the URL argument of a call to one of urlParsers, or nil.
 func urlArgument(info *types.Info, call *ast.CallExpr) ast.Expr {
-	var id *ast.Ident
-	switch fn := call.Fun.(type) {
-	case *ast.SelectorExpr:
-		id = fn.Sel
-	case *ast.Ident:
-		id = fn // a dot import
-	default:
-		return nil
-	}
-	f, ok := info.Uses[id].(*types.Func)
-	if !ok {
+	f := calledFunc(info, call.Fun)
+	if f == nil {
 		return nil
 	}
 	i, ok := urlParsers[f.FullName()]
