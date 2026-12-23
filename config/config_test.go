@@ -894,6 +894,57 @@ func TestStorageBlock_Badge(t *testing.T) {
 	assert.Equal(t, map[string]string{"type": "postgres"}, conf.Storage.Config())
 }
 
+// So is the one a seal or a signer names, and each knows which of its
+// attributes the badge replaces.
+func TestSealAndSigner_Badge(t *testing.T) {
+	t.Setenv("VAULT_ADDR", "")
+	const replaced = `  address         = "https://kms.example.com"
+  token           = "s.x"
+  namespace       = "team"
+  disable_renewal = "true"
+  tls_ca_cert     = "/ca.pem"
+  tls_ca_path     = "/cas"
+  tls_client_cert = "/tls.crt"
+  tls_client_key  = "/tls.key"
+  tls_server_name = "kms"
+  tls_skip_verify = "true"
+`
+	load := func(attrs string) *Config {
+		conf, err := LoadConfig(writeFile(t, t.TempDir(), "warden.hcl", `
+seal "transit" {
+  badge         = "warden-seal"
+  key_name      = "unseal"
+  mount_path    = "transit"
+  key_id_prefix = "a/"
+`+attrs+`}
+signer "transit" {
+  badge           = "warden-signer"
+  mount_path      = "transit"
+  key_name_prefix = "oidc"
+  request_timeout = "5s"
+`+attrs+`}
+storage "inmem" {}
+`))
+		require.NoError(t, err)
+		return conf
+	}
+	conf := load("")
+	seal, signer := &conf.Seals[0], conf.Signer
+	assert.Equal(t, "warden-seal", seal.Badge)
+	assert.Equal(t, "warden-signer", signer.Badge)
+	assert.Contains(t, seal.DefRange.String(), "warden.hcl:2,1-")
+	assert.Contains(t, signer.DefRange.String(), "warden.hcl:8,1-")
+	assert.NotContains(t, seal.Config(), "badge")
+	assert.Empty(t, seal.ReplacedByBadge())
+	assert.Empty(t, signer.ReplacedByBadge())
+
+	conf = load(replaced)
+	want := []string{"token", "address", "namespace", "disable_renewal", "tls_ca_cert", "tls_ca_path",
+		"tls_client_cert", "tls_client_key", "tls_server_name", "tls_skip_verify"}
+	assert.Equal(t, want, conf.Seals[0].ReplacedByBadge())
+	assert.Equal(t, want, conf.Signer.ReplacedByBadge())
+}
+
 // A seal's single-line credentials are resolved and trimmed, as every other
 // reference Warden reads; the seal's library would keep a token file's
 // trailing newline. A static key, a TLS key and a literal reach the seal as

@@ -4,14 +4,8 @@ package ha
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -20,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
-	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/hashicorp/go-hclog"
 	"github.com/openbao/openbao/sdk/v2/physical"
 
@@ -146,21 +138,6 @@ const (
 	staticRolePath  = staticRoleMount + "/static-creds/" + staticRole
 )
 
-// vaultRoot makes a request to the dev server as root and fails the test
-// unless it succeeds.
-func vaultRoot(t *testing.T, method, path string, body any) []byte {
-	t.Helper()
-	payload := ""
-	if body != nil {
-		payload = h.JSON(t, body)
-	}
-	status, resp := h.VaultDirectRequest(t, method, path, payload)
-	if status < 200 || status > 299 {
-		t.Fatalf("%s %s: %d: %s", method, path, status, resp)
-	}
-	return resp
-}
-
 // setUpStaticRole makes the database user the owner of database, a static
 // role for it, rotated every period seconds, and what a node signs in to the
 // dev server with: a token of a platform the test plays, in a file. It returns
@@ -178,13 +155,8 @@ func setUpStaticRole(t *testing.T, database string, period int) string {
 		}
 	}
 
-	const authMount, audience = "e2e-storage-platform", "http://127.0.0.1:8200"
-	for _, m := range []string{"sys/mounts/" + staticRoleMount, "sys/auth/" + authMount} {
-		h.VaultDirectRequest(t, "DELETE", m, "") // an earlier run's
-		t.Cleanup(func() { h.VaultDirectRequest(t, "DELETE", m, "") })
-	}
-	vaultRoot(t, "POST", "sys/mounts/"+staticRoleMount, map[string]any{"type": "database"})
-	vaultRoot(t, "POST", staticRoleMount+"/config/postgres", map[string]any{
+	h.FreshVaultMount(t, "sys/mounts/"+staticRoleMount, "database")
+	h.VaultRoot(t, "POST", staticRoleMount+"/config/postgres", map[string]any{
 		"plugin_name":    "postgresql-database-plugin",
 		"allowed_roles":  staticRole,
 		"connection_url": "postgresql://{{username}}:{{password}}@postgres-warden:5432/warden?sslmode=disable",
@@ -193,67 +165,25 @@ func setUpStaticRole(t *testing.T, database string, period int) string {
 	})
 	setRotationPeriod(t, period)
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vaultRoot(t, "POST", "sys/auth/"+authMount, map[string]any{"type": "jwt"})
-	vaultRoot(t, "POST", "auth/"+authMount+"/config", map[string]any{
-		"jwt_validation_pubkeys": []string{string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub}))},
-	})
-	vaultRoot(t, "PUT", "sys/policies/acl/"+staticRole, map[string]any{
-		"policy": `path "` + staticRolePath + `" { capabilities = ["read"] }`,
-	})
-	vaultRoot(t, "POST", "auth/"+authMount+"/role/"+staticRole, map[string]any{
-		"role_type": "jwt", "user_claim": "sub", "bound_audiences": []string{audience}, "bound_subject": "warden",
-		"token_policies": []string{staticRole}, "token_no_default_policy": false, "token_ttl": "10m",
-	})
-
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, err := josejwt.Signed(signer).Claims(josejwt.Claims{
-		Subject: "warden", Audience: josejwt.Audience{audience},
-		IssuedAt: josejwt.NewNumericDate(time.Now()), Expiry: josejwt.NewNumericDate(time.Now().Add(time.Hour)),
-	}).Serialize()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tokenFile := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return fmt.Sprintf(`custodian "vault" {
-  auth_method = "token_file"
-  address     = %q
-  auth_mount  = %q
-  audience    = %[1]q
-  token_file  = %[3]q
-
-  badge "database" "storage" {
-    auth_role      = %[4]q
-    static_role    = %[4]q
-    database_mount = %[5]q
-  }
-}
-`, audience, authMount, tokenFile, staticRole, staticRoleMount)
+	platform := h.NewVaultPlatform(t, "e2e-storage-platform")
+	platform.Role(staticRole, `path "`+staticRolePath+`" { capabilities = ["read"] }`, "10m")
+	return platform.Custodian(fmt.Sprintf(`  badge "database" "storage" {
+    auth_role      = %q
+    static_role    = %[1]q
+    database_mount = %q
+  }`, staticRole, staticRoleMount))
 }
 
 func setRotationPeriod(t *testing.T, seconds int) {
 	t.Helper()
-	vaultRoot(t, "POST", staticRoleMount+"/static-roles/"+staticRole, map[string]any{
+	h.VaultRoot(t, "POST", staticRoleMount+"/static-roles/"+staticRole, map[string]any{
 		"db_name": "postgres", "username": staticRoleUser, "rotation_period": seconds,
 	})
 }
 
 func staticRolePassword(t *testing.T) string {
 	t.Helper()
-	return h.JSONString(t, vaultRoot(t, "GET", staticRolePath, nil), "data.password")
+	return h.JSONString(t, h.VaultRoot(t, "GET", staticRolePath, nil), "data.password")
 }
 
 // TestStorageStaticRole runs a cluster whose storage signs in with a database
@@ -335,7 +265,7 @@ storage "postgres" {
 	}
 
 	first := staticRolePassword(t)
-	vaultRoot(t, "POST", staticRoleMount+"/rotate-role/"+staticRole, nil)
+	h.VaultRoot(t, "POST", staticRoleMount+"/rotate-role/"+staticRole, nil)
 	if staticRolePassword(t) == first {
 		t.Fatal("the password wasn't rotated")
 	}

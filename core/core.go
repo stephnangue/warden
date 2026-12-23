@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -288,6 +289,9 @@ type Core struct {
 	// oidcSignTimeout is its per-call timeout.
 	oidcSignBackend remotesign.Backend
 	oidcSignTimeout time.Duration
+	// signerSession is CoreConfig.SignerSession. The backend uses it, so it is
+	// forgotten when the backend is closed.
+	signerSession SignerSession
 
 	// oidcRotationCancel stops the active node's signing-key rotation loop, and
 	// oidcRotationDone is closed when the loop goroutine has exited (so stop can
@@ -464,6 +468,21 @@ type Core struct {
 	clusterConfig ClusterConfig
 }
 
+// SignerSession is the signer's way to its KMS, signed in as the server itself.
+// Core knows no more of it, so that nothing that serves a request can use the
+// server's own identity.
+type SignerSession interface {
+	Address() string
+	Namespace() string
+
+	// Transport sends requests to Address, each signed in, and signs in when it
+	// has to.
+	Transport() (http.RoundTripper, error)
+
+	// Forget drops the sign-in and revokes it. The next request signs in again.
+	Forget()
+}
+
 type CoreConfig struct {
 	RawConfig *config.Config
 
@@ -523,6 +542,10 @@ type CoreConfig struct {
 	// Unwrap seal is the optional seal marked "disabled"; this is the old
 	// seal in migration scenarios.
 	UnwrapSeal Seal
+
+	// SignerSession is how the config's signer signs in to its KMS when it
+	// names a badge. Nil when it names none.
+	SignerSession SignerSession
 
 	SecureRandomReader io.Reader
 
@@ -696,6 +719,7 @@ func CreateCore(conf *CoreConfig) (*Core, error) {
 		cachingDisabled:         conf.DisableCache,
 		shutdownDoneCh:          new(atomic.Value),
 		activeContextCancelFunc: new(atomic.Value),
+		signerSession:           conf.SignerSession,
 		secureRandomReader:      conf.SecureRandomReader,
 		keyRotateGracePeriod:    new(int64),
 		detectDeadlocks:         detectDeadlocks,
@@ -1073,7 +1097,7 @@ func (c *Core) ensureOIDCSignBackend() (remotesign.Backend, time.Duration, error
 	if err != nil {
 		return nil, 0, err
 	}
-	backend, err := remotesign.NewTransitBackend(remotesign.TransitConfig{
+	transitConf := remotesign.TransitConfig{
 		Address:        s.Address,
 		Token:          token,
 		MountPath:      s.MountPath,
@@ -1087,7 +1111,19 @@ func (c *Core) ensureOIDCSignBackend() (remotesign.Backend, time.Duration, error
 		TLSClientKey:   s.TlsClientKey,
 		TLSServerName:  s.TlsServerName,
 		TLSSkipVerify:  parseConfigBool(s.TlsSkipVerify),
-	}, c.logger.WithSystem("oidc.signer"))
+	}
+	if s.Badge != "" {
+		// Never without its session: the backend would look for a token
+		// elsewhere.
+		if c.signerSession == nil {
+			return nil, 0, fmt.Errorf("signer %q: nothing to sign in with badge %q", s.Type, s.Badge)
+		}
+		transitConf.Address, transitConf.Namespace = c.signerSession.Address(), c.signerSession.Namespace()
+		if transitConf.Transport, err = c.signerSession.Transport(); err != nil {
+			return nil, 0, err
+		}
+	}
+	backend, err := remotesign.NewTransitBackend(transitConf, c.logger.WithSystem("oidc.signer"))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1104,6 +1140,12 @@ func (c *Core) closeOIDCSignBackend() {
 		c.oidcSignBackend.Close()
 		c.oidcSignBackend = nil
 		c.oidcSignTimeout = 0
+		// Once the backend is closed, with no signature under way: refused for
+		// the token revoked here, one would sign in again. The revocation takes
+		// a few seconds at most.
+		if c.signerSession != nil {
+			c.signerSession.Forget()
+		}
 	}
 }
 

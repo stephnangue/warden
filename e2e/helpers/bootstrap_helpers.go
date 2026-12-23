@@ -152,6 +152,7 @@ func hclValue(v any) string {
 type BootstrapCluster struct {
 	t       *testing.T
 	dir     string
+	seal    string
 	storage string
 	blocks  [3]*BootstrapBlock
 	procs   [3]*exec.Cmd
@@ -180,6 +181,10 @@ func NewBootstrapCluster(t *testing.T, block *BootstrapBlock) *BootstrapCluster 
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(c.dir, "seal.key"), key, 0o600))
+	c.seal = fmt.Sprintf(`seal "static" {
+  current_key_id = "bootstrap-e2e"
+  current_key    = %q
+}`, "file://"+filepath.Join(c.dir, "seal.key"))
 	for i := range c.blocks {
 		c.blocks[i] = block
 	}
@@ -231,6 +236,10 @@ func (c *BootstrapCluster) SetBlock(n int, block *BootstrapBlock) { c.blocks[n-1
 // it, from its next start. It must be on BootstrapDatabase.
 func (c *BootstrapCluster) SetStorage(blocks string) { c.storage = blocks }
 
+// SetSeal makes blocks every node's seal block, and whatever goes with it, from
+// its next start.
+func (c *BootstrapCluster) SetSeal(blocks string) { c.seal = blocks }
+
 // ConfigPath is the file node n's config is written to.
 func (c *BootstrapCluster) ConfigPath(n int) string {
 	return filepath.Join(c.dir, fmt.Sprintf("node%d.hcl", n))
@@ -250,10 +259,7 @@ log_format = "json"
 api_addr     = "https://127.0.0.1:%d"
 cluster_addr = "https://127.0.0.1:%d"
 
-seal "static" {
-  current_key_id = "bootstrap-e2e"
-  current_key    = %s
-}
+%s
 
 %s
 
@@ -279,7 +285,7 @@ audit "file" "default" {
   options = { file_path = %[8]q }
 }
 
-%[9]s`, port, port+1, strconv.Quote("file://"+filepath.Join(c.dir, "seal.key")), c.storage,
+%[9]s`, port, port+1, c.seal, c.storage,
 		filepath.Join(certs, "server.crt"), filepath.Join(certs, "server.key"), filepath.Join(certs, "client-ca.crt"),
 		c.AuditPath(n), c.blocks[n-1].HCL(), BootstrapDirectPort(port))
 	require.NoError(c.t, os.WriteFile(c.ConfigPath(n), []byte(cfg), 0o600))
