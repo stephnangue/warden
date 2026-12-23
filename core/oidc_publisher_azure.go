@@ -72,6 +72,10 @@ type azureBlobPublisher struct {
 	clientSecret string
 	secretID     string
 
+	// secretIsNew says that the client secret was issued a moment ago, for one
+	// publish: Entra ID may refuse it for a while yet.
+	secretIsNew bool
+
 	tenantID     string
 	clientID     string
 	accountName  string
@@ -82,6 +86,16 @@ type azureBlobPublisher struct {
 }
 
 func newAzureBlobPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
+	return azureBlobPublisherOf(cfg, false, cacheControl)
+}
+
+// newAzureBlobNewSecretPublisher is newAzureBlobPublisher for a client secret
+// issued a moment ago: a publish waits for Entra ID to accept it.
+func newAzureBlobNewSecretPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
+	return azureBlobPublisherOf(cfg, true, cacheControl)
+}
+
+func azureBlobPublisherOf(cfg publisherConfig, secretIsNew bool, cacheControl string) (JWKSPublisher, error) {
 	if cfg.ClientID == "" || cfg.ClientSecret == "" {
 		return nil, fmt.Errorf("oidc publisher: azure_blob requires 'client_id' and 'client_secret' (service-principal auth)")
 	}
@@ -96,6 +110,7 @@ func newAzureBlobPublisher(cfg publisherConfig, cacheControl string) (JWKSPublis
 	p := &azureBlobPublisher{
 		clientSecret: cfg.ClientSecret,
 		secretID:     cfg.SecretID,
+		secretIsNew:  secretIsNew,
 		tenantID:     cfg.TenantID,
 		clientID:     cfg.ClientID,
 		accountName:  cfg.AccountName,
@@ -115,7 +130,11 @@ func newAzureBlobPublisher(cfg publisherConfig, cacheControl string) (JWKSPublis
 // buildClient constructs an azblob client authenticated by the SP OAuth token for the
 // given client secret.
 func (p *azureBlobPublisher) buildClient(clientSecret string) (*azblob.Client, error) {
-	cred := &azureOAuthCredential{tenantID: p.tenantID, clientID: p.clientID, clientSecret: clientSecret}
+	return p.buildClientWith(&azureOAuthCredential{tenantID: p.tenantID, clientID: p.clientID, clientSecret: clientSecret})
+}
+
+// buildClientWith constructs an azblob client that obtains its tokens from cred.
+func (p *azureBlobPublisher) buildClientWith(cred azcore.TokenCredential) (*azblob.Client, error) {
 	var opts *azblob.ClientOptions
 	if azureInsecureAllowHTTP {
 		opts = &azblob.ClientOptions{ClientOptions: azcore.ClientOptions{InsecureAllowCredentialWithHTTP: true}}
@@ -126,13 +145,39 @@ func (p *azureBlobPublisher) buildClient(clientSecret string) (*azblob.Client, e
 func (p *azureBlobPublisher) Type() string { return "azure_blob" }
 
 func (p *azureBlobPublisher) Publish(ctx context.Context, discovery, jwks []byte) error {
-	if err := p.put(ctx, oidcDiscoveryObjectPath, discovery); err != nil {
+	// Both uploads go through one client, and so with the one token it obtains: a
+	// rotation in between leaves that valid.
+	p.mu.RLock()
+	client := p.client
+	p.mu.RUnlock()
+	if p.secretIsNew {
+		var err error
+		if client, err = p.acceptedClient(ctx); err != nil {
+			return err
+		}
+	}
+	if err := p.put(ctx, client, oidcDiscoveryObjectPath, discovery); err != nil {
 		return err
 	}
-	return p.put(ctx, oidcJWKSObjectPath, jwks)
+	return p.put(ctx, client, oidcJWKSObjectPath, jwks)
 }
 
-func (p *azureBlobPublisher) put(ctx context.Context, name string, body []byte) error {
+// acceptedClient waits until Entra ID accepts the client secret, and returns a
+// client that holds the token obtained with it, and asks for no other: one
+// server of Entra ID accepting the secret doesn't mean that the next does.
+func (p *azureBlobPublisher) acceptedClient(ctx context.Context) (*azblob.Client, error) {
+	token, err := azureAcquireTokenWithNewSecret(ctx, p.tenantID, p.clientID, p.clientSecret)
+	if err != nil {
+		return nil, fmt.Errorf("oidc publisher: azure_blob: no token with a new client secret: %w", err)
+	}
+	client, err := p.buildClientWith(token)
+	if err != nil {
+		return nil, fmt.Errorf("oidc publisher: azure_blob client: %w", err)
+	}
+	return client, nil
+}
+
+func (p *azureBlobPublisher) put(ctx context.Context, client *azblob.Client, name string, body []byte) error {
 	blobName := name
 	if p.prefix != "" {
 		blobName = p.prefix + "/" + name
@@ -143,9 +188,6 @@ func (p *azureBlobPublisher) put(ctx context.Context, name string, body []byte) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, azureUploadTimeout)
 	defer cancel()
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
 	_, err := client.UploadBuffer(ctx, p.container, blobName, body, &azblob.UploadBufferOptions{
 		HTTPHeaders: headers,
 	})
@@ -172,6 +214,26 @@ func (c *azureOAuthCredential) GetToken(ctx context.Context, opts policy.TokenRe
 		return azcore.AccessToken{}, err
 	}
 	return azcore.AccessToken{Token: token, ExpiresOn: expiresOn}, nil
+}
+
+// azureIssuedToken is an azcore.TokenCredential that holds one storage token.
+type azureIssuedToken azcore.AccessToken
+
+func (t azureIssuedToken) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	return azcore.AccessToken(t), nil
+}
+
+// azureAcquireTokenWithNewSecret acquires a storage token, trying again for up to
+// azureRotationVerifyTimeout to absorb Entra ID eventual consistency.
+func azureAcquireTokenWithNewSecret(ctx context.Context, tenantID, clientID, clientSecret string) (azureIssuedToken, error) {
+	ctx, cancel := context.WithTimeout(ctx, azureRotationVerifyTimeout)
+	defer cancel()
+	var token azureIssuedToken
+	err := retryWithBackoff(ctx, func() (err error) {
+		token.Token, token.ExpiresOn, err = azureAcquireToken(ctx, tenantID, clientID, clientSecret, azureStorageScope)
+		return err
+	})
+	return token, err
 }
 
 // Azure client-secret rotation (implements RotatablePublisher).
@@ -304,15 +366,10 @@ func (p *azureBlobPublisher) RollbackRotation(ctx context.Context, newFields map
 	return nil
 }
 
-// verifySecret proves a client secret is usable by acquiring a storage-scoped token,
-// retrying up to azureRotationVerifyTimeout to absorb Entra ID eventual consistency.
+// verifySecret proves a client secret is usable by acquiring a storage-scoped token.
 func (p *azureBlobPublisher) verifySecret(ctx context.Context, tenantID, clientID, clientSecret string) error {
-	ctx, cancel := context.WithTimeout(ctx, azureRotationVerifyTimeout)
-	defer cancel()
-	return retryWithBackoff(ctx, func() error {
-		_, _, err := azureAcquireToken(ctx, tenantID, clientID, clientSecret, azureStorageScope)
-		return err
-	})
+	_, err := azureAcquireTokenWithNewSecret(ctx, tenantID, clientID, clientSecret)
+	return err
 }
 
 // azureAcquireGraphTokenWithRetry acquires a Graph token, retrying briefly to absorb

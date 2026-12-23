@@ -42,7 +42,7 @@ type CustodianType struct{}
 
 // Issues implements badge.CustodianType.
 func (CustodianType) Issues() []badge.Type {
-	return []badge.Type{badge.TypeToken, badge.TypeDatabase, badge.TypeKV, badge.TypeAWS, badge.TypeGCP}
+	return []badge.Type{badge.TypeToken, badge.TypeDatabase, badge.TypeKV, badge.TypeAWS, badge.TypeGCP, badge.TypeAzure}
 }
 
 // The values of auth_method: what the server signs in with.
@@ -328,6 +328,7 @@ var badgeAttrs = map[badge.Type]struct{ required, optional []string }{
 	badge.TypeKV:       {required: []string{"path"}},
 	badge.TypeAWS:      {required: []string{"path"}},
 	badge.TypeGCP:      {required: []string{"path"}},
+	badge.TypeAzure:    {required: []string{"path"}},
 }
 
 // NewBadge implements badge.Custodian.
@@ -351,6 +352,9 @@ func (c *custodian) NewBadge(typ badge.Type, name string, attrs map[string]strin
 	case badge.TypeGCP:
 		b, err := newPathBadge(c, typ, name, attrs, checkGCPPath)
 		return gcpBadge{b}, err
+	case badge.TypeAzure:
+		b, err := newPathBadge(c, typ, name, attrs, checkAzurePath)
+		return azureBadge{b}, err
 	default:
 		return nil, fmt.Errorf("internal: no %s badge", typ)
 	}

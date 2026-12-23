@@ -1,6 +1,7 @@
 package vaultbadge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 type store struct {
 	mu       sync.Mutex
 	code     int    // the read's status, 200 when 0
+	refusals int    // how many reads answer code before one succeeds, all when 0
+	life     int    // the token's, in seconds, an hour when 0
 	body     string // the read's answer
 	fail     error  // of the read
 	noLogin  bool
@@ -44,13 +47,17 @@ func (s *store) RoundTrip(r *http.Request) (*http.Response, error) {
 			return answer(503, `{"errors":["what-the-server-said"]}`)
 		}
 		s.logins++
-		return answer(200, fmt.Sprintf(`{"auth":{"client_token":"hvs.%d","lease_duration":3600}}`, s.logins))
+		return answer(200, fmt.Sprintf(`{"auth":{"client_token":"hvs.%d","lease_duration":%d}}`, s.logins, cmp.Or(s.life, 3600)))
 	case r.Method != http.MethodGet:
 		return answer(204, "")
 	case s.fail != nil:
 		return nil, s.fail
 	case s.code != 0:
-		return answer(s.code, s.body)
+		code := s.code
+		if s.refusals--; s.refusals == 0 {
+			s.code = 0
+		}
+		return answer(code, s.body)
 	}
 	return answer(200, s.body)
 }

@@ -14,7 +14,8 @@ import (
 // pathBadge is what the badges that read one path of the server share.
 //
 // They are read rarely, so they hold nothing: each read signs in, and revokes
-// the token once done. A node that stops publishing has none left to give up.
+// the token once done, but for an azure badge. A node that stops publishing has
+// none left to give up.
 type pathBadge struct {
 	*session
 	typ       badge.Type
@@ -52,7 +53,12 @@ func (b *pathBadge) readOnce(ctx context.Context, out any) error {
 		return signInFailed(err)
 	}
 	defer b.revoke(token)
-	err = b.custodian.call(ctx, http.MethodGet, b.path, token, nil, out)
+	return b.readWith(ctx, token, out)
+}
+
+// readWith reads the path into out with token.
+func (b *pathBadge) readWith(ctx context.Context, token string, out any) error {
+	err := b.custodian.call(ctx, http.MethodGet, b.path, token, nil, out)
 	if isStatus(err, http.StatusForbidden) {
 		return fmt.Errorf("%w; the policy of the auth role %q must allow reading this path", err, b.role)
 	}
