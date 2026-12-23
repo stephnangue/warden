@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net/http"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/vault/api"
@@ -34,6 +36,13 @@ type TransitConfig struct {
 	RequestTimeout time.Duration
 	DisableRenewal bool
 
+	// Transport, when set, is what the backend's requests go through, and gives
+	// each its token. Token, DisableRenewal and the TLS settings are not used
+	// then, nor anything the environment says. Close ends the calls under way
+	// and waits for them, and later ones fail: the transport may sign in, which
+	// a closed backend must not cause.
+	Transport http.RoundTripper
+
 	TLSCACert     string
 	TLSCAPath     string
 	TLSClientCert string
@@ -51,6 +60,14 @@ type TransitBackend struct {
 	timeout       time.Duration
 	watcher       *api.LifetimeWatcher
 	log           *logger.GatedLogger
+
+	// life ends with Close, which waits for the calls under way. All of these
+	// are unused when the backend has no Transport, life and end nil.
+	life  context.Context
+	end   context.CancelFunc
+	calls sync.WaitGroup
+	// mu orders the end of life with the calls that begin.
+	mu sync.Mutex
 }
 
 var _ Backend = (*TransitBackend)(nil)
@@ -95,6 +112,10 @@ func NewTransitBackend(cfg TransitConfig, log *logger.GatedLogger) (*TransitBack
 		return nil, fmt.Errorf("remotesign: transit key_name_prefix is required")
 	}
 
+	if cfg.Transport != nil {
+		return newTransportBackend(cfg, log)
+	}
+
 	apiCfg := api.DefaultConfig()
 	if cfg.Address != "" {
 		apiCfg.Address = cfg.Address
@@ -134,6 +155,43 @@ func NewTransitBackend(cfg TransitConfig, log *logger.GatedLogger) (*TransitBack
 	}
 	b.startRenewal(cfg.DisableRenewal)
 	return b, nil
+}
+
+// newTransportBackend builds the backend of a cfg with a Transport.
+func newTransportBackend(cfg TransitConfig, log *logger.GatedLogger) (*TransitBackend, error) {
+	if cfg.Address == "" {
+		return nil, fmt.Errorf("remotesign: transit address is required")
+	}
+	// Not api.DefaultConfig, which reads the environment. The timeout and the
+	// retries are its own.
+	client, err := api.NewClient(&api.Config{
+		Address:    cfg.Address,
+		HttpClient: &http.Client{Transport: cfg.Transport},
+		Timeout:    60 * time.Second,
+		MaxRetries: 2,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("remotesign: create transit client: %w; the client checks this server's VAULT_* environment variables although it uses none of them here: unset them, or correct the one at fault", err)
+	}
+	// NewClient takes the token, and headers that include the namespace, from
+	// the environment whatever its config. Each request would take its wrap TTL
+	// from there too.
+	client.ClearToken()
+	client.SetHeaders(http.Header{api.RequestHeaderName: {"true"}})
+	client.SetWrappingLookupFunc(func(string, string) string { return "" })
+	if cfg.Namespace != "" {
+		client.SetNamespace(cfg.Namespace)
+	}
+	life, end := context.WithCancel(context.Background())
+	return &TransitBackend{
+		client:        client,
+		mountPath:     strings.Trim(cfg.MountPath, "/"),
+		keyNamePrefix: cfg.KeyNamePrefix,
+		timeout:       cfg.RequestTimeout,
+		log:           log,
+		life:          life,
+		end:           end,
+	}, nil
 }
 
 // NewTransitClientBackend wraps an already-authenticated client instead of building
@@ -223,10 +281,17 @@ func transitAuditNamespace(namespace string) string {
 	return strings.TrimSuffix(ns, "/") + "/"
 }
 
-// Close stops token renewal.
+// Close stops token renewal, and the calls that go through a Transport. None of
+// those is under way once it returns.
 func (b *TransitBackend) Close() {
 	if b.watcher != nil {
 		b.watcher.Stop()
+	}
+	if b.end != nil {
+		b.mu.Lock()
+		b.end()
+		b.mu.Unlock()
+		b.calls.Wait()
 	}
 }
 
@@ -496,11 +561,32 @@ func (b *TransitBackend) latestKeyInfo(ctx context.Context, alg string) (KeyInfo
 func (b *TransitBackend) keysPath(name string) string { return b.mountPath + "/keys/" + name }
 func (b *TransitBackend) signPath(name string) string { return b.mountPath + "/sign/" + name }
 
+// withTimeout returns the context of a call, and what the call must run as it
+// ends: Close waits for that.
 func (b *TransitBackend) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	var cancel context.CancelFunc
 	if b.timeout > 0 {
-		return context.WithTimeout(ctx, b.timeout)
+		ctx, cancel = context.WithTimeout(ctx, b.timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
 	}
-	return context.WithCancel(ctx)
+	if b.life == nil {
+		return ctx, cancel
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// At once when Close has run: AfterFunc would cancel in its own time.
+	if b.life.Err() != nil {
+		cancel()
+		return ctx, cancel
+	}
+	b.calls.Add(1)
+	stop := context.AfterFunc(b.life, cancel)
+	return ctx, sync.OnceFunc(func() {
+		stop()
+		cancel()
+		b.calls.Done()
+	})
 }
 
 func (b *TransitBackend) logInfo(msg string, f ...logger.TypedField) {

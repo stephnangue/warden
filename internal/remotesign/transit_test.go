@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,6 +456,133 @@ func TestSigner_MountAndNamespace(t *testing.T) {
 	verifyOnly := NewVerifyingSigner(BackendTypeTransit, ref, nil)
 	assert.Empty(t, verifyOnly.Mount())
 	assert.Empty(t, verifyOnly.Namespace())
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A backend with a transport leaves the token to it, renews none, and takes
+// nothing from the environment, which the API's client reads all of these from.
+func TestTransit_Transport(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("a request went to the environment's address: %s", r.URL)
+	}))
+	t.Cleanup(other.Close)
+	for name, value := range map[string]string{
+		"ADDR": other.URL, "AGENT_ADDR": other.URL, "PROXY_ADDR": other.URL, "TOKEN": "s.env", "NAMESPACE": "env", "SKIP_VERIFY": "true",
+		"WRAP_TTL": "5m", "HEADERS": `{"Authorization":"Bearer s.env"}`,
+	} {
+		t.Setenv("VAULT_"+name, value)
+	}
+	f := newFakeTransit(t)
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+
+	for _, namespace := range []string{"", "team/warden"} {
+		calls := 0
+		b, err := NewTransitBackend(TransitConfig{
+			Address: srv.URL, Namespace: namespace, MountPath: "/transit/", KeyNamePrefix: "warden-oidc", RequestTimeout: 5 * time.Second,
+			Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+				calls++
+				assert.NotContains(t, r.URL.Path, "renew-self")
+				assert.Empty(t, r.Header.Get("X-Vault-Token"), "the transport's to set")
+				assert.Equal(t, namespace, r.Header.Get("X-Vault-Namespace"))
+				assert.Equal(t, "true", r.Header.Get("X-Vault-Request"))
+				assert.Empty(t, r.Header.Get("X-Vault-Wrap-TTL"))
+				assert.Empty(t, r.Header.Get("Authorization"))
+				return http.DefaultTransport.RoundTrip(r)
+			}),
+		}, nil)
+		require.NoError(t, err)
+		t.Cleanup(b.Close)
+		assert.Zero(t, calls, "nothing is sent before a key is used")
+		info, err := b.EnsureKey(t.Context(), "ES256")
+		require.NoError(t, err)
+		_, err = b.Sign(t.Context(), info.Ref, make([]byte, sha256.Size), crypto.SHA256)
+		require.NoError(t, err)
+		assert.Equal(t, 3, calls, "create, read, sign")
+		assert.Equal(t, transitAuditNamespace(namespace), b.Namespace())
+	}
+
+	_, err := NewTransitBackend(TransitConfig{MountPath: "transit", KeyNamePrefix: "x", Transport: http.DefaultTransport}, nil)
+	assert.EqualError(t, err, "remotesign: transit address is required", "not the environment's")
+
+	// The API's client fails on a variable it can't read, used or not.
+	t.Setenv("VAULT_MAX_RETRIES", "many")
+	_, err = NewTransitBackend(TransitConfig{Address: srv.URL, MountPath: "transit", KeyNamePrefix: "x", Transport: http.DefaultTransport}, nil)
+	assert.ErrorContains(t, err, `parsing "many"`)
+	assert.ErrorContains(t, err, "VAULT_* environment variables")
+}
+
+// Close waits for the calls under way. One that had begun to sign in again
+// would leave a token behind if whoever closes the backend revoked its token
+// before.
+func TestTransit_Transport_CloseWaits(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	b, err := NewTransitBackend(TransitConfig{
+		Address: "https://kms.example.com", MountPath: "transit", KeyNamePrefix: "warden-oidc",
+		Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			close(started)
+			<-finish // it doesn't notice that it was canceled
+			return nil, r.Context().Err()
+		}),
+	}, nil)
+	require.NoError(t, err)
+	var signed atomic.Bool
+	go func() {
+		_, _ = b.Sign(t.Context(), KeyRef{KeyName: "k", Version: "1", Alg: "ES256"}, make([]byte, sha256.Size), crypto.SHA256)
+		signed.Store(true)
+	}()
+	<-started
+	closed := make(chan struct{})
+	go func() {
+		b.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("closed with a call under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	<-closed
+	require.Eventually(t, signed.Load, 5*time.Second, time.Millisecond)
+}
+
+// Close ends a call under way, and those after it send nothing: the transport
+// would sign in for them.
+func TestTransit_Transport_Close(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	b, err := NewTransitBackend(TransitConfig{
+		Address: "https://kms.example.com", MountPath: "transit", KeyNamePrefix: "warden-oidc",
+		Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			calls.Add(1)
+			close(started)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}),
+	}, nil)
+	require.NoError(t, err)
+	ref := KeyRef{KeyName: "k", Version: "1", Alg: "ES256"}
+	done := make(chan error)
+	go func() {
+		_, err := b.Sign(t.Context(), ref, make([]byte, sha256.Size), crypto.SHA256)
+		done <- err
+	}()
+	<-started
+	b.Close()
+	require.ErrorIs(t, <-done, context.Canceled)
+	_, err = b.Sign(t.Context(), ref, make([]byte, sha256.Size), crypto.SHA256)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = b.EnsureKey(t.Context(), "ES256")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.EqualValues(t, 1, calls.Load())
+	b.Close() // twice is harmless
 }
 
 // newClientTestBackend builds the client-injected backend the credential drivers use:

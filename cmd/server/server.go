@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/errwrap"
+	"github.com/hashicorp/hcl/v2"
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	aead "github.com/openbao/go-kms-wrapping/v2/aead"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -35,6 +36,7 @@ import (
 	authk8s "github.com/stephnangue/warden/auth/method/kubernetes"
 	authoidc "github.com/stephnangue/warden/auth/method/oidc"
 	"github.com/stephnangue/warden/auth/method/spiffe"
+	"github.com/stephnangue/warden/cmd/helpers"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core"
 	wardenseal "github.com/stephnangue/warden/core/seal"
@@ -163,7 +165,9 @@ Usage: warden server [options]
 
   For a full list of examples, please see the documentation.
   `,
-		RunE: run,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return hintUnreachable(run(cmd, args))
+		},
 	}
 
 	wg sync.WaitGroup
@@ -274,11 +278,17 @@ Usage: warden server [options]
 	// "<block>.<type>", and the badge types each takes.
 	badgeConsumers = map[string][]badge.Type{
 		"storage.postgres": {badge.TypeDatabase},
+		"seal.transit":     {badge.TypeToken},
+		"signer.transit":   {badge.TypeToken},
 	}
 )
 
-// kindStorage is the storage as a consumer of a badge, the block's name.
-const kindStorage = "storage"
+// The consumers of a badge, by the name of their block.
+const (
+	kindStorage = "storage"
+	kindSeal    = "seal"
+	kindSigner  = "signer"
+)
 
 func init() {
 	ServerCmd.Flags().StringVarP(&configPath, "config", "c", "", "Path to configuration file (e.g., path/to/warden.hcl)")
@@ -310,6 +320,18 @@ func init() {
 	ServerCmd.Flags().BoolVar(&flagDevPlayground, "dev-playground", false, "Start a dev server with a playground: an identity provider, a protected bank and scenarios to try Warden with (implies -dev)")
 	ServerCmd.Flags().StringVar(&flagDevPlaygroundASAddr, "dev-playground-as-addr", playground.DefaultASAddr, "Address the playground's identity provider and authorization server listen on")
 	ServerCmd.Flags().StringVar(&flagDevPlaygroundBankAddr, "dev-playground-bank-addr", playground.DefaultBankAddr, "Address the playground's bank listens on")
+}
+
+// hintUnreachable gives a network error of the server's a hint of its own: the
+// CLI's is that of a client, which doesn't reach the server. A listener that
+// can't open is another matter, which its error says.
+func hintUnreachable(err error) error {
+	var netErr net.Error
+	var opErr *net.OpError
+	if !errors.As(err, &netErr) || errors.As(err, &opErr) && opErr.Op == "listen" {
+		return err
+	}
+	return helpers.WithHint(err, "Check that this machine reaches what the server's config names: a custodian, a seal, the storage")
 }
 
 func run(cmd *cobra.Command, args []string) error {
@@ -529,7 +551,9 @@ func run(cmd *cobra.Command, args []string) error {
 	// Deferred before the storage's and the seals' own, so it runs after them:
 	// they may use a badge until they are closed.
 	defer badges.Forget()
-	warnings, err = badges.SignIn(cmd.Context(), kindStorage)
+	// The signer's signs in when the node becomes active: a standby holds no
+	// token for it.
+	warnings, err = badges.SignIn(cmd.Context(), kindSeal, kindStorage)
 	for _, msg := range warnings {
 		logger.Warn(msg)
 	}
@@ -551,7 +575,7 @@ func run(cmd *cobra.Command, args []string) error {
 	// The seal blocks as written: setSeal adds the Shamir seal a config with
 	// none implies.
 	writtenSeals := slices.Clone(conf.Seals)
-	barrierSeal, barrierWrapper, unwrapSeal, seals, sealConfigError, err := setSeal(conf, logger, &infoKeys, info)
+	barrierSeal, barrierWrapper, unwrapSeal, seals, sealConfigError, err := setSeal(cmd.Context(), conf, badges, logger, &infoKeys, info)
 	// Check error here
 	if err != nil {
 		return fmt.Errorf("failed to set seal: %w", err)
@@ -629,6 +653,11 @@ func run(cmd *cobra.Command, args []string) error {
 		coreConfig.DevPlayground = pg
 	}
 	coreConfig.Bootstrap = bootstrap
+	if s := conf.Signer; s != nil && s.Badge != "" {
+		if coreConfig.SignerSession, err = lookupToken(badges, s.Badge, kindSigner, s.Type); err != nil {
+			return err
+		}
+	}
 
 	newCore, newCoreError := core.NewCore(&coreConfig)
 	if newCoreError != nil {
@@ -918,14 +947,59 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 	return gatedLogger
 }
 
-// buildBadges builds the custodians conf declares, and their badges. It does
-// no I/O: -validate-config calls it too, with no logger.
+// buildBadges builds the custodians conf declares, and their badges, and checks
+// each block that names one. It does no I/O: -validate-config calls it too,
+// with no logger. The error joins every finding.
 func buildBadges(conf *config.Config, logger *log.GatedLogger) (*badge.Set, error) {
 	var uses []badge.Use
-	if s := conf.Storage; s != nil && s.Badge != "" {
-		uses = append(uses, badge.Use{Consumer: badgeConsumer(kindStorage, s.Type), Badge: s.Badge, DefRange: s.DefRange})
+	var errs []error
+	use := func(kind, typ, name string, at hcl.Range, replaced []string) {
+		if name == "" {
+			return
+		}
+		c := badgeConsumer(kind, typ)
+		uses = append(uses, badge.Use{Consumer: c, Badge: name, DefRange: at})
+		if len(replaced) > 0 {
+			errs = append(errs, fmt.Errorf("%s: %s: %s can't be set beside badge: the custodian says how to reach the server and signs in to it",
+				at, c, strings.Join(replaced, ", ")))
+		}
 	}
-	return badge.NewSet(conf.Custodians, uses, custodianTypes, badge.Options{Log: logger})
+	if s := conf.Storage; s != nil {
+		use(kindStorage, s.Type, s.Badge, s.DefRange, nil)
+	}
+	for _, s := range effectiveSeals(conf) {
+		use(kindSeal, s.Type, s.Badge, s.DefRange, s.ReplacedByBadge())
+	}
+	if s := conf.Signer; s != nil {
+		use(kindSigner, s.Type, s.Badge, s.DefRange, s.ReplacedByBadge())
+	}
+	badges, err := badge.NewSet(conf.Custodians, uses, custodianTypes, badge.Options{Log: logger})
+	if err != nil {
+		errs = append(joinedErrors(err), errs...)
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return badges, nil
+}
+
+// tokenBadge is a badge of type token.
+type tokenBadge interface {
+	badge.Badge
+	badge.TokenSession
+}
+
+// lookupToken returns the token badge named name for the consumer of that kind
+// and type, or nil when name is empty.
+func lookupToken(badges *badge.Set, name, kind, typ string) (tokenBadge, error) {
+	if name == "" {
+		return nil, nil
+	}
+	b, err := badges.Lookup(name, badgeConsumer(kind, typ))
+	if err != nil {
+		return nil, err
+	}
+	return b.(tokenBadge), nil
 }
 
 // badgeConsumer is the block of the config of that kind and type, as a
@@ -1008,11 +1082,10 @@ func describeAuthMethods() map[string]authhelper.Description {
 // follows: the seals with the default added, and each seal's type.
 // -validate-config reads it; a real start reads the seal it built.
 func configSealShamir(conf *config.Config) bool {
-	seals := withDefaultSeal(slices.Clone(conf.Seals))
 	barrier := ""
-	for _, s := range seals {
+	for _, s := range effectiveSeals(conf) {
 		if !s.IsDisabled() {
-			barrier = effectiveSealType(seals, s)
+			barrier = s.Type
 		}
 	}
 	return barrier == wardenseal.WrapperTypeShamir.String()
@@ -1040,6 +1113,20 @@ func shamirDeprecation(seals []config.KMS, shamir bool) string {
 func withDefaultSeal(seals []config.KMS) []config.KMS {
 	if len(seals) == 0 || (len(seals) == 1 && seals[0].IsDisabled()) {
 		seals = append(seals, config.KMS{Type: wardenseal.WrapperTypeShamir.String()})
+	}
+	return seals
+}
+
+// effectiveSeals returns conf's seals as setSeal builds them: with the default
+// added, each of its effective type. conf is left as it is.
+func effectiveSeals(conf *config.Config) []config.KMS {
+	seals := withDefaultSeal(slices.Clone(conf.Seals))
+	types := make([]string, len(seals))
+	for i, s := range seals {
+		types[i] = effectiveSealType(seals, s)
+	}
+	for i := range seals {
+		seals[i].Type = types[i]
 	}
 	return seals
 }
@@ -1105,9 +1192,7 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 	}
 	// Each seal as a start builds it: its effective type picks the fields
 	// resolved.
-	seals := withDefaultSeal(slices.Clone(conf.Seals))
-	for _, s := range seals {
-		s.Type = effectiveSealType(seals, s)
+	for _, s := range effectiveSeals(conf) {
 		_, err := s.ResolvedConfig()
 		checkReference(err)
 	}
@@ -1405,7 +1490,9 @@ func parseListenAddress(addr string) (string, error) {
 
 // setSeal return barrierSeal, barrierWrapper, unwrapSeal, and all the created seals from the configs so we can close them in run
 // The two errors are the sealConfigError and the regular error
-func setSeal(conf *config.Config, logger *log.GatedLogger, infoKeys *[]string, info map[string]string) (core.Seal, wrapping.Wrapper, core.Seal, []core.Seal, error, error) {
+// badges, which may be nil when no seal names one, holds the badges they sign
+// in with.
+func setSeal(ctx context.Context, conf *config.Config, badges *badge.Set, logger *log.GatedLogger, infoKeys *[]string, info map[string]string) (core.Seal, wrapping.Wrapper, core.Seal, []core.Seal, error, error) {
 	var barrierSeal core.Seal
 	var unwrapSeal core.Seal
 
@@ -1434,7 +1521,11 @@ func setSeal(conf *config.Config, logger *log.GatedLogger, infoKeys *[]string, i
 		defaultSeal := core.NewDefaultSeal(wardenseal.NewAccess(aead.NewWrapper()))
 		var sealInfoKeys []string
 		sealInfoMap := map[string]string{}
-		wrapper, sealConfigError = configutil.ConfigureWrapper(&configSeal, &sealInfoKeys, &sealInfoMap, sealLogger)
+		b, err := lookupToken(badges, configSeal.Badge, kindSeal, sealType)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		wrapper, sealConfigError = configutil.ConfigureWrapper(ctx, &configSeal, b, &sealInfoKeys, &sealInfoMap, sealLogger)
 		if sealConfigError != nil {
 			if !errwrap.ContainsType(sealConfigError, new(logical.KeyNotFoundError)) {
 				return barrierSeal, barrierWrapper, unwrapSeal, createdSeals, sealConfigError, fmt.Errorf(

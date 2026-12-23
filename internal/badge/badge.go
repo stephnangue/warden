@@ -14,8 +14,8 @@ package badge
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/stephnangue/warden/logger"
@@ -90,21 +90,18 @@ type Badge interface {
 	Forget()
 }
 
-// TokenSession is what a token badge yields: a token of the custodian's, and
-// how to reach the server that takes it.
+// TokenSession is what a token badge yields: a way to call the custodian's
+// server, signed in. The token stays behind it, so a consumer's client neither
+// holds one nor sends it elsewhere.
 type TokenSession interface {
 	Address() string
 	Namespace() string
 
-	// TLS returns a configuration the caller may change.
-	TLS() (*tls.Config, error)
-
-	// Token returns the current token, signing in when there is none.
-	Token(ctx context.Context) (string, error)
-
-	// TokenRefused reports that the server refused token, and returns the one
-	// to try instead: token itself when there is none better.
-	TokenRefused(ctx context.Context, token string) (string, error)
+	// Transport returns what the consumer's HTTP client sends its requests to
+	// Address with. It signs in when it has to, gives each request the current
+	// token, replaces once a token the server refuses, and follows no redirect.
+	// A request whose context has ended signs in no more.
+	Transport() (http.RoundTripper, error)
 }
 
 // DatabaseLogin is what a database badge yields: the user and the password of

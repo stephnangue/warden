@@ -3,7 +3,6 @@ package vaultbadge
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -226,8 +225,8 @@ func (c *custodian) call(ctx context.Context, method, path, token string, body, 
 	return nil
 }
 
-// tokenBadge yields the session's token itself, for a consumer that talks to
-// the server with a client of its own.
+// tokenBadge yields the session itself, for a consumer that talks to the
+// server with a client of its own.
 type tokenBadge struct {
 	*session
 	badgeName string
@@ -257,11 +256,90 @@ func (b *tokenBadge) Address() string { return b.custodian.address.String() }
 // Namespace implements badge.TokenSession.
 func (b *tokenBadge) Namespace() string { return b.custodian.namespace }
 
-// TLS implements badge.TokenSession.
-func (b *tokenBadge) TLS() (*tls.Config, error) {
+// Transport implements badge.TokenSession.
+func (b *tokenBadge) Transport() (http.RoundTripper, error) {
 	conn, err := b.custodian.connect()
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", b.name, err)
+		return nil, b.wrap(err)
 	}
-	return conn.tls.Clone(), nil
+	return &signedIn{session: b.session, next: conn.consumers}, nil
+}
+
+// signedIn is a transport that gives each request the session's token. It is
+// safe for concurrent use, as next is.
+type signedIn struct {
+	session *session
+	next    http.RoundTripper
+}
+
+// RoundTrip implements http.RoundTripper. A token the server refuses is
+// replaced once: it may have been revoked. A second refusal is the policy's,
+// and the server's answer.
+func (t *signedIn) RoundTrip(req *http.Request) (*http.Response, error) {
+	token, err := t.token(req)
+	if err != nil {
+		closeBody(req)
+		return nil, err
+	}
+	resp, err := t.send(req, req.Body, token)
+	// A request that has ended signs in no more: its consumer may have stopped,
+	// and the token been revoked for that.
+	if err != nil || resp.StatusCode != http.StatusForbidden || req.Context().Err() != nil {
+		return resp, err
+	}
+	// The body is spent.
+	if req.GetBody == nil && req.Body != nil && req.Body != http.NoBody {
+		return resp, nil
+	}
+	next, err := t.session.TokenRefused(req.Context(), token)
+	// A token obtained moments ago comes back as it is. A sign-in that fails is
+	// logged by the cache, and the refusal stays the answer.
+	if err != nil || next == token {
+		return resp, nil
+	}
+	var body io.ReadCloser
+	if req.GetBody != nil {
+		if body, err = req.GetBody(); err != nil {
+			return resp, nil
+		}
+	}
+	// Read to its end, so that the connection is used again.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAnswer))
+	resp.Body.Close()
+	return t.send(req, body, next)
+}
+
+// token returns the token for req, which must be for the server itself.
+func (t *signedIn) token(req *http.Request) (string, error) {
+	if err := req.Context().Err(); err != nil {
+		return "", err
+	}
+	if to := t.session.custodian.address; req.URL.Scheme != to.Scheme || req.URL.Host != to.Host {
+		return "", t.session.wrap(fmt.Errorf("a request to %s://%s: the token is for %s only", req.URL.Scheme, req.URL.Host, to))
+	}
+	return t.session.Token(req.Context())
+}
+
+// send sends a copy of req with body and token: a transport may not change the
+// request it is given.
+func (t *signedIn) send(req *http.Request, body io.ReadCloser, token string) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Body = body
+	out.Header.Set("X-Vault-Token", token)
+	resp, err := t.next.RoundTrip(out)
+	if err != nil {
+		return nil, err
+	}
+	// The consumer's client may follow a redirect, or take it for an answer.
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, t.session.wrap(&statusError{path: req.URL.Path, code: resp.StatusCode})
+	}
+	return resp, nil
+}
+
+func closeBody(req *http.Request) {
+	if req.Body != nil {
+		req.Body.Close()
+	}
 }

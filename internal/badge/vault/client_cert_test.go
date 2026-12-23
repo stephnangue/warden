@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -103,13 +104,24 @@ func TestClientCert_SignIn(t *testing.T) {
 		proto := map[bool]string{false: "HTTP/1.1", true: "HTTP/2.0"}[h2]
 		assert.Equal(t, []string{"first over " + proto, "second over " + proto, "second over " + proto}, shown())
 
-		// A consumer's own client shows it too.
-		conf, err := b.TLS()
+		// A consumer's own client shows it too, and keeps its connection; the
+		// next sign-in goes through one of its own, or it would show the old
+		// certificate.
+		client := clientOf(t, b)
+		get := func() {
+			resp, err := client.Get(srv.URL)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		get()
+		writeCert(t, dir, "third")
+		get()
+		b.Forget()
+		_, err = b.Token(t.Context())
 		require.NoError(t, err)
-		resp, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: conf}}).Get(srv.URL)
-		require.NoError(t, err)
-		resp.Body.Close()
-		assert.Contains(t, shown()[3], "second")
+		over := " over " + proto
+		assert.Equal(t, []string{"second" + over, "second" + over, "third" + over, "third" + over}, shown()[3:])
 	}
 }
 
