@@ -36,9 +36,6 @@ type s3Publisher struct {
 }
 
 func newS3Publisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
-	if cfg.Bucket == "" || cfg.Region == "" {
-		return nil, fmt.Errorf("oidc publisher: s3 requires 'bucket' and 'region'")
-	}
 	if cfg.AccessKeyID == "" || cfg.SecretAccessKey == "" {
 		return nil, fmt.Errorf("oidc publisher: s3 requires 'access_key_id' and 'secret_access_key'")
 	}

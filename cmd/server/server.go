@@ -653,6 +653,7 @@ func run(cmd *cobra.Command, args []string) error {
 		coreConfig.DevPlayground = pg
 	}
 	coreConfig.Bootstrap = bootstrap
+	coreConfig.Badges = badges
 	if s := conf.Signer; s != nil && s.Badge != "" {
 		if coreConfig.SignerSession, err = lookupToken(badges, s.Badge, kindSigner, s.Type); err != nil {
 			return err

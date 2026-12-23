@@ -94,7 +94,7 @@ func (b *SystemBackend) pathOIDCIssuer() []*framework.Path {
 				},
 				"publisher": {
 					Type:        framework.TypeMap,
-					Description: "Optional publisher pushing discovery+JWKS to a bucket/CDN. Keys: type (local_file|http_put|s3|azure_blob|gcs), dir, base_url, auth_header, auth_value, bucket, region, prefix, access_key_id, secret_access_key, account_name, container, tenant_id, client_id, client_secret, secret_id, endpoint, credentials_json, rotation_period (gcs, s3, azure_blob). Cache-Control is derived from jwks_cache_ttl.",
+					Description: "Optional publisher pushing discovery+JWKS to a bucket/CDN. Keys: type (local_file|http_put|s3|azure_blob|gcs), badge (http_put, s3, azure_blob, gcs: the badge of the server's config that yields the credentials, in place of storing them), dir, base_url, auth_header, auth_value, bucket, region, prefix, access_key_id, secret_access_key, account_name, container, tenant_id, client_id, client_secret, secret_id, endpoint, credentials_json, rotation_period (gcs, s3, azure_blob). Cache-Control is derived from jwks_cache_ttl.",
 				},
 			},
 			Operations: map[logical.Operation]framework.OperationHandler{
@@ -199,6 +199,9 @@ func (b *SystemBackend) handleOIDCIssuerConfigRead(ctx context.Context, _ *logic
 	if cfg.Publisher.Type != "" {
 		data["publisher"] = maskedPublisher(cfg.Publisher)
 	}
+	if err := b.core.oidcPublisherError(); err != nil {
+		data["publisher_error"] = err.Error()
+	}
 	if status := b.publicationStatus(); len(status) > 0 {
 		data["publication"] = status
 	}
@@ -222,6 +225,14 @@ func (b *SystemBackend) handleOIDCIssuerConfigRead(ctx context.Context, _ *logic
 	}
 	data["signer"] = b.signerSummary()
 	return b.respondSuccess(data), nil
+}
+
+// oidcPublisherError returns why this node couldn't build the stored publisher
+// when it last set the issuer up, nil when it could or there is none.
+func (c *Core) oidcPublisherError() error {
+	c.oidcMu.RLock()
+	defer c.oidcMu.RUnlock()
+	return c.oidcPublisherErr
 }
 
 // publicationStatus describes how publishing goes on this node since the issuer
@@ -278,6 +289,7 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 	// rotation loop, which itself takes oidcConfigMu, so holding it across setup would
 	// deadlock. On a validation failure the closure returns (resp, true) to short-circuit.
 	cfg := &issuerConfig{}
+	var warnings []string
 	if resp, done := func() (*logical.Response, bool) {
 		b.core.oidcConfigMu.Lock()
 		defer b.core.oidcConfigMu.Unlock()
@@ -361,8 +373,12 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 
 		// Validate the publisher builds BEFORE persisting, so an invalid config can
 		// never be stored (a persisted-but-invalid publisher would otherwise degrade
-		// every subsequent unseal to endpoint-only with a warning).
-		if _, err := newJWKSPublisher(cfg.Publisher, "", b.core.assertionGate); err != nil {
+		// every subsequent unseal to endpoint-only with a warning). Only a write to
+		// the publisher is judged: on a node that can't use the stored one, the
+		// issuer can still be tuned or disabled.
+		_, publisherWritten := d.GetOk("publisher")
+		publisher, err := b.core.newPublisher(cfg.Publisher, "")
+		if err != nil && publisherWritten {
 			return logical.ErrorResponse(logical.ErrBadRequestf("invalid publisher config: %v", err)), true
 		}
 
@@ -381,6 +397,10 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 			case dur < minPublisherRotationPeriod:
 				return logical.ErrorResponse(logical.ErrBadRequestf("rotation_period (%s) must be at least %s", dur, minPublisherRotationPeriod)), true
 			}
+			if cfg.Publisher.RotationPeriod != "" && cfg.Publisher.Badge != "" {
+				return logical.ErrorResponse(logical.ErrBadRequestf(
+					"rotation_period can't be set beside badge: Warden rotates only a credential it stores, and badge %q yields this one", cfg.Publisher.Badge)), true
+			}
 			// Fail fast: an s3 publisher can only self-rotate a permanent IAM-user key
 			// (AKIA…); temporary STS credentials (ASIA…) cannot create/delete keys. Reject
 			// at write time rather than silently never rotating.
@@ -390,12 +410,34 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 			}
 		}
 
+		var was publisherConfig
+		if prior != nil {
+			was = prior.Publisher
+		}
+		// A badge that the write names is read before anything is stored: the
+		// write may drop a secret that works, and a disabled issuer publishes
+		// nothing that would tell. Later writes don't need the badge's server.
+		if p, ok := publisher.(*badgePublisher); ok && (cfg.Publisher.Badge != was.Badge || cfg.Publisher.Type != was.Type) {
+			if _, err := p.keyed(ctx); err != nil {
+				return logical.ErrorResponse(logical.ErrBadRequestf("invalid publisher config: %v", err)), true
+			}
+		}
+		if cfg.Publisher.Badge != "" && was.storesSecret() {
+			warnings = append(warnings, fmt.Sprintf(
+				"the %s publisher's stored credential was dropped for badge %q; it is still valid where it was issued: revoke it there",
+				was.Type, cfg.Publisher.Badge))
+		}
+
 		if err := saveIssuerConfig(ctx, storage, cfg); err != nil {
 			return logical.ErrorResponse(err), true
 		}
 		return nil, false
 	}(); done {
 		return resp, nil
+	}
+	// Logged too: an answer that is an error carries no warning.
+	for _, w := range warnings {
+		b.logger.Warn("oidc issuer: " + w)
 	}
 
 	// Activate the change: reload the issuer from the just-written config. On the
@@ -420,12 +462,19 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 	}
 
 	b.logger.Info("oidc issuer configured", logger.Bool("enabled", cfg.Enabled), logger.String("issuer_url", cfg.IssuerURL))
+	// The setup has logged it.
+	if err := b.core.oidcPublisherError(); err != nil {
+		warnings = append(warnings, fmt.Sprintf(
+			"the publisher can't be used on this node, which publishes nothing and rotates no signing key until it can: %v", err))
+	}
 
-	return b.respondSuccess(map[string]any{
+	data := map[string]any{
 		"enabled":    cfg.Enabled,
 		"issuer_url": cfg.IssuerURL,
 		"ready":      oidcIssuerReady(b.core),
-	}), nil
+	}
+	appendWarnings(data, warnings...)
+	return b.respondSuccess(data), nil
 }
 
 // publisherFieldOwners maps each type-specific publisher field to the publisher
@@ -433,6 +482,7 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 // (e.g. `dir` under an s3 publisher would be silently ignored). A field may be
 // shared by more than one type (e.g. `prefix` for both s3 and azure_blob).
 var publisherFieldOwners = map[string][]string{
+	"badge":             {"s3", "gcs", "azure_blob", "http_put"},
 	"dir":               {"local_file"},
 	"base_url":          {"http_put"},
 	"auth_header":       {"http_put"},
@@ -470,6 +520,10 @@ func ownedBy(owners []string, typ string) bool {
 // when the request omits it; changing the type drops the previous type's fields
 // so no inert leftovers remain. Masked/empty secrets are preserved from prior
 // when the type is unchanged, so an update need not re-send them.
+//
+// A badge takes the place of the credentials: one that the request sets beside
+// it, other than to what a read shows, is an error, whether the badge is the
+// request's or stored, and the stored ones are dropped, with their rotation.
 func mergePublisherConfig(prior publisherConfig, raw map[string]any) (publisherConfig, error) {
 	get := func(k string) (string, bool) {
 		if v, ok := raw[k].(string); ok {
@@ -501,6 +555,9 @@ func mergePublisherConfig(prior publisherConfig, raw map[string]any) (publisherC
 
 	// Overlay provided fields owned by the effective type (foreign ones already
 	// errored above; a provided-empty value is a no-op for a non-owned field).
+	if v, ok := get("badge"); ok {
+		pc.Badge = v
+	}
 	if v, ok := get("dir"); ok {
 		pc.Dir = v
 	}
@@ -558,12 +615,33 @@ func mergePublisherConfig(prior publisherConfig, raw map[string]any) (publisherC
 		pc.CredentialsJSON = v
 	}
 
+	if pc.Badge == "" {
+		return pc, nil
+	}
+	// A value that is what a read shows sets nothing: a publisher read back may
+	// be sent as it is, with the badge added.
+	shown := maskedPublisher(prior)
+	for _, field := range publisherCredentialFields {
+		if v, ok := get(field); ok && v != "" && v != maskValue && v != shown[field] {
+			return publisherConfig{}, fmt.Errorf(
+				`publisher field %q can't be set beside badge: badge %q yields the credentials; to store them instead, send "badge": "" with them`, field, pc.Badge)
+		}
+		if err := setPublisherField(&pc, field, ""); err != nil {
+			return publisherConfig{}, err
+		}
+	}
+	if v, ok := get("rotation_period"); !ok || v == shown["rotation_period"] {
+		pc.RotationPeriod = ""
+	}
 	return pc, nil
 }
 
 // maskedPublisher renders a publisher config for read, masking secrets.
 func maskedPublisher(pc publisherConfig) map[string]any {
 	m := map[string]any{"type": pc.Type}
+	if pc.Badge != "" {
+		m["badge"] = pc.Badge
+	}
 	if pc.Dir != "" {
 		m["dir"] = pc.Dir
 	}

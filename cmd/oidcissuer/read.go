@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/stephnangue/warden/api"
 	"github.com/stephnangue/warden/cmd/helpers"
 )
 
@@ -52,6 +53,17 @@ func runRead(cmd *cobra.Command, args []string) error {
 	})
 }
 
+// showWarnings prints the warnings that written, a write's answer, carries, and
+// keeps them in data, which is rendered next.
+func showWarnings(data map[string]any, written *api.Resource) {
+	warnings := helpers.ResponseWarnings(written)
+	if len(warnings) == 0 {
+		return
+	}
+	helpers.PrintWarnings(warnings)
+	data["warnings"] = warnings
+}
+
 // scalarOrder is the stable, grouped order of top-level fields (not the default global
 // alphabetical sort), so related settings stay together.
 var scalarOrder = []string{
@@ -71,7 +83,7 @@ var rotationFields = []string{"running", "last_rotated_at", "next_rotation", "la
 // publisherFields is the field order of the publisher block (type first, identity fields,
 // masked secrets, rotation_period last).
 var publisherFields = []string{
-	"type", "dir", "base_url", "auth_header", "auth_value",
+	"type", "badge", "dir", "base_url", "auth_header", "auth_value",
 	"bucket", "region", "prefix", "access_key_id", "secret_access_key",
 	"account_name", "container", "tenant_id", "client_id", "client_secret", "secret_id",
 	"endpoint", "credentials_json", "rotation_period",
@@ -106,6 +118,9 @@ func printOIDCIssuerTable(data map[string]any) {
 	}
 	rows = appendBlock(rows, data, "key_rotation", rotationFields)
 	rows = appendBlock(rows, data, "publisher", publisherFields)
+	if v, ok := data["publisher_error"]; ok {
+		rows = append(rows, []any{"publisher_error", cellString(v)})
+	}
 	rows = appendBlock(rows, data, "publication", publicationFields)
 	rows = appendBlock(rows, data, "publisher_rotation", rotationFields)
 	rows = appendBlock(rows, data, "signer", signerFields)

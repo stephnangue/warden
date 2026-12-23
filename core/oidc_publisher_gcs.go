@@ -58,9 +58,6 @@ type gcsPublisher struct {
 }
 
 func newGCSPublisher(cfg publisherConfig, cacheControl string, gate googlesa.Gate) (JWKSPublisher, error) {
-	if cfg.Bucket == "" {
-		return nil, fmt.Errorf("oidc publisher: gcs requires 'bucket'")
-	}
 	if cfg.CredentialsJSON == "" {
 		return nil, fmt.Errorf("oidc publisher: gcs requires 'credentials_json'")
 	}

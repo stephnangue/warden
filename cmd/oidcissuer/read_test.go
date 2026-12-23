@@ -51,6 +51,7 @@ func TestPrintOIDCIssuerTable(t *testing.T) {
 			"client_secret":   "***********",
 			"rotation_period": "1m",
 		},
+		"publisher_error": "no badge named jwks",
 		"publication": map[string]any{
 			"last_published_at": "2026-08-03T20:00:12Z",
 			"last_error":        "the bucket is down",
@@ -78,6 +79,7 @@ func TestPrintOIDCIssuerTable(t *testing.T) {
 	for _, want := range []string{
 		"publisher_account_name", "wardenoidc16865",
 		"publisher_client_secret", "***********",
+		"publisher_error", "no badge named jwks",
 		"key_rotation_running", "key_rotation_next_rotation",
 		"publication_last_published_at", "publication_last_error", "the bucket is down",
 		"publisher_rotation_last_rotated_at",

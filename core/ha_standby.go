@@ -30,6 +30,7 @@ var DefaultMaxRequestDuration = 90 * time.Second
 func (c *Core) runStandby(doneCh chan struct{}, manualStepDownCh chan struct{}, stopCh chan struct{}) {
 	defer close(doneCh)
 	c.logger.Info("entering standby mode")
+	c.checkPublisherBadge()
 
 	for {
 		c.drainPendingRestarts()

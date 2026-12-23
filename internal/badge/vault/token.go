@@ -99,9 +99,11 @@ func (s *session) login(ctx context.Context) (string, time.Duration, error) {
 	return answer.Auth.ClientToken, time.Duration(seconds) * time.Second, nil
 }
 
-// release revokes token, best effort: it expires soon anyway. A token that
-// refused says the server refused may have been one that is no longer valid,
-// which it then refuses to revoke too.
+// revoke revokes token, best effort: it expires soon anyway.
+func (s *session) revoke(token string) { s.release(token, false) }
+
+// release is revoke, of a token that refused says the server refused: it may
+// have been one that is no longer valid, which it then refuses to revoke too.
 func (s *session) release(token string, refused bool) {
 	// The server keeps no record of a batch token, and refuses to revoke one.
 	if strings.HasPrefix(token, "hvb.") || strings.HasPrefix(token, "b.") {
