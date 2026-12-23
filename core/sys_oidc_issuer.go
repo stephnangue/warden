@@ -199,6 +199,9 @@ func (b *SystemBackend) handleOIDCIssuerConfigRead(ctx context.Context, _ *logic
 	if cfg.Publisher.Type != "" {
 		data["publisher"] = maskedPublisher(cfg.Publisher)
 	}
+	if status := b.publicationStatus(); len(status) > 0 {
+		data["publication"] = status
+	}
 	// Publisher-credential rotation runtime status (separate from the config above), so an
 	// operator can see rotation health without tailing logs. Only when rotation is enabled.
 	if cfg.Publisher.rotationPeriod() > 0 {
@@ -219,6 +222,28 @@ func (b *SystemBackend) handleOIDCIssuerConfigRead(ctx context.Context, _ *logic
 	}
 	data["signer"] = b.signerSummary()
 	return b.respondSuccess(data), nil
+}
+
+// publicationStatus describes how publishing goes on this node since the issuer
+// was last set up: when it last succeeded, and the last error unless a publish has
+// succeeded since. Empty on a node that hasn't published, a standby's for one.
+func (b *SystemBackend) publicationStatus() map[string]any {
+	b.core.oidcMu.RLock()
+	publication := b.core.oidcPublication
+	b.core.oidcMu.RUnlock()
+	if publication == nil {
+		return nil
+	}
+	out := map[string]any{}
+	st := publication.outcome()
+	if !st.LastPublishedAt.IsZero() {
+		out["last_published_at"] = st.LastPublishedAt.UTC().Format(time.RFC3339)
+	}
+	if st.LastError != "" {
+		out["last_error"] = st.LastError
+		out["last_error_at"] = st.LastErrorAt.UTC().Format(time.RFC3339)
+	}
+	return out
 }
 
 // signerSummary describes where the issuer's active signing key is held: the mode
@@ -374,24 +399,23 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 	}
 
 	// Activate the change: reload the issuer from the just-written config. On the
-	// active node this generates and persists a signing key on first enable, and
-	// builds the publisher (a misconfigured publisher fails here).
+	// active node this generates and persists a signing key on first enable,
+	// builds the publisher (a misconfigured publisher fails here), and publishes.
 	if err := b.core.setupOIDCIssuer(ctx, b.core.Standby(), true); err != nil {
-		return logical.ErrorResponse(err), nil
-	}
-	// Surface a publish failure at config time (unseal only warns).
-	if !b.core.Standby() {
-		err := b.core.publishOIDC(ctx)
-		if errors.Is(err, credential.ErrAssertionNotRecorded) {
+		// A publish failure surfaces at config time (unseal only warns).
+		var unpublished *oidcPublishError
+		switch {
+		case !errors.As(err, &unpublished):
+			return logical.ErrorResponse(err), nil
+		case errors.Is(err, credential.ErrAssertionNotRecorded):
 			// The publisher signed a JWT for its token that no audit device
 			// recorded, and did not send it: the write is refused as a request no
 			// device records.
 			b.logger.Error("oidc issuer configured but not published: no audit device recorded a JWT the publisher signed",
 				logger.Err(err))
 			return logical.ErrorResponse(ErrInternalError), nil
-		}
-		if err != nil {
-			return logical.ErrorResponse(logical.ErrBadRequestf("issuer configured but publishing failed: %v", err)), nil
+		default:
+			return logical.ErrorResponse(logical.ErrBadRequest(err.Error())), nil
 		}
 	}
 

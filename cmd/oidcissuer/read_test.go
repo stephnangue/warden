@@ -51,6 +51,10 @@ func TestPrintOIDCIssuerTable(t *testing.T) {
 			"client_secret":   "***********",
 			"rotation_period": "1m",
 		},
+		"publication": map[string]any{
+			"last_published_at": "2026-08-03T20:00:12Z",
+			"last_error":        "the bucket is down",
+		},
 		"publisher_rotation": map[string]any{
 			"running":         true,
 			"last_rotated_at": "2026-08-03T20:00:11Z",
@@ -75,6 +79,7 @@ func TestPrintOIDCIssuerTable(t *testing.T) {
 		"publisher_account_name", "wardenoidc16865",
 		"publisher_client_secret", "***********",
 		"key_rotation_running", "key_rotation_next_rotation",
+		"publication_last_published_at", "publication_last_error", "the bucket is down",
 		"publisher_rotation_last_rotated_at",
 		"signer_mode", "external_kms", "signer_backend", "transit",
 	} {

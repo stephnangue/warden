@@ -77,6 +77,9 @@ var publisherFields = []string{
 	"endpoint", "credentials_json", "rotation_period",
 }
 
+// publicationFields is the field order of the publication status block.
+var publicationFields = []string{"last_published_at", "last_error", "last_error_at"}
+
 // signerFields is the field order of the signer block: where the signing key is held
 // (mode) and, for an external KMS, the backend type.
 var signerFields = []string{"mode", "backend"}
@@ -103,6 +106,7 @@ func printOIDCIssuerTable(data map[string]any) {
 	}
 	rows = appendBlock(rows, data, "key_rotation", rotationFields)
 	rows = appendBlock(rows, data, "publisher", publisherFields)
+	rows = appendBlock(rows, data, "publication", publicationFields)
 	rows = appendBlock(rows, data, "publisher_rotation", rotationFields)
 	rows = appendBlock(rows, data, "signer", signerFields)
 
