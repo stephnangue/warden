@@ -138,7 +138,7 @@ func withAWSVerifyTimeout(t *testing.T, d time.Duration) {
 
 func newTestS3Publisher(endpoint, ak, sk string) *s3Publisher {
 	return &s3Publisher{
-		client:          news3Client("us-east-1", endpoint, ak, sk),
+		client:          news3Client("us-east-1", endpoint, ak, sk, ""),
 		accessKeyID:     ak,
 		secretAccessKey: sk,
 		region:          "us-east-1",

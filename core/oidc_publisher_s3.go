@@ -36,11 +36,17 @@ type s3Publisher struct {
 }
 
 func newS3Publisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
+	return newS3SessionPublisher(cfg, "", cacheControl)
+}
+
+// newS3SessionPublisher is newS3Publisher for the key of a session, which its
+// token goes with. sessionToken is empty for an IAM user's key.
+func newS3SessionPublisher(cfg publisherConfig, sessionToken, cacheControl string) (JWKSPublisher, error) {
 	if cfg.AccessKeyID == "" || cfg.SecretAccessKey == "" {
 		return nil, fmt.Errorf("oidc publisher: s3 requires 'access_key_id' and 'secret_access_key'")
 	}
 	return &s3Publisher{
-		client:          news3Client(cfg.Region, cfg.Endpoint, cfg.AccessKeyID, cfg.SecretAccessKey),
+		client:          news3Client(cfg.Region, cfg.Endpoint, cfg.AccessKeyID, cfg.SecretAccessKey, sessionToken),
 		accessKeyID:     cfg.AccessKeyID,
 		secretAccessKey: cfg.SecretAccessKey,
 		region:          cfg.Region,
@@ -52,11 +58,12 @@ func newS3Publisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, er
 }
 
 // news3Client builds an S3 client with static credentials, honoring an optional endpoint
-// override (path-style, for S3-compatible stores or a test server).
-func news3Client(region, endpoint, accessKeyID, secretAccessKey string) *s3.Client {
+// override (path-style, for S3-compatible stores or a test server). sessionToken is
+// empty for a permanent key.
+func news3Client(region, endpoint, accessKeyID, secretAccessKey, sessionToken string) *s3.Client {
 	opts := s3.Options{
 		Region:      region,
-		Credentials: credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, ""),
+		Credentials: credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, sessionToken),
 	}
 	if endpoint != "" {
 		opts.BaseEndpoint = aws.String(endpoint)
@@ -231,7 +238,7 @@ func (p *s3Publisher) CommitRotation(newFields map[string]string) error {
 	if ak == "" || sk == "" {
 		return fmt.Errorf("oidc publisher: s3 rotation commit: missing access_key_id/secret_access_key")
 	}
-	client := news3Client(p.region, p.endpoint, ak, sk)
+	client := news3Client(p.region, p.endpoint, ak, sk, "")
 	p.mu.Lock()
 	p.client = client
 	p.accessKeyID = ak

@@ -99,16 +99,16 @@ func (s *Set) addCustodian(block config.CustodianBlock, types map[string]Custodi
 func newBadge(c Custodian, typ Type, issues []Type, block config.BadgeBlock) (Badge, error) {
 	switch {
 	case !slices.Contains(allTypes, typ):
-		return nil, fmt.Errorf("unknown badge type; this custodian issues %s", aBadge(issues...))
+		return nil, fmt.Errorf("unknown badge type; this custodian issues %s", ABadge(issues...))
 	case !slices.Contains(issues, typ):
-		return nil, fmt.Errorf("this custodian issues no badge of that type; it issues %s", aBadge(issues...))
+		return nil, fmt.Errorf("this custodian issues no badge of that type; it issues %s", ABadge(issues...))
 	}
 	b, err := c.NewBadge(typ, block.Name, block.Attrs)
 	if err != nil {
 		return nil, err
 	}
 	if !yields(typ, b) {
-		return nil, fmt.Errorf("internal: %T doesn't yield what %s does", b, aBadge(typ))
+		return nil, fmt.Errorf("internal: %T doesn't yield what %s does", b, ABadge(typ))
 	}
 	return b, nil
 }
@@ -168,7 +168,7 @@ func (s *Set) find(name string, c Consumer) (setBadge, error) {
 		return setBadge{}, fmt.Errorf("%s takes no badge", c)
 	}
 	if !slices.Contains(c.Takes, Type(b.block.Type)) {
-		return setBadge{}, fmt.Errorf("%s: badge %q is %s; this %s takes %s", c, name, aBadge(Type(b.block.Type)), c.Kind, aBadge(c.Takes...))
+		return setBadge{}, fmt.Errorf("%s: badge %q is %s; this %s takes %s", c, name, ABadge(Type(b.block.Type)), c.Kind, ABadge(c.Takes...))
 	}
 	return b, nil
 }

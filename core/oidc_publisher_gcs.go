@@ -48,6 +48,10 @@ type gcsPublisher struct {
 	mu              sync.RWMutex
 	credentialsJSON string // raw SA key JSON
 
+	// issued is the token to upload with when there is no key: one issued for a
+	// single publish.
+	issued *oauth2.Token
+
 	// gate releases the grants the key signs.
 	gate         googlesa.Gate
 	endpoint     string
@@ -68,30 +72,47 @@ func newGCSPublisher(cfg publisherConfig, cacheControl string, gate googlesa.Gat
 	if err := googlesa.Validate(cfg.CredentialsJSON); err != nil {
 		return nil, fmt.Errorf("oidc publisher: gcs credentials: %w", err)
 	}
+	p := gcsPublisherTo(cfg, cacheControl)
+	p.credentialsJSON, p.gate = cfg.CredentialsJSON, gate
+	return p, nil
+}
+
+// newGCSTokenPublisher returns the publisher that uploads with token, for as
+// long as it is valid, and signs nothing.
+func newGCSTokenPublisher(cfg publisherConfig, token *oauth2.Token, cacheControl string) JWKSPublisher {
+	p := gcsPublisherTo(cfg, cacheControl)
+	p.issued = token
+	return p
+}
+
+// gcsPublisherTo returns a publisher to cfg's bucket that has yet to be given
+// what it uploads with.
+func gcsPublisherTo(cfg publisherConfig, cacheControl string) *gcsPublisher {
 	endpoint := cfg.Endpoint
 	if endpoint == "" {
 		endpoint = gcsDefaultEndpoint
 	}
 	return &gcsPublisher{
-		credentialsJSON: cfg.CredentialsJSON,
-		gate:            gate,
-		endpoint:        strings.TrimRight(endpoint, "/"),
-		bucket:          cfg.Bucket,
-		prefix:          strings.Trim(cfg.Prefix, "/"),
-		cacheControl:    cacheControl,
-		client:          &http.Client{},
-	}, nil
+		endpoint:     strings.TrimRight(endpoint, "/"),
+		bucket:       cfg.Bucket,
+		prefix:       strings.Trim(cfg.Prefix, "/"),
+		cacheControl: cacheControl,
+		client:       &http.Client{},
+	}
 }
 
 func (p *gcsPublisher) Type() string { return "gcs" }
 
 func (p *gcsPublisher) Publish(ctx context.Context, discovery, jwks []byte) error {
-	p.mu.RLock()
-	credJSON := p.credentialsJSON
-	p.mu.RUnlock()
-	token, err := p.token(ctx, credJSON, gcsScope)
-	if err != nil {
-		return fmt.Errorf("oidc publisher: gcs token: %w", err)
+	token := p.issued
+	if token == nil {
+		p.mu.RLock()
+		credJSON := p.credentialsJSON
+		p.mu.RUnlock()
+		var err error
+		if token, err = p.token(ctx, credJSON, gcsScope); err != nil {
+			return fmt.Errorf("oidc publisher: gcs token: %w", err)
+		}
 	}
 	if err := p.put(ctx, token, oidcDiscoveryObjectPath, discovery); err != nil {
 		return err
