@@ -81,6 +81,8 @@ type fakeBadge struct {
 	TokenSession
 	DatabaseLogin
 	KVEntry
+	AWSCredentials
+	GCPToken
 }
 
 var (
@@ -175,6 +177,12 @@ func TestNewSet_Blocks(t *testing.T) {
 	bareDatabase.Attrs["yields"] = "nothing"
 	bareKV := badgeBlock(2, TypeKV, "x")
 	bareKV.Attrs["yields"] = "nothing"
+	for typ, what := range map[Type]string{TypeAWS: "an aws", TypeGCP: "a gcp"} {
+		bare := badgeBlock(2, typ, "x")
+		bare.Attrs["yields"] = "nothing"
+		_, err := NewSet([]config.CustodianBlock{custodianBlock(1, "clouds", bare)}, nil, map[string]CustodianType{"clouds": fakeType{TypeAWS, TypeGCP}}, Options{})
+		assert.EqualError(t, err, fmt.Sprintf(`warden.hcl:2,1-1: custodian "clouds": badge %q "x": internal: badge.bareBadge doesn't yield what %s badge does`, typ, what))
+	}
 	badAddress := custodianBlock(1, "vault")
 	badAddress.Attrs = map[string]string{"address": "bad"}
 	for name, tc := range map[string]struct {
@@ -184,9 +192,9 @@ func TestNewSet_Blocks(t *testing.T) {
 		"an unknown type":  {custodianBlock(1, "valut"), `warden.hcl:1,1-1: custodian "valut": unknown custodian type; this release has: other, vault`},
 		"a reserved type":  {custodianBlock(1, "gcp"), `warden.hcl:1,1-1: custodian "gcp": this custodian type is reserved for a later release; this release has: other, vault`},
 		"its attributes":   {badAddress, `warden.hcl:1,1-1: custodian "vault": address: not a URL`},
-		"an unknown badge": {custodianBlock(1, "vault", badgeBlock(2, "tokn", "x")), `warden.hcl:2,1-1: custodian "vault": badge "tokn" "x": unknown badge type; this custodian issues a token or a database or a kv badge`},
+		"an unknown badge": {custodianBlock(1, "vault", badgeBlock(2, "tokn", "x")), `warden.hcl:2,1-1: custodian "vault": badge "tokn" "x": unknown badge type; this custodian issues a token, a database or a kv badge`},
 		"a badge it doesn't issue": {custodianBlock(1, "vault", badgeBlock(2, TypeAWS, "x")),
-			`warden.hcl:2,1-1: custodian "vault": badge "aws" "x": this custodian issues no badge of that type; it issues a token or a database or a kv badge`},
+			`warden.hcl:2,1-1: custodian "vault": badge "aws" "x": this custodian issues no badge of that type; it issues a token, a database or a kv badge`},
 		"a badge that yields nothing": {custodianBlock(1, "vault", bare),
 			`warden.hcl:2,1-1: custodian "vault": badge "token" "x": internal: badge.bareBadge doesn't yield what a token badge does`},
 		"a database badge that yields nothing": {custodianBlock(1, "vault", bareDatabase),
@@ -308,12 +316,16 @@ func TestSet_Describe(t *testing.T) {
 	}, s.Describe())
 }
 
-// Whatever prints a login leaves its password out.
-func TestLogin_PrintsNoPassword(t *testing.T) {
+// Whatever prints what a badge yields leaves its secrets out.
+func TestYields_PrintNoSecret(t *testing.T) {
 	login := Login{User: "warden", Password: "s3cret"}
+	keys := AWSKeys{AccessKeyID: "warden", SecretAccessKey: "s3cret", SessionToken: "s3cret"}
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
-		assert.NotContains(t, fmt.Sprintf(verb, login), "s3cret", verb)
-		assert.NotContains(t, fmt.Sprintf(verb, &login), "s3cret", verb)
+		for _, value := range []any{login, &login, keys, &keys} {
+			printed := fmt.Sprintf(verb, value)
+			assert.NotContains(t, printed, "s3cret", verb)
+			assert.Contains(t, printed, "warden", verb)
+		}
 	}
 }
 

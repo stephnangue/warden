@@ -42,7 +42,7 @@ type CustodianType struct{}
 
 // Issues implements badge.CustodianType.
 func (CustodianType) Issues() []badge.Type {
-	return []badge.Type{badge.TypeToken, badge.TypeDatabase, badge.TypeKV}
+	return []badge.Type{badge.TypeToken, badge.TypeDatabase, badge.TypeKV, badge.TypeAWS, badge.TypeGCP}
 }
 
 // The values of auth_method: what the server signs in with.
@@ -326,13 +326,15 @@ var badgeAttrs = map[badge.Type]struct{ required, optional []string }{
 	badge.TypeToken:    {},
 	badge.TypeDatabase: {required: []string{"static_role"}, optional: []string{"database_mount"}},
 	badge.TypeKV:       {required: []string{"path"}},
+	badge.TypeAWS:      {required: []string{"path"}},
+	badge.TypeGCP:      {required: []string{"path"}},
 }
 
 // NewBadge implements badge.Custodian.
 func (c *custodian) NewBadge(typ badge.Type, name string, attrs map[string]string) (badge.Badge, error) {
 	takes := badgeAttrs[typ]
 	required := slices.Concat([]string{"auth_role"}, takes.required)
-	if err := checkAttrs(attrs, fmt.Sprintf("a %s badge", typ), required, takes.optional); err != nil {
+	if err := checkAttrs(attrs, badge.ABadge(typ), required, takes.optional); err != nil {
 		return nil, err
 	}
 	switch typ {
@@ -341,7 +343,14 @@ func (c *custodian) NewBadge(typ badge.Type, name string, attrs map[string]strin
 	case badge.TypeDatabase:
 		return newDatabaseBadge(c, name, attrs)
 	case badge.TypeKV:
-		return newKVBadge(c, name, attrs)
+		b, err := newPathBadge(c, typ, name, attrs, checkKVPath)
+		return kvBadge{b}, err
+	case badge.TypeAWS:
+		b, err := newPathBadge(c, typ, name, attrs, checkAWSPath)
+		return awsBadge{b}, err
+	case badge.TypeGCP:
+		b, err := newPathBadge(c, typ, name, attrs, checkGCPPath)
+		return gcpBadge{b}, err
 	default:
 		return nil, fmt.Errorf("internal: no %s badge", typ)
 	}

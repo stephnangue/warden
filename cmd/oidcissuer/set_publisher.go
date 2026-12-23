@@ -46,10 +46,12 @@ Usage: warden oidc-issuer set-publisher -type=<type> [-config=key=value ...]
       gcs          bucket, credentials_json, prefix, endpoint
       none         (removes the publisher)
 
-  http_put, s3, azure_blob and gcs also take badge: the name of a kv badge that
-  the server's config file declares and no block of that file names. Warden then
-  stores no credential for the publisher. At each publish it reads the ones it
-  needs from the entry the badge points to, in fields named as above:
+  http_put, s3, azure_blob and gcs also take badge: the name of a badge that the
+  server's config file declares and no block of that file names. Warden then
+  stores no credential for the publisher, and obtains one at each publish.
+
+  A badge of the publisher's cloud has a short-lived one issued: aws for s3, gcp
+  for gcs. A kv badge reads the entry it points to, in fields named as above:
 
       http_put     auth_value
       s3           access_key_id, secret_access_key
@@ -94,7 +96,16 @@ Usage: warden oidc-issuer set-publisher -type=<type> [-config=key=value ...]
           -config=bucket=my-jwks \
           -config=credentials_json=@/run/secrets/sa.json
 
-  S3-compatible store, with its key read through a badge:
+  S3, with a session issued through an aws badge at each publish:
+
+      $ warden oidc-issuer set-publisher -json '{
+          "type": "s3",
+          "bucket": "my-jwks",
+          "region": "us-east-1",
+          "badge": "jwks"
+        }'
+
+  S3-compatible store, with its key read through a kv badge:
 
       $ warden oidc-issuer set-publisher -json '{
           "type": "s3",
