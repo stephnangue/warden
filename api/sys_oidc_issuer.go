@@ -28,6 +28,11 @@ type OIDCIssuerConfig struct {
 	// mask; nil when there is no publisher.
 	Publisher map[string]string
 
+	// PublisherError is why the active node can't use the publisher, empty when
+	// it can: its config doesn't declare the badge the publisher names, say.
+	// The node then serves the documents from its own endpoint only.
+	PublisherError string
+
 	// Publication is how publishing goes on the active node since the issuer was
 	// last set up there; nil when nothing has been published or has failed.
 	Publication *OIDCPublication
@@ -80,6 +85,7 @@ type oidcIssuerConfigWire struct {
 	JWKSCacheTTL      int64               `json:"jwks_cache_ttl"`
 	RetiredKeyGrace   int64               `json:"retired_key_grace"`
 	Publisher         map[string]string   `json:"publisher"`
+	PublisherError    string              `json:"publisher_error"`
 	Publication       *OIDCPublication    `json:"publication"`
 	KeyRotation       *OIDCRotationStatus `json:"key_rotation"`
 	PublisherRotation *OIDCRotationStatus `json:"publisher_rotation"`
@@ -103,7 +109,8 @@ type OIDCIssuerConfigInput struct {
 	// Publisher is merged key by key over the stored publisher: a key left
 	// out keeps its value, and a change of type drops the old type's keys. A
 	// secret sent empty, or as the mask a read shows, keeps the stored secret,
-	// so a publisher read back can be sent as it is with one key changed.
+	// so a publisher read back can be sent as it is with one key changed. A
+	// "badge" drops the stored credentials, and one sent empty clears it.
 	Publisher map[string]string
 }
 
@@ -169,6 +176,7 @@ func (c *Sys) ReadOIDCIssuerConfigWithContext(ctx context.Context) (*OIDCIssuerC
 		JWKSCacheTTL:      time.Duration(w.JWKSCacheTTL) * time.Second,
 		RetiredKeyGrace:   time.Duration(w.RetiredKeyGrace) * time.Second,
 		Publisher:         w.Publisher,
+		PublisherError:    w.PublisherError,
 		Publication:       w.Publication,
 		KeyRotation:       w.KeyRotation,
 		PublisherRotation: w.PublisherRotation,

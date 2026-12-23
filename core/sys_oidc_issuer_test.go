@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/stephnangue/warden/audit"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -343,6 +345,7 @@ func TestSetupOIDCIssuer_BadPublisherDoesNotFailUnseal(t *testing.T) {
 	iss := core.OIDCIssuer()
 	require.NotNil(t, iss)
 	assert.True(t, iss.Ready())
+	assert.ErrorContains(t, core.oidcPublisherError(), "access_key_id")
 
 	// Verifiers read what was last published, so no other key starts to sign.
 	assert.True(t, core.oidcPublication.pending())
@@ -354,6 +357,178 @@ func TestSetupOIDCIssuer_BadPublisherDoesNotFailUnseal(t *testing.T) {
 	}
 	after, _, _ := rs256Keys(iss)
 	assert.Equal(t, before.kid, after.kid)
+}
+
+// A node whose config doesn't declare the publisher's badge says so in its log
+// as a standby. Once active it comes up, serves the documents itself and says
+// why. The error goes once the badge is declared, or the issuer is off.
+func TestSetupOIDCIssuer_BadgeMissingOnThisNode(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	defer core.stopOIDCKeyRotation()
+	var logs bytes.Buffer
+	core.logger, _ = logger.NewGatedLogger(&logger.Config{Level: logger.TraceLevel, Format: logger.JSONFormat, Outputs: []io.Writer{&logs}},
+		logger.GatedWriterConfig{Underlying: &logs, InitialState: logger.GateOpen})
+	asStandby := func() string {
+		logs.Reset()
+		core.checkPublisherBadge()
+		return logs.String()
+	}
+	assert.Empty(t, asStandby(), "no issuer yet")
+	u := newUpstream(t)
+	storage := NewBarrierView(core.barrier, oidcIssuerStorePrefix)
+	cfg := &issuerConfig{
+		Enabled:   true,
+		IssuerURL: "https://iss.example",
+		Publisher: publisherConfig{Type: "http_put", BaseURL: u.URL, Badge: "jwks"},
+	}
+	require.NoError(t, saveIssuerConfig(ctx, storage, cfg))
+	read := func() map[string]any {
+		t.Helper()
+		resp, err := backend.handleOIDCIssuerConfigRead(ctx, createTestRequest(logical.ReadOperation, "oidc-issuer/config", nil), nil)
+		require.NoError(t, err)
+		require.False(t, resp.IsError())
+		return resp.Data
+	}
+	const want = `publisher "http_put": no badge named "jwks" in this server's config; declared: none`
+
+	line := asStandby()
+	assert.Contains(t, line, `"level":"error"`)
+	assert.Contains(t, line, `no badge named \"jwks\" in this server's config`)
+	require.NoError(t, core.setupOIDCIssuer(ctx, false, false))
+	assert.Equal(t, want, read()["publisher_error"])
+	assert.Equal(t, true, read()["ready"])
+	assert.Equal(t, map[string]any{"type": "http_put", "base_url": u.URL, "badge": "jwks"}, read()["publisher"])
+	assert.Equal(t, want, read()["publication"].(map[string]any)["last_error"])
+	assert.Empty(t, u.taken())
+
+	// The issuer can still be tuned there, but not its publisher.
+	write := func(raw map[string]any) *logical.Response {
+		t.Helper()
+		schema := backend.pathOIDCIssuer()[0].Fields
+		resp, err := backend.handleOIDCIssuerConfigWrite(ctx, createTestRequest(logical.UpdateOperation, "oidc-issuer/config", raw), createFieldData(schema, raw))
+		require.NoError(t, err)
+		return resp
+	}
+	resp := write(map[string]any{"assertion_ttl": 600})
+	require.False(t, resp.IsError(), "%v", resp.Err)
+	assert.Equal(t, []string{"the publisher can't be used on this node, which publishes nothing and rotates no signing key until it can: " + want}, resp.Data["warnings"])
+	assert.EqualValues(t, 600, read()["assertion_ttl"])
+	resp = write(map[string]any{"publisher": map[string]any{"auth_header": "X"}})
+	require.True(t, resp.IsError())
+	assert.EqualError(t, resp.Err, "invalid publisher config: "+want)
+	resp = write(map[string]any{"enabled": false})
+	require.False(t, resp.IsError(), "%v", resp.Err)
+	assert.NotContains(t, resp.Data, "warnings", "an issuer that is off needs no publisher")
+	require.False(t, write(map[string]any{"enabled": true}).IsError())
+
+	k := &kvBadges{}
+	k.set("jwks", map[string]string{"auth_value": "Bearer 1"})
+	core.badges = badgeSet(t, k, "jwks")
+	assert.Empty(t, asStandby())
+	assert.Zero(t, k.readCount(), "a standby reads nothing")
+	require.NoError(t, core.setupOIDCIssuer(ctx, false, false))
+	assert.NotContains(t, read(), "publisher_error")
+	assert.Equal(t, []string{"PUT Bearer 1", "PUT Bearer 1"}, u.taken())
+
+	core.badges = nil
+	require.NoError(t, core.setupOIDCIssuer(ctx, false, false))
+	require.Error(t, core.oidcPublisherError())
+	cfg.Enabled = false
+	require.NoError(t, saveIssuerConfig(ctx, storage, cfg))
+	require.NoError(t, core.setupOIDCIssuer(ctx, false, false))
+	assert.NoError(t, core.oidcPublisherError())
+	assert.Empty(t, asStandby(), "an issuer that is off")
+}
+
+// A write that names a badge reads it before it stores anything. It drops the
+// stored credentials and says so, and from then on they are refused.
+func TestSysOIDCIssuerConfig_Badge(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	defer core.stopOIDCKeyRotation()
+	schema := backend.pathOIDCIssuer()[0].Fields
+	write := func(raw map[string]any) *logical.Response {
+		t.Helper()
+		resp, err := backend.handleOIDCIssuerConfigWrite(ctx, createTestRequest(logical.UpdateOperation, "oidc-issuer/config", raw), createFieldData(schema, raw))
+		require.NoError(t, err)
+		return resp
+	}
+	publisher := func(fields map[string]any) *logical.Response {
+		t.Helper()
+		return write(map[string]any{"publisher": fields})
+	}
+	stored := func() publisherConfig {
+		t.Helper()
+		cfg, err := loadIssuerConfig(ctx, NewBarrierView(core.barrier, oidcIssuerStorePrefix))
+		require.NoError(t, err)
+		return cfg.Publisher
+	}
+	refused := func(resp *logical.Response, want string) {
+		t.Helper()
+		require.True(t, resp.IsError())
+		assert.ErrorContains(t, resp.Err, want)
+	}
+
+	u := newUpstream(t)
+	k := &kvBadges{}
+	core.badges = badgeSet(t, k, "jwks", "other")
+	s3 := map[string]any{"type": "s3", "bucket": "b", "region": "auto", "endpoint": u.URL,
+		"access_key_id": "AKIA1", "secret_access_key": "s1", "rotation_period": "720h"}
+	resp := write(map[string]any{"enabled": true, "issuer_url": "https://iss.example", "publisher": s3})
+	require.False(t, resp.IsError(), "%v", resp.Err)
+	keyed := stored()
+
+	// Refused, with the stored key kept.
+	refused(publisher(map[string]any{"badge": "jwsk"}), "invalid publisher config: publisher \"s3\": no badge named \"jwsk\" in this server's config; declared: free, jwks, other, warden-seal")
+	refused(publisher(map[string]any{"badge": "jwks"}), "invalid publisher config: oidc publisher: the entry has no field access_key_id")
+	k.set("jwks", map[string]string{"access_key_id": "ID1", "secret_access_key": "s2"})
+	refused(publisher(map[string]any{"badge": "jwks", "rotation_period": "700h"}), "rotation_period can't be set beside badge")
+	refused(publisher(map[string]any{"badge": "jwks", "secret_access_key": "s3"}), `publisher field "secret_access_key" can't be set beside badge`)
+	assert.Equal(t, keyed, stored())
+
+	// The publisher as a read shows it, with the badge added.
+	u.taken()
+	asRead := maskedPublisher(keyed)
+	require.Equal(t, "AKIA1", asRead["access_key_id"])
+	require.Equal(t, "720h", asRead["rotation_period"])
+	asRead["badge"] = "jwks"
+	resp = publisher(asRead)
+	require.False(t, resp.IsError(), "%v", resp.Err)
+	assert.Equal(t, []string{`the s3 publisher's stored credential was dropped for badge "jwks"; it is still valid where it was issued: revoke it there`}, resp.Data["warnings"])
+	assert.Equal(t, publisherConfig{Type: "s3", Bucket: "b", Region: "auto", Endpoint: u.URL, Badge: "jwks"}, stored())
+	with := u.taken()
+	require.Len(t, with, 2)
+	assert.Contains(t, with[0], "Credential=ID1/")
+	assert.False(t, core.publisherRotationActive())
+
+	// A later write leaves the badge as it is, and doesn't depend on its server.
+	refused(publisher(map[string]any{"access_key_id": "AKIA2"}), `send "badge": "" with them`)
+	refused(publisher(map[string]any{"rotation_period": "720h"}), "rotation_period can't be set beside badge")
+	require.False(t, publisher(map[string]any{"rotation_period": "0"}).IsError())
+	k.failWith(errors.New("the server is down"))
+	resp = write(map[string]any{"assertion_ttl": 600})
+	refused(resp, "publishing failed")
+	refused(publisher(map[string]any{"badge": "other"}), "invalid publisher config: oidc publisher: the server is down")
+	assert.Equal(t, "jwks", stored().Badge)
+	k.failWith(nil)
+	resp = publisher(map[string]any{"prefix": "p"})
+	require.False(t, resp.IsError(), "%v", resp.Err)
+	assert.NotContains(t, resp.Data, "warnings")
+
+	// Another type reads other fields of it.
+	refused(publisher(map[string]any{"type": "http_put", "base_url": u.URL, "badge": "jwks"}), "the entry has no field auth_value")
+
+	// Back to a stored key.
+	refused(publisher(map[string]any{"badge": ""}), "s3 requires 'access_key_id'")
+	resp = publisher(map[string]any{"badge": "", "access_key_id": "AKIA2", "secret_access_key": "s4"})
+	require.False(t, resp.IsError(), "%v", resp.Err)
+	assert.NotContains(t, resp.Data, "warnings")
+	assert.Equal(t, "s4", stored().SecretAccessKey)
+	assert.Empty(t, stored().Badge)
+
+	// An issuer that is off publishes nothing, and its badge is read all the same.
+	k.set("other", map[string]string{"access_key_id": "ID2"})
+	refused(write(map[string]any{"enabled": false, "publisher": map[string]any{"badge": "other"}}), "the entry has no field secret_access_key")
+	assert.Empty(t, stored().Badge)
 }
 
 // TestSysOIDCIssuerConfig_RotationValidation verifies a rotation period that does
@@ -569,6 +744,32 @@ func TestMergePublisherConfig(t *testing.T) {
 	pc, err = mergePublisherConfig(prior, map[string]any{"type": "gcs", "credentials_json": maskValue})
 	require.NoError(t, err)
 	assert.Equal(t, "realkey", pc.CredentialsJSON)
+
+	// A badge takes the place of every credential, of each type that takes one.
+	for typ, field := range map[string]string{
+		"s3": "access_key_id", "azure_blob": "secret_id", "gcs": "credentials_json", "http_put": "auth_value",
+	} {
+		full := publisherConfig{Type: typ, Prefix: "p", RotationPeriod: "720h", AccessKeyID: "1", SecretAccessKey: "2",
+			CredentialsJSON: "3", ClientID: "4", ClientSecret: "5", SecretID: "6", AuthValue: "7"}
+		pc, err = mergePublisherConfig(full, map[string]any{"badge": " jwks "})
+		require.NoError(t, err, typ)
+		assert.Equal(t, publisherConfig{Type: typ, Prefix: "p", Badge: "jwks"}, pc)
+		assert.Equal(t, map[string]any{"type": typ, "prefix": "p", "badge": "jwks"}, maskedPublisher(pc))
+		_, err = mergePublisherConfig(full, map[string]any{field: "x", "badge": "jwks"})
+		assert.ErrorContains(t, err, fmt.Sprintf(`publisher field %q can't be set beside badge`, field))
+		_, err = mergePublisherConfig(pc, map[string]any{field: "x"})
+		assert.EqualError(t, err, fmt.Sprintf(`publisher field %q can't be set beside badge: badge "jwks" yields the credentials; to store them instead, send "badge": "" with them`, field))
+		pc, err = mergePublisherConfig(pc, map[string]any{field: "x", "badge": ""})
+		require.NoError(t, err)
+		assert.Empty(t, pc.Badge)
+	}
+
+	// It goes with the type, and local_file takes none.
+	pc, err = mergePublisherConfig(publisherConfig{Type: "s3", Badge: "jwks"}, map[string]any{"type": "gcs", "bucket": "b"})
+	require.NoError(t, err)
+	assert.Empty(t, pc.Badge)
+	_, err = mergePublisherConfig(publisherConfig{}, map[string]any{"type": "local_file", "dir": "/x", "badge": "jwks"})
+	assert.EqualError(t, err, `publisher field "badge" is only valid for type(s) s3|gcs|azure_blob|http_put, not "local_file"`)
 }
 
 // TestSysOIDCIssuerConfig_PublisherCrossTypeRejected verifies a cross-type

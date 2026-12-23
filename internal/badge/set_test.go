@@ -80,6 +80,7 @@ type fakeBadge struct {
 	bareBadge
 	TokenSession
 	DatabaseLogin
+	KVEntry
 }
 
 var (
@@ -172,6 +173,8 @@ func TestNewSet_Blocks(t *testing.T) {
 	bare.Attrs["yields"] = "nothing"
 	bareDatabase := badgeBlock(2, TypeDatabase, "x")
 	bareDatabase.Attrs["yields"] = "nothing"
+	bareKV := badgeBlock(2, TypeKV, "x")
+	bareKV.Attrs["yields"] = "nothing"
 	badAddress := custodianBlock(1, "vault")
 	badAddress.Attrs = map[string]string{"address": "bad"}
 	for name, tc := range map[string]struct {
@@ -188,6 +191,8 @@ func TestNewSet_Blocks(t *testing.T) {
 			`warden.hcl:2,1-1: custodian "vault": badge "token" "x": internal: badge.bareBadge doesn't yield what a token badge does`},
 		"a database badge that yields nothing": {custodianBlock(1, "vault", bareDatabase),
 			`warden.hcl:2,1-1: custodian "vault": badge "database" "x": internal: badge.bareBadge doesn't yield what a database badge does`},
+		"a kv badge that yields nothing": {custodianBlock(1, "vault", bareKV),
+			`warden.hcl:2,1-1: custodian "vault": badge "kv" "x": internal: badge.bareBadge doesn't yield what a kv badge does`},
 		"a badge's attributes": {custodianBlock(1, "vault", noRole), `warden.hcl:2,1-1: custodian "vault": badge "token" "x": auth_role is required`},
 	} {
 		s, err := NewSet([]config.CustodianBlock{tc.block}, nil, fakeTypes, Options{})

@@ -272,8 +272,11 @@ type Core struct {
 	// goroutine, config writes (setupOIDCIssuer), and the mint/publish paths.
 	oidcMu     sync.RWMutex
 	oidcIssuer *OIDCIssuer
-	// oidcPublication is nil when the issuer has no publisher.
-	oidcPublication *oidcPublication
+	// oidcPublication is nil when the issuer has no publisher. When this node
+	// couldn't build the one it has, oidcPublisherErr says why, and the
+	// publication fails with it.
+	oidcPublication  *oidcPublication
+	oidcPublisherErr error
 
 	// externalBase caches the protected-resource resource_url — the external
 	// base clients reach Warden at — for provider backends that build links to
@@ -293,6 +296,9 @@ type Core struct {
 	// signerSession is CoreConfig.SignerSession. The backend uses it, so it is
 	// forgotten when the backend is closed.
 	signerSession SignerSession
+
+	// badges is CoreConfig.Badges.
+	badges BadgeSet
 
 	// oidcRotationCancel stops the active node's signing-key rotation loop, and
 	// oidcRotationDone is closed when the loop goroutine has exited (so stop can
@@ -549,6 +555,10 @@ type CoreConfig struct {
 	// names a badge. Nil when it names none.
 	SignerSession SignerSession
 
+	// Badges is the badges of the config, for the issuer's publisher. Nil for
+	// none.
+	Badges BadgeSet
+
 	SecureRandomReader io.Reader
 
 	// Disables the LRU cache on the physical storage
@@ -722,6 +732,7 @@ func CreateCore(conf *CoreConfig) (*Core, error) {
 		shutdownDoneCh:          new(atomic.Value),
 		activeContextCancelFunc: new(atomic.Value),
 		signerSession:           conf.SignerSession,
+		badges:                  conf.Badges,
 		secureRandomReader:      conf.SecureRandomReader,
 		keyRotateGracePeriod:    new(int64),
 		detectDeadlocks:         detectDeadlocks,
@@ -1193,7 +1204,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 		}
 		c.oidcMu.Lock()
 		c.oidcIssuer = nil
-		c.oidcPublication = nil
+		c.oidcPublication, c.oidcPublisherErr = nil, nil
 		c.oidcMu.Unlock()
 		return nil
 	}
@@ -1205,18 +1216,21 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 
 	// A bad publisher config must NOT fail unseal — the built-in endpoint still
 	// serves. It is validated up front on the config-write path instead, so a
-	// persisted-but-invalid publisher (e.g. a directory that later disappears)
-	// degrades to endpoint-only rather than bricking the node.
+	// persisted-but-invalid publisher (e.g. a badge that this node's config
+	// doesn't declare) degrades to endpoint-only rather than bricking the node.
 	// It isn't an issuer with no publisher, though: verifiers go on reading what
 	// was last published, so no key may start to sign that isn't in it. Its
 	// publication is one that always fails.
-	publisher, perr := newJWKSPublisher(cfg.Publisher, cacheControl, c.assertionGate)
+	publisher, perr := c.newPublisher(cfg.Publisher, cacheControl)
 	publication := newOIDCPublication(publisher)
 	if perr != nil {
-		c.logger.Warn("oidc issuer: publisher config invalid; serving from the built-in endpoint only, and no signing key is rotated", logger.Err(perr))
+		c.logger.Error("oidc issuer: the publisher can't be used on this node; serving from the built-in endpoint only, and no signing key is rotated", logger.Err(perr))
 		publisher = nil
 		publication = newOIDCPublication(unusablePublisher{perr})
 	}
+	c.oidcMu.Lock()
+	c.oidcPublisherErr = perr
+	c.oidcMu.Unlock()
 
 	issuer := NewOIDCIssuer(cfg.IssuerURL, c.assertionGate)
 	issuer.SetAssertionTTL(cfg.assertionTTL())
@@ -1354,7 +1368,9 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 
 	// Publisher-credential rotation (active node, credential-bearing publishers only).
 	c.startPublisherCredRotation(standby, cfg.Publisher.rotationPeriod(), publisher)
-	if configWrite && publishErr != nil {
+	// Not a publisher that this node can't use: this write didn't name it, or it
+	// would have been refused.
+	if configWrite && publishErr != nil && perr == nil {
 		return &oidcPublishError{publishErr}
 	}
 	return nil
@@ -1650,7 +1666,7 @@ func (c *Core) stopOIDCIssuer() error {
 	c.closeOIDCSignBackend()
 	c.oidcMu.Lock()
 	c.oidcIssuer = nil
-	c.oidcPublication = nil
+	c.oidcPublication, c.oidcPublisherErr = nil, nil
 	c.oidcMu.Unlock()
 	return nil
 }

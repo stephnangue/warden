@@ -20,9 +20,6 @@ type httpPutPublisher struct {
 }
 
 func newHTTPPutPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
-	if cfg.BaseURL == "" {
-		return nil, fmt.Errorf("oidc publisher: http_put requires 'base_url'")
-	}
 	authHeader := cfg.Autheader
 	if authHeader == "" {
 		authHeader = "Authorization"

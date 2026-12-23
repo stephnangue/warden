@@ -82,11 +82,8 @@ type azureBlobPublisher struct {
 }
 
 func newAzureBlobPublisher(cfg publisherConfig, cacheControl string) (JWKSPublisher, error) {
-	if cfg.AccountName == "" || cfg.Container == "" {
-		return nil, fmt.Errorf("oidc publisher: azure_blob requires 'account_name' and 'container'")
-	}
-	if cfg.TenantID == "" || cfg.ClientID == "" || cfg.ClientSecret == "" {
-		return nil, fmt.Errorf("oidc publisher: azure_blob requires 'tenant_id', 'client_id', and 'client_secret' (service-principal auth)")
+	if cfg.ClientID == "" || cfg.ClientSecret == "" {
+		return nil, fmt.Errorf("oidc publisher: azure_blob requires 'client_id' and 'client_secret' (service-principal auth)")
 	}
 	// Default to the public-cloud blob host; an explicit endpoint covers a private endpoint
 	// or a test emulator (Azurite). Note: the OAuth authority and Graph host are the public
