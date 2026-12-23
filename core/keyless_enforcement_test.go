@@ -401,6 +401,88 @@ func TestKeylessEnforcement_AuthorizationCode(t *testing.T) {
 	})
 }
 
+// The issuer's publisher is judged on the writes that touch it: one that would
+// store its credential is refused under enforce, whether the credential is the
+// write's or was there before. The issuer's other settings stay writable.
+func TestKeylessEnforcement_Publisher(t *testing.T) {
+	backend, ctx, core := setupTestSystemBackend(t)
+	defer core.stopOIDCKeyRotation()
+	u := newUpstream(t)
+	k := &kvBadges{}
+	core.badges = badgeSet(t, k, "jwks")
+	k.set("jwks", map[string]string{"access_key_id": "ID1", "secret_access_key": "s2"})
+	write := func(raw map[string]any) *logical.Response {
+		t.Helper()
+		resp, err := backend.handleOIDCIssuerConfigWrite(ctx, createTestRequest(logical.UpdateOperation, "oidc-issuer/config", raw),
+			createFieldData(backend.pathOIDCIssuer()[0].Fields, raw))
+		require.NoError(t, err)
+		return resp
+	}
+	stored := func() *issuerConfig {
+		t.Helper()
+		cfg, err := loadIssuerConfig(ctx, NewBarrierView(core.barrier, oidcIssuerStorePrefix))
+		require.NoError(t, err)
+		return cfg
+	}
+	accepted := func(resp *logical.Response) []string {
+		t.Helper()
+		require.False(t, resp.IsError(), "%v", resp.Err)
+		return keylessWarnings(resp)
+	}
+	keyed := map[string]any{"type": "s3", "bucket": "b", "region": "auto", "endpoint": u.URL, "access_key_id": "AKIA1", "secret_access_key": "s1"}
+	issuer := map[string]any{"enabled": true, "issuer_url": "https://iss.example", "publisher": keyed}
+
+	core.keylessEnforcement = KeylessEnforcementEnforce
+	resp := write(issuer)
+	requireKeylessRefusal(t, resp)
+	assert.Contains(t, resp.Err.Error(), `OIDC publisher "s3": it would store secret_access_key. Set badge in its place`)
+	assert.Nil(t, stored(), "nothing is stored")
+
+	core.keylessEnforcement = KeylessEnforcementOff
+	assert.Empty(t, accepted(write(issuer)))
+
+	core.keylessEnforcement = KeylessEnforcementWarn
+	warnings := accepted(write(map[string]any{"publisher": map[string]any{"prefix": "p"}}))
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], `OIDC publisher "s3" stores secret_access_key; keyless_enforcement_level=enforce would refuse this write. Set badge in its place`)
+	assert.Empty(t, accepted(write(map[string]any{"assertion_ttl": 600})), "the write leaves the publisher alone")
+
+	core.keylessEnforcement = KeylessEnforcementEnforce
+	before := stored()
+	requireKeylessRefusal(t, write(map[string]any{"publisher": map[string]any{"prefix": "q"}}))
+	requireKeylessRefusal(t, write(map[string]any{"publisher": map[string]any{"secret_access_key": maskValue}}))
+	assert.Equal(t, before, stored())
+	u.taken()
+	assert.Empty(t, accepted(write(map[string]any{"assertion_ttl": 900})))
+	assert.Len(t, u.taken(), 2, "the stored key goes on publishing")
+	assert.Empty(t, accepted(write(map[string]any{"enabled": false})))
+	assert.Equal(t, before.Publisher, stored().Publisher)
+
+	// A badge stores nothing, whatever its type, and neither does the way out.
+	assert.Empty(t, accepted(write(map[string]any{"enabled": true, "publisher": map[string]any{"badge": "jwks"}})))
+	assert.Empty(t, stored().Publisher.storedSecrets())
+	assert.Empty(t, accepted(write(map[string]any{"publisher": map[string]any{"type": "local_file", "dir": t.TempDir()}})))
+	assert.Empty(t, accepted(write(map[string]any{"publisher": map[string]any{"type": "none"}})))
+}
+
+// Every field of a publisher's config that is masked when read is a secret that
+// the level counts.
+func TestKeylessEnforcement_PublisherSecrets(t *testing.T) {
+	var cfg publisherConfig
+	for _, field := range publisherCredentialFields {
+		require.NoError(t, setPublisherField(&cfg, field, "x"))
+	}
+	var masked []string
+	for field, value := range maskedPublisher(cfg) {
+		if value == maskValue {
+			masked = append(masked, field)
+		}
+	}
+	assert.ElementsMatch(t, masked, cfg.storedSecrets())
+	assert.Len(t, masked, 4)
+	assert.Nil(t, (&publisherConfig{Type: "s3", Badge: "jwks", AccessKeyID: "x"}).storedSecrets())
+}
+
 // Under warn, a spec that trips both the assertion_ttl warning and the keyless
 // one reports both: neither overwrites the other.
 func TestKeylessEnforcement_WarningsAccumulate(t *testing.T) {

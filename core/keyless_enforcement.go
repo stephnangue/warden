@@ -28,6 +28,8 @@ const (
 const (
 	keylessKindSource = "credential source"
 	keylessKindSpec   = "credential spec"
+	// keylessKindPublisher is named by its type: an issuer has one publisher.
+	keylessKindPublisher = "OIDC publisher"
 )
 
 // localSourceSecret is what a spec on the local source reports. That source
@@ -57,10 +59,10 @@ func (c *Core) KeylessEnforcementLevel() KeylessEnforcementLevel {
 //
 // Enforcement belongs to the handlers, for the reason SystemManagedConfig gives:
 // internal writers — rotation, the refresh-token write-back, the connect seal —
-// go through the same store validators and must keep working for a source or
-// spec created before the level was raised. They bypass this by construction.
-// Any new operator surface that writes source or spec config must call it too,
-// or the guarantee is only as wide as the paths that remember it.
+// go through the same store validators and must keep working for a source, a
+// spec or a publisher created before the level was raised. They bypass this by
+// construction. Any new operator surface that writes the config of one must call
+// it too, or the guarantee is only as wide as the paths that remember it.
 func (c *Core) checkKeyless(kind, name string, secrets []string) (warnings []string, err error) {
 	if len(secrets) == 0 || c.keylessEnforcement == KeylessEnforcementOff {
 		return nil, nil
@@ -68,8 +70,11 @@ func (c *Core) checkKeyless(kind, name string, secrets []string) (warnings []str
 
 	held := strings.Join(secrets, ", ")
 	hint := "Fetch the secret with secret_spec (credential chaining), exchange the caller's identity with subject_token_source, or use a keyless source."
-	if kind == keylessKindSource {
+	switch kind {
+	case keylessKindSource:
 		hint = "Use a keyless source instead: auth_method=oidc_federation (federation) or secret_spec (credential chaining)."
+	case keylessKindPublisher:
+		hint = "Set badge in its place, to the name of a badge of the server's config that yields the credential at each publish, or use type local_file, which needs none."
 	}
 
 	if c.keylessEnforcement == KeylessEnforcementEnforce {

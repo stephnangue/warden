@@ -1290,6 +1290,98 @@ func TestShamirDeprecation(t *testing.T) {
 	assert.Equal(t, written, shamirDeprecation([]config.KMS{{Type: "static"}}, true))
 }
 
+// A static secret that a badge would replace is a warning that says where it is,
+// in the order the clients look, and never what it is. Level off has none, and
+// no level makes the config invalid.
+func TestValidateConfig_StaticSecrets(t *testing.T) {
+	saved := custodianTypes
+	t.Cleanup(func() { custodianTypes = saved })
+	custodianTypes = map[string]badge.CustodianType{"test": testCustodian{}}
+	variables := []string{"WARDEN_PG_CONNECTION_URL", "PGPASSWORD", "TRANSIT_WRAPPER_TOKEN", "VAULT_TRANSIT_SEAL_TOKEN", "BAO_TOKEN", "VAULT_TOKEN", "WARDEN_SEAL_TYPE"}
+	const (
+		postgres = "storage \"postgres\" { connection_url = \"postgres://warden:s3cret@db/warden\" }\n"
+		pgURL    = "storage \"postgres\" { connection_url = \"postgres://warden@db/warden\" }\n"
+		inmem    = "storage \"inmem\" {}\n"
+		static   = "seal \"static\" {\n  current_key_id = \"k1\"\n  current_key = \"file:///k\"\n}\n"
+		database = `storage "postgres" signs in with the static password that %q holds; a database badge takes its place (keyless_enforcement_level = "off" silences this)`
+		sealed   = `seal "transit" signs in with the static token that %q holds; a token badge takes its place (keyless_enforcement_level = "off" silences this)`
+		signed   = `signer "transit" signs in with the static token that %q holds; a token badge takes its place (keyless_enforcement_level = "off" silences this)`
+	)
+	seal := func(attrs string) string { return "seal \"transit\" {\n  key_name = \"k\"\n" + attrs + "\n}\n" }
+	signer := func(attrs string) string {
+		if !strings.Contains(attrs, "badge") {
+			attrs += "\naddress = \"https://kms\"" // the custodian has it otherwise
+		}
+		return "signer \"transit\" {\n  mount_path = \"transit\"\n" + attrs + "\n}\n"
+	}
+	in := fmt.Sprintf
+	const token = `token = "s3cret"`
+
+	for name, tc := range map[string]struct {
+		blocks string
+		env    map[string]string
+		want   []string
+	}{
+		"none": {inmem + static, map[string]string{"BAO_TOKEN": "s3cret", "PGPASSWORD": "s3cret"}, nil},
+		"all three": {postgres + seal(token) + signer(token), nil,
+			[]string{in(database, "connection_url"), in(sealed, "token"), in(signed, "token")}},
+		"badges": {`storage "postgres" { badge = "warden-storage" }` + "\n" + seal(`badge = "warden-seal"`) + signer(`badge = "warden-signer"`),
+			map[string]string{"BAO_TOKEN": "s3cret", "PGPASSWORD": "s3cret", "TRANSIT_WRAPPER_TOKEN": "s3cret"}, nil},
+		"a URL behind a reference": {"storage \"postgres\" { connection_url = \"env://PF_PG_URL\" }\n" + static,
+			map[string]string{"PF_PG_URL": "postgres://warden:s3cret@db/warden"}, []string{in(database, "connection_url")}},
+		"a URL that doesn't resolve": {"storage \"postgres\" { connection_url = \"env://PF_NOT_HERE\" }\n" + static, nil, nil},
+		"a URL in the variable": {pgURL + static,
+			map[string]string{"WARDEN_PG_CONNECTION_URL": "postgres://warden:s3cret@db/warden"}, []string{in(database, "WARDEN_PG_CONNECTION_URL")}},
+		"the driver's variable":       {pgURL + static, map[string]string{"PGPASSWORD": "s3cret"}, []string{in(database, "PGPASSWORD")}},
+		"no password":                 {pgURL + static, nil, nil},
+		"no token":                    {inmem + seal("") + signer(""), nil, nil},
+		"the clients' variable":       {inmem + seal("") + signer(""), map[string]string{"VAULT_TOKEN": "s3cret"}, []string{in(sealed, "VAULT_TOKEN"), in(signed, "VAULT_TOKEN")}},
+		"the first set, though empty": {inmem + static + signer(""), map[string]string{"BAO_TOKEN": "", "VAULT_TOKEN": "s3cret"}, nil},
+		"the seal's variable first": {inmem + seal(token) + signer(token), map[string]string{"VAULT_TRANSIT_SEAL_TOKEN": "s3cret", "BAO_TOKEN": "s3cret"},
+			[]string{in(sealed, "VAULT_TRANSIT_SEAL_TOKEN"), in(signed, "token")}},
+		"the first of the seal's two": {inmem + seal(token), map[string]string{"TRANSIT_WRAPPER_TOKEN": "s3cret", "VAULT_TRANSIT_SEAL_TOKEN": "s3cret"},
+			[]string{in(sealed, "TRANSIT_WRAPPER_TOKEN")}},
+		"another seal by the variable": {inmem + seal(token), map[string]string{"WARDEN_SEAL_TYPE": "awskms"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, v := range variables {
+				t.Setenv(v, "") // so that its value is restored
+				require.NoError(t, os.Unsetenv(v))
+			}
+			for v, value := range tc.env {
+				t.Setenv(v, value)
+			}
+			for _, level := range []string{"", "warn", "enforce", "off"} {
+				setting := ""
+				if level != "" {
+					setting = fmt.Sprintf("keyless_enforcement_level = %q\n", level)
+				}
+				path := filepath.Join(t.TempDir(), "warden.hcl")
+				require.NoError(t, os.WriteFile(path, []byte(setting+strings.Replace(preflightBase, "storage \"inmem\" {}", "", 1)+tc.blocks+`
+custodian "test" {
+  badge "database" "warden-storage" {}
+  badge "token" "warden-seal" {}
+  badge "token" "warden-signer" {}
+}
+`), 0o600))
+				conf, err := config.LoadConfig(path)
+				require.NoError(t, err)
+				var out bytes.Buffer
+				require.NoError(t, validateConfig(conf, &out), out.String())
+				assert.NotContains(t, out.String(), "s3cret")
+				want := tc.want
+				if level == "off" {
+					want = nil
+				}
+				assert.Equal(t, len(want), strings.Count(out.String(), "signs in with the static"), "%q: %s", level, out.String())
+				for _, w := range want {
+					assert.Regexp(t, `warning: \S+warden\.hcl:\d+,1-\d+: `+regexp.QuoteMeta(w), out.String(), level)
+				}
+			}
+		})
+	}
+}
+
 // Every finding is reported in one pass.
 func TestPreflight_OnePass(t *testing.T) {
 	errs, _ := pfMessages(pfLoad(t, `bootstrap {

@@ -410,6 +410,16 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 			}
 		}
 
+		// Likewise, an issuer whose publisher holds a secret from before the level
+		// was raised can still be tuned or disabled.
+		if publisherWritten {
+			keyless, err := b.core.checkKeyless(keylessKindPublisher, cfg.Publisher.Type, cfg.Publisher.storedSecrets())
+			if err != nil {
+				return logical.ErrorResponse(err), true
+			}
+			warnings = append(warnings, keyless...)
+		}
+
 		var was publisherConfig
 		if prior != nil {
 			was = prior.Publisher
@@ -422,7 +432,7 @@ func (b *SystemBackend) handleOIDCIssuerConfigWrite(ctx context.Context, _ *logi
 				return logical.ErrorResponse(logical.ErrBadRequestf("invalid publisher config: %v", err)), true
 			}
 		}
-		if cfg.Publisher.Badge != "" && was.storesSecret() {
+		if cfg.Publisher.Badge != "" && len(was.storedSecrets()) > 0 {
 			warnings = append(warnings, fmt.Sprintf(
 				"the %s publisher's stored credential was dropped for badge %q; it is still valid where it was issued: revoke it there",
 				was.Type, cfg.Publisher.Badge))

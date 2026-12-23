@@ -24,6 +24,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	aead "github.com/openbao/go-kms-wrapping/v2/aead"
+	"github.com/openbao/go-kms-wrapping/wrappers/transit/v2"
 	"github.com/openbao/openbao/sdk/v2/logical"
 	phy "github.com/openbao/openbao/sdk/v2/physical"
 	physInmem "github.com/openbao/openbao/sdk/v2/physical/inmem"
@@ -587,6 +588,9 @@ func run(cmd *cobra.Command, args []string) error {
 	if msg := shamirDeprecation(writtenSeals, barrierSeal.BarrierType() == wardenseal.WrapperTypeShamir); msg != "" {
 		logger.Warn(msg)
 	}
+	for _, msg := range staticSecretWarnings(conf) {
+		logger.Warn(msg)
+	}
 
 	// The bootstrap block is checked against the seal just built, before
 	// storage is touched or a listener starts. The active node applies the
@@ -1108,6 +1112,64 @@ func shamirDeprecation(seals []config.KMS, shamir bool) string {
 	}
 }
 
+// staticSecretWarnings are the warnings a start and -validate-config give, but
+// under keyless_enforcement_level "off", for each static secret that the
+// storage, a transit seal or the signer signs in with and a badge would replace.
+// They say where it is, never what it is. No level refuses the start.
+func staticSecretWarnings(conf *config.Config) []string {
+	if conf.KeylessEnforcementLevel == string(core.KeylessEnforcementOff) {
+		return nil
+	}
+	var warnings []string
+	warn := func(rng hcl.Range, kind, typ, secret, in string, takes badge.Type) {
+		if in != "" {
+			warnings = append(warnings, fmt.Sprintf(
+				`%s: %s %q signs in with the static %s that %q holds; %s takes its place (keyless_enforcement_level = "off" silences this)`,
+				rng, kind, typ, secret, in, badge.ABadge(takes)))
+		}
+	}
+	if s := conf.Storage; s != nil && s.Type == "postgres" && s.Badge == "" {
+		// What doesn't resolve is reported where it is resolved for use.
+		if storageConfig, err := s.ResolvedConfig(); err == nil {
+			warn(s.DefRange, kindStorage, s.Type, "password", physPostgresql.PasswordIn(storageConfig), badge.TypeDatabase)
+		}
+	}
+	for _, s := range effectiveSeals(conf) {
+		if s.Type == "transit" && s.Badge == "" {
+			warn(s.DefRange, kindSeal, s.Type, "token",
+				transitTokenIn(s.Token, transit.EnvTransitWrapperToken, transit.EnvVaultTransitSealToken), badge.TypeToken)
+		}
+	}
+	if s := conf.Signer; s != nil && s.Badge == "" {
+		warn(s.DefRange, kindSigner, s.Type, "token", transitTokenIn(s.Token), badge.TypeToken)
+	}
+	return warnings
+}
+
+// transitTokenIn says where the token is that a transit client signs in with,
+// "" when it has none. token is the block's own; the variables in overrides come
+// before it, and those that every client of the server reads after it.
+func transitTokenIn(token string, overrides ...string) string {
+	for _, name := range overrides {
+		if os.Getenv(name) != "" {
+			return name
+		}
+	}
+	if token != "" {
+		return "token"
+	}
+	// The first that is set decides, even when it is empty.
+	for _, name := range []string{"BAO_TOKEN", "VAULT_TOKEN"} {
+		if value, ok := os.LookupEnv(name); ok {
+			if value == "" {
+				return ""
+			}
+			return name
+		}
+	}
+	return ""
+}
+
 // withDefaultSeal returns seals with the Shamir seal a config implies added:
 // none, or only a disabled one, which is a migration to Shamir whose
 // destination wasn't written.
@@ -1202,6 +1264,9 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 		checkReference(err)
 	}
 	if msg := shamirDeprecation(conf.Seals, configSealShamir(conf)); msg != "" {
+		fmt.Fprintf(out, "warning: %s\n", msg)
+	}
+	for _, msg := range staticSecretWarnings(conf) {
 		fmt.Fprintf(out, "warning: %s\n", msg)
 	}
 	if conf.Bootstrap != nil {
