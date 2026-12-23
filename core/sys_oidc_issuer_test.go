@@ -440,6 +440,52 @@ func TestSetupOIDCIssuer_BadgeMissingOnThisNode(t *testing.T) {
 	assert.Empty(t, asStandby(), "an issuer that is off")
 }
 
+// A setup waits on its publish for a time only, a node that becomes active for
+// less than a config write. The rotation loop publishes once Entra ID accepts a
+// client secret.
+func TestSetupOIDCIssuer_SlowPublish(t *testing.T) {
+	az := &fakeAzure{failTokenForSecret: "new", failTokenRemaining: 1 << 30}
+	srv := httptest.NewServer(az.handler())
+	defer srv.Close()
+	withAzureFake(t, srv.URL)
+	withAzureVerifyTimeout(t, 20*time.Second)
+	unseal, write := oidcUnsealPublishTimeout, oidcWritePublishTimeout
+	defer func() { oidcUnsealPublishTimeout, oidcWritePublishTimeout = unseal, write }()
+
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	defer core.stopOIDCKeyRotation()
+	k := &kvBadges{}
+	k.set("jwks", map[string]string{"client_id": "app", "client_secret": "new"})
+	core.badges = badgeSet(t, k, "azure:jwks")
+	require.NoError(t, saveIssuerConfig(t.Context(), NewBarrierView(core.barrier, oidcIssuerStorePrefix), &issuerConfig{
+		Enabled: true, IssuerURL: "https://iss.example",
+		Publisher: publisherConfig{Type: "azure_blob", AccountName: "a", Container: "c", TenantID: "t", Endpoint: srv.URL, Badge: "jwks"},
+	}))
+
+	start := time.Now()
+	oidcUnsealPublishTimeout, oidcWritePublishTimeout = 50*time.Millisecond, time.Hour
+	require.NoError(t, core.setupOIDCIssuer(t.Context(), false, false))
+	assert.True(t, core.OIDCIssuer().Ready())
+	assert.True(t, core.oidcPublication.pending())
+	assert.Contains(t, core.oidcPublication.outcome().LastError, "no token with a new client secret: ")
+	core.stopOIDCKeyRotation()
+
+	oidcUnsealPublishTimeout, oidcWritePublishTimeout = time.Hour, 50*time.Millisecond
+	var unpublished *oidcPublishError
+	require.ErrorAs(t, core.setupOIDCIssuer(t.Context(), false, true), &unpublished)
+	assert.ErrorContains(t, unpublished, "secret not yet valid")
+	assert.Less(t, time.Since(start), 10*time.Second)
+
+	az.mu.Lock()
+	az.failTokenRemaining = 0
+	az.mu.Unlock()
+	require.Eventually(t, func() bool { return !core.oidcPublication.pending() }, 10*time.Second, 10*time.Millisecond)
+	az.mu.Lock()
+	defer az.mu.Unlock()
+	assert.Equal(t, []string{"/c/.well-known/openid-configuration", "/c/oidc/jwks"}, az.uploads)
+}
+
 // A write that names a badge reads it before it stores anything. It drops the
 // stored credentials and says so, and from then on they are refused.
 func TestSysOIDCIssuerConfig_Badge(t *testing.T) {

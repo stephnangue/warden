@@ -51,7 +51,10 @@ Usage: warden oidc-issuer set-publisher -type=<type> [-config=key=value ...]
   stores no credential for the publisher, and obtains one at each publish.
 
   A badge of the publisher's cloud has a short-lived one issued: aws for s3, gcp
-  for gcs. A kv badge reads the entry it points to, in fields named as above:
+  for gcs, azure for azure_blob. A new Azure client secret can take a minute to
+  work, so the first publish may fail and be tried again.
+
+  A kv badge reads the entry it points to, in fields named as above:
 
       http_put     auth_value
       s3           access_key_id, secret_access_key
