@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -319,5 +321,72 @@ func TestOIDCSigner_GCSPublisherGrantsAreAudited(t *testing.T) {
 			t.Errorf("a grant signed on promotion is in node %d's log, want the promoted node's, node %d", g.node, h.NodeNumberForPort(promoted))
 		}
 		checkGrant(t, g.entry.Assertion, email, tokenURL, "publish")
+	}
+}
+
+// TestOIDCSigner_FailedPublishIsRetried: a config write whose publish fails says so,
+// and the active node goes on trying, with no other write: the receiver has the
+// issuer's documents once it is back. The issuer's read shows the failure, then the
+// publish. The publisher is removed afterwards, leaving the issuer as the harness
+// set it.
+func TestOIDCSigner_FailedPublishIsRetried(t *testing.T) {
+	h.WaitForCluster(t, 30, 2*time.Second)
+	leader := h.GetLeaderPort(t)
+
+	var mu sync.Mutex
+	down, received := true, map[string][]byte{}
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		if down {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		received[r.URL.Path] = body
+	}))
+	t.Cleanup(receiver.Close)
+	t.Cleanup(func() {
+		port := h.WaitForLeader(t, 30, time.Second)
+		if status, resp := h.APIRequest(t, "POST", "sys/oidc-issuer/config", port, `{"publisher":{"type":"none"}}`); status != 200 {
+			t.Errorf("remove the publisher (status %d): %s", status, resp)
+		}
+	})
+
+	publication := func() map[string]any {
+		t.Helper()
+		status, resp := h.APIRequest(t, "GET", "sys/oidc-issuer/config", leader, "")
+		if status != 200 {
+			t.Fatalf("read the issuer (status %d): %s", status, resp)
+		}
+		out, _ := h.JSONPath(h.ParseJSON(t, resp), "data.publication").(map[string]any)
+		return out
+	}
+
+	config := fmt.Sprintf(`{"publisher":{"type":"http_put","base_url":%q,"auth_value":"Bearer e2e"}}`, receiver.URL)
+	status, resp := h.APIRequest(t, "POST", "sys/oidc-issuer/config", leader, config)
+	if status != 400 || !strings.Contains(string(resp), "publishing failed") {
+		t.Fatalf("a config write that can't publish: %d: %s", status, resp)
+	}
+	if got := publication(); got["last_error"] == nil || got["last_published_at"] != nil {
+		t.Errorf("the read after a failed publish shows %v", got)
+	}
+
+	mu.Lock()
+	down = false
+	mu.Unlock()
+	for deadline := time.Now().Add(30 * time.Second); publication()["last_published_at"] == nil; time.Sleep(500 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the documents aren't published in 30s: %v", publication())
+		}
+	}
+	if got := publication(); got["last_error"] != nil {
+		t.Errorf("the read after a publish still shows %v", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	kid := jwksActiveKids(t, leader)["RS256"]
+	if jwks := string(received["/oidc/jwks"]); kid == "" || !strings.Contains(jwks, kid) {
+		t.Errorf("the receiver has no JWKS with the active key %q: %v", kid, slices.Collect(maps.Keys(received)))
 	}
 }

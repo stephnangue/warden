@@ -28,6 +28,10 @@ type OIDCIssuerConfig struct {
 	// mask; nil when there is no publisher.
 	Publisher map[string]string
 
+	// Publication is how publishing goes on the active node since the issuer was
+	// last set up there; nil when nothing has been published or has failed.
+	Publication *OIDCPublication
+
 	// KeyRotation is the signing-key rotation's state, set while keys are
 	// rotated; PublisherRotation is the publisher credential's, set while that
 	// is rotated.
@@ -38,6 +42,15 @@ type OIDCIssuerConfig struct {
 	Signer *OIDCSigner
 
 	Warnings []string
+}
+
+// OIDCPublication is how publishing the issuer's documents goes. LastError and
+// LastErrorAt are those of the last publish, when it failed: it is tried again
+// until it succeeds, which clears them. A time that isn't known is zero.
+type OIDCPublication struct {
+	LastPublishedAt time.Time `json:"last_published_at"`
+	LastError       string    `json:"last_error"`
+	LastErrorAt     time.Time `json:"last_error_at"`
 }
 
 // OIDCRotationStatus is the state of a rotation. A time the server has not
@@ -67,6 +80,7 @@ type oidcIssuerConfigWire struct {
 	JWKSCacheTTL      int64               `json:"jwks_cache_ttl"`
 	RetiredKeyGrace   int64               `json:"retired_key_grace"`
 	Publisher         map[string]string   `json:"publisher"`
+	Publication       *OIDCPublication    `json:"publication"`
 	KeyRotation       *OIDCRotationStatus `json:"key_rotation"`
 	PublisherRotation *OIDCRotationStatus `json:"publisher_rotation"`
 	Signer            *OIDCSigner         `json:"signer"`
@@ -155,6 +169,7 @@ func (c *Sys) ReadOIDCIssuerConfigWithContext(ctx context.Context) (*OIDCIssuerC
 		JWKSCacheTTL:      time.Duration(w.JWKSCacheTTL) * time.Second,
 		RetiredKeyGrace:   time.Duration(w.RetiredKeyGrace) * time.Second,
 		Publisher:         w.Publisher,
+		Publication:       w.Publication,
 		KeyRotation:       w.KeyRotation,
 		PublisherRotation: w.PublisherRotation,
 		Signer:            w.Signer,

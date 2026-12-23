@@ -21,6 +21,7 @@ func TestSys_ReadOIDCIssuerConfig(t *testing.T) {
 		"retired_key_grace":3600,
 		"key_rotation":{"running":true,"last_rotated_at":"2026-12-01T10:00:00Z","next_rotation":"2026-12-31T10:00:00Z"},
 		"publisher":{"type":"s3","bucket":"jwks","secret_access_key":"********"},
+		"publication":{"last_published_at":"2026-12-03T10:00:00Z","last_error":"timeout","last_error_at":"2026-12-04T10:00:00Z"},
 		"publisher_rotation":{"running":false,"last_error":"denied","last_error_at":"2026-12-02T10:00:00Z"},
 		"signer":{"mode":"external_kms","backend":"aws_kms"}
 	},"warnings":["w1"]}`)
@@ -39,6 +40,11 @@ func TestSys_ReadOIDCIssuerConfig(t *testing.T) {
 		JWKSCacheTTL:      time.Minute,
 		RetiredKeyGrace:   time.Hour,
 		Publisher:         map[string]string{"type": "s3", "bucket": "jwks", "secret_access_key": "********"},
+		Publication: &OIDCPublication{
+			LastPublishedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+			LastError:       "timeout",
+			LastErrorAt:     time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC),
+		},
 		KeyRotation: &OIDCRotationStatus{
 			Running:       true,
 			LastRotatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
