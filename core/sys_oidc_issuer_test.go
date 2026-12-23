@@ -567,7 +567,8 @@ func TestSysOIDCIssuerConfig_Badge(t *testing.T) {
 	refused(publisher(map[string]any{"badge": ""}), "s3 requires 'access_key_id'")
 	resp = publisher(map[string]any{"badge": "", "access_key_id": "AKIA2", "secret_access_key": "s4"})
 	require.False(t, resp.IsError(), "%v", resp.Err)
-	assert.NotContains(t, resp.Data, "warnings")
+	assert.Len(t, keylessWarnings(resp), 1)
+	assert.Len(t, resp.Data["warnings"], 1)
 	assert.Equal(t, "s4", stored().SecretAccessKey)
 	assert.Empty(t, stored().Badge)
 
