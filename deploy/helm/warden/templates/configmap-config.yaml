@@ -99,6 +99,27 @@ data:
     }
   {{- end }}
 
+  {{- if eq (include "warden.signerType" .) "transit" }}
+  {{- with .Values.signer.transit }}
+  22-signer.hcl: |
+    signer "transit" {
+      {{- if .badge }}
+      badge      = {{ .badge | quote }}
+      {{- else }}
+      address    = {{ .address | quote }}
+      token      = "file:///secrets/signer/{{ .tokenKey | default "token" }}"
+      {{- with .namespace }}
+      namespace  = {{ . | quote }}
+      {{- end }}
+      {{- end }}
+      mount_path = {{ .mountPath | default "transit/" | quote }}
+      {{- with .keyNamePrefix }}
+      key_name_prefix = {{ . | quote }}
+      {{- end }}
+    }
+  {{- end }}
+  {{- end }}
+
   {{- with include "warden.custodians" . | fromYaml }}
   # It holds no secret: what a custodian signs in with is a file the
   # StatefulSet mounts.

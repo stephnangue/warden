@@ -306,6 +306,18 @@ jobs:
             --set custodians.vault.authMethod=client_cert \
             --set custodians.vault.clientCert.podCertificate.signerName=example.com/client \
             | kubeconform -strict -summary -verbose -kubernetes-version 1.37.0
+          # The signer with a token of its own, in a release upgraded with
+          # --reuse-values: it has only the signer's values that it is given.
+          helm template warden deploy/helm/warden --namespace warden $values \
+            --set signer.transit.badge= \
+            --set signer.transit.address=https://vault.example.com:8200 \
+            --set signer.transit.existingSecret=warden-signer \
+            --set signer.transit.mountPath=null \
+            --set signer.transit.tokenKey=null > signer.yaml
+          kubeconform -strict -summary -verbose signer.yaml
+          for line in 'token      = "file:///secrets/signer/token"' 'mount_path = "transit/"'; do
+            grep -qF "$line" signer.yaml || { echo "the signer has no $line"; exit 1; }
+          done
 
       # What the chart fills in itself, and what would put a password in the
       # ConfigMap. The server checks the rest: see the preflight below.
@@ -326,6 +338,10 @@ jobs:
           refused 'connectionUrl holds a password' --set storage.connectionUrl='postgres://u:p@db:5432/warden'
           refused 'connectionUrl holds a password' --set storage.connectionUrl='host=db password=p'
           refused "seal.transit.token can't be set beside seal.transit.badge" --set seal.transit.token=t
+          refused "signer.transit.existingSecret can't be set beside signer.transit.badge" --set signer.transit.existingSecret=s
+          refused 'signer.type=transit needs signer.transit.badge, or both' --set signer.transit.badge=
+          refused 'signer.transit.token is no value of this chart' --set signer.transit.token=t
+          refused "signer.type must be empty or 'transit'" --set signer.type=awskms
           refused "tokenFile is the chart's to fill in" --set custodians.vault.tokenFile=/token
           refused "tlsCaCert is the chart's to fill in" --set custodians.vault.tlsCaCert=/ca.pem
           refused 'keys are in camel case: tokenFile' --set custodians.vault.token_file=/token
@@ -432,6 +448,10 @@ jobs:
             --set seal.static.keyId=dev
           custodian="-f deploy/helm/warden/ci/smoke-values.yaml -f deploy/helm/warden/ci/smoke-custodian-values.yaml"
           preflight 25-custodians.hcl $custodian
+          preflight 22-signer.hcl $custodian \
+            --set signer.transit.badge= \
+            --set signer.transit.address=https://vault.example.com:8200 \
+            --set signer.transit.existingSecret=warden-signer
           preflight 25-custodians.hcl $custodian \
             --set custodians.vault.authMethod=client_cert \
             --set custodians.vault.clientCert.podCertificate.signerName=example.com/client

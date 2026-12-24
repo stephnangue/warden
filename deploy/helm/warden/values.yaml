@@ -107,8 +107,9 @@ tls:
     annotations: {}
 
 # Custodians. Warden signs in to a vault server as its own ServiceAccount, and
-# has it yield what the storage, the seal and the OIDC issuer's publisher sign
-# in with: no Secret of this cluster holds a password or a token for them.
+# has it yield what the storage, the seal, and the OIDC issuer's signer and
+# publisher sign in with: no Secret of this cluster holds a password or a
+# token for them.
 #
 # The map's key is the custodian's type; this release has vault. The chart
 # writes each entry to 25-custodians.hcl as one custodian block, its badges
@@ -149,12 +150,16 @@ custodians: {}
 #      # Or a kubernetes.io/tls Secret, such as cert-manager renews.
 #      existingSecret: ""
 #    # What is read from the server, and as which of its auth roles. A badge
-#    # is named by one consumer: storage.badge, seal.transit.badge, or the
-#    # issuer's publisher, which is configured through the API.
+#    # is named by one consumer: storage.badge, seal.transit.badge,
+#    # signer.transit.badge, or the issuer's publisher, which is configured
+#    # through the API.
 #    badges:
 #      - type: token
 #        name: unseal
 #        authRole: warden-unseal
+#      - type: token
+#        name: signer
+#        authRole: warden-signer
 #      - type: database
 #        name: storage
 #        authRole: warden-storage
@@ -259,6 +264,36 @@ seal:
     existingSecret: ""
     keyId: ""
     currentKeyKey: current_key
+
+# Signer. Where the OIDC issuer's signing keys live. By default Warden makes
+# them itself, and stores them encrypted; with transit, a vault server makes
+# them and signs with them, and no private key enters Warden. They are made
+# once the issuer is enabled, through the API. Changing the type on a running
+# cluster makes new keys: the old ones stay published until what they signed
+# has expired.
+signer:
+  # type: "" (Warden's own keys) | transit
+  type: ""
+
+  transit:
+    mountPath: "transit/"
+    # The keys are <keyNamePrefix>-<algorithm>, such as warden-oidc-rs256.
+    # Empty: the server's default, warden-oidc.
+    keyNamePrefix: ""
+
+    # Recommended: the name of a custodian's badge of type token, another one
+    # than the seal's. The custodian says how to reach the server and signs in
+    # to it: leave the rest of this section empty.
+    badge: ""
+
+    address: ""               # e.g. https://vault.example.com:8200
+    namespace: ""
+
+    # With no badge, the token, in an existing Secret. The chart mounts only
+    # that key, read-only, at /secrets/signer/<tokenKey>; the server trims
+    # surrounding whitespace, a trailing newline included.
+    existingSecret: ""
+    tokenKey: token
 
 # Audit. Renders as an `audit "TYPE" "NAME" { options = { ... } }` block
 # in the server HCL config. Devices declared here are registered at

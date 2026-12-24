@@ -8,7 +8,8 @@
 # keeps its data when it is replaced. Last, three pods in
 # <namespace>-custodian sign in to their database and unseal through the
 # vault server in <namespace>-vault, with no stored key, before and after
-# the database password changes. Same script the CI helm-smoke job runs.
+# the database password changes; it also makes the keys of their OIDC issuer,
+# which never leave it. Same script the CI helm-smoke job runs.
 #
 # Prerequisites on the host:
 #   - docker (with buildx), kind, kubectl, helm, openssl, curl, jq
@@ -347,17 +348,27 @@ kubectl -n "$VAULT_NS" exec -i deploy/vault -- sh -s -- "$NS" "$RELEASE" "$VAULT
   < "$CI_DIR/vault-setup.sh" >"$WORK/vault-setup.log" 2>&1 \
   || fail "the vault server's setup failed: $(cat "$WORK/vault-setup.log")"
 
+# The issuer is enabled through the API, which takes an admin.
+cp "$CI_DIR/smoke-bootstrap.hcl" "$WORK/custodian.hcl"
+cat >> "$WORK/custodian.hcl" <<'EOF'
+
+group "smoke-admins" {
+  roles = ["warden-admin"]
+  rules = [{ mount = ["auth/smoke/"], cn = ["smoke"] }]
+}
+EOF
+
 log "helm install $RELEASE with a custodian, in namespace $NS"
 helm upgrade --install "$RELEASE" "$CHART_DIR" \
   -n "$NS" \
   -f "$CI_DIR/smoke-values.yaml" \
   -f "$CI_DIR/smoke-custodian-values.yaml" \
   --set custodians.vault.address="$VAULT_ADDRESS" \
-  --set-file bootstrap.hcl="$CI_DIR/smoke-bootstrap.hcl"
+  --set-file bootstrap.hcl="$WORK/custodian.hcl"
 kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=300s \
   || fail "the pods with a custodian did not all turn Ready within 300s"
 start_port_forward
-wait_applied 3 >/dev/null
+wait_applied 4 >/dev/null
 
 log "asserting the release has no Secret, and the pods mount only the certificates'"
 helm get manifest "$RELEASE" -n "$NS" > "$WORK/manifest.yaml"
@@ -375,12 +386,31 @@ for i in 0 1 2; do
   fi
 done
 
+vault_server() {
+  kubectl -n "$VAULT_NS" exec deploy/vault -- \
+    env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN=root bao "$@"
+}
+
+log "enabling the OIDC issuer: the vault server makes its keys"
+ISSUER=$(curl -sSk --cert "$WORK/smoke.crt" --key "$WORK/smoke.key" \
+  -H "X-Warden-Role: warden-admin" -H "Content-Type: application/json" -X POST \
+  -d '{"enabled":true,"issuer_url":"https://warden.example.com"}' \
+  "https://127.0.0.1:8400/v1/sys/oidc-issuer/config") \
+  || fail "POST /v1/sys/oidc-issuer/config failed"
+[ "$(printf '%s' "$ISSUER" | jq -r '.data.ready')" = "true" ] \
+  || fail "the issuer is not ready: $ISSUER"
+SIGNER=$(wcurl sys/oidc-issuer/config | jq -r '.data.signer | "\(.mode) \(.backend)"')
+[ "$SIGNER" = "external_kms transit" ] \
+  || fail "the issuer's keys are held by '$SIGNER'; expected an external KMS, transit"
+EXPORTABLE=$(vault_server read -field=exportable transit/keys/warden-oidc-rs256 2>&1) \
+  || fail "the vault server has no key warden-oidc-rs256: $EXPORTABLE"
+[ "$EXPORTABLE" = "false" ] || fail "the issuer's key is exportable: $EXPORTABLE"
+
 # The pods hold the old password when it changes, and no connection opened
 # with it is left: each must read the new one to go on. A new pod also
 # unseals, and signs in from nothing.
 log "rotating the database password, and ending every connection made with the old one"
-kubectl -n "$VAULT_NS" exec deploy/vault -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN=root \
-  bao write -f database/rotate-role/warden-storage >"$WORK/rotate.log" 2>&1 \
+vault_server write -f database/rotate-role/warden-storage >"$WORK/rotate.log" 2>&1 \
   || fail "the password's rotation failed: $(cat "$WORK/rotate.log")"
 ENDED=$(psql_warden "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'warden_storage'")
 [ "$ENDED" -ge 1 ] || fail "no connection of warden_storage was open: the pods sign in as someone else"
@@ -392,7 +422,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 [ "$PODS_BACK" -eq 3 ] || fail "$PODS_BACK of the 3 pods connected with the new password within 60s"
-wait_applied 3 >/dev/null
+wait_applied 4 >/dev/null
 
 log "replacing a pod, now that the password has changed"
 stop_port_forward
@@ -400,6 +430,6 @@ replace_pod "${RELEASE}-1"
 kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=120s \
   || fail "not every pod is Ready once the password has changed"
 start_port_forward
-wait_applied 3 >/dev/null
+wait_applied 4 >/dev/null
 
-log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s); a pebbledb pod kept its data; three pods with a custodian outlived a password rotation"
+log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s); a pebbledb pod kept its data; three pods with a custodian signed with the vault server's keys, and outlived a password rotation"
