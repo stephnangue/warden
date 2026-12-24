@@ -31,7 +31,17 @@ data:
     {{- else }}
 
     storage "postgres" {
+      {{- with .Values.storage.badge }}
+      badge          = {{ . | quote }}
+      {{- end }}
+      {{- if include "warden.postgresURLInSecret" . }}
       connection_url = "file:///secrets/postgres/{{ .Values.storage.connectionUrlKey }}"
+      {{- else }}
+      connection_url = {{ .Values.storage.connectionUrl | quote }}
+      {{- end }}
+      {{- with .Values.storage.maxIdleConnections }}
+      max_idle_connections = {{ . | int64 }}
+      {{- end }}
       table          = {{ .Values.storage.table | quote }}
       ha_enabled     = {{ .Values.storage.haEnabled | quote }}
       ha_table       = {{ .Values.storage.haTable | quote }}
@@ -65,8 +75,12 @@ data:
   {{- if eq .Values.seal.type "transit" }}
   20-seal.hcl: |
     seal "transit" {
+      {{- if include "warden.sealTokenInSecret" . }}
       address    = {{ .Values.seal.transit.address | quote }}
       token      = "file:///secrets/seal/{{ .Values.seal.transit.tokenKey }}"
+      {{- else }}
+      badge      = {{ .Values.seal.transit.badge | quote }}
+      {{- end }}
       key_name   = {{ .Values.seal.transit.keyName | quote }}
       mount_path = {{ .Values.seal.transit.mountPath | quote }}
       {{- with .Values.seal.transit.namespace }}
@@ -83,6 +97,37 @@ data:
       # /seal/key by the StatefulSet's seal volume mount.
       current_key    = "file:///seal/key"
     }
+  {{- end }}
+
+  {{- with include "warden.custodians" . | fromYaml }}
+  # It holds no secret: what a custodian signs in with is a file the
+  # StatefulSet mounts.
+  25-custodians.hcl: |
+    {{- range $type, $custodian := . }}
+    custodian {{ $type | quote }} {
+      {{- include "warden.attributes" (dict "values" $custodian "where" (printf "custodians.%s" $type) "skip" (list "token" "clientCert" "caBundle" "badges")) | trim | nindent 6 }}
+      {{- if eq ($custodian.authMethod | default "") "token_file" }}
+      token_file = "/var/run/secrets/warden/{{ $type }}/token"
+      audience = {{ include "warden.custodianAudience" $custodian | quote }}
+      {{- end }}
+      {{- if ($custodian.clientCert | default dict).podCertificate }}
+      tls_client_cert = "/var/run/secrets/warden/{{ $type }}/tls.pem"
+      tls_client_key = "/var/run/secrets/warden/{{ $type }}/tls.pem"
+      {{- else if ($custodian.clientCert | default dict).existingSecret }}
+      tls_client_cert = "/var/run/secrets/warden/{{ $type }}/tls.crt"
+      tls_client_key = "/var/run/secrets/warden/{{ $type }}/tls.key"
+      {{- end }}
+      {{- with $custodian.caBundle }}
+      tls_ca_cert = "/etc/ssl/{{ . }}/ca.pem"
+      {{- end }}
+      {{- range $i, $badge := $custodian.badges }}
+
+      badge {{ .type | default "" | quote }} {{ .name | default "" | quote }} {
+        {{- include "warden.attributes" (dict "values" . "where" (printf "custodians.%s.badges[%d]" $type $i) "skip" (list "type" "name")) | trim | nindent 8 }}
+      }
+      {{- end }}
+    }
+    {{- end }}
   {{- end }}
 
   {{- with include "warden.bootstrapHCL" . }}

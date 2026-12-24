@@ -68,12 +68,97 @@ Existing user Secrets are referenced by name directly and bypass this.
 {{/*
 True when the chart needs to create its own credentials Secret because
 the user passed a literal connectionUrl or token rather than an
-existingSecret reference.
+existingSecret reference. A badge stands in for either.
 */}}
 {{- define "warden.needsCredentialsSecret" -}}
-{{- $needPg := and (eq (.Values.storage.existingSecret | default "") "") (ne (.Values.storage.connectionUrl | default "") "") -}}
-{{- $needTransit := and (eq .Values.seal.type "transit") (and (eq (.Values.seal.transit.existingSecret | default "") "") (ne (.Values.seal.transit.token | default "") "")) -}}
+{{- $needPg := and (not .Values.storage.badge) (not .Values.storage.existingSecret) .Values.storage.connectionUrl -}}
+{{- $needTransit := and (eq .Values.seal.type "transit") (not .Values.seal.transit.badge) (not .Values.seal.transit.existingSecret) .Values.seal.transit.token -}}
 {{- if or $needPg $needTransit -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+True when the postgres connection URL is read from a Secret. With a badge,
+storage.connectionUrl holds no password and is written in the config.
+*/}}
+{{- define "warden.postgresURLInSecret" -}}
+{{- if and (eq (include "warden.storageType" .) "postgres") (or .Values.storage.existingSecret (not .Values.storage.badge)) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+True when the transit seal's token is read from a Secret.
+*/}}
+{{- define "warden.sealTokenInSecret" -}}
+{{- if and (eq .Values.seal.type "transit") (not .Values.seal.transit.badge) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+warden.custodians is the custodians value as YAML, for fromYaml, without the
+entries set to null, which is how a later values file removes one.
+*/}}
+{{- define "warden.custodians" -}}
+{{- $custodians := dict -}}
+{{- range $type, $custodian := .Values.custodians -}}
+{{- if $custodian -}}
+{{- $_ := set $custodians $type $custodian -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $custodians -}}
+{{- end -}}
+
+{{/*
+warden.custodianAudience is the audience of a custodian's token, given its
+values.
+*/}}
+{{- define "warden.custodianAudience" -}}
+{{- (.token | default dict).audience | default .address -}}
+{{- end -}}
+
+{{/*
+warden.custodianVolume is the sources of a custodian's projected volume, as a
+YAML list, given its values: the pod's own token under auth_method token_file,
+and the client certificate when there is one. Empty for neither.
+*/}}
+{{- define "warden.custodianVolume" -}}
+{{- if eq (.authMethod | default "") "token_file" }}
+- serviceAccountToken:
+    path: token
+    audience: {{ include "warden.custodianAudience" . | quote }}
+    expirationSeconds: {{ (.token | default dict).expirationSeconds | default 3600 | int64 }}
+{{- end }}
+{{- with (.clientCert | default dict).podCertificate }}
+- podCertificate:
+    {{- /* The key and its chain in one file, so a renewal never parts them. */}}
+    {{- merge (dict "credentialBundlePath" "tls.pem") . (dict "keyType" "ECDSAP256") | toYaml | nindent 4 }}
+{{- end }}
+{{- with (.clientCert | default dict).existingSecret }}
+- secret:
+    name: {{ . }}
+    items:
+      - key: tls.crt
+        path: tls.crt
+      - key: tls.key
+        path: tls.key
+{{- end }}
+{{- end -}}
+
+{{/*
+warden.attributes writes the values given as attributes of an HCL block, their
+keys in snake case, but for those in skip and the empty ones: the server checks
+the rest, so a new attribute needs no change here. Each is text: YAML reads a
+name made of digits as a number, and may write another one back. where names
+the block in an error.
+*/}}
+{{- define "warden.attributes" -}}
+{{- $skip := .skip -}}
+{{- $where := .where -}}
+{{- range $key, $value := .values }}
+{{- if and (not (has $key $skip)) $value }}
+{{- if not (kindIs "string" $value) }}
+{{- fail (printf "%s.%s must be text, got a %s: quote it, or pass it with --set-string" $where $key (kindOf $value)) }}
+{{- end }}
+{{ snakecase $key }} = {{ $value | quote }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{/*
@@ -117,9 +202,19 @@ producing manifests that crash-loop at pod startup.
 {{- if not $pgURL -}}
 {{- fail "Either storage.existingSecret or storage.connectionUrl must be set so the postgres connection URL can be sourced" -}}
 {{- end -}}
+{{- if and .Values.storage.badge .Values.storage.existingSecret .Values.storage.connectionUrl -}}
+{{- fail "storage.existingSecret and storage.connectionUrl both hold the URL that goes with storage.badge: set one" -}}
+{{- end -}}
+{{- /* The server would refuse the password, but only once the ConfigMap holds it. */ -}}
+{{- if and .Values.storage.badge (regexMatch "://[^/@]*:[^/@]+@|password\\s*=" (.Values.storage.connectionUrl | default "")) -}}
+{{- fail "storage.connectionUrl holds a password, and storage.badge yields one: take it out of the URL, which goes into the ConfigMap" -}}
+{{- end -}}
 {{- else if eq $storageType "pebbledb" -}}
 {{- if $pgURL -}}
 {{- fail "storage.existingSecret and storage.connectionUrl are for storage.type=postgres: unset them when storage.type=pebbledb" -}}
+{{- end -}}
+{{- if .Values.storage.badge -}}
+{{- fail "storage.badge is for storage.type=postgres: unset it when storage.type=pebbledb" -}}
 {{- end -}}
 {{- /* Each replica would have a volume, and so a Warden, of its own. */ -}}
 {{- if gt (int .Values.replicaCount) 1 -}}
@@ -142,14 +237,22 @@ finds no StatefulSet, and checks nothing.
 {{- end -}}
 {{- end -}}
 {{- if eq .Values.seal.type "transit" -}}
-{{- if not .Values.seal.transit.address -}}
-{{- fail "seal.transit.address is required when seal.type=transit" -}}
-{{- end -}}
 {{- if not .Values.seal.transit.keyName -}}
 {{- fail "seal.transit.keyName is required when seal.type=transit" -}}
 {{- end -}}
+{{- if .Values.seal.transit.badge -}}
+{{- range list "address" "namespace" "existingSecret" "token" -}}
+{{- if get $.Values.seal.transit . -}}
+{{- fail (printf "seal.transit.%s can't be set beside seal.transit.badge: the custodian says how to reach the server and signs in to it" .) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- if not .Values.seal.transit.address -}}
+{{- fail "seal.transit.address is required when seal.type=transit, unless seal.transit.badge is set" -}}
+{{- end -}}
 {{- if not (or .Values.seal.transit.existingSecret .Values.seal.transit.token) -}}
-{{- fail "Either seal.transit.existingSecret or seal.transit.token must be set when seal.type=transit" -}}
+{{- fail "One of seal.transit.badge, seal.transit.existingSecret and seal.transit.token must be set when seal.type=transit" -}}
+{{- end -}}
 {{- end -}}
 {{- else if eq .Values.seal.type "static" -}}
 {{- if not .Values.seal.static.existingSecret -}}
@@ -166,18 +269,63 @@ rollout there. The chart refuses only what it renders wrong.
 {{- if regexMatch "(?m)^\\s*bootstrap\\s*\\{" (include "warden.bootstrapHCL" .) -}}
 {{- fail "bootstrap.hcl is the body of the bootstrap block: write what goes between \"bootstrap {\" and \"}\"; the chart writes the block around it" -}}
 {{- end -}}
+{{- include "warden.checkFiles" (list "bootstrap.files" .Values.bootstrap.files) -}}
+{{- include "warden.checkFiles" (list "caBundles" .Values.caBundles) -}}
+{{- $bundles := list -}}
+{{- range .Values.caBundles -}}
+{{- if eq .name "certs" -}}
+{{- fail "caBundles: name \"certs\" would hide the image's public CAs, at /etc/ssl/certs; give it another name" -}}
+{{- end -}}
+{{- $bundles = append $bundles .name -}}
+{{- end -}}
+{{- /*
+A custodian and its badges are the server's to check too, but for what the
+chart fills in: it would be written twice, or name what no pod mounts.
+*/ -}}
+{{- range $type, $custodian := include "warden.custodians" . | fromYaml -}}
+{{- /* In snake case, as the server has them, the chart would miss those it reads. */ -}}
+{{- range $key := keys $custodian | sortAlpha -}}
+{{- if contains "_" $key -}}
+{{- fail (printf "custodians.%s.%s: this chart's keys are in camel case: %s" $type $key (camelcase $key | untitle)) -}}
+{{- end -}}
+{{- end -}}
+{{- range $key, $instead := dict "tokenFile" "token" "audience" "token.audience" "tlsCaCert" "caBundle" "tlsClientCert" "clientCert" "tlsClientKey" "clientCert" -}}
+{{- if hasKey $custodian $key -}}
+{{- fail (printf "custodians.%s.%s is the chart's to fill in; set %s" $type $key $instead) -}}
+{{- end -}}
+{{- end -}}
+{{- /* Kubernetes takes no audience for its own API's: that token isn't for a custodian. */ -}}
+{{- if and (eq ($custodian.authMethod | default "") "token_file") (not (include "warden.custodianAudience" $custodian)) -}}
+{{- fail (printf "custodians.%s: set address, or token.audience: the pod's token is issued for it" $type) -}}
+{{- end -}}
+{{- $clientCert := $custodian.clientCert | default dict -}}
+{{- if and $clientCert.existingSecret $clientCert.podCertificate -}}
+{{- fail (printf "custodians.%s.clientCert sets both existingSecret and podCertificate; set one" $type) -}}
+{{- end -}}
+{{- if and $custodian.caBundle (not (has $custodian.caBundle $bundles)) -}}
+{{- fail (printf "custodians.%s.caBundle: no caBundles entry is named %q" $type $custodian.caBundle) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+warden.checkFiles checks a list of the Secrets and ConfigMaps to mount, given
+the list's name in the values and the list.
+*/}}
+{{- define "warden.checkFiles" -}}
+{{- $list := index . 0 -}}
 {{- $seen := dict -}}
-{{- range .Values.bootstrap.files -}}
+{{- range index . 1 -}}
 {{- $name := .name | default "" -}}
 {{- if not (and (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name) (le (len $name) 50)) -}}
-{{- fail (printf "bootstrap.files: name %q must be a DNS label of at most 50 characters: lowercase letters, digits and '-'" $name) -}}
+{{- fail (printf "%s: name %q must be a DNS label of at most 50 characters: lowercase letters, digits and '-'" $list $name) -}}
 {{- end -}}
 {{- if hasKey $seen $name -}}
-{{- fail (printf "bootstrap.files: name %q is given twice" $name) -}}
+{{- fail (printf "%s: name %q is given twice" $list $name) -}}
 {{- end -}}
 {{- $_ := set $seen $name true -}}
 {{- if eq (not .secret) (not .configMap) -}}
-{{- fail (printf "bootstrap.files: entry %q sets both or neither of secret and configMap; set exactly one" $name) -}}
+{{- fail (printf "%s: entry %q sets both or neither of secret and configMap; set exactly one" $list $name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

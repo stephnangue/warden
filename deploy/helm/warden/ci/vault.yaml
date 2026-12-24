@@ -1,0 +1,82 @@
+# The vault server the helm-smoke job's custodian signs in to: a dev server,
+# in memory, with a TLS listener beside the plain one on loopback, which
+# vault-setup.sh uses from inside the pod. Its certificate is the Secret
+# warden-tls, from deploy/helm/dev-certs.sh. Not for production use.
+#
+# Its ServiceAccount checks the pods' tokens with the cluster's API, for
+# which smoke.sh binds it to the ClusterRole system:auth-delegator.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+data:
+  listener.hcl: |
+    listener "tcp" {
+      address       = "0.0.0.0:8210"
+      tls_cert_file = "/etc/vault-tls/tls.crt"
+      tls_key_file  = "/etc/vault-tls/tls.key"
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault
+spec:
+  ports:
+    - port: 8210
+      targetPort: 8210
+  selector:
+    app.kubernetes.io/name: vault
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vault
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vault
+    spec:
+      serviceAccountName: vault
+      containers:
+        - name: vault
+          image: openbao/openbao:2.5.3
+          imagePullPolicy: IfNotPresent
+          command:
+            - bao
+            - server
+            - -dev
+            - -dev-no-store-token
+            - -dev-root-token-id=root
+            - -config=/etc/vault-config/listener.hcl
+          ports:
+            - containerPort: 8210
+          readinessProbe:
+            httpGet:
+              path: /v1/sys/health
+              port: 8210
+              scheme: HTTPS
+            periodSeconds: 2
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vault-config
+            - name: tls
+              mountPath: /etc/vault-tls
+      volumes:
+        - name: config
+          configMap:
+            name: vault-config
+        - name: tls
+          secret:
+            secretName: warden-tls
