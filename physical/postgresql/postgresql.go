@@ -42,6 +42,18 @@ const (
 	// PostgreSQLLockRetryInterval is the amount of time to wait
 	// if a lock fails before trying again.
 	PostgreSQLLockRetryInterval = time.Second
+
+	// lockHoldLimit is how long the lock is counted as held after the last
+	// renewal that worked. The time left until it expires is for the node to
+	// stop being active, before another can take the lock.
+	lockHoldLimit = PostgreSQLLockTTLSeconds * time.Second * 2 / 3
+
+	// lockRenewTimeout bounds one attempt to renew the lock, so that a
+	// connection that hangs leaves time for another attempt.
+	lockRenewTimeout = 3 * time.Second
+
+	// lockRenewRetryPause is the time between two attempts to renew the lock.
+	lockRenewRetryPause = 500 * time.Millisecond
 )
 
 // Verify PostgreSQLBackend satisfies the correct interfaces
@@ -96,7 +108,8 @@ type PostgreSQLLock struct {
 	identity   string
 	lock       sync.Mutex
 
-	renewTicker *time.Ticker
+	// stopRenewing ends the renewals, nil until the lock is acquired
+	stopRenewing context.CancelFunc
 
 	// ttlSeconds is how long a lock is valid for
 	ttlSeconds int
@@ -690,14 +703,14 @@ func (p *PostgreSQLBackend) validateFence(ctx context.Context) error {
 // Lock tries to acquire the lock by repeatedly trying to create a record in the
 // PostgreSQL table. It will block until either the stop channel is closed or
 // the lock could be acquired successfully. The returned channel will be closed
-// once the lock in the PostgreSQL table cannot be renewed, either due to an
-// error speaking to PostgreSQL or because someone else has taken it.
+// once someone else has taken the lock, or once PostgreSQL could not be spoken
+// to for so long that the lock may soon expire. Unlock doesn't close it.
 func (l *PostgreSQLLock) Lock(stopCh <-chan struct{}) (<-chan struct{}, error) {
 	l.lock.Lock()
 	defer l.lock.Unlock()
 
 	var (
-		success = make(chan struct{})
+		success = make(chan time.Time, 1)
 		errors  = make(chan error)
 		leader  = make(chan struct{})
 	)
@@ -705,10 +718,11 @@ func (l *PostgreSQLLock) Lock(stopCh <-chan struct{}) (<-chan struct{}, error) {
 	go l.tryToLock(stopCh, success, errors)
 
 	select {
-	case <-success:
+	case held := <-success:
 		// after acquiring it successfully, we must renew the lock periodically
-		l.renewTicker = time.NewTicker(l.renewInterval)
-		go l.periodicallyRenewLock(leader)
+		ctx, cancel := context.WithCancel(context.Background())
+		l.stopRenewing = cancel
+		go l.periodicallyRenewLock(ctx, held, leader)
 	case err := <-errors:
 		return nil, err
 	case <-stopCh:
@@ -723,8 +737,8 @@ func (l *PostgreSQLLock) Lock(stopCh <-chan struct{}) (<-chan struct{}, error) {
 func (l *PostgreSQLLock) Unlock() error {
 	pg := l.backend
 
-	if l.renewTicker != nil {
-		l.renewTicker.Stop()
+	if l.stopRenewing != nil {
+		l.stopRenewing()
 	}
 
 	// Delete lock owned by me
@@ -769,9 +783,9 @@ func (l *PostgreSQLLock) IsActivelyHeld(ctx context.Context) (bool, error) {
 // tryToLock tries to create a new item in PostgreSQL every `retryInterval`.
 // As long as the item cannot be created (because it already exists), it will
 // be retried. If the operation fails due to an error, it is sent to the errors
-// channel. When the lock could be acquired successfully, the success channel
-// is closed.
-func (l *PostgreSQLLock) tryToLock(stop <-chan struct{}, success chan struct{}, errors chan error) {
+// channel. When the lock could be acquired successfully, the success channel,
+// which must have room for it, gets the time from which the lock is held.
+func (l *PostgreSQLLock) tryToLock(stop <-chan struct{}, success chan<- time.Time, errors chan error) {
 	ticker := time.NewTicker(l.retryInterval)
 	defer ticker.Stop()
 
@@ -780,25 +794,32 @@ func (l *PostgreSQLLock) tryToLock(stop <-chan struct{}, success chan struct{}, 
 		case <-stop:
 			return
 		case <-ticker.C:
-			gotlock, err := l.writeItem(l.backend.haUpsertLockIdentityExec)
+			start := time.Now()
+			gotlock, err := l.writeItem(context.Background(), l.backend.haUpsertLockIdentityExec, lockHoldLimit)
 			switch {
 			case err != nil:
 				errors <- err
 				return
 			case gotlock:
-				close(success)
+				success <- start
 				return
 			}
 		}
 	}
 }
 
-func (l *PostgreSQLLock) periodicallyRenewLock(done chan struct{}) {
-	for range l.renewTicker.C {
-		gotlock, err := l.writeItem(l.backend.haRenewLockIdentityExec)
+// periodicallyRenewLock renews the lock, held since held, until ctx ends. It
+// closes lost once the lock is someone else's, or may soon be.
+func (l *PostgreSQLLock) periodicallyRenewLock(ctx context.Context, held time.Time, lost chan<- struct{}) {
+	for waitUntil(ctx, held.Add(l.renewInterval)) {
+		var gotlock bool
+		var err error
+		held, gotlock, err = l.renew(ctx, held)
+		if ctx.Err() != nil {
+			return // released
+		}
 		if err != nil || !gotlock {
-			close(done)
-			l.renewTicker.Stop()
+			close(lost)
 
 			if err != nil {
 				l.backend.logger.Error("lock renewal failed", "key", l.key, "err", err)
@@ -809,10 +830,62 @@ func (l *PostgreSQLLock) periodicallyRenewLock(done chan struct{}) {
 	}
 }
 
-func (l *PostgreSQLLock) writeItem(query string) (bool, error) {
+// renew renews the lock, last known to be held at held, and returns the time
+// from which it is held anew. An attempt that fails says nothing of who has the
+// lock, and nobody else can take it before it expires, so renew tries again
+// until lockHoldLimit has passed since held. It returns false with no error when
+// the lock is someone else's.
+//
+// The times are those at which a query is sent, on this node's clock. The
+// database counts from later on, so the lock never expires sooner than counted
+// here.
+func (l *PostgreSQLLock) renew(ctx context.Context, held time.Time) (time.Time, bool, error) {
+	ctx, cancel := context.WithDeadline(ctx, held.Add(lockHoldLimit))
+	defer cancel()
+
+	var failure error
+	for {
+		start := time.Now()
+		gotlock, err := l.writeItem(ctx, l.backend.haRenewLockIdentityExec, lockRenewTimeout)
+		if err == nil {
+			if failure != nil && gotlock {
+				l.backend.logger.Info("renewed the lock after failing", "key", l.key)
+			}
+			return start, gotlock, nil
+		}
+		switch {
+		case ctx.Err() == nil:
+			if failure == nil {
+				l.backend.logger.Warn("could not renew the lock, trying again while it is still held", "key", l.key, "err", err)
+			}
+			failure = err
+		case failure == nil:
+			failure = err
+		default:
+			// The attempt was cut short, which doesn't say why the others failed.
+		}
+		if !waitUntil(ctx, time.Now().Add(lockRenewRetryPause)) {
+			return held, false, failure
+		}
+	}
+}
+
+// waitUntil waits until t. It reports false, at once, when ctx ends before.
+func waitUntil(ctx context.Context, t time.Time) bool {
+	timer := time.NewTimer(time.Until(t))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func (l *PostgreSQLLock) writeItem(ctx context.Context, query string, timeout time.Duration) (bool, error) {
 	pg := l.backend
 
-	ctx, cancel := context.WithTimeout(context.Background(), PostgreSQLLockTTLSeconds*2/3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	sqlResult, err := pg.client.ExecContext(ctx, query, l.identity, l.key, l.value, l.ttlSeconds)
