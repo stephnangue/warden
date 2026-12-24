@@ -70,9 +70,9 @@ func (s *session) named(token string, err error) (string, error) {
 // Forget implements badge.Badge.
 func (s *session) Forget() { s.cache.Forget() }
 
-// login signs in with the token the platform's file holds now.
+// login signs in with what the server's platform gives it now.
 func (s *session) login(ctx context.Context) (string, time.Duration, error) {
-	proof, err := s.custodian.readToken()
+	proof, err := s.custodian.proof(s.role)
 	if err != nil {
 		return "", 0, err
 	}
@@ -83,10 +83,10 @@ func (s *session) login(ctx context.Context) (string, time.Duration, error) {
 			LeaseDuration int64  `json:"lease_duration"`
 		} `json:"auth"`
 	}
-	if err := s.custodian.call(ctx, path, "", map[string]string{"role": s.role, "jwt": proof}, &answer); err != nil {
+	if err := s.custodian.call(ctx, path, "", proof, &answer); err != nil {
 		var refused *statusError
 		if errors.As(err, &refused) && (refused.code == http.StatusBadRequest || refused.code == http.StatusForbidden) {
-			return "", 0, fmt.Errorf("%w; check that auth_mount is right, and that its role %q accepts this token's issuer, subject and audience", err, s.role)
+			return "", 0, fmt.Errorf("%w; %s", err, s.custodian.refusedHint(s.role))
 		}
 		return "", 0, err
 	}
@@ -152,6 +152,10 @@ func (c *custodian) call(ctx context.Context, path, token string, body, out any)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	// A connection keeps the certificate it was opened with. Kept open from one
+	// sign-in to the next, it would show the server one that has been renewed
+	// since, and go on doing so once that has expired.
+	req.Close = c.clientCert != nil
 	req.Header.Set("Content-Type", "application/json")
 	// An agent in front of the server may ask for it, against forged requests.
 	req.Header.Set("X-Vault-Request", "true")

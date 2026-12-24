@@ -514,10 +514,11 @@ func run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	for _, msg := range badgeWarnings(badges) {
+	warnings, err := badges.Check(cmd.Context())
+	for _, msg := range append(badgeWarnings(badges), warnings...) {
 		logger.Warn(msg)
 	}
-	if err := badges.Check(cmd.Context()); err != nil {
+	if err != nil {
 		return err
 	}
 	// Deferred before the storage's and the seals' own, so it runs after them:
@@ -1035,11 +1036,12 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 			fmt.Fprintf(out, "error: %v\n", e)
 		}
 	} else {
-		for _, msg := range badgeWarnings(badges) {
+		warnings, err := badges.Check(context.Background())
+		for _, msg := range append(badgeWarnings(badges), warnings...) {
 			fmt.Fprintf(out, "warning: %s\n", msg)
 		}
 		// What a custodian signs in with is on the server, not in CI.
-		if err := badges.Check(context.Background()); err != nil {
+		if err != nil {
 			for _, e := range joinedErrors(err) {
 				fmt.Fprintf(out, "warning: %v; it is checked again at start\n", e)
 			}

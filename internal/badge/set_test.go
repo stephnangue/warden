@@ -24,16 +24,19 @@ func (f fakeType) NewCustodian(attrs map[string]string, _ Options) (Custodian, e
 	if attrs["address"] == "bad" {
 		return nil, errors.New("address: not a URL")
 	}
-	return fakeCustodian{checkErr: attrs["check"]}, nil
+	return fakeCustodian{checkErr: attrs["check"], warning: attrs["warn"]}, nil
 }
 
-type fakeCustodian struct{ checkErr string }
+type fakeCustodian struct{ checkErr, warning string }
 
-func (f fakeCustodian) Check(context.Context) error {
-	if f.checkErr != "" {
-		return errors.New(f.checkErr)
+func (f fakeCustodian) Check(context.Context) (warnings []string, err error) {
+	if f.warning != "" {
+		warnings = append(warnings, f.warning)
 	}
-	return nil
+	if f.checkErr != "" {
+		err = errors.New(f.checkErr)
+	}
+	return warnings, err
 }
 
 func (f fakeCustodian) NewBadge(typ Type, name string, attrs map[string]string) (Badge, error) {
@@ -230,15 +233,20 @@ func TestSet_Check(t *testing.T) {
 	blocks := []config.CustodianBlock{custodianBlock(1, "vault"), custodianBlock(3, "other")}
 	s, err := NewSet(blocks, nil, fakeTypes, Options{})
 	require.NoError(t, err)
-	require.NoError(t, s.Check(t.Context()))
+	warnings, err := s.Check(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
 
 	for i := range blocks {
 		blocks[i].Attrs = map[string]string{"check": fmt.Sprintf("no token file %d", i)}
 	}
+	blocks[1].Attrs["warn"] = "its key lives long"
 	s, err = NewSet(blocks, nil, fakeTypes, Options{})
 	require.NoError(t, err)
-	assert.EqualError(t, s.Check(t.Context()),
+	warnings, err = s.Check(t.Context())
+	assert.EqualError(t, err,
 		"warden.hcl:1,1-1: custodian \"vault\": no token file 0\nwarden.hcl:3,1-1: custodian \"other\": no token file 1")
+	assert.Equal(t, []string{`warden.hcl:3,1-1: custodian "other": its key lives long`}, warnings)
 }
 
 func TestSet_Forget(t *testing.T) {

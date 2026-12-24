@@ -884,7 +884,9 @@ func (c testCustodian) Issues() []badge.Type { return []badge.Type{badge.TypeTok
 func (c testCustodian) NewCustodian(map[string]string, badge.Options) (badge.Custodian, error) {
 	return c, nil
 }
-func (c testCustodian) Check(context.Context) error { return c.checkErr }
+func (c testCustodian) Check(context.Context) ([]string, error) {
+	return []string{"its key lives long"}, c.checkErr
+}
 func (c testCustodian) NewBadge(typ badge.Type, name string, _ map[string]string) (badge.Badge, error) {
 	return testBadge{typ: typ, name: name}, nil
 }
@@ -938,6 +940,7 @@ func TestValidateConfig_Custodians(t *testing.T) {
 	require.NoError(t, err, "CI holds no token file")
 	assert.Contains(t, out, `custodian "test": badge "token" "warden-seal": nothing names it`)
 	assert.Contains(t, out, `custodian "test": token_file: no such file; it is checked again at start`)
+	assert.Contains(t, out, `custodian "test": its key lives long`)
 	assert.Equal(t, 0, strings.Count(out, "error: "))
 
 	// The vault type is registered.

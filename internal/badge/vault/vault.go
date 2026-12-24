@@ -43,25 +43,42 @@ type CustodianType struct{}
 // Issues implements badge.CustodianType.
 func (CustodianType) Issues() []badge.Type { return []badge.Type{badge.TypeToken} }
 
-// authTokenFile is the auth_method that signs in with a token file.
-const authTokenFile = "token_file"
-
-// The attributes of the custodian block, by how they are needed.
-var (
-	requiredAttrs = []string{"address", "audience", "auth_mount", "token_file"}
-	optionalAttrs = []string{"namespace", "tls_ca_cert", "tls_server_name"}
+// The values of auth_method: what the server signs in with.
+const (
+	// authTokenFile is a signed token in a file, for the server's kubernetes
+	// and jwt auth methods.
+	authTokenFile = "token_file"
+	// authClientCert is the client certificate of the connection, for its cert
+	// auth method.
+	authClientCert = "client_cert"
 )
+
+// methodAttrs are the attributes of the custodian block under each
+// auth_method, by how they are needed. A client certificate is a setting of
+// the connection: with a token file, it is for a listener that demands one.
+var methodAttrs = map[string]struct{ required, optional []string }{
+	authTokenFile: {
+		required: []string{"auth_method", "address", "auth_mount", "audience", "token_file"},
+		optional: []string{"namespace", "tls_ca_cert", "tls_client_cert", "tls_client_key", "tls_server_name"},
+	},
+	authClientCert: {
+		required: []string{"auth_method", "address", "auth_mount", "tls_client_cert", "tls_client_key"},
+		optional: []string{"namespace", "tls_ca_cert", "tls_server_name"},
+	},
+}
 
 // NewCustodian implements badge.CustodianType.
 func (CustodianType) NewCustodian(attrs map[string]string, opts badge.Options) (badge.Custodian, error) {
-	switch method := attrs["auth_method"]; method {
-	case authTokenFile:
-	case "":
-		return nil, fmt.Errorf("auth_method is required; this release has: %s", authTokenFile)
-	default:
-		return nil, fmt.Errorf("unknown auth_method %q; this release has: %s", method, authTokenFile)
+	method := attrs["auth_method"]
+	takes, ok := methodAttrs[method]
+	if !ok {
+		methods := strings.Join(slices.Sorted(maps.Keys(methodAttrs)), ", ")
+		if method == "" {
+			return nil, fmt.Errorf("auth_method is required; this release has: %s", methods)
+		}
+		return nil, fmt.Errorf("unknown auth_method %q; this release has: %s", method, methods)
 	}
-	if err := checkAttrs(attrs, "a custodian with auth_method "+authTokenFile, append([]string{"auth_method"}, requiredAttrs...), optionalAttrs); err != nil {
+	if err := checkAttrs(attrs, "a custodian with auth_method "+method, takes.required, takes.optional); err != nil {
 		return nil, err
 	}
 
@@ -74,8 +91,15 @@ func (CustodianType) NewCustodian(attrs map[string]string, opts badge.Options) (
 	if c.address, err = parseAddress(attrs["address"]); err != nil {
 		return nil, err
 	}
-	if c.address.Scheme != "https" && (c.caFile != "" || c.serverName != "") {
-		return nil, errors.New("tls_ca_cert and tls_server_name need an https address")
+	if c.address.Scheme != "https" {
+		for _, name := range slices.Sorted(maps.Keys(attrs)) {
+			if strings.HasPrefix(name, "tls_") && attrs[name] != "" {
+				return nil, fmt.Errorf("%s needs an https address", name)
+			}
+		}
+	}
+	if c.clientCert, err = newClientCert(attrs["tls_client_cert"], attrs["tls_client_key"]); err != nil {
+		return nil, err
 	}
 	if c.caFile != "" && !filepath.IsAbs(c.caFile) {
 		return nil, errors.New("tls_ca_cert: not an absolute path")
@@ -91,8 +115,10 @@ func (CustodianType) NewCustodian(attrs map[string]string, opts badge.Options) (
 			return nil, err
 		}
 	}
-	if c.tokenFile, err = badge.NewTokenFile(attrs["token_file"], attrs["audience"]); err != nil {
-		return nil, err
+	if method == authTokenFile {
+		if c.tokenFile, err = badge.NewTokenFile(attrs["token_file"], attrs["audience"]); err != nil {
+			return nil, err
+		}
 	}
 	return c, nil
 }
@@ -173,7 +199,8 @@ type custodian struct {
 	namespace  string
 	caFile     string
 	serverName string
-	tokenFile  *badge.TokenFile
+	clientCert *clientCert      // nil for none
+	tokenFile  *badge.TokenFile // nil when the certificate is the proof
 
 	mu   sync.Mutex
 	conn *connection // nil until the CA file is read
@@ -185,13 +212,44 @@ type connection struct {
 	http *http.Client
 }
 
-// Check implements badge.Custodian: the CA bundle and the token file.
-func (c *custodian) Check(context.Context) error {
+// Check implements badge.Custodian: the CA bundle, the client certificate and
+// the token file.
+func (c *custodian) Check(context.Context) (warnings []string, err error) {
 	if _, err := c.connect(); err != nil {
-		return err
+		return nil, err
 	}
-	_, err := c.readToken()
-	return err
+	if c.clientCert != nil {
+		if warnings, err = c.clientCert.check(); err != nil {
+			return nil, err
+		}
+	}
+	if c.tokenFile != nil {
+		if _, err := c.readToken(); err != nil {
+			return nil, err
+		}
+	}
+	return warnings, nil
+}
+
+// proof returns the body of a sign-in as role: the token the file holds now,
+// or the role alone when the connection's certificate is the proof.
+func (c *custodian) proof(role string) (map[string]string, error) {
+	if c.tokenFile == nil {
+		return map[string]string{"name": role}, nil
+	}
+	token, err := c.readToken()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"role": role, "jwt": token}, nil
+}
+
+// refusedHint is what to look at when the server refuses a sign-in as role.
+func (c *custodian) refusedHint(role string) string {
+	if c.tokenFile == nil {
+		return fmt.Sprintf("check that auth_mount is right, that its role %q accepts this certificate, and that nothing in between ends the TLS connection", role)
+	}
+	return fmt.Sprintf("check that auth_mount is right, and that its role %q accepts this token's issuer, subject and audience", role)
 }
 
 // readToken reads the token file. A token of the server's own is what an
@@ -212,10 +270,16 @@ func (c *custodian) connect() (*connection, error) {
 	if c.conn != nil {
 		return c.conn, nil
 	}
+	// No session cache: a session resumed keeps the client certificate it began
+	// with, past its renewal.
 	conf := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		ServerName:         c.serverName,
-		ClientSessionCache: tls.NewLRUClientSessionCache(0),
+		MinVersion: tls.VersionTLS12,
+		ServerName: c.serverName,
+	}
+	if c.clientCert != nil {
+		conf.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return c.clientCert.read()
+		}
 	}
 	if c.caFile != "" {
 		pem, err := config.ReadBoundedFile(c.caFile, maxCAFile)
