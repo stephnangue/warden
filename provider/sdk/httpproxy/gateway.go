@@ -91,15 +91,7 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 		status, err = b.spec.RefuseRequest(req, providerURL, state)
 	}
 	if err != nil {
-		if status < 400 || status > 599 {
-			status = http.StatusBadRequest
-		}
-		if !b.writeGatewayFailure(req.ResponseWriter, req.HTTPRequest, &logical.GatewayFailure{
-			Class: logical.ClassifyGatewayFailure(status, err), Status: status, Err: err,
-			RequestID: req.RequestID,
-		}) {
-			http.Error(req.ResponseWriter, err.Error(), status)
-		}
+		b.writeRefusal(req, status, err)
 		return
 	}
 
@@ -124,6 +116,16 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 		maxBody = framework.DefaultMaxBodySize
 	}
 	req.HTTPRequest.Body = http.MaxBytesReader(req.ResponseWriter, req.HTTPRequest.Body, maxBody)
+
+	// A spec that checks forms has every multipart body read here, whole and
+	// under the cap just set, and forwards the form written from the parts it
+	// read. A dispatch that bypasses body parsing keeps its body unread.
+	if b.spec.CheckForm != nil && !dispatch.BypassBodyParsing && hasMultipartLabel(req.HTTPRequest.Header) {
+		if status, err := b.readForm(req, state, maxBody); err != nil {
+			b.writeRefusal(req, status, err)
+			return
+		}
+	}
 
 	// Extract credentials using provider-specific extractor.
 	// Skip on stream-unauthenticated requests: core skipped credential
@@ -255,6 +257,20 @@ func (b *proxyBackend) writeInternalFailure(req *logical.Request) {
 		RequestID: req.RequestID,
 	}) {
 		http.Error(req.ResponseWriter, "Internal server error", http.StatusInternalServerError)
+	}
+}
+
+// writeRefusal answers a request the gateway will not forward, rendered when
+// the spec renders its errors. A status outside 400-599 is answered as 400.
+func (b *proxyBackend) writeRefusal(req *logical.Request, status int, err error) {
+	if status < 400 || status > 599 {
+		status = http.StatusBadRequest
+	}
+	if !b.writeGatewayFailure(req.ResponseWriter, req.HTTPRequest, &logical.GatewayFailure{
+		Class: logical.ClassifyGatewayFailure(status, err), Status: status, Err: err,
+		RequestID: req.RequestID,
+	}) {
+		http.Error(req.ResponseWriter, err.Error(), status)
 	}
 }
 

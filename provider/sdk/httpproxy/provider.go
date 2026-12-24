@@ -193,6 +193,26 @@ type ProviderSpec struct {
 	// Neither is written.
 	RefuseRequest func(req *logical.Request, providerURL string, state map[string]any) (int, error)
 
+	// CheckForm optionally checks the parts of a multipart/form-data body, and
+	// makes the gateway forward the form it read. When set, the gateway reads
+	// such a body whole, under the body cap, into a Form; refuses a body it does
+	// not read, and any other multipart type; calls CheckForm; and forwards a
+	// form written from the parts, under a new boundary. A non-nil error refuses
+	// the request with the status returned, as for RefuseRequest.
+	//
+	// It runs after RefuseRequest, on a request RefuseRequest let through, and
+	// before any credential is extracted, also for a request passed through
+	// unauthenticated. It does not run on a dispatch with BypassBodyParsing,
+	// whose body is forwarded unread, nor on a request without a body.
+	//
+	// The body is held in memory until the request ends: one buffer of its size,
+	// part contents forwarded from it without a copy. A request that is not
+	// multipart pays one header check and no allocation. The rules of
+	// ResolveUpstream apply: cheap, state read and never mutated. The form and
+	// its contents are read only, and not kept after the call. A spec with a
+	// Content-Type in DefaultHeaders cannot set it.
+	CheckForm func(req *logical.Request, form *Form, state map[string]any) (int, error)
+
 	// PreserveEscapedPath opts a request into forwarding the client's own
 	// escaping of the path after the gateway segment (a "%2F" inside an
 	// identifier), when it decodes to exactly the path the request was
@@ -364,6 +384,15 @@ func ValidateSpec(spec *ProviderSpec) error {
 	}
 	if spec.RewriteHeadersOnly && (spec.RewriteResponse == nil || spec.ModifyResponse == nil) {
 		return fmt.Errorf("provider spec RewriteHeadersOnly needs RewriteResponse and ModifyResponse")
+	}
+	// DefaultHeaders would replace the Content-Type of the form the gateway
+	// wrote, and its boundary with it.
+	if spec.CheckForm != nil {
+		for name := range spec.DefaultHeaders {
+			if strings.EqualFold(name, "Content-Type") {
+				return fmt.Errorf("provider spec CheckForm cannot be set with a Content-Type in DefaultHeaders")
+			}
+		}
 	}
 	return nil
 }
