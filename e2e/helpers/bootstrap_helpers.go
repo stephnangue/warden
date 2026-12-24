@@ -45,7 +45,8 @@ var BootstrapPorts = []int{8600, 8610, 8620}
 // proves the client's key.
 func BootstrapDirectPort(port int) int { return port + 2 }
 
-const bootstrapDatabase = "warden_bootstrap"
+// BootstrapDatabase is the bootstrap cluster's database on the suite's server.
+const BootstrapDatabase = "warden_bootstrap"
 
 // BootstrapAuth is an auth block of a bootstrap block.
 type BootstrapAuth struct {
@@ -149,11 +150,12 @@ func hclValue(v any) string {
 
 // BootstrapCluster is the bootstrap cluster of one test.
 type BootstrapCluster struct {
-	t      *testing.T
-	dir    string
-	blocks [3]*BootstrapBlock
-	procs  [3]*exec.Cmd
-	exited [3]chan struct{}
+	t       *testing.T
+	dir     string
+	storage string
+	blocks  [3]*BootstrapBlock
+	procs   [3]*exec.Cmd
+	exited  [3]chan struct{}
 }
 
 // NewBootstrapCluster prepares a bootstrap cluster on an empty database, each
@@ -169,8 +171,11 @@ func NewBootstrapCluster(t *testing.T, block *BootstrapBlock) *BootstrapCluster 
 			t.Fatalf("port %d answers already (health %d): a bootstrap node of an earlier run is still up; stop it first", port, status)
 		}
 	}
-	c := &BootstrapCluster{t: t, dir: t.TempDir()}
-	bootstrapSQL(t, "DROP DATABASE IF EXISTS "+bootstrapDatabase+" WITH (FORCE)", "CREATE DATABASE "+bootstrapDatabase)
+	c := &BootstrapCluster{t: t, dir: t.TempDir(), storage: fmt.Sprintf(`storage "postgres" {
+  connection_url = "%s"
+  ha_enabled     = "true"
+}`, PostgresURL(BootstrapDatabase))}
+	bootstrapSQL(t, "DROP DATABASE IF EXISTS "+BootstrapDatabase+" WITH (FORCE)", "CREATE DATABASE "+BootstrapDatabase)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
@@ -187,7 +192,7 @@ func NewBootstrapCluster(t *testing.T, block *BootstrapBlock) *BootstrapCluster 
 				t.Logf("node %d log (tail):\n%s", n, tail(c.Log(n), 60))
 			}
 		}
-		bootstrapSQL(t, "DROP DATABASE IF EXISTS "+bootstrapDatabase+" WITH (FORCE)")
+		bootstrapSQL(t, "DROP DATABASE IF EXISTS "+BootstrapDatabase+" WITH (FORCE)")
 	})
 	return c
 }
@@ -222,6 +227,10 @@ func (c *BootstrapCluster) Node(port int) int {
 // SetBlock makes block node n's bootstrap block from its next start.
 func (c *BootstrapCluster) SetBlock(n int, block *BootstrapBlock) { c.blocks[n-1] = block }
 
+// SetStorage makes blocks every node's storage block, and whatever goes with
+// it, from its next start. It must be on BootstrapDatabase.
+func (c *BootstrapCluster) SetStorage(blocks string) { c.storage = blocks }
+
 // ConfigPath is the file node n's config is written to.
 func (c *BootstrapCluster) ConfigPath(n int) string {
 	return filepath.Join(c.dir, fmt.Sprintf("node%d.hcl", n))
@@ -246,10 +255,7 @@ seal "static" {
   current_key    = %s
 }
 
-storage "postgres" {
-  connection_url = "postgres://warden:wardenpassword@localhost:5433/%s?sslmode=disable"
-  ha_enabled     = "true"
-}
+%s
 
 listener "tcp" {
   address                          = "127.0.0.1:%[1]d"
@@ -273,7 +279,7 @@ audit "file" "default" {
   options = { file_path = %[8]q }
 }
 
-%[9]s`, port, port+1, strconv.Quote("file://"+filepath.Join(c.dir, "seal.key")), bootstrapDatabase,
+%[9]s`, port, port+1, strconv.Quote("file://"+filepath.Join(c.dir, "seal.key")), c.storage,
 		filepath.Join(certs, "server.crt"), filepath.Join(certs, "server.key"), filepath.Join(certs, "client-ca.crt"),
 		c.AuditPath(n), c.blocks[n-1].HCL(), BootstrapDirectPort(port))
 	require.NoError(c.t, os.WriteFile(c.ConfigPath(n), []byte(cfg), 0o600))

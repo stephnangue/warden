@@ -33,6 +33,7 @@ import (
 	"github.com/stephnangue/warden/internal/badge"
 	log "github.com/stephnangue/warden/logger"
 	wardenlogical "github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/physical"
 )
 
 // The storage backend is built with connection_url resolved when it is a
@@ -41,9 +42,10 @@ import (
 // connection, even when WARDEN_PG_CONNECTION_URL would override the field.
 func TestBuildStorage_ConnectionURLReference(t *testing.T) {
 	var got []map[string]string
-	storageBackends["capture"] = func(conf map[string]string, logger hclog.Logger) (phy.Backend, error) {
+	storageBackends["capture"] = func(conf map[string]string, logger hclog.Logger, opts physical.Options) (phy.Backend, error) {
+		assert.Nil(t, opts.Login, "the storage names no badge")
 		got = append(got, conf)
-		return storageBackends["inmem"](nil, logger)
+		return storageBackends["inmem"](nil, logger, opts)
 	}
 	t.Cleanup(func() { delete(storageBackends, "capture") })
 	logger := buildGatedLogger(&config.Config{})
@@ -51,19 +53,19 @@ func TestBuildStorage_ConnectionURLReference(t *testing.T) {
 
 	t.Setenv("WARDEN_TEST_PG_URL", "postgres://u:pw@db:5432/warden\n")
 	conf.Storage.ConnectionUrl = "env://WARDEN_TEST_PG_URL"
-	_, err := buildStorage(conf, logger)
+	_, err := buildStorage(conf, nil, logger)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "postgres://u:pw@db:5432/warden", got[0]["connection_url"])
 
 	conf.Storage.ConnectionUrl = "host=db user=u password=p%w:x dbname=warden"
-	_, err = buildStorage(conf, logger)
+	_, err = buildStorage(conf, nil, logger)
 	require.NoError(t, err)
 	assert.Equal(t, "host=db user=u password=p%w:x dbname=warden", got[1]["connection_url"], "byte for byte")
 
 	t.Setenv("WARDEN_PG_CONNECTION_URL", "postgres://override")
 	conf.Storage.ConnectionUrl = "env://WARDEN_TEST_PG_UNSET"
-	_, err = buildStorage(conf, logger)
+	_, err = buildStorage(conf, nil, logger)
 	require.Error(t, err)
 	assert.Equal(t, "storage.connection_url: env WARDEN_TEST_PG_UNSET: not set", err.Error())
 	assert.Len(t, got, 2, "the backend is not built")
@@ -72,17 +74,17 @@ func TestBuildStorage_ConnectionURLReference(t *testing.T) {
 // The core can't load its mounts without transactions, so a storage that has
 // none is refused when it is built. Both in-memory types have them.
 func TestBuildStorage_RequiresTransactions(t *testing.T) {
-	storageBackends["plain"] = func(_ map[string]string, logger hclog.Logger) (phy.Backend, error) {
-		return storageBackends["inmem"](map[string]string{"disable_transactions": "true"}, logger)
+	storageBackends["plain"] = func(_ map[string]string, logger hclog.Logger, opts physical.Options) (phy.Backend, error) {
+		return storageBackends["inmem"](map[string]string{"disable_transactions": "true"}, logger, opts)
 	}
 	t.Cleanup(func() { delete(storageBackends, "plain") })
 	logger := buildGatedLogger(&config.Config{})
 
-	_, err := buildStorage(&config.Config{Storage: &config.StorageBlock{Type: "plain"}}, logger)
+	_, err := buildStorage(&config.Config{Storage: &config.StorageBlock{Type: "plain"}}, nil, logger)
 	require.EqualError(t, err, "storage of type plain does not support transactions")
 
 	for _, storageType := range []string{"inmem", "inmem_ha"} {
-		storage, err := buildStorage(&config.Config{Storage: &config.StorageBlock{Type: storageType}}, logger)
+		storage, err := buildStorage(&config.Config{Storage: &config.StorageBlock{Type: storageType}}, nil, logger)
 		require.NoError(t, err, storageType)
 		ha, ok := storage.(phy.HABackend)
 		assert.Equal(t, storageType == "inmem_ha", ok && ha.HAEnabled(), storageType)
@@ -96,7 +98,7 @@ func TestBuildStorage_PebbleDB(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	build := func(block config.StorageBlock) (phy.Backend, error) {
 		block.Type = "pebbledb"
-		return buildStorage(&config.Config{Storage: &block}, logger)
+		return buildStorage(&config.Config{Storage: &block}, nil, logger)
 	}
 
 	for want, block := range map[string]config.StorageBlock{
@@ -876,11 +878,14 @@ func TestPreflight_ValidateConfig(t *testing.T) {
 	assert.Contains(t, out.String(), `warning: signer "transit": token: env PF_SIGNER_NOT_IN_CI: not set; it is resolved at start`)
 }
 
-// testCustodian is a custodian type that issues token badges, and whose local
-// checks fail with checkErr when it is set.
+// testCustodian is a custodian type that issues token and database badges, and
+// whose local checks fail with checkErr when it is set.
 type testCustodian struct{ checkErr error }
 
-func (c testCustodian) Issues() []badge.Type { return []badge.Type{badge.TypeToken} }
+func (c testCustodian) Issues() []badge.Type {
+	return []badge.Type{badge.TypeToken, badge.TypeDatabase}
+}
+func (c testCustodian) Describe() string { return "https://vault.example.com" }
 func (c testCustodian) NewCustodian(map[string]string, badge.Options) (badge.Custodian, error) {
 	return c, nil
 }
@@ -891,16 +896,140 @@ func (c testCustodian) NewBadge(typ badge.Type, name string, _ map[string]string
 	return testBadge{typ: typ, name: name}, nil
 }
 
-// testBadge has the methods of a token badge, which no test calls.
+// testBadge has the methods of a token badge, which no test calls, and those
+// of a database badge.
 type testBadge struct {
 	badge.TokenSession
 	typ  badge.Type
 	name string
 }
 
-func (b testBadge) Type() badge.Type { return b.typ }
-func (b testBadge) Name() string     { return b.name }
-func (b testBadge) Forget()          {}
+func (b testBadge) Type() badge.Type                         { return b.typ }
+func (b testBadge) Name() string                             { return b.name }
+func (b testBadge) Describe() string                         { return "auth role: " + b.name }
+func (b testBadge) SignIn(context.Context) ([]string, error) { return nil, nil }
+func (b testBadge) Forget()                                  {}
+
+func (b testBadge) Login(context.Context) (badge.Login, error) {
+	return badge.Login{User: b.name, Password: "pw-1"}, nil
+}
+
+func (b testBadge) LoginRefused(_ context.Context, refused badge.Login) (badge.Login, error) {
+	return badge.Login{User: refused.User, Password: "after " + refused.Password}, nil
+}
+
+// loadStorage loads a config with that storage block and custodian "test",
+// which holds a database badge and a token badge.
+func loadStorage(t *testing.T, storage string) *config.Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "warden.hcl")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(preflightBase, `storage "inmem" {}`, storage, 1)+`
+seal "static" {
+  current_key_id = "k1"
+  current_key    = "file:///k"
+}
+custodian "test" {
+  badge "database" "warden-storage" {}
+  badge "token" "warden-seal" {}
+}
+`), 0o600))
+	conf, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	return conf
+}
+
+// The storage signs in with the badge it names: the backend is given its
+// logins, and never the badge's name.
+func TestBuildStorage_Badge(t *testing.T) {
+	savedTypes, savedPostgres := custodianTypes, storageBackends["postgres"]
+	t.Cleanup(func() { custodianTypes, storageBackends["postgres"] = savedTypes, savedPostgres })
+	custodianTypes = map[string]badge.CustodianType{"test": testCustodian{}}
+	var got physical.Options
+	storageBackends["postgres"] = func(conf map[string]string, logger hclog.Logger, opts physical.Options) (phy.Backend, error) {
+		got = opts
+		assert.NotContains(t, conf, "badge")
+		return storageBackends["inmem"](nil, logger, opts)
+	}
+
+	conf := loadStorage(t, `storage "postgres" {
+  badge          = "warden-storage"
+  connection_url = "postgres://db.example.com/warden"
+}`)
+	logger := buildGatedLogger(conf)
+	badges, err := buildBadges(conf, logger)
+	require.NoError(t, err)
+	_, err = buildStorage(conf, badges, logger)
+	require.NoError(t, err)
+	require.NotNil(t, got.Login)
+	login, err := got.Login(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, physical.Login{User: "warden-storage", Password: "pw-1"}, login)
+	login, err = got.Login(t.Context(), &login)
+	require.NoError(t, err)
+	assert.Equal(t, physical.Login{User: "warden-storage", Password: "after pw-1"}, login)
+
+	info := map[string]string{}
+	keys := badgeInfo(badges, info)
+	assert.Equal(t, []string{"custodian test", "custodian test badge 1", "custodian test badge 2"}, keys)
+	assert.Equal(t, map[string]string{
+		"custodian test":         "https://vault.example.com",
+		"custodian test badge 1": `database "warden-storage" (auth role: warden-storage, used by: storage "postgres")`,
+		"custodian test badge 2": `token "warden-seal" (auth role: warden-seal, used by: nothing in this config)`,
+	}, info)
+}
+
+// -validate-config checks the badge a storage names, and that its URL leaves
+// the password to it.
+func TestValidateConfig_StorageBadge(t *testing.T) {
+	saved := custodianTypes
+	t.Cleanup(func() { custodianTypes = saved })
+	custodianTypes = map[string]badge.CustodianType{"test": testCustodian{}}
+	t.Setenv("PF_PG_URL", "postgres://warden:s3cret@db/warden")
+
+	for name, tc := range map[string]struct {
+		storage string
+		want    string // "" when it is valid
+	}{
+		"good": {`storage "postgres" {
+  badge                = "warden-storage"
+  connection_url       = "postgres://warden@db/warden"
+  max_idle_connections = 10
+}`, ""},
+		"no such badge":     {`storage "postgres" { badge = "nope" }`, `storage "postgres": no badge named "nope" in this server's config; declared: warden-seal, warden-storage`},
+		"a token badge":     {`storage "postgres" { badge = "warden-seal" }`, `storage "postgres": badge "warden-seal" is a token badge; this storage takes a database badge`},
+		"a storage without": {`storage "inmem" { badge = "warden-storage" }`, `storage "inmem" takes no badge`},
+		"a password": {`storage "postgres" {
+  badge          = "warden-storage"
+  connection_url = "postgres://warden:s3cret@db/warden"
+}`, `storage "postgres": connection_url holds a password, and the storage's badge gives it one; take it out of the URL`},
+		"a password behind a reference": {`storage "postgres" {
+  badge          = "warden-storage"
+  connection_url = "env://PF_PG_URL"
+}`, `storage "postgres": connection_url holds a password, and the storage's badge gives it one; take it out of the URL`},
+	} {
+		var out bytes.Buffer
+		err := validateConfig(loadStorage(t, tc.storage), &out)
+		assert.NotContains(t, out.String(), "s3cret", name)
+		if tc.want == "" {
+			require.NoError(t, err, "%s: %s", name, out.String())
+			assert.NotContains(t, out.String(), "max_idle_connections", name)
+			assert.NotContains(t, out.String(), "nothing names it", name)
+			continue
+		}
+		require.Error(t, err, name)
+		assert.Regexp(t, `error: \S+warden\.hcl:2,1-\d+: `+regexp.QuoteMeta(tc.want), out.String(), name)
+		assert.Equal(t, 1, strings.Count(out.String(), "error: "), "%s: %s", name, out.String())
+	}
+
+	// A small pool, and a badge no storage names, are warnings.
+	var out bytes.Buffer
+	require.NoError(t, validateConfig(loadStorage(t, `storage "postgres" { badge = "warden-storage" }`), &out))
+	assert.Contains(t, out.String(), `storage "postgres": max_idle_connections is not set, so 2 connections are kept open`)
+	out.Reset()
+	require.NoError(t, validateConfig(loadStorage(t, `storage "postgres" { connection_url = "postgres://warden:s3cret@db/warden" }`), &out))
+	assert.Contains(t, out.String(), `badge "database" "warden-storage": nothing names it`)
+	assert.NotContains(t, out.String(), "max_idle_connections")
+}
 
 // -validate-config checks the custodians and their badges: each finding is an
 // error of its own, and what is only on the server a warning.
@@ -1019,7 +1148,7 @@ func TestRunUnseal_InitializesWithABootstrapBlock(t *testing.T) {
 	access, _ := core.NewTestSeal(&core.TestSealOpts{Secret: []byte("bootstrap-test-seal")})
 	as, err := core.NewAutoSeal(access)
 	require.NoError(t, err)
-	phys, err := storageBackends["inmem"](nil, nil)
+	phys, err := storageBackends["inmem"](nil, nil, physical.Options{})
 	require.NoError(t, err)
 	logger, _ := log.NewGatedLogger(log.DefaultConfig(), log.GatedWriterConfig{})
 	c, err := core.NewCore(&core.CoreConfig{Physical: phys, Seal: as, Logger: logger, Bootstrap: &config.BootstrapBlock{}})

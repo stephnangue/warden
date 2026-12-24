@@ -288,13 +288,13 @@ func nextFailure[T any](last *failure, err error, now time.Time, current *entry[
 		f.streak = last.streak + 1
 		f.out = f.out || last.out
 	}
-	f.retryAt = now.Add(retryWait(f.streak))
+	f.retryAt = now.Add(RetryWait(f.streak))
 	return f
 }
 
-// retryWait is the wait after the streak-th failure in a row, up to a fifth
+// RetryWait is the wait after the streak-th failure in a row, up to a fifth
 // longer at random so that nodes that failed together don't retry together.
-func retryWait(streak int) time.Duration {
+func RetryWait(streak int) time.Duration {
 	wait := maxRetryWait
 	if shift := streak - 1; shift < 5 { // 1, 2, 4, 8 and 16 s
 		wait = minRetryWait << shift
