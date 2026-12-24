@@ -861,6 +861,109 @@ func TestParseRequestBody(t *testing.T) {
 		assert.Equal(t, "a;b", req.Data["channel"])
 	})
 
+	// An upstream may nest a query's or a form's fields by the brackets in their
+	// names, where req.Data keeps the names as sent.
+	forward := func(method, query, contentType, body string) (*logical.Request, error) {
+		httpReq := httptest.NewRequest(method, "/v1/gitlab/gateway/api/v4/projects?"+query, strings.NewReader(body))
+		if contentType != "" {
+			httpReq.Header.Set("Content-Type", contentType)
+		}
+		req := &logical.Request{HTTPRequest: httpReq}
+		return req, core.parseRequestBodyLimit(req, maxRequestBodySize, true)
+	}
+	const formType = "application/x-www-form-urlencoded"
+	badNames := map[string]string{
+		"a leading space":            "a=1& name=x",
+		"an escaped leading space":   "%20name=x",
+		"a bracket first":            "a=1&[name]=x",
+		"a closing bracket alone":    "name]=x",
+		"an open bracket at the end": "name[=x",
+		"an open bracket":            "name[a=x",
+		"text after a bracket":       "name[a]b=x",
+		"a bracket closed twice":     "name[a]]=x",
+		"a bracket in a bracket":     "name[[a]]=x",
+		"a list in a list":           "name[][]=x",
+		"too many keys":              "name" + strings.Repeat("[a]", maxFieldNesting+1) + "=x",
+	}
+
+	t.Run("forwarded request refuses a field name that isn't plain", func(t *testing.T) {
+		for name, fields := range badNames {
+			t.Run(name, func(t *testing.T) {
+				_, err := forward(http.MethodPost, "", formType, fields)
+				require.ErrorIs(t, err, errFieldName, "in a form")
+				// net/http reads no unescaped space in a request line.
+				fields = strings.ReplaceAll(fields, " ", "%20")
+				_, err = forward(http.MethodPost, fields, "application/json", `{"b": 1}`)
+				require.ErrorIs(t, err, errFieldName, "in the URL of a write")
+				_, err = forward(http.MethodGet, fields, "", "")
+				require.ErrorIs(t, err, errFieldName, "in the URL of a read")
+			})
+		}
+		assert.Contains(t, errFieldName.Error(), fmt.Sprintf("at most %d keys", maxFieldNesting))
+	})
+
+	t.Run("forwarded request refuses a field sent as a value and with keys", func(t *testing.T) {
+		for _, fields := range []string{
+			"labels[]=a&labels=b",
+			"labels=b&labels[]=a",
+			"data[a]=1&data=2",
+			"data[a][b]=1&data[a]=2",
+			"data[a][b][c]=1&data[a]=2",
+		} {
+			_, err := forward(http.MethodPost, "", formType, fields)
+			require.ErrorIs(t, err, errFieldTwice, fields)
+			_, err = forward(http.MethodGet, fields, "", "")
+			require.ErrorIs(t, err, errFieldTwice, fields)
+		}
+	})
+
+	t.Run("forwarded request refuses keys of one field in its URL and its body", func(t *testing.T) {
+		for _, tc := range []struct{ query, contentType, body string }{
+			{"data[a]=1", "application/json", `{"data": {"a": 2}}`},
+			{"data[a]=1", formType, "data[b]=2"},
+			{"data[a]=1", formType, "data=2"},
+			{"data=1", formType, "data[b]=2"},
+		} {
+			_, err := forward(http.MethodPost, tc.query, tc.contentType, tc.body)
+			require.ErrorIs(t, err, errFieldInURLAndBody, "%s with %s", tc.query, tc.body)
+		}
+	})
+
+	t.Run("forwarded request reads plain nested names", func(t *testing.T) {
+		deepest := "deep" + strings.Repeat("[a]", maxFieldNesting)
+		req, err := forward(http.MethodPost, "page[size]=5&match[]=m&filter[workspace][name]=w", formType,
+			"labels[]=a&labels[]=b&variables[][key]=k&position[new_line]=3&first name=n&"+deepest+"=d")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"page[size]":              "5",
+			"match[]":                 "m",
+			"filter[workspace][name]": "w",
+			"labels[]":                []string{"a", "b"},
+			"variables[][key]":        "k",
+			"position[new_line]":      "3",
+			"first name":              "n",
+			deepest:                   "d",
+		}, req.Data)
+
+		req, err = forward(http.MethodPost, "page[size]=5", "application/json", `{"data": {"a": 1}, "[x]": 2}`)
+		require.NoError(t, err, "a JSON key is taken as written")
+		assert.Equal(t, map[string]any{"page[size]": "5", "data": map[string]any{"a": 1.0}, "[x]": 2.0}, req.Data)
+	})
+
+	t.Run("request to Warden itself keeps its field names as sent", func(t *testing.T) {
+		for name, fields := range badNames {
+			httpReq := httptest.NewRequest(http.MethodPost, "/v1/test", strings.NewReader(fields))
+			httpReq.Header.Set("Content-Type", formType)
+			require.NoError(t, core.parseRequestBody(&logical.Request{HTTPRequest: httpReq}), name)
+		}
+	})
+
+	t.Run("checking field names allocates nothing", func(t *testing.T) {
+		req := &logical.Request{}
+		fields := url.Values{"page": {"2"}, "filter[workspace][name]": {"w"}, "labels[]": {"a"}}
+		assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = core.checkFieldNames(req, fields) }))
+	})
+
 	t.Run("request to Warden itself keeps what Go reads of its query string", func(t *testing.T) {
 		httpReq := httptest.NewRequest(http.MethodPost, "/v1/test?x=1;channel=a&page=2", strings.NewReader(`{"name": "n"}`))
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -2682,6 +2785,23 @@ func TestHandleNonLoginRequest_StreamingBodyParsing(t *testing.T) {
 		assert.Contains(t, resp.Error().Error(), "query string can't be read in full")
 	})
 
+	t.Run("streaming request with a field name that isn't plain is refused", func(t *testing.T) {
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/vault/gateway/v1/secret/data/mykey", strings.NewReader("key=a&[key]=b"))
+		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		httpReq.Header.Set("X-Vault-Token", "test-token")
+		req := &logical.Request{
+			Path:        "vault/gateway/v1/secret/data/mykey",
+			Operation:   logical.CreateOperation,
+			HTTPRequest: httpReq,
+		}
+
+		resp, _, _ := core.handleNonLoginRequest(ctx, req)
+		require.NotNil(t, resp)
+		require.Error(t, resp.Error())
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Error()))
+		assert.Contains(t, resp.Error().Error(), "field name Warden can't read for certain")
+	})
+
 	t.Run("streaming request to a backend that parses nothing is not checked", func(t *testing.T) {
 		noParse := &MountEntry{
 			Path: "noparse/", Type: "mcp", Class: mountClassProvider,
@@ -2689,7 +2809,7 @@ func TestHandleNonLoginRequest_StreamingBodyParsing(t *testing.T) {
 			NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace,
 		}
 		require.NoError(t, core.router.Mount("noparse/", &mockStreamBodyParserBackend{}, noParse, &mockBarrierView{prefix: "provider/noparse-uuid/"}))
-		httpReq := httptest.NewRequest(http.MethodPost, "/v1/noparse/gateway/x?x=1;version=2", strings.NewReader(`{"key": "value"}`))
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/noparse/gateway/x?x=1;version=2&[key]=a", strings.NewReader(`{"key": "value"}`))
 		httpReq.Header.Set("Content-Type", "application/json")
 		req := &logical.Request{
 			Path:        "noparse/gateway/x",
@@ -2702,6 +2822,7 @@ func TestHandleNonLoginRequest_StreamingBodyParsing(t *testing.T) {
 		assert.Empty(t, req.Data, "nothing from the URL reaches policy")
 		if resp != nil && resp.Error() != nil {
 			assert.NotContains(t, resp.Error().Error(), "query string")
+			assert.NotContains(t, resp.Error().Error(), "field name")
 		}
 	})
 }
