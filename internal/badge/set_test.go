@@ -1,0 +1,240 @@
+package badge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/stephnangue/warden/config"
+)
+
+// fakeType is a custodian type that issues the types in it.
+type fakeType []Type
+
+func (f fakeType) Issues() []Type { return f }
+
+func (f fakeType) NewCustodian(attrs map[string]string) (Custodian, error) {
+	if attrs["address"] == "bad" {
+		return nil, errors.New("address: not a URL")
+	}
+	return fakeCustodian{checkErr: attrs["check"]}, nil
+}
+
+type fakeCustodian struct{ checkErr string }
+
+func (f fakeCustodian) Check(context.Context) error {
+	if f.checkErr != "" {
+		return errors.New(f.checkErr)
+	}
+	return nil
+}
+
+func (f fakeCustodian) NewBadge(typ Type, name string, attrs map[string]string) (Badge, error) {
+	if attrs["auth_role"] == "" {
+		return nil, errors.New("auth_role is required")
+	}
+	return fakeBadge{typ: typ, name: name}, nil
+}
+
+type fakeBadge struct {
+	typ  Type
+	name string
+}
+
+func (f fakeBadge) Type() Type   { return f.typ }
+func (f fakeBadge) Name() string { return f.name }
+
+var (
+	fakeTypes = map[string]CustodianType{
+		"vault": fakeType{TypeToken, TypeDatabase, TypeKV},
+		"other": fakeType{TypeAWS},
+	}
+
+	storage   = Consumer{Kind: "storage", Type: "postgres", Takes: []Type{TypeDatabase}}
+	seal      = Consumer{Kind: "seal", Type: "transit", Takes: []Type{TypeToken}}
+	signer    = Consumer{Kind: "signer", Type: "transit", Takes: []Type{TypeToken}}
+	publisher = Consumer{Kind: "publisher", Type: "s3", Takes: []Type{TypeAWS, TypeKV}}
+)
+
+// at is the position of line in the config.
+func at(line int) hcl.Range {
+	pos := hcl.Pos{Line: line, Column: 1}
+	return hcl.Range{Filename: "warden.hcl", Start: pos, End: pos}
+}
+
+func badgeBlock(line int, typ Type, name string) config.BadgeBlock {
+	return config.BadgeBlock{Type: string(typ), Name: name, Attrs: map[string]string{"auth_role": name}, DefRange: at(line)}
+}
+
+func custodianBlock(line int, typ string, badges ...config.BadgeBlock) config.CustodianBlock {
+	return config.CustodianBlock{Type: typ, Badges: badges, DefRange: at(line)}
+}
+
+func use(line int, c Consumer, name string) Use {
+	return Use{Consumer: c, Badge: name, DefRange: at(line)}
+}
+
+// Each consumer gets the badge it names, and no other consumer does.
+func TestSet_Lookup(t *testing.T) {
+	blocks := []config.CustodianBlock{
+		custodianBlock(1, "vault",
+			badgeBlock(2, TypeDatabase, "warden-storage"),
+			badgeBlock(3, TypeToken, "warden-seal"),
+			badgeBlock(4, TypeKV, "warden-jwks")),
+		custodianBlock(6, "other", badgeBlock(7, TypeAWS, "warden-bucket")),
+	}
+	s, err := NewSet(blocks, []Use{use(10, storage, "warden-storage"), use(20, seal, "warden-seal")}, fakeTypes)
+	require.NoError(t, err)
+
+	b, err := s.Lookup("warden-storage", storage)
+	require.NoError(t, err)
+	assert.Equal(t, fakeBadge{typ: TypeDatabase, name: "warden-storage"}, b)
+	_, err = s.Lookup("warden-seal", seal)
+	require.NoError(t, err)
+
+	// A consumer outside the config may name a badge that no use names, of
+	// any type it takes, whichever custodian issues it.
+	for _, name := range []string{"warden-jwks", "warden-bucket"} {
+		b, err = s.Lookup(name, publisher)
+		require.NoError(t, err)
+		assert.Equal(t, name, b.Name())
+	}
+
+	for _, tc := range []struct {
+		name string
+		c    Consumer
+		want string
+	}{
+		{"nope", seal, `seal "transit": no badge named "nope" in this server's config; declared: warden-bucket, warden-jwks, warden-seal, warden-storage`},
+		{"warden-storage", publisher, `publisher "s3": badge "warden-storage" is a database badge; this publisher takes an aws or a kv badge`},
+		{"warden-seal", signer, `signer "transit": badge "warden-seal" is already named by seal "transit" at warden.hcl:20,1-1; a badge has one consumer`},
+	} {
+		b, err := s.Lookup(tc.name, tc.c)
+		assert.EqualError(t, err, tc.want)
+		assert.Nil(t, b)
+	}
+
+	// A consumer outside the config that takes a type the config's own do is
+	// still kept off a badge one of them names.
+	greedy := Consumer{Kind: "publisher", Type: "http", Takes: []Type{TypeToken}}
+	_, err = s.Lookup("warden-seal", greedy)
+	assert.ErrorContains(t, err, "a badge has one consumer")
+
+	s, err = NewSet(nil, nil, nil)
+	require.NoError(t, err)
+	_, err = s.Lookup("x", seal)
+	assert.EqualError(t, err, `seal "transit": no badge named "x" in this server's config; declared: none`)
+}
+
+// What is wrong in a custodian or a badge is an error that says where.
+func TestNewSet_Blocks(t *testing.T) {
+	noRole := badgeBlock(2, TypeToken, "x")
+	noRole.Attrs = nil
+	badAddress := custodianBlock(1, "vault")
+	badAddress.Attrs = map[string]string{"address": "bad"}
+	for name, tc := range map[string]struct {
+		block config.CustodianBlock
+		want  string
+	}{
+		"an unknown type":  {custodianBlock(1, "valut"), `warden.hcl:1,1-1: custodian "valut": unknown custodian type; this release has: other, vault`},
+		"a reserved type":  {custodianBlock(1, "gcp"), `warden.hcl:1,1-1: custodian "gcp": this custodian type is reserved for a later release; this release has: other, vault`},
+		"its attributes":   {badAddress, `warden.hcl:1,1-1: custodian "vault": address: not a URL`},
+		"an unknown badge": {custodianBlock(1, "vault", badgeBlock(2, "tokn", "x")), `warden.hcl:2,1-1: custodian "vault": badge "tokn" "x": unknown badge type; this custodian issues a token or a database or a kv badge`},
+		"a badge it doesn't issue": {custodianBlock(1, "vault", badgeBlock(2, TypeAWS, "x")),
+			`warden.hcl:2,1-1: custodian "vault": badge "aws" "x": this custodian issues no badge of that type; it issues a token or a database or a kv badge`},
+		"a badge's attributes": {custodianBlock(1, "vault", noRole), `warden.hcl:2,1-1: custodian "vault": badge "token" "x": auth_role is required`},
+	} {
+		s, err := NewSet([]config.CustodianBlock{tc.block}, nil, fakeTypes)
+		assert.EqualError(t, err, tc.want, name)
+		assert.Nil(t, s, name)
+	}
+
+	_, err := NewSet([]config.CustodianBlock{custodianBlock(1, "vault")}, nil, nil)
+	assert.ErrorContains(t, err, "unknown custodian type; this release has none")
+
+	// Every finding, in one pass; the uses wait for the badges to be right.
+	_, err = NewSet([]config.CustodianBlock{
+		custodianBlock(1, "vault", noRole, badgeBlock(3, TypeAWS, "y")),
+		custodianBlock(5, "gcp"),
+	}, []Use{use(9, seal, "x")}, fakeTypes)
+	var joined interface{ Unwrap() []error }
+	require.ErrorAs(t, err, &joined)
+	assert.Len(t, joined.Unwrap(), 3)
+}
+
+// Each use names a declared badge of a type its consumer takes, and a badge
+// has one consumer.
+func TestNewSet_Uses(t *testing.T) {
+	blocks := []config.CustodianBlock{custodianBlock(1, "vault",
+		badgeBlock(2, TypeToken, "warden-seal"),
+		badgeBlock(3, TypeDatabase, "warden-storage"))}
+
+	_, err := NewSet(blocks, []Use{
+		use(10, storage, "warden-seal"),
+		use(20, seal, "warden-seal"),
+		use(30, signer, "warden-seal"),
+		use(40, signer, "nope"),
+	}, fakeTypes)
+	assert.EqualError(t, err, `warden.hcl:10,1-1: storage "postgres": badge "warden-seal" is a token badge; this storage takes a database badge
+warden.hcl:30,1-1: signer "transit": badge "warden-seal" is already named by seal "transit" at warden.hcl:20,1-1; a badge has one consumer
+warden.hcl:40,1-1: signer "transit": no badge named "nope" in this server's config; declared: warden-seal, warden-storage`)
+
+	// The two seal blocks of a migration are one consumer.
+	_, err = NewSet(blocks, []Use{use(20, seal, "warden-seal"), use(25, seal, "warden-seal")}, fakeTypes)
+	require.NoError(t, err)
+}
+
+func TestSet_Warnings(t *testing.T) {
+	s, err := NewSet([]config.CustodianBlock{
+		custodianBlock(1, "vault",
+			badgeBlock(2, TypeToken, "warden-seal"),
+			badgeBlock(3, TypeToken, "warden-signer"),
+			badgeBlock(4, TypeKV, "warden-jwks")),
+		custodianBlock(6, "other"),
+	}, []Use{use(20, seal, "warden-seal")}, fakeTypes)
+	require.NoError(t, err)
+
+	unnamed := `warden.hcl:3,1-1: custodian "vault": badge "token" "warden-signer": nothing names it`
+	noBadge := `warden.hcl:6,1-1: custodian "other": it holds no badge, so nothing signs in through it`
+	assert.Equal(t, []string{unnamed, noBadge}, s.Warnings([]Type{TypeToken, TypeDatabase}),
+		"the kv badge may be named by a consumer the config doesn't show")
+	assert.Equal(t, []string{noBadge}, s.Warnings(nil))
+}
+
+func TestSet_Check(t *testing.T) {
+	blocks := []config.CustodianBlock{custodianBlock(1, "vault"), custodianBlock(3, "other")}
+	s, err := NewSet(blocks, nil, fakeTypes)
+	require.NoError(t, err)
+	require.NoError(t, s.Check(t.Context()))
+
+	for i := range blocks {
+		blocks[i].Attrs = map[string]string{"check": fmt.Sprintf("no token file %d", i)}
+	}
+	s, err = NewSet(blocks, nil, fakeTypes)
+	require.NoError(t, err)
+	assert.EqualError(t, s.Check(t.Context()),
+		"warden.hcl:1,1-1: custodian \"vault\": no token file 0\nwarden.hcl:3,1-1: custodian \"other\": no token file 1")
+}
+
+// The set hands out badges only: with a custodian, a consumer could make
+// itself any badge.
+func TestSet_HandsOutNoCustodian(t *testing.T) {
+	custodian := reflect.TypeFor[Custodian]()
+	set := reflect.TypeFor[*Set]()
+	for i := range set.NumMethod() {
+		m := set.Method(i)
+		for j := range m.Type.NumOut() {
+			out := m.Type.Out(j)
+			assert.False(t, out == custodian || out.Implements(custodian), "%s returns a custodian", m.Name)
+		}
+	}
+	for i := range set.Elem().NumField() {
+		assert.False(t, set.Elem().Field(i).IsExported(), set.Elem().Field(i).Name)
+	}
+}

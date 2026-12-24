@@ -39,6 +39,7 @@ import (
 	"github.com/stephnangue/warden/core"
 	wardenseal "github.com/stephnangue/warden/core/seal"
 	wardenhttp "github.com/stephnangue/warden/http"
+	"github.com/stephnangue/warden/internal/badge"
 	"github.com/stephnangue/warden/internal/configutil"
 	"github.com/stephnangue/warden/internal/playground"
 	"github.com/stephnangue/warden/listener"
@@ -262,6 +263,13 @@ Usage: warden server [options]
 		"pebbledb": physPebble.NewBackend,
 		"postgres": physPostgresql.NewPostgreSQLBackend,
 	}
+
+	// custodianTypes are the types a custodian block may have.
+	custodianTypes = map[string]badge.CustodianType{}
+
+	// badgeConsumers are the blocks of the config that may name a badge, as
+	// "<block>.<type>", and the badge types each takes.
+	badgeConsumers = map[string][]badge.Type{}
 )
 
 func init() {
@@ -496,6 +504,19 @@ func run(cmd *cobra.Command, args []string) error {
 	key := "environment variables"
 	info[key] = strings.Join(envVarKeys, ", ")
 	infoKeys = append(infoKeys, key)
+
+	// Before the seal and the storage, which sign in with a badge: a custodian
+	// that can't work stops the start before either is touched.
+	badges, err := buildBadges(conf)
+	if err != nil {
+		return err
+	}
+	for _, msg := range badgeWarnings(badges) {
+		logger.Warn(msg)
+	}
+	if err := badges.Check(cmd.Context()); err != nil {
+		return err
+	}
 
 	// The signer's token is read when a node becomes active, so a later edit
 	// of its file is picked up; it must resolve on every node at start, as
@@ -877,6 +898,31 @@ func buildGatedLogger(config *config.Config) *log.GatedLogger {
 	return gatedLogger
 }
 
+// buildBadges builds the custodians conf declares, and their badges. It does
+// no I/O: -validate-config calls it too.
+func buildBadges(conf *config.Config) (*badge.Set, error) {
+	// No block takes a badge yet, so there is no use to hand over.
+	return badge.NewSet(conf.Custodians, nil, custodianTypes)
+}
+
+// badgeWarnings returns the warnings of badges, given the badge types that
+// the config's own blocks take.
+func badgeWarnings(badges *badge.Set) []string {
+	var inConfig []badge.Type
+	for _, types := range badgeConsumers {
+		inConfig = append(inConfig, types...)
+	}
+	return badges.Warnings(inConfig)
+}
+
+// joinedErrors returns the errors that err joins, or err alone.
+func joinedErrors(err error) []error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return joined.Unwrap()
+	}
+	return []error{err}
+}
+
 // preflightBootstrap checks conf's bootstrap block against the registered
 // auth methods, the config's listeners and audit devices, and the seal.
 // validateOnly is -validate-config, where a reference that doesn't resolve is
@@ -956,9 +1002,9 @@ func effectiveSealType(seals []config.KMS, s config.KMS) string {
 	return s.Type
 }
 
-// validateConfig is -validate-config: it checks conf, the references of its
-// storage, seals and signer, and its bootstrap block, prints every finding
-// once, and fails on an error.
+// validateConfig is -validate-config: it checks conf, its custodians and their
+// badges, the references of its storage, seals and signer, and its bootstrap
+// block, prints every finding once, and fails on an error.
 // It builds nothing: no storage, no seal, no listener. A reference that
 // doesn't resolve here is a warning, as in the block: CI holds no secret.
 func validateConfig(conf *config.Config, out io.Writer) error {
@@ -974,6 +1020,23 @@ func validateConfig(conf *config.Config, out io.Writer) error {
 			fmt.Fprintf(out, "error: %v\n", err)
 		default:
 			fmt.Fprintf(out, "warning: %v; it is resolved at start\n", err)
+		}
+	}
+	badges, err := buildBadges(conf)
+	if err != nil {
+		for _, e := range joinedErrors(err) {
+			errs++
+			fmt.Fprintf(out, "error: %v\n", e)
+		}
+	} else {
+		for _, msg := range badgeWarnings(badges) {
+			fmt.Fprintf(out, "warning: %s\n", msg)
+		}
+		// What a custodian signs in with is on the server, not in CI.
+		if err := badges.Check(context.Background()); err != nil {
+			for _, e := range joinedErrors(err) {
+				fmt.Fprintf(out, "warning: %v; it is checked again at start\n", e)
+			}
 		}
 	}
 	if conf.Storage != nil {

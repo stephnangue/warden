@@ -33,6 +33,10 @@ type Config struct {
 	// decoded apart from the rest (decodeConfig), and strictly.
 	Bootstrap *BootstrapBlock
 
+	// Custodians are the custodian blocks, one of each type at most. They are
+	// decoded apart from the rest too, and strictly.
+	Custodians []CustodianBlock
+
 	// APIAddr is the address advertised to clients for API requests.
 	// In HA mode, standby nodes redirect clients to this address on the active node.
 	APIAddr string `hcl:"api_addr,optional"`
@@ -609,7 +613,8 @@ func LoadConfigWithLogger(configFile string, warner Warner) (*Config, error) {
 
 // LoadConfigDir reads every *.hcl file at the top level of dir in lexical
 // order (no recursion into subdirectories), merges them (later files
-// override earlier ones, slice/pointer blocks are replaced wholesale),
+// override earlier ones, slice/pointer blocks are replaced wholesale; a
+// second bootstrap block, or custodian of one type, is an error),
 // and returns a validated *Config. This lets operators split config
 // across multiple sources — e.g. a Kubernetes ConfigMap with non-secret
 // blocks plus a Secret containing the storage credentials and seal
@@ -713,6 +718,10 @@ const maxCacheMegabytes = 1 << 20
 // of LoadConfig so LoadConfigDir can validate the merged result once,
 // rather than validating each partial file independently.
 func validateConfig(config *Config) error {
+	if err := validateCustodians(config.Custodians); err != nil {
+		return err
+	}
+
 	// Validate rotation period bounds if set
 	var minDur, maxDur time.Duration
 	var err error

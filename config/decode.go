@@ -53,9 +53,12 @@ func decodeConfig(filename string, src []byte, warner Warner) (*Config, error) {
 		return nil, fmt.Errorf("internal: unexpected HCL body type %T", file.Body)
 	}
 
-	// The bootstrap block is decoded strictly, apart from the rest.
+	// The bootstrap and custodian blocks are decoded strictly, apart from the
+	// rest.
 	bootstrap, diags := takeBootstrap(body)
-	diags = append(diags, nearBootstrapDiags(body)...)
+	custodians, d := takeCustodians(body)
+	diags = append(diags, d...)
+	diags = append(diags, nearStrictBlockDiags(body)...)
 	if diags.HasErrors() {
 		return nil, diags
 	}
@@ -67,40 +70,65 @@ func decodeConfig(filename string, src []byte, warner Warner) (*Config, error) {
 		return nil, diags
 	}
 	cfg.Bootstrap = bootstrap
+	cfg.Custodians = custodians
 	return &cfg, nil
 }
 
-// nearBootstrapDiags refuses each unknown top-level block whose name is a
-// near-miss of "bootstrap", and each unknown top-level attribute named
-// bootstrap or a near-miss of it (bootstrap = { ... }), which pruneBody would
-// otherwise drop with only a warning.
-func nearBootstrapDiags(body *hclsyntax.Body) hcl.Diagnostics {
+// strictBlocks are the top-level blocks decoded strictly, by name, and how
+// each is written. Elsewhere an unknown block is dropped with a warning; one
+// of these dropped would leave a server without what the operator meant to
+// declare.
+var strictBlocks = map[string]string{
+	bootstrapBlockType: `bootstrap { ... }`,
+	custodianBlockType: `custodian "<type>" { ... }`,
+}
+
+// nearStrictBlock returns the strict block that name is, or is one or two
+// edits away from (bootstap, boostrap, Custodian), and "" for neither.
+func nearStrictBlock(name string) string {
+	for block := range strictBlocks {
+		if editDistance(name, block) <= 2 {
+			return block
+		}
+	}
+	return ""
+}
+
+// nearStrictBlockDiags refuses each unknown top-level block whose name is a
+// near-miss of a strict block's, and each unknown top-level attribute named as
+// one or a near-miss of it (bootstrap = { ... }), which pruneBody would
+// otherwise drop with only a warning. The strict blocks themselves are gone
+// from body by now.
+func nearStrictBlockDiags(body *hclsyntax.Body) hcl.Diagnostics {
 	var diags hcl.Diagnostics
 	known := make(map[string]bool, len(configSchema.Attributes))
 	for _, a := range configSchema.Attributes {
 		known[a.Name] = true
 	}
 	for _, name := range slices.Sorted(maps.Keys(body.Attributes)) {
-		if known[name] || (name != bootstrapBlockType && !nearBootstrap(name)) {
+		near := nearStrictBlock(name)
+		if known[name] || near == "" {
 			continue
 		}
 		diags = append(diags, &hcl.Diagnostic{
 			Severity: hcl.DiagError,
 			Summary:  fmt.Sprintf("Unknown attribute %q", name),
-			Detail: `Did you mean the block bootstrap { ... }, with no "="? An unknown attribute is dropped, ` +
-				`and a dropped bootstrap block would declare nothing.`,
+			Detail: fmt.Sprintf(`Did you mean the block %s, with no "="? An unknown attribute is dropped, `+
+				`and a dropped %s block would declare nothing.`, strictBlocks[near], near),
 			Subject: body.Attributes[name].SrcRange.Ptr(),
 		})
 	}
 	for _, blk := range body.Blocks {
-		if _, known := nestedSchemas[blk.Type]; known || !nearBootstrap(blk.Type) {
+		near := nearStrictBlock(blk.Type)
+		if _, known := nestedSchemas[blk.Type]; known || near == "" {
 			continue
 		}
 		diags = append(diags, &hcl.Diagnostic{
 			Severity: hcl.DiagError,
 			Summary:  fmt.Sprintf("Unknown block %q", blk.Type),
-			Detail:   `Did you mean "bootstrap"? An unknown block is dropped, and a dropped bootstrap block would declare nothing.`,
-			Subject:  blk.DefRange().Ptr(),
+			Detail: fmt.Sprintf(`Did you mean %q? An unknown block is dropped, and a dropped %s block would declare nothing.`,
+				near, near),
+			Subject: blk.DefRange().Ptr(),
 		})
 	}
 	return diags

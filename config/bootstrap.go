@@ -380,18 +380,10 @@ func stringList(v any) ([]string, bool) {
 func valueDiag(attr *hcl.Attribute, at, want string) *hcl.Diagnostic {
 	return &hcl.Diagnostic{
 		Severity: hcl.DiagError,
-		Summary:  "Invalid bootstrap value",
+		Summary:  "Invalid value",
 		Detail:   fmt.Sprintf("%s: want %s.", at, want),
 		Subject:  attr.Expr.Range().Ptr(),
 	}
-}
-
-// nearBootstrap reports whether name, an unknown top-level block, is one or
-// two edits away from "bootstrap" (bootstap, boostrap, Bootstrap). Elsewhere
-// an unknown block is dropped with a warning; a dropped bootstrap block would
-// leave a server that never applies what the operator meant to declare.
-func nearBootstrap(name string) bool {
-	return name != bootstrapBlockType && editDistance(name, bootstrapBlockType) <= 2
 }
 
 // editDistance is the Levenshtein distance between a and b, in bytes.
