@@ -1,5 +1,6 @@
-# On top of smoke-values.yaml: the storage and the seal sign in through a
-# custodian's badges, so no Secret holds a password, a token or a seal key.
+# On top of smoke-values.yaml: the storage, the seal and the OIDC issuer's
+# signer sign in through a custodian's badges, so no Secret holds a password, a
+# token or a seal key.
 # vault.yaml is the server, and vault-setup.sh gives it what the badges read.
 # smoke.sh sets the address, which names the server's namespace.
 
@@ -13,6 +14,9 @@ custodians:
       - type: token
         name: unseal
         authRole: warden-unseal
+      - type: token
+        name: signer
+        authRole: warden-signer
       - type: database
         name: storage
         authRole: warden-storage
@@ -32,3 +36,8 @@ seal:
   transit:
     badge: unseal
     keyName: warden-unseal
+
+signer:
+  type: transit
+  transit:
+    badge: signer

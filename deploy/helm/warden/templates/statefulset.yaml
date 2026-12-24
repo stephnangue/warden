@@ -160,6 +160,12 @@ spec:
               mountPath: /secrets/seal
               readOnly: true
             {{- end }}
+            {{- if include "warden.signerTokenInSecret" . }}
+            # The transit signer token, read the same way.
+            - name: signer-secret
+              mountPath: /secrets/signer
+              readOnly: true
+            {{- end }}
             {{- range $type, $custodian := include "warden.custodians" . | fromYaml }}
             {{- if include "warden.custodianVolume" $custodian }}
             # What the custodian signs in with, read again at each sign-in.
@@ -218,6 +224,15 @@ spec:
             items:
               - key: {{ .Values.seal.transit.tokenKey }}
                 path: {{ .Values.seal.transit.tokenKey }}
+        {{- end }}
+        {{- if include "warden.signerTokenInSecret" . }}
+        - name: signer-secret
+          secret:
+            secretName: {{ .Values.signer.transit.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.signer.transit.tokenKey | default "token" }}
+                path: {{ .Values.signer.transit.tokenKey | default "token" }}
         {{- end }}
         {{- range $type, $custodian := include "warden.custodians" . | fromYaml }}
         {{- with include "warden.custodianVolume" $custodian }}

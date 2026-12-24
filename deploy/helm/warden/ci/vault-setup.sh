@@ -5,6 +5,7 @@
 #   - a kubernetes auth method that takes the token of the ServiceAccount
 #     <service-account> of <warden-namespace>, issued for <audience>;
 #   - a transit key, and an auth role that can only encrypt and decrypt with it;
+#   - an auth role that can only make the OIDC issuer's keys and sign with them;
 #   - a static role that owns the password of the database user warden_storage,
 #     and an auth role that can only read it.
 #
@@ -33,6 +34,16 @@ path "transit/decrypt/warden-unseal" {
 }
 EOF
 
+# Warden makes these keys itself, once its OIDC issuer is enabled.
+bao policy write warden-signer - <<'EOF'
+path "transit/keys/warden-oidc-*" {
+  capabilities = ["create", "read", "update"]
+}
+path "transit/sign/warden-oidc-*" {
+  capabilities = ["update"]
+}
+EOF
+
 # postgres.yaml's superuser sets warden_storage's password; Warden never
 # sees the superuser's.
 bao secrets enable database
@@ -52,7 +63,7 @@ path "database/static-creds/warden-storage" {
 }
 EOF
 
-for role in warden-unseal warden-storage; do
+for role in warden-unseal warden-signer warden-storage; do
   bao write "auth/kubernetes/role/$role" \
     bound_service_account_names="$SERVICE_ACCOUNT" \
     bound_service_account_namespaces="$NS" \
