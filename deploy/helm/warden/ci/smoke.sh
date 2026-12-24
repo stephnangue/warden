@@ -5,8 +5,10 @@
 # client certificate the block trusts reads the block's status and the
 # chart-provisioned audit device; a helm upgrade adding a group applies
 # it. Then one pod on pebbledb, in the namespace <namespace>-pebbledb,
-# keeps its data when it is replaced. Same script the CI helm-smoke job
-# runs.
+# keeps its data when it is replaced. Last, three pods in
+# <namespace>-custodian sign in to their database and unseal through the
+# vault server in <namespace>-vault, with no stored key, before and after
+# the database password changes. Same script the CI helm-smoke job runs.
 #
 # Prerequisites on the host:
 #   - docker (with buildx), kind, kubectl, helm, openssl, curl, jq
@@ -255,7 +257,8 @@ NEW_HASH=$(wait_applied 4 "$HASH")
 # --- 12. One pod on pebbledb keeps its data when it is replaced. ---
 # The functions above read NS, so they now act on this install.
 stop_port_forward
-NS="${NS}-pebbledb"
+BASE_NS="$NS"
+NS="${BASE_NS}-pebbledb"
 log "installing one pod on pebbledb in namespace $NS, with no postgres"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 bash "$CI_DIR/seal-key.sh" "$NS"
@@ -278,19 +281,22 @@ mount_accessor() {
 ACCESSOR=$(mount_accessor)
 [ -n "$ACCESSOR" ] || fail "sys/auth shows no accessor for the smoke mount: $(wcurl "sys/auth?warden-list=true")"
 
+# replace_pod deletes the pod it is given, and waits for its successor.
+replace_pod() {
+  kubectl -n "$NS" delete pod "$1" --timeout=120s
+  for i in $(seq 1 30); do
+    # An error until the StatefulSet has created the new pod.
+    if kubectl -n "$NS" wait --for=condition=Ready "pod/$1" --timeout=10s >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  fail "the new pod $1 did not turn Ready"
+}
+
 log "replacing the pod"
 stop_port_forward
-kubectl -n "$NS" delete pod "${RELEASE}-0" --timeout=120s
-ready=""
-for i in $(seq 1 30); do
-  # An error until the StatefulSet has created the new pod.
-  if kubectl -n "$NS" wait --for=condition=Ready "pod/${RELEASE}-0" --timeout=10s >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 2
-done
-[ -n "$ready" ] || fail "the new pod did not turn Ready"
+replace_pod "${RELEASE}-0"
 start_port_forward
 
 log "asserting the new pod has the data"
@@ -306,4 +312,94 @@ fi
 grep -q "can't change to postgres" "$WORK/switch.log" \
   || fail "the change to postgres was refused for another reason: $(cat "$WORK/switch.log")"
 
-log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s); a pebbledb pod kept its data"
+# --- 13. Three pods sign in through a custodian, with no stored key. ---
+# The vault server has a namespace of its own, as one outside the cluster
+# would be apart. The database's user has no password until it sets one.
+stop_port_forward
+NS="${BASE_NS}-custodian"
+VAULT_NS="${BASE_NS}-vault"
+VAULT_ADDRESS="https://vault.${VAULT_NS}.svc:8210"
+log "starting a vault server in namespace $VAULT_NS"
+kubectl create namespace "$VAULT_NS" --dry-run=client -o yaml | kubectl apply -f -
+FULLNAME=vault bash "$REPO_ROOT/deploy/helm/dev-certs.sh" "$VAULT_NS" vault "$WORK/vault" unused 1
+kubectl create clusterrolebinding "${VAULT_NS}-token-review" \
+  --clusterrole=system:auth-delegator --serviceaccount="${VAULT_NS}:vault" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -n "$VAULT_NS" -f "$CI_DIR/vault.yaml"
+
+log "starting postgres in namespace $NS, with a user that has no password"
+kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+bash "$CI_DIR/tls-cert.sh" "$NS" "$RELEASE" "$WORK"
+kubectl -n "$NS" create configmap vault-ca --from-file=ca.crt="$WORK/vault/ca.crt" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -n "$NS" -f "$CI_DIR/postgres.yaml"
+kubectl -n "$NS" wait --for=condition=Available deployment/warden-postgres --timeout=120s
+psql_warden() {
+  kubectl -n "$NS" exec deploy/warden-postgres -- \
+    psql -U warden -d warden -v ON_ERROR_STOP=1 -tAc "$1"
+}
+psql_warden 'CREATE ROLE warden_storage LOGIN' >/dev/null
+psql_warden 'GRANT CREATE ON SCHEMA public TO warden_storage' >/dev/null
+
+kubectl -n "$VAULT_NS" wait --for=condition=Available deployment/vault --timeout=120s \
+  || fail "the vault server did not turn Ready: $(kubectl -n "$VAULT_NS" logs deploy/vault --tail=50 2>&1)"
+kubectl -n "$VAULT_NS" exec -i deploy/vault -- sh -s -- "$NS" "$RELEASE" "$VAULT_ADDRESS" \
+  < "$CI_DIR/vault-setup.sh" >"$WORK/vault-setup.log" 2>&1 \
+  || fail "the vault server's setup failed: $(cat "$WORK/vault-setup.log")"
+
+log "helm install $RELEASE with a custodian, in namespace $NS"
+helm upgrade --install "$RELEASE" "$CHART_DIR" \
+  -n "$NS" \
+  -f "$CI_DIR/smoke-values.yaml" \
+  -f "$CI_DIR/smoke-custodian-values.yaml" \
+  --set custodians.vault.address="$VAULT_ADDRESS" \
+  --set-file bootstrap.hcl="$CI_DIR/smoke-bootstrap.hcl"
+kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=300s \
+  || fail "the pods with a custodian did not all turn Ready within 300s"
+start_port_forward
+wait_applied 3 >/dev/null
+
+log "asserting the release has no Secret, and the pods mount only the certificates'"
+helm get manifest "$RELEASE" -n "$NS" > "$WORK/manifest.yaml"
+if grep -q '^kind: Secret$' "$WORK/manifest.yaml"; then
+  fail "the release with badges has a Secret"
+fi
+MOUNTED=$(kubectl -n "$NS" get "statefulset/${RELEASE}" -o json \
+  | jq -r '[.spec.template.spec.volumes[] | .secret.secretName // empty, (.projected.sources[]?.secret.name // empty)] | sort | join(" ")')
+[ "$MOUNTED" = "warden-smoke-client-ca warden-tls" ] \
+  || fail "the pods mount the Secrets '$MOUNTED'; expected only the listener's certificate and the client CA"
+for i in 0 1 2; do
+  pod_logs "$i"
+  if grep -q 'signs in with the static' "$WORK/logs-$i"; then
+    fail "${RELEASE}-$i warns that it signs in with a static secret"
+  fi
+done
+
+# The pods hold the old password when it changes, and no connection opened
+# with it is left: each must read the new one to go on. A new pod also
+# unseals, and signs in from nothing.
+log "rotating the database password, and ending every connection made with the old one"
+kubectl -n "$VAULT_NS" exec deploy/vault -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN=root \
+  bao write -f database/rotate-role/warden-storage >"$WORK/rotate.log" 2>&1 \
+  || fail "the password's rotation failed: $(cat "$WORK/rotate.log")"
+ENDED=$(psql_warden "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'warden_storage'")
+[ "$ENDED" -ge 1 ] || fail "no connection of warden_storage was open: the pods sign in as someone else"
+# Whatever is open from here on was opened with the new password.
+PODS_BACK=0
+for _ in $(seq 1 60); do
+  PODS_BACK=$(psql_warden "SELECT count(DISTINCT client_addr) FROM pg_stat_activity WHERE usename = 'warden_storage'")
+  [ "$PODS_BACK" -lt 3 ] || break
+  sleep 1
+done
+[ "$PODS_BACK" -eq 3 ] || fail "$PODS_BACK of the 3 pods connected with the new password within 60s"
+wait_applied 3 >/dev/null
+
+log "replacing a pod, now that the password has changed"
+stop_port_forward
+replace_pod "${RELEASE}-1"
+kubectl -n "$NS" rollout status "statefulset/${RELEASE}" --timeout=120s \
+  || fail "not every pod is Ready once the password has changed"
+start_port_forward
+wait_applied 3 >/dev/null
+
+log "smoke test PASSED — no root token; block $HASH applied, then $NEW_HASH rolled out; $DECLARATIVE_COUNT declarative audit device(s); a pebbledb pod kept its data; three pods with a custodian outlived a password rotation"

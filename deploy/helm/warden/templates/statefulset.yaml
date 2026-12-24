@@ -35,7 +35,8 @@ spec:
       serviceAccountName: {{ include "warden.serviceAccountName" . }}
       # Defense-in-depth: also suppress the SA-token mount at the Pod
       # level. The chart sets the same on the ServiceAccount, but pod-
-      # level settings are what some compliance scanners check.
+      # level settings are what some compliance scanners check. A
+      # custodian's token is a volume of its own, which this leaves alone.
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -145,16 +146,31 @@ spec:
             # hold a lost+found.
             - name: data
               mountPath: /var/lib/warden
-            {{- else }}
-            # The postgres connection URL, and below it the transit seal token,
-            # read through file:// references in the rendered config.
+            {{- end }}
+            {{- if include "warden.postgresURLInSecret" . }}
+            # The postgres connection URL, read through a file:// reference
+            # in the rendered config.
             - name: postgres-secret
               mountPath: /secrets/postgres
               readOnly: true
             {{- end }}
-            {{- if eq .Values.seal.type "transit" }}
+            {{- if include "warden.sealTokenInSecret" . }}
+            # The transit seal token, read the same way.
             - name: seal-secret
               mountPath: /secrets/seal
+              readOnly: true
+            {{- end }}
+            {{- range $type, $custodian := include "warden.custodians" . | fromYaml }}
+            {{- if include "warden.custodianVolume" $custodian }}
+            # What the custodian signs in with, read again at each sign-in.
+            - name: custodian-{{ $type }}
+              mountPath: /var/run/secrets/warden/{{ $type }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- range .Values.caBundles }}
+            - name: ca-{{ .name }}
+              mountPath: /etc/ssl/{{ .name }}
               readOnly: true
             {{- end }}
             {{- if .Values.audit.enabled }}
@@ -185,7 +201,7 @@ spec:
         - name: tmp
           emptyDir: {}
         # Only the key the config reads is projected, not the whole Secret.
-        {{- if eq (include "warden.storageType" .) "postgres" }}
+        {{- if include "warden.postgresURLInSecret" . }}
         - name: postgres-secret
           secret:
             secretName: {{ .Values.storage.existingSecret | default (include "warden.credentialsSecretName" .) }}
@@ -194,7 +210,7 @@ spec:
               - key: {{ .Values.storage.connectionUrlKey }}
                 path: {{ .Values.storage.connectionUrlKey }}
         {{- end }}
-        {{- if eq .Values.seal.type "transit" }}
+        {{- if include "warden.sealTokenInSecret" . }}
         - name: seal-secret
           secret:
             secretName: {{ .Values.seal.transit.existingSecret | default (include "warden.credentialsSecretName" .) }}
@@ -202,6 +218,30 @@ spec:
             items:
               - key: {{ .Values.seal.transit.tokenKey }}
                 path: {{ .Values.seal.transit.tokenKey }}
+        {{- end }}
+        {{- range $type, $custodian := include "warden.custodians" . | fromYaml }}
+        {{- with include "warden.custodianVolume" $custodian }}
+        # A token here is the pod's own, issued for the custodian's audience
+        # alone: the cluster's API refuses it.
+        - name: custodian-{{ $type }}
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- . | trim | nindent 14 }}
+        {{- end }}
+        {{- end }}
+        {{- range .Values.caBundles }}
+        - name: ca-{{ .name }}
+          {{- if .secret }}
+          secret:
+            secretName: {{ .secret }}
+          {{- else }}
+          configMap:
+            name: {{ .configMap }}
+          {{- end }}
+            items:
+              - key: {{ .key | default "ca.crt" }}
+                path: ca.pem
         {{- end }}
         {{- if .Values.audit.enabled }}
         - name: audit

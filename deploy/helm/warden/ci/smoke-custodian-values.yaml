@@ -1,0 +1,34 @@
+# On top of smoke-values.yaml: the storage and the seal sign in through a
+# custodian's badges, so no Secret holds a password, a token or a seal key.
+# vault.yaml is the server, and vault-setup.sh gives it what the badges read.
+# smoke.sh sets the address, which names the server's namespace.
+
+custodians:
+  vault:
+    authMethod: token_file
+    address: https://vault.warden-vault.svc:8210
+    authMount: kubernetes
+    caBundle: vault
+    badges:
+      - type: token
+        name: unseal
+        authRole: warden-unseal
+      - type: database
+        name: storage
+        authRole: warden-storage
+        staticRole: warden-storage
+
+caBundles:
+  - name: vault
+    configMap: vault-ca
+
+storage:
+  existingSecret: ""
+  badge: storage
+  connectionUrl: postgres://warden-postgres:5432/warden?sslmode=disable
+
+seal:
+  type: transit
+  transit:
+    badge: unseal
+    keyName: warden-unseal
