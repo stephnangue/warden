@@ -17,6 +17,35 @@ import (
 // override is in force and Accept defaulting is not suppressed.
 const defaultAcceptJSON = "application/json"
 
+// refuseBodyLabel refuses a body whose Content-Type core reads apart from the
+// one the spec's DefaultHeaders replace it with: policy reads a body by the
+// client's label, the upstream by the spec's. The two agree when both are JSON
+// to core, or the same media type.
+//
+// It checks only the bodies core reads for policy: none on GET, HEAD and
+// DELETE, on a spec that parses no body, or on a dispatch that bypasses
+// parsing. Allocates nothing for a request it lets through.
+func (b *proxyBackend) refuseBodyLabel(r *http.Request, dispatch Dispatch) (int, error) {
+	if !b.spec.ParseStreamBody || dispatch.BypassBodyParsing || r.ContentLength == 0 {
+		return 0, nil
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodDelete:
+		return 0, nil
+	}
+	for name, value := range b.spec.DefaultHeaders {
+		if !strings.EqualFold(name, "Content-Type") {
+			continue
+		}
+		sent, forced := logical.BodyMediaType(r.Header.Get("Content-Type")), logical.BodyMediaType(value)
+		if sent != forced && !(logical.IsJSONMediaType(sent) && logical.IsJSONMediaType(forced)) {
+			return http.StatusUnsupportedMediaType,
+				fmt.Errorf("this gateway sends every request body as %s: send the body with that Content-Type", forced)
+		}
+	}
+	return 0, nil
+}
+
 func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) {
 	// Framework-side fields are atomic — read directly.
 	timeout := b.Timeout()
@@ -57,19 +86,21 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 
 	// A request the provider will not forward is answered here, before any
 	// credential is extracted or the upstream is contacted.
-	if b.spec.RefuseRequest != nil {
-		if status, err := b.spec.RefuseRequest(req, providerURL, state); err != nil {
-			if status < 400 || status > 599 {
-				status = http.StatusBadRequest
-			}
-			if !b.writeGatewayFailure(req.ResponseWriter, req.HTTPRequest, &logical.GatewayFailure{
-				Class: logical.ClassifyGatewayFailure(status, err), Status: status, Err: err,
-				RequestID: req.RequestID,
-			}) {
-				http.Error(req.ResponseWriter, err.Error(), status)
-			}
-			return
+	status, err := b.refuseBodyLabel(req.HTTPRequest, dispatch)
+	if err == nil && b.spec.RefuseRequest != nil {
+		status, err = b.spec.RefuseRequest(req, providerURL, state)
+	}
+	if err != nil {
+		if status < 400 || status > 599 {
+			status = http.StatusBadRequest
 		}
+		if !b.writeGatewayFailure(req.ResponseWriter, req.HTTPRequest, &logical.GatewayFailure{
+			Class: logical.ClassifyGatewayFailure(status, err), Status: status, Err: err,
+			RequestID: req.RequestID,
+		}) {
+			http.Error(req.ResponseWriter, err.Error(), status)
+		}
+		return
 	}
 
 	// Apply timeout if configured

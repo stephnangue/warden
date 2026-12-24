@@ -2118,6 +2118,104 @@ func TestHandleGateway_RefuseRequest(t *testing.T) {
 	assert.Equal(t, 0, hits)
 }
 
+// A spec that replaces the Content-Type forwards only a body policy read as
+// that type.
+func TestHandleGateway_ReplacedContentType(t *testing.T) {
+	const jsonAPI = "application/vnd.api+json"
+	const body = `{"data":{"type":"runs"}}`
+	var hits int
+	var gotType, gotBody string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		b, _ := io.ReadAll(r.Body)
+		gotType, gotBody = r.Header.Get("Content-Type"), string(b)
+	}))
+	defer upstream.Close()
+
+	jsonSpec := func(s *ProviderSpec) { s.DefaultHeaders = map[string]string{"Content-Type": jsonAPI} }
+	formSpec := func(s *ProviderSpec) {
+		s.DefaultHeaders = map[string]string{"content-type": "application/x-www-form-urlencoded"}
+	}
+	for _, tc := range []struct {
+		name, method, label, body string
+		chunked                   bool
+		spec                      func(*ProviderSpec)
+		refused                   bool
+	}{
+		{name: "the spec's own type", method: "POST", label: jsonAPI, body: body, spec: jsonSpec},
+		{name: "the spec's type with a parameter", method: "POST", label: "Application/VND.api+json; charset=utf-8", body: body, spec: jsonSpec},
+		{name: "another JSON type", method: "PATCH", label: "application/json", body: body, spec: jsonSpec},
+		{name: "no type is JSON to core", method: "POST", body: body, spec: jsonSpec},
+		{name: "no body", method: "POST", label: "text/plain", spec: jsonSpec},
+		{name: "a DELETE body is not read for policy", method: "DELETE", label: "text/plain", body: body, spec: jsonSpec},
+		{name: "text", method: "POST", label: "text/plain", body: body, spec: jsonSpec, refused: true},
+		{name: "text on PUT", method: "PUT", label: "text/plain", body: body, spec: jsonSpec, refused: true},
+		{name: "text on PATCH", method: "PATCH", label: "text/plain", body: body, spec: jsonSpec, refused: true},
+		{name: "text, chunked", method: "POST", label: "text/plain", body: body, chunked: true, spec: jsonSpec, refused: true},
+		{name: "form", method: "POST", label: "application/x-www-form-urlencoded", body: "a=b", spec: jsonSpec, refused: true},
+		{name: "multipart", method: "POST", label: "multipart/form-data; boundary=b", body: body, spec: jsonSpec, refused: true},
+		{name: "octet-stream", method: "PUT", label: "application/octet-stream", body: body, spec: jsonSpec, refused: true},
+		{name: "form spec, form body", method: "POST", label: "application/x-www-form-urlencoded", body: "a=b", spec: formSpec},
+		{name: "form spec, JSON body", method: "POST", label: "application/json", body: body, spec: formSpec, refused: true},
+		{name: "a spec that keeps the client's type", method: "POST", label: "text/plain", body: body, spec: func(*ProviderSpec) {}},
+		{name: "a spec that parses no body", method: "POST", label: "text/plain", body: body, spec: func(s *ProviderSpec) {
+			jsonSpec(s)
+			s.ParseStreamBody = false
+		}},
+		{name: "a dispatch that bypasses parsing", method: "POST", label: "text/plain", body: body, spec: func(s *ProviderSpec) {
+			jsonSpec(s)
+			s.ResolveUpstream = func(*http.Request, string, map[string]any) (Dispatch, bool) {
+				return Dispatch{BypassBodyParsing: true}, true
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testSpec()
+			tc.spec(spec)
+			pb := setupBackend(t, spec).(*proxyBackend)
+			pb.providerURL = upstream.URL
+			pb.StreamingBackend.InitProxy(upstream.Client().Transport)
+
+			hits, gotType, gotBody = 0, "", ""
+			r := httptest.NewRequest(tc.method, "/test/gateway/api/v2/runs", strings.NewReader(tc.body))
+			if tc.chunked {
+				r.ContentLength = -1
+			}
+			if tc.label != "" {
+				r.Header.Set("Content-Type", tc.label)
+			}
+			rec := httptest.NewRecorder()
+			pb.handleGateway(context.Background(), &logical.Request{
+				HTTPRequest: r, ResponseWriter: rec,
+				Credential: &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "k"}},
+			})
+
+			if tc.refused {
+				assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+				assert.Contains(t, rec.Body.String(), "this gateway sends every request body as ")
+				assert.Zero(t, hits, "a refused request never reaches the upstream")
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, tc.body, gotBody)
+			want := tc.label
+			for _, v := range spec.DefaultHeaders {
+				want = v
+			}
+			assert.Equal(t, want, gotType)
+		})
+	}
+
+	t.Run("allocates nothing", func(t *testing.T) {
+		spec := testSpec()
+		jsonSpec(spec)
+		pb := setupBackend(t, spec).(*proxyBackend)
+		r := httptest.NewRequest("POST", "/test/gateway/api/v2/runs", strings.NewReader(body))
+		r.Header.Set("Content-Type", jsonAPI)
+		assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = pb.refuseBodyLabel(r, Dispatch{}) }))
+	})
+}
+
 // The rewrite prefix is the client's own gateway URL: Warden's configured base,
 // the namespace and mount, and the role segment only when the client put it in
 // the path. Without a base there is nothing to rewrite onto.

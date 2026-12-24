@@ -59,7 +59,8 @@ organizations or workspaces a role can manage.
 
 All TFE API endpoints use the JSON:API specification. The Content-Type
 header is automatically set to "application/vnd.api+json" on all proxied
-requests.
+requests. A POST, PUT or PATCH body must be sent as JSON, with that
+Content-Type or another JSON one; any other type answers HTTP 415.
 
 TFE enforces a rate limit of 30 requests per second per authenticated
 user. Exceeding this limit returns HTTP 429.
