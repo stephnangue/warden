@@ -207,6 +207,9 @@ func TestNewBadge_Attributes(t *testing.T) {
 	require.NoError(t, err)
 	_, err = c.NewBadge(badge.TypeToken, "x", nil)
 	assert.EqualError(t, err, "auth_role is required")
+	assert.Equal(t, []badge.Type{"token", "database", "kv", "aws", "gcp"}, CustodianType{}.Issues())
+	_, err = c.NewBadge("ssh", "x", map[string]string{"auth_role": "r"})
+	assert.EqualError(t, err, "internal: no ssh badge")
 	for _, name := range []string{"path", "static_role", "audience", "address", "token_file", "auth_mount", "namespace", "tls_ca_cert"} {
 		_, err = c.NewBadge(badge.TypeToken, "x", map[string]string{"auth_role": "r", name: "v"})
 		assert.EqualError(t, err, "unknown attribute "+name+"; a token badge takes auth_role")

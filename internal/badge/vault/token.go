@@ -168,7 +168,7 @@ type statusError struct {
 
 func (e *statusError) Error() string {
 	if e.code >= 300 && e.code < 400 {
-		return fmt.Sprintf("%s: the server redirects elsewhere (%d), which is not followed; set address to the server that answers", e.path, e.code)
+		return fmt.Sprintf("%s: the server redirects elsewhere (%d), which is not followed; a cluster does so while it has no leader, and if it goes on, set address to the server that answers", e.path, e.code)
 	}
 	return fmt.Sprintf("%s: the server answered %d", e.path, e.code)
 }

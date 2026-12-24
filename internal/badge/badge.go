@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/stephnangue/warden/logger"
 )
@@ -134,6 +135,30 @@ type KVEntry interface {
 	Entry(ctx context.Context, fields ...string) (map[string]string, error)
 }
 
+// AWSCredentials is what an aws badge yields: a short-lived session. The badge
+// asks for a new one at each call, and holds none.
+type AWSCredentials interface {
+	Keys(ctx context.Context) (AWSKeys, error)
+}
+
+// AWSKeys is one AWS session.
+type AWSKeys struct{ AccessKeyID, SecretAccessKey, SessionToken string }
+
+// String leaves the secrets out, for whatever prints an AWSKeys.
+func (k AWSKeys) String() string { return k.AccessKeyID }
+
+// GoString is String, for %#v.
+func (k AWSKeys) GoString() string { return k.AccessKeyID }
+
+// GCPToken is what a gcp badge yields: an access token of a service account,
+// whose scopes the custodian fixes. The badge asks for one at each call, and
+// holds none.
+type GCPToken interface {
+	// AccessToken returns a token that is valid for some time yet, and when it
+	// expires.
+	AccessToken(ctx context.Context) (token string, expiry time.Time, err error)
+}
+
 // yields reports whether b implements the interface of typ, so that a consumer
 // may assert it without a check.
 func yields(typ Type, b Badge) bool {
@@ -147,9 +172,15 @@ func yields(typ Type, b Badge) bool {
 	case TypeKV:
 		_, ok := b.(KVEntry)
 		return ok
+	case TypeAWS:
+		_, ok := b.(AWSCredentials)
+		return ok
+	case TypeGCP:
+		_, ok := b.(GCPToken)
+		return ok
 	default:
-		// No custodian issues the other types yet, and they have no interface.
-		return true
+		// The other types have no interface yet, and no custodian issues them.
+		return false
 	}
 }
 
@@ -166,8 +197,9 @@ type Consumer struct {
 
 func (c Consumer) String() string { return fmt.Sprintf("%s %q", c.Kind, c.Type) }
 
-// aBadge names a badge of one of types: "a token badge", "an aws or a kv badge".
-func aBadge(types ...Type) string {
+// ABadge names a badge of one of types, for a message: "a token badge", "an aws
+// or a kv badge", "a token, a database or a kv badge".
+func ABadge(types ...Type) string {
 	names := make([]string, len(types))
 	for i, t := range types {
 		article := "a"
@@ -175,6 +207,9 @@ func aBadge(types ...Type) string {
 			article = "an"
 		}
 		names[i] = article + " " + string(t)
+	}
+	if last := len(names) - 1; last > 0 {
+		names = []string{strings.Join(names[:last], ", "), names[last]}
 	}
 	return strings.Join(names, " or ") + " badge"
 }

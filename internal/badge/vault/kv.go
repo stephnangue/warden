@@ -2,6 +2,7 @@ package vaultbadge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -10,58 +11,77 @@ import (
 	"github.com/stephnangue/warden/internal/badge"
 )
 
-// kvBadge yields the fields of one entry of the server's KV engine, version 2.
+// pathBadge is what the badges that read one path of the server share.
 //
-// It is read rarely, so it holds nothing: each read signs in, and revokes the
-// token once done. A node that stops publishing has none left to give up.
-type kvBadge struct {
+// They are read rarely, so they hold nothing: each read signs in, and revokes
+// the token once done. A node that stops publishing has none left to give up.
+type pathBadge struct {
 	*session
+	typ       badge.Type
 	badgeName string
 	path      string
 }
 
-var _ badge.KVEntry = (*kvBadge)(nil)
-
-func newKVBadge(c *custodian, name string, attrs map[string]string) (*kvBadge, error) {
+// newPathBadge makes the badge of attrs, whose path check accepts.
+func newPathBadge(c *custodian, typ badge.Type, name string, attrs map[string]string, check func(path string) error) (*pathBadge, error) {
 	path, err := parsePath("path", attrs["path"])
 	if err != nil {
 		return nil, err
 	}
-	if err := checkKVPath(path); err != nil {
-		return nil, err
+	if first, _, _ := strings.Cut(path, "/"); first == "sys" || first == "auth" {
+		return nil, fmt.Errorf("path %q: %s/ holds no secrets engine", path, first)
 	}
-	return &kvBadge{session: newSession(c, badge.TypeKV, name, attrs["auth_role"]), badgeName: name, path: path}, nil
+	if err := check(path); err != nil {
+		return nil, fmt.Errorf("path %q: %w", path, err)
+	}
+	return &pathBadge{session: newSession(c, typ, name, attrs["auth_role"]), typ: typ, badgeName: name, path: path}, nil
 }
+
+func (b *pathBadge) Type() badge.Type { return b.typ }
+func (b *pathBadge) Name() string     { return b.badgeName }
+
+// Describe implements badge.Badge.
+func (b *pathBadge) Describe() string {
+	return fmt.Sprintf("auth role: %s, reads: %s", b.role, b.path)
+}
+
+// readOnce reads the path into out with a token of its own.
+func (b *pathBadge) readOnce(ctx context.Context, out any) error {
+	token, _, err := b.login(ctx)
+	if err != nil {
+		return signInFailed(err)
+	}
+	defer b.revoke(token)
+	err = b.custodian.call(ctx, http.MethodGet, b.path, token, nil, out)
+	if isStatus(err, http.StatusForbidden) {
+		return fmt.Errorf("%w; the policy of the auth role %q must allow reading this path", err, b.role)
+	}
+	return err
+}
+
+// kvBadge yields the fields of one entry of the server's KV engine, version 2.
+type kvBadge struct{ *pathBadge }
+
+var _ badge.KVEntry = kvBadge{}
 
 // checkKVPath checks that path is an entry's as version 2 of the engine has it.
 func checkKVPath(path string) error {
 	segments := strings.Split(path, "/")
 	// The mount comes before data, and the entry after.
 	if len(segments) < 3 || !slices.Contains(segments[1:len(segments)-1], "data") {
-		return fmt.Errorf("path %q: want <mount>/data/<entry>, as version 2 of the KV engine has it", path)
-	}
-	if segments[0] == "sys" || segments[0] == "auth" {
-		return fmt.Errorf("path %q: %s/ holds no KV engine", path, segments[0])
+		return errors.New("want <mount>/data/<entry>, as version 2 of the KV engine has it")
 	}
 	return nil
 }
 
-func (b *kvBadge) Type() badge.Type { return badge.TypeKV }
-func (b *kvBadge) Name() string     { return b.badgeName }
-
-// Describe implements badge.Badge.
-func (b *kvBadge) Describe() string {
-	return fmt.Sprintf("auth role: %s, reads: %s", b.role, b.path)
-}
-
 // SignIn implements badge.Badge: it signs in and reads the entry.
-func (b *kvBadge) SignIn(ctx context.Context) ([]string, error) {
+func (b kvBadge) SignIn(ctx context.Context) ([]string, error) {
 	_, err := b.Entry(ctx)
 	return nil, err
 }
 
 // Entry implements badge.KVEntry.
-func (b *kvBadge) Entry(ctx context.Context, fields ...string) (map[string]string, error) {
+func (b kvBadge) Entry(ctx context.Context, fields ...string) (map[string]string, error) {
 	held, err := b.readEntry(ctx)
 	if err != nil {
 		return nil, b.wrap(err)
@@ -81,23 +101,14 @@ func (b *kvBadge) Entry(ctx context.Context, fields ...string) (map[string]strin
 	return entry, nil
 }
 
-// readEntry reads the entry with a token of its own.
-func (b *kvBadge) readEntry(ctx context.Context) (map[string]any, error) {
-	token, _, err := b.login(ctx)
-	if err != nil {
-		return nil, signInFailed(err)
-	}
-	defer b.revoke(token)
-
+func (b kvBadge) readEntry(ctx context.Context) (map[string]any, error) {
 	var answer struct {
 		Data struct {
 			Data map[string]any `json:"data"`
 		} `json:"data"`
 	}
-	err = b.custodian.call(ctx, http.MethodGet, b.path, token, nil, &answer)
+	err := b.readOnce(ctx, &answer)
 	switch {
-	case isStatus(err, http.StatusForbidden):
-		return nil, fmt.Errorf("%w; the policy of the auth role %q must allow reading this path", err, b.role)
 	case isStatus(err, http.StatusNotFound):
 		return nil, fmt.Errorf("%w; there is no such entry, its last version is deleted, or the mount is not a KV engine of version 2", err)
 	case err != nil:

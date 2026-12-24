@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,7 +20,8 @@ import (
 	"github.com/stephnangue/warden/internal/badge"
 )
 
-// kvBadges is a custodian whose kv badges read the entry of their own name.
+// kvBadges is a custodian whose badges read the entry of their own name: a kv
+// badge any field, one of a cloud those that make its credential.
 type kvBadges struct {
 	mu      sync.Mutex
 	entries map[string]map[string]string
@@ -27,7 +29,9 @@ type kvBadges struct {
 	reads   int
 }
 
-func (k *kvBadges) Issues() []badge.Type { return []badge.Type{badge.TypeKV, badge.TypeToken} }
+func (k *kvBadges) Issues() []badge.Type {
+	return []badge.Type{badge.TypeKV, badge.TypeToken, badge.TypeAWS, badge.TypeGCP}
+}
 func (k *kvBadges) NewCustodian(map[string]string, badge.Options) (badge.Custodian, error) {
 	return k, nil
 }
@@ -90,13 +94,28 @@ func (b kvBadge) Entry(_ context.Context, fields ...string) (map[string]string, 
 	return out, nil
 }
 
+func (b kvBadge) Keys(ctx context.Context) (badge.AWSKeys, error) {
+	e, err := b.Entry(ctx, "access_key_id", "secret_access_key", "session_token")
+	return badge.AWSKeys{AccessKeyID: e["access_key_id"], SecretAccessKey: e["secret_access_key"], SessionToken: e["session_token"]}, err
+}
+
+func (b kvBadge) AccessToken(ctx context.Context) (string, time.Time, error) {
+	e, err := b.Entry(ctx, "token")
+	return e["token"], time.Now().Add(time.Hour), err
+}
+
 // badgeSet is the badges of a config whose custodian is k: the kv badges named,
-// and two token badges, of which the seal names one.
+// or those of another type, as "<type>:<name>", and two token badges, of which
+// the seal names one.
 func badgeSet(t *testing.T, k *kvBadges, names ...string) BadgeSet {
 	t.Helper()
 	block := config.CustodianBlock{Type: "vault", Badges: []config.BadgeBlock{{Type: "token", Name: "free"}, {Type: "token", Name: "warden-seal"}}}
 	for _, name := range names {
-		block.Badges = append(block.Badges, config.BadgeBlock{Type: "kv", Name: name})
+		typ := "kv"
+		if before, after, ok := strings.Cut(name, ":"); ok {
+			typ, name = before, after
+		}
+		block.Badges = append(block.Badges, config.BadgeBlock{Type: typ, Name: name})
 	}
 	uses := []badge.Use{{Consumer: badge.Consumer{Kind: "seal", Type: "transit", Takes: []badge.Type{badge.TypeToken}}, Badge: "warden-seal"}}
 	set, err := badge.NewSet([]config.CustodianBlock{block}, uses, map[string]badge.CustodianType{"vault": k}, badge.Options{})
@@ -126,6 +145,9 @@ func newUpstream(t *testing.T) *upstream {
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusCreated)
 		}
+		if session := r.Header.Get("X-Amz-Security-Token"); session != "" {
+			with = "session " + session + " " + with
+		}
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		u.with = append(u.with, r.Method+" "+with)
@@ -150,12 +172,27 @@ func TestBadgePublisher_ReadsAtEachPublish(t *testing.T) {
 	withAzureFake(t, u.URL)
 	key := func(id string) string { return genTestSAKeyJSON(t, u.URL, "proj", "sa@proj", id) }
 
-	for typ, tc := range map[string]struct {
+	// By the publisher's type, and the badge's after a space, kv for none.
+	for name, tc := range map[string]struct {
 		config        publisherConfig
 		first, second map[string]string
 		// want are what the requests of each publish sign in with, by prefix.
 		want [2][]string
 	}{
+		"s3 aws": {
+			publisherConfig{Bucket: "b", Region: "eu-west-1", Endpoint: u.URL},
+			map[string]string{"access_key_id": "ASIA1", "secret_access_key": "s1", "session_token": "t1"},
+			map[string]string{"access_key_id": "ASIA2", "secret_access_key": "s2", "session_token": "t2"},
+			[2][]string{
+				{"PUT session t1 AWS4-HMAC-SHA256 Credential=ASIA1/", "PUT session t1 AWS4-HMAC-SHA256 Credential=ASIA1/"},
+				{"PUT session t2 AWS4-HMAC-SHA256 Credential=ASIA2/", "PUT session t2 AWS4-HMAC-SHA256 Credential=ASIA2/"},
+			},
+		},
+		"gcs gcp": {
+			publisherConfig{Bucket: "b", Endpoint: u.URL},
+			map[string]string{"token": "ya29.1"}, map[string]string{"token": "ya29.2"},
+			[2][]string{{"PUT Bearer ya29.1", "PUT Bearer ya29.1"}, {"PUT Bearer ya29.2", "PUT Bearer ya29.2"}},
+		},
 		"http_put": {
 			publisherConfig{BaseURL: u.URL},
 			map[string]string{"auth_value": "Bearer 1"}, map[string]string{"auth_value": "Bearer 2"},
@@ -180,10 +217,14 @@ func TestBadgePublisher_ReadsAtEachPublish(t *testing.T) {
 			[2][]string{{"POST ", "PUT Bearer tok", "PUT Bearer tok"}, {"POST ", "PUT Bearer tok", "PUT Bearer tok"}},
 		},
 	} {
-		t.Run(typ, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
+			typ, badgeType, ok := strings.Cut(name, " ")
+			if !ok {
+				badgeType = "kv"
+			}
 			k := &kvBadges{}
 			gate, log := testGate()
-			c := &Core{badges: badgeSet(t, k, "jwks"), assertionGate: gate}
+			c := &Core{badges: badgeSet(t, k, badgeType+":jwks"), assertionGate: gate}
 			cfg := tc.config
 			cfg.Type, cfg.Badge = typ, "jwks"
 			p, err := c.newPublisher(cfg, "")
@@ -202,9 +243,15 @@ func TestBadgePublisher_ReadsAtEachPublish(t *testing.T) {
 				}
 				assert.Equal(t, i+1, k.readCount())
 			}
-			if typ == "gcs" {
+			if name == "gcs" {
 				assert.Len(t, log.recorded(), 2, "a grant signed with a key read is recorded like any other")
+			} else {
+				assert.Empty(t, log.recorded())
 			}
+			_, err = p.(*badgePublisher).keyed(t.Context())
+			require.NoError(t, err)
+			assert.Empty(t, u.taken(), "obtaining the credentials sends nothing")
+			assert.Equal(t, 3, k.readCount())
 
 			k.failWith(errors.New("the server answered 403"))
 			assert.EqualError(t, p.Publish(t.Context(), []byte("{}"), []byte("{}")), "oidc publisher: the server answered 403")
@@ -229,6 +276,18 @@ func TestBadgePublisher_BadCredentials(t *testing.T) {
 // block of the config names it. All but its credentials are checked with that.
 func TestNewPublisher_Badge(t *testing.T) {
 	c := &Core{badges: badgeSet(t, &kvBadges{}, "jwks", "spare")}
+	clouds := &Core{badges: badgeSet(t, &kvBadges{}, "aws:amazon", "gcp:google")}
+	for typ, takes := range map[string]string{"s3": "amazon", "gcs": "google", "azure_blob": "", "http_put": ""} {
+		for _, name := range []string{"amazon", "google"} {
+			cfg := publisherConfig{Type: typ, Badge: name, Bucket: "b", Region: "r", AccountName: "a", Container: "c", TenantID: "t", BaseURL: "https://x"}
+			_, err := clouds.newPublisher(cfg, "")
+			if name == takes {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, "; this publisher takes ", "%s %s", typ, name)
+			}
+		}
+	}
 	for name, tc := range map[string]struct {
 		config publisherConfig
 		want   string
