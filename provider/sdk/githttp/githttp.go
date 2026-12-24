@@ -50,12 +50,36 @@ var smartHTTPSuffixes = []string{
 }
 
 // IsSmartHTTPPath reports whether apiPath (the portion of the URL after
-// "/gateway") is a Git smart-HTTP endpoint.
+// "/gateway") is a Git smart-HTTP endpoint. A path of the host's REST API is
+// not one, whatever it ends in: a REST path can end in a file's name.
 func IsSmartHTTPPath(apiPath string) bool {
 	for _, suffix := range smartHTTPSuffixes {
 		if strings.HasSuffix(apiPath, suffix) {
-			return true
+			return !isRESTPath(apiPath)
 		}
+	}
+	return false
+}
+
+// isRESTPath reports whether apiPath is under /api/v<number>/, where the Git
+// hosts serve their REST API. No repository is there: GitLab reserves the group
+// name "api", and on the other hosts a repository's path has two segments.
+func isRESTPath(apiPath string) bool {
+	rest, ok := strings.CutPrefix(apiPath, "/api/v")
+	if !ok {
+		return false
+	}
+	version, _, _ := strings.Cut(rest, "/")
+	return version != "" && strings.Trim(version, "0123456789") == ""
+}
+
+// isGitRequest reports whether r is a Git smart-HTTP request: a method Git
+// sends, to a Git path. Any other method there is a REST request, whose body
+// core reads for policy. apiPath is r's path after "/gateway".
+func isGitRequest(r *http.Request, apiPath string) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost:
+		return IsSmartHTTPPath(apiPath)
 	}
 	return false
 }
@@ -202,7 +226,7 @@ func BuildHooks(opts Options) Hooks {
 	}
 
 	resolveUpstream := func(r *http.Request, providerURL string, state map[string]any) (httpproxy.Dispatch, bool) {
-		if !IsSmartHTTPPath(pathAfterGateway(r.URL.Path)) {
+		if !isGitRequest(r, pathAfterGateway(r.URL.Path)) {
 			return httpproxy.Dispatch{}, false
 		}
 		maxBody, ok := state["git_max_body_size"].(int64)
@@ -220,7 +244,7 @@ func BuildHooks(opts Options) Hooks {
 	}
 
 	roleFromBasicAuthUser := func(r *http.Request) string {
-		if !IsSmartHTTPPath(pathAfterGateway(r.URL.Path)) {
+		if !isGitRequest(r, pathAfterGateway(r.URL.Path)) {
 			return ""
 		}
 		user, _, _ := r.BasicAuth()
@@ -241,8 +265,8 @@ func BuildHooks(opts Options) Hooks {
 	// Basic password slot and normal auth runs.
 	//
 	// Returns false (so normal auth runs) when r is nil, when r carries any
-	// Authorization header, or when the path is not a Git smart-HTTP
-	// endpoint. The Authorization-header check looks redundant — core only
+	// Authorization header, or when it is not a Git smart-HTTP request
+	// (isGitRequest). The Authorization-header check looks redundant — core only
 	// consults IsUnauthenticatedPath when ExtractTokens yielded no credential
 	// of either kind. But several edge cases reach here with Authorization
 	// set and still nothing extracted: malformed Bearer ("Bearer " with no
@@ -264,7 +288,7 @@ func BuildHooks(opts Options) Hooks {
 		if r == nil || r.Header.Get("Authorization") != "" {
 			return false
 		}
-		return IsSmartHTTPPath(pathAfterGateway(path))
+		return isGitRequest(r, pathAfterGateway(path))
 	}
 
 	return Hooks{

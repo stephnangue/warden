@@ -31,10 +31,60 @@ func TestIsSmartHTTPPath(t *testing.T) {
 		{"/repos/owner/repo.git/contents", false}, // arbitrary subpath
 		{"", false},
 		{"/", false},
+		// A REST path that ends like a Git one
+		{"/api/v4/projects/1/repository/files/x.git/info/refs", false},
+		{"/api/v4/projects/1/repository/files/x.git/git-receive-pack", false},
+		{"/api/v3/repos/o/r/contents/x.git/git-upload-pack", false},
+		{"/api/v10/x.git/info/refs", false},
+		// Close to a REST path, but a repository
+		{"/api/v4.git/info/refs", true},
+		{"/api/v/repo.git/info/refs", true},
+		{"/api/v4x/repo.git/info/refs", true},
+		{"/api/repo.git/info/refs", true},
+		{"/group/api/v4/repo.git/info/refs", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.path, func(t *testing.T) {
 			assert.Equal(t, tc.want, IsSmartHTTPPath(tc.path))
+			assert.Zero(t, testing.AllocsPerRun(100, func() { IsSmartHTTPPath(tc.path) }))
+		})
+	}
+}
+
+// The three hooks take a request for Git by one rule: a method Git sends, to a
+// Git path. Any other is a REST request: core reads its body for policy.
+func TestBuildHooks_GitRequest(t *testing.T) {
+	h := testHooks(t)
+	const (
+		gitPath  = "/v1/github/gateway/owner/repo.git/info/refs"
+		restPath = "/v1/github/gateway/api/v4/projects/1/repository/files/x.git%2Finfo%2Frefs"
+	)
+	for _, tc := range []struct {
+		method, path string
+		git          bool
+	}{
+		{"GET", gitPath, true},
+		{"HEAD", gitPath, true},
+		{"POST", gitPath, true},
+		{"PUT", gitPath, false},
+		{"PATCH", gitPath, false},
+		{"DELETE", gitPath, false},
+		{"OPTIONS", gitPath, false},
+		{"post", gitPath, false},
+		{"GET", restPath, false},
+		{"POST", restPath, false},
+		{"PUT", restPath, false},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			assert.Equal(t, tc.git, h.IsUnauthenticatedRequest(r, r.URL.Path))
+
+			d, ok := h.ResolveUpstream(r, "https://api.github.com", nil)
+			assert.Equal(t, tc.git, ok)
+			assert.Equal(t, tc.git, d.BypassBodyParsing)
+
+			r.SetBasicAuth("contributor", "jwt")
+			assert.Equal(t, tc.git, h.GetAuthRoleFromRequest(r) == "contributor")
 		})
 	}
 }
@@ -73,6 +123,7 @@ func TestCheckRequestType(t *testing.T) {
 		{"GET with a form label", request("GET", receivePath, form), false},
 		{"form on a REST path", request("POST", "/v1/gitlab/gateway/api/v4/projects/1/issues", form), false},
 		{"a trailing slash is not a Git path", request("POST", receivePath+"/", form), false},
+		{"JSON on a REST path that ends like a Git one", request("POST", "/v1/gitlab/gateway/api/v4/projects/1/repository/files/x.git%2Fgit-receive-pack", "application/json"), false},
 
 		{"the other service's type on a push", request("POST", receivePath, upload), true},
 		{"the other service's type on a fetch", request("POST", uploadPath, receive), true},
@@ -414,4 +465,3 @@ func TestInitializeMaxBodySize(t *testing.T) {
 		assert.Equal(t, DefaultMaxBodySize, state["git_max_body_size"])
 	})
 }
-
