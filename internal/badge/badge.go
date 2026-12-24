@@ -14,8 +14,11 @@ package badge
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"strings"
+
+	"github.com/stephnangue/warden/logger"
 )
 
 // Type is a badge's type: what its consumer gets.
@@ -43,7 +46,13 @@ type CustodianType interface {
 
 	// NewCustodian checks the custodian block's own attributes, refusing any
 	// it doesn't know. It does no I/O: a check of the config calls it too.
-	NewCustodian(attrs map[string]string) (Custodian, error)
+	NewCustodian(attrs map[string]string, opts Options) (Custodian, error)
+}
+
+// Options are what the server gives every custodian it builds.
+type Options struct {
+	// Log may be nil: a check of the config logs nothing.
+	Log *logger.GatedLogger
 }
 
 // Custodian is one custodian block, checked.
@@ -62,6 +71,40 @@ type Custodian interface {
 type Badge interface {
 	Type() Type
 	Name() string
+
+	// Forget drops what the badge holds, and revokes it when it can. The badge
+	// signs in again at its next use.
+	Forget()
+}
+
+// TokenSession is what a token badge yields: a token of the custodian's, and
+// how to reach the server that takes it.
+type TokenSession interface {
+	Address() string
+	Namespace() string
+
+	// TLS returns a configuration the caller may change.
+	TLS() (*tls.Config, error)
+
+	// Token returns the current token, signing in when there is none.
+	Token(ctx context.Context) (string, error)
+
+	// TokenRefused reports that the server refused token, and returns the one
+	// to try instead: token itself when there is none better.
+	TokenRefused(ctx context.Context, token string) (string, error)
+}
+
+// yields reports whether b implements the interface of typ, so that a consumer
+// may assert it without a check.
+func yields(typ Type, b Badge) bool {
+	switch typ {
+	case TypeToken:
+		_, ok := b.(TokenSession)
+		return ok
+	default:
+		// No custodian issues the other types yet, and they have no interface.
+		return true
+	}
 }
 
 // Consumer is one of the server's own parts that signs in with a badge.

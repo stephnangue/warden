@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/hcl/v2"
 
@@ -47,11 +48,11 @@ type Use struct {
 // takes and that no other consumer names. It does no I/O.
 //
 // The error joins every finding, each naming the block it is about.
-func NewSet(blocks []config.CustodianBlock, uses []Use, types map[string]CustodianType) (*Set, error) {
+func NewSet(blocks []config.CustodianBlock, uses []Use, types map[string]CustodianType, opts Options) (*Set, error) {
 	s := &Set{badges: make(map[string]setBadge)}
 	var errs []error
 	for _, block := range blocks {
-		errs = append(errs, s.addCustodian(block, types)...)
+		errs = append(errs, s.addCustodian(block, types, opts)...)
 	}
 	// A badge that failed to build is missing from the set: the uses would
 	// only repeat that.
@@ -69,7 +70,7 @@ func NewSet(blocks []config.CustodianBlock, uses []Use, types map[string]Custodi
 	return s, nil
 }
 
-func (s *Set) addCustodian(block config.CustodianBlock, types map[string]CustodianType) []error {
+func (s *Set) addCustodian(block config.CustodianBlock, types map[string]CustodianType, opts Options) []error {
 	fail := func(at hcl.Range, err error) error {
 		return fmt.Errorf("%s: custodian %q: %w", at, block.Type, err)
 	}
@@ -77,7 +78,7 @@ func (s *Set) addCustodian(block config.CustodianBlock, types map[string]Custodi
 	if !ok {
 		return []error{fail(block.DefRange, unknownCustodian(block.Type, types))}
 	}
-	c, err := typ.NewCustodian(block.Attrs)
+	c, err := typ.NewCustodian(block.Attrs, opts)
 	if err != nil {
 		return []error{fail(block.DefRange, err)}
 	}
@@ -102,7 +103,14 @@ func newBadge(c Custodian, typ Type, issues []Type, block config.BadgeBlock) (Ba
 	case !slices.Contains(issues, typ):
 		return nil, fmt.Errorf("this custodian issues no badge of that type; it issues %s", aBadge(issues...))
 	}
-	return c.NewBadge(typ, block.Name, block.Attrs)
+	b, err := c.NewBadge(typ, block.Name, block.Attrs)
+	if err != nil {
+		return nil, err
+	}
+	if !yields(typ, b) {
+		return nil, fmt.Errorf("internal: %T doesn't yield what %s does", b, aBadge(typ))
+	}
+	return b, nil
 }
 
 func unknownCustodian(typ string, types map[string]CustodianType) error {
@@ -201,4 +209,15 @@ func (s *Set) Check(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Forget drops what every badge holds. It is for the server's shutdown, once
+// nothing uses a badge any more.
+func (s *Set) Forget() {
+	// At once: each may wait on its custodian, which may be down.
+	var wg sync.WaitGroup
+	for _, b := range s.badges {
+		wg.Go(b.Forget)
+	}
+	wg.Wait()
 }

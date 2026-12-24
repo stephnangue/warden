@@ -61,10 +61,16 @@ func BuildHTTPClient(caPEM []byte, skipVerify bool, timeout time.Duration) (*htt
 		tlsConfig.RootCAs = pool
 	}
 
+	return BuildHTTPClientTLS(tlsConfig, timeout), nil
+}
+
+// BuildHTTPClientTLS is BuildHTTPClient for a caller that builds the TLS
+// configuration itself. The client keeps tlsConfig: don't change it after.
+func BuildHTTPClientTLS(tlsConfig *tls.Config, timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: newTransport(tlsConfig),
-	}, nil
+	}
 }
 
 // newTransport builds a pooled transport around tlsConfig. The client's Timeout
