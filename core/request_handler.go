@@ -1739,7 +1739,8 @@ func streamBodyParseLimit(backend logical.Backend, r *http.Request) int64 {
 // parseRequestBodyLimit is parseRequestBody with the body cap supplied.
 // forwarded marks a request whose body goes on to an upstream after policy has
 // read it: such a request may carry a field in its URL or in its body, not in
-// both, and Go must read its query string in full.
+// both, Go must read its query string in full, and the names of its query and
+// form fields must read one way (checkFieldNames).
 func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarded bool) error {
 	if req.HTTPRequest == nil {
 		return nil
@@ -1763,6 +1764,11 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarde
 		)
 		return errQueryNotRead
 	}
+	if forwarded {
+		if err := c.checkFieldNames(req, query); err != nil {
+			return err
+		}
+	}
 	for k, v := range query {
 		if len(v) == 1 {
 			req.Data[k] = v[0]
@@ -1784,7 +1790,7 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarde
 	// On a forwarded request, the body may not repeat a field of the URL.
 	var urlFields url.Values
 	if forwarded && len(query) > 0 {
-		urlFields = query
+		urlFields = topLevelFields(query)
 	}
 
 	// Parse body based on Content-Type (overwrites query params with same keys)
@@ -1794,8 +1800,8 @@ func (c *Core) parseRequestBodyLimit(req *logical.Request, limit int64, forwarde
 // parseBody dispatches to the appropriate body parser based on Content-Type.
 // Supports JSON (see logical.IsJSONMediaType) and application/x-www-form-urlencoded.
 // Unknown content types are silently skipped (body left untouched). A body
-// field also in urlFields refuses the request; nil checks nothing. forwarded
-// marks a request whose body goes on to an upstream.
+// field also in urlFields, keyed by topLevelField, refuses the request; nil
+// checks nothing. forwarded marks a request whose body goes on to an upstream.
 func (c *Core) parseBody(req *logical.Request, limit int64, forwarded bool, urlFields url.Values) error {
 	mediaType := logical.BodyMediaType(req.HTTPRequest.Header.Get("Content-Type"))
 
@@ -1817,9 +1823,116 @@ var errFieldInURLAndBody = logical.ErrBadRequest("request carries the same field
 // in full.
 var errQueryNotRead = logical.ErrBadRequest("request's query string can't be read in full: separate its parameters with & and escape ; and % in them")
 
-// refuseURLField reports whether key is one of the URL's fields, logging it.
+// errFieldName answers a forwarded request with a query or form field whose name
+// isn't plain (isPlainFieldName).
+var errFieldName = logical.ErrBadRequest("request carries a field name Warden can't read for certain: write it as name, name[key] or name[], at most 32 keys deep")
+
+// errFieldTwice answers a forwarded request that sends a query or form field
+// both as a value and with bracketed keys.
+var errFieldTwice = logical.ErrBadRequest("request carries the same field as name and as name[key]")
+
+// maxFieldNesting caps the bracketed keys of a field name. errFieldName names it.
+const maxFieldNesting = 32
+
+// checkFieldNames refuses a forwarded request whose query or form names a field
+// in a way policy and the upstream could read apart. req.Data holds each field
+// under the name sent, while an upstream may nest fields by the brackets in
+// their names, so every name must be plain, and no field may be sent both as a
+// value and with keys. Allocates nothing.
+func (c *Core) checkFieldNames(req *logical.Request, fields url.Values) error {
+	for name := range fields {
+		var err error
+		if !isPlainFieldName(name) {
+			err = errFieldName
+		} else if sentAsValueToo(name, fields) {
+			err = errFieldTwice
+		}
+		if err != nil {
+			c.logger.Debug("request's field names can't be read one way",
+				logger.Err(err),
+				logger.String("key", logPrefix(name, 64)),
+				logger.String("path", req.Path),
+			)
+			return err
+		}
+	}
+	return nil
+}
+
+// isPlainFieldName reports whether name is a field's name followed by nothing or
+// by bracketed keys: name, name[key], name[], name[][key]. It begins with no
+// space, its brackets pair up with nothing between or after them, no [] follows
+// another, and it has at most maxFieldNesting keys.
+func isPlainFieldName(name string) bool {
+	if name == "" {
+		return true
+	}
+	if name[0] == ' ' {
+		return false
+	}
+	i := strings.IndexAny(name, "[]")
+	if i < 0 {
+		return true
+	}
+	if i == 0 {
+		return false
+	}
+	for list, depth := false, 0; i < len(name); depth++ {
+		if depth == maxFieldNesting || name[i] != '[' {
+			return false
+		}
+		n := strings.IndexAny(name[i+1:], "[]")
+		if n < 0 || name[i+1+n] != ']' || (n == 0 && list) {
+			return false
+		}
+		list = n == 0
+		i += n + 2
+	}
+	return true
+}
+
+// sentAsValueToo reports whether fields also holds, as a value, what the plain
+// name name has keys for: data or data[a] beside data[a][b].
+func sentAsValueToo(name string, fields url.Values) bool {
+	for i := 0; i < len(name); i++ {
+		if name[i] != '[' {
+			continue
+		}
+		if _, ok := fields[name[:i]]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// topLevelField is the field a plain name belongs to: data for data[name].
+func topLevelField(name string) string {
+	if i := strings.IndexByte(name, '['); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// topLevelFields is query keyed by topLevelField: query itself, unless a name in
+// it has brackets.
+func topLevelFields(query url.Values) url.Values {
+	for name := range query {
+		if topLevelField(name) == name {
+			continue
+		}
+		top := make(url.Values, len(query))
+		for name, v := range query {
+			top[topLevelField(name)] = v
+		}
+		return top
+	}
+	return query
+}
+
+// refuseURLField reports whether key belongs to one of the URL's fields, logging
+// it. urlFields is keyed by topLevelField.
 func (c *Core) refuseURLField(req *logical.Request, urlFields url.Values, key string) bool {
-	if _, ok := urlFields[key]; !ok {
+	if _, ok := urlFields[topLevelField(key)]; !ok {
 		return false
 	}
 	c.logger.Debug("request carries a field in its URL and its body",
@@ -1964,6 +2077,11 @@ func (c *Core) parseFormBody(req *logical.Request, limit int64, forwarded bool, 
 		return logical.ErrBadRequest("request body is not valid form data")
 	}
 
+	if forwarded {
+		if err := c.checkFieldNames(req, values); err != nil {
+			return err
+		}
+	}
 	for k, v := range values {
 		if c.refuseURLField(req, urlFields, k) {
 			return errFieldInURLAndBody

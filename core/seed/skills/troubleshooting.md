@@ -37,6 +37,7 @@ role's policy decides. Branch on the status:
 |---|---|---|
 | **400** *"no role selected"* | the request names no role | yes, with the role's `url` from `list_roles` — the role is its `role/<name>/` segment |
 | **400** *"request body repeats a key"* or *"carries the same field in its URL and its body"* | Warden can't tell which of the two values the upstream would use | yes, once each field is sent a single time, in one place |
+| **400** *"field name Warden can't read for certain"* or *"the same field as name and as name[key]"* | a query or form field's name starts with a space or has brackets that don't pair up, or the field is sent both plain and with brackets | yes, once every field is written one way: `name`, `name[key]` or `name[]` |
 | **400** *"request body is JSON but its Content-Type is a form"* | the JSON body was sent without `Content-Type: application/json`: `curl -d` labels a body a form | yes, with `-H "Content-Type: application/json"` |
 | **401** with `WWW-Authenticate: DPoP` | you presented a person's sign-in ticket (`wdt.…`), which works only with the key `warden login` keeps | no — present your own identity; if a person gave you the ticket on purpose, ask the operator for a mount that issues unbound ones |
 | **401** (or MCP *"unauthorized"*) | identity missing or **JWT expired** (typical TTL 5–60 min; agents that hold a token for hours WILL hit this) | yes, after refreshing the token / re-attaching |
