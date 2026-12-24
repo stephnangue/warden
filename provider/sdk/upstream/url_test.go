@@ -106,6 +106,42 @@ func TestStripHopByHop(t *testing.T) {
 	StripHopByHop(nil) // reads and deletes on a nil header are no-ops
 }
 
+// NamedByConnection finds a name exactly where StripHopByHop removes it, and
+// changes nothing.
+func TestNamedByConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"no Connection", nil, false},
+		{"other names", []string{"keep-alive, Upgrade"}, false},
+		{"named", []string{"Content-Type"}, true},
+		{"any case", []string{"cOnTeNt-tYpE"}, true},
+		{"in a list, with spaces and a tab", []string{"keep-alive, \t Content-Type ,close"}, true},
+		{"on a later line", []string{"keep-alive", ", ,", "close, content-type"}, true},
+		{"part of another name", []string{"X-Content-Type, Content-Type-Options"}, false},
+		{"quoted", []string{`"Content-Type"`}, false},
+		{"inner space", []string{"Content- Type"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{"Content-Type": {"application/json"}}
+			if tc.lines != nil {
+				h["Connection"] = tc.lines
+			}
+			before := h.Clone()
+			var got bool
+			assert.Zero(t, testing.AllocsPerRun(100, func() { got = NamedByConnection(h, "Content-Type") }))
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, before, h)
+
+			StripHopByHop(h)
+			assert.Equal(t, tc.want, len(h["Content-Type"]) == 0, "StripHopByHop agrees")
+		})
+	}
+	assert.False(t, NamedByConnection(nil, "Content-Type"))
+}
+
 func TestStripHopByHop_AllocatesNothing(t *testing.T) {
 	h := http.Header{"Authorization": {"Bearer client"}}
 	lines, v := []string{"X-First, X-Second", "Keep-Alive"}, []string{"1"}
