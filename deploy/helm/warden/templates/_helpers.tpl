@@ -92,6 +92,21 @@ True when the transit seal's token is read from a Secret.
 {{- end -}}
 
 {{/*
+warden.signerType is signer.type; values written before it existed have none,
+and mean Warden's own keys, as an empty one does.
+*/}}
+{{- define "warden.signerType" -}}
+{{- (.Values.signer | default dict).type | default "" -}}
+{{- end -}}
+
+{{/*
+True when the transit signer's token is read from a Secret.
+*/}}
+{{- define "warden.signerTokenInSecret" -}}
+{{- if and (eq (include "warden.signerType" .) "transit") (not .Values.signer.transit.badge) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
 warden.custodians is the custodians value as YAML, for fromYaml, without the
 entries set to null, which is how a later values file removes one.
 */}}
@@ -277,6 +292,24 @@ rollout there. The chart refuses only what it renders wrong.
 {{- fail "caBundles: name \"certs\" would hide the image's public CAs, at /etc/ssl/certs; give it another name" -}}
 {{- end -}}
 {{- $bundles = append $bundles .name -}}
+{{- end -}}
+{{- $signerType := include "warden.signerType" . -}}
+{{- if eq $signerType "transit" -}}
+{{- $transit := .Values.signer.transit -}}
+{{- if $transit.badge -}}
+{{- range list "address" "namespace" "existingSecret" -}}
+{{- if get $transit . -}}
+{{- fail (printf "signer.transit.%s can't be set beside signer.transit.badge: the custodian says how to reach the server and signs in to it" .) -}}
+{{- end -}}
+{{- end -}}
+{{- else if not (and $transit.address $transit.existingSecret) -}}
+{{- fail "signer.type=transit needs signer.transit.badge, or both signer.transit.address and signer.transit.existingSecret" -}}
+{{- end -}}
+{{- if $transit.token -}}
+{{- fail "signer.transit.token is no value of this chart: name a badge, or a Secret that holds the token in signer.transit.existingSecret" -}}
+{{- end -}}
+{{- else if $signerType -}}
+{{- fail (printf "signer.type must be empty or 'transit', got %q" $signerType) -}}
 {{- end -}}
 {{- /*
 A custodian and its badges are the server's to check too, but for what the
