@@ -1,14 +1,20 @@
 package postgresql
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/jackc/pgx/v5"
@@ -278,6 +284,166 @@ func TestResolveSchemaNames(t *testing.T) {
 			} else {
 				assert.Empty(t, warning)
 			}
+		})
+	}
+}
+
+// execDB is a database that answers each statement with the rows exec says it
+// changed.
+type execDB struct {
+	driver.Conn
+	exec func(ctx context.Context, query string) (int64, error)
+}
+
+func (d *execDB) Connect(context.Context) (driver.Conn, error) { return d, nil }
+func (d *execDB) Driver() driver.Driver                        { return nil }
+func (d *execDB) Close() error                                 { return nil }
+func (d *execDB) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	rows, err := d.exec(ctx, query)
+	return driver.RowsAffected(rows), err
+}
+
+// newTestLock returns a lock on a database that takes acquire to give it, and
+// answers a renewal with renew, which is told the time since the lock was asked
+// for. Its logs go to logs.
+func newTestLock(t *testing.T, acquire time.Duration, logs io.Writer, renew func(ctx context.Context, at time.Duration) (int64, error)) *PostgreSQLLock {
+	t.Helper()
+	var asked time.Time
+	db := sql.OpenDB(&execDB{exec: func(ctx context.Context, query string) (int64, error) {
+		switch query {
+		case "acquire":
+			asked = time.Now()
+			time.Sleep(acquire)
+			return 1, nil
+		case "renew":
+			return renew(ctx, time.Since(asked))
+		default:
+			return 1, nil
+		}
+	}})
+	t.Cleanup(func() { _ = db.Close() })
+	backend := &PostgreSQLBackend{
+		client: db, logger: hclog.New(&hclog.LoggerOptions{Output: logs}),
+		haUpsertLockIdentityExec: "acquire", haRenewLockIdentityExec: "renew", haDeleteLockExec: "delete",
+	}
+	lock, err := backend.LockWith("core/lock", "node-1")
+	require.NoError(t, err)
+	return lock.(*PostgreSQLLock)
+}
+
+// The node stays active through a failure to renew the lock that ends while the
+// lock is still its own. It stops being so 10 s after the last renewal that
+// worked, 5 s before another node can take the lock, and at once when another
+// node has it.
+func TestLock_Renewal(t *testing.T) {
+	down := errors.New("the database is down")
+	const kept = time.Duration(-1)
+	// downFrom is a database that is down between two times.
+	downFrom := func(from, to time.Duration) func(context.Context, time.Duration) (int64, error) {
+		return func(_ context.Context, at time.Duration) (int64, error) {
+			if at >= from && at < to {
+				return 0, down
+			}
+			return 1, nil
+		}
+	}
+	// hangsFrom is one that doesn't answer between two times.
+	hangsFrom := func(from, to time.Duration) func(context.Context, time.Duration) (int64, error) {
+		return func(ctx context.Context, at time.Duration) (int64, error) {
+			if at >= from && at < to {
+				<-ctx.Done()
+				return 0, ctx.Err()
+			}
+			return 1, nil
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		acquire time.Duration
+		renew   func(ctx context.Context, at time.Duration) (int64, error)
+		lost    time.Duration // since the lock was asked for
+		logs    []string
+	}{
+		{name: "renewed", renew: downFrom(0, 0), lost: kept},
+		{name: "down between two renewals", renew: downFrom(5*time.Second+1, 10*time.Second), lost: kept},
+		{name: "down for one renewal", renew: downFrom(5*time.Second, 5*time.Second+1), lost: kept,
+			logs: []string{"could not renew the lock", "renewed the lock after failing"}},
+		{name: "down until the last attempt", renew: downFrom(5*time.Second, 9500*time.Millisecond), lost: kept},
+		{name: "down for good", renew: downFrom(0, time.Hour), lost: 10 * time.Second,
+			logs: []string{"could not renew the lock", "lock renewal failed", down.Error()}},
+		{name: "down later on", renew: downFrom(32*time.Second, time.Hour), lost: 40 * time.Second},
+		{name: "one attempt hangs", renew: hangsFrom(5*time.Second, 6*time.Second), lost: kept},
+		{name: "hangs for good", renew: hangsFrom(5*time.Second, time.Hour), lost: 10 * time.Second,
+			logs: []string{"lock renewal failed"}},
+		{name: "asked for 4 s before it was given", acquire: 4 * time.Second, renew: downFrom(0, time.Hour), lost: 10 * time.Second},
+		{name: "another node's", lost: 5 * time.Second,
+			renew: func(context.Context, time.Duration) (int64, error) { return 0, nil }},
+		{name: "another node's once the database is back", lost: 7 * time.Second,
+			renew: func(_ context.Context, at time.Duration) (int64, error) {
+				if at < 7*time.Second {
+					return 0, down
+				}
+				return 0, nil
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var logs bytes.Buffer
+				l := newTestLock(t, tc.acquire, &logs, tc.renew)
+				lost, err := l.Lock(nil)
+				require.NoError(t, err)
+				asked := time.Now().Add(-tc.acquire)
+				got := kept
+				select {
+				case <-lost:
+					got = time.Since(asked)
+				case <-time.After(time.Minute):
+				}
+				assert.Equal(t, tc.lost, got)
+
+				// The bubble fails the test if a goroutine is left.
+				require.NoError(t, l.Unlock())
+				synctest.Wait()
+				if tc.lost == kept && tc.logs == nil {
+					assert.NotContains(t, logs.String(), "lock renewal failed")
+				}
+				for _, want := range tc.logs {
+					assert.Contains(t, logs.String(), want)
+				}
+			})
+		})
+	}
+}
+
+// Releasing the lock ends its renewal, even one that is being tried again: it
+// must not be renewed once released. The node isn't told it lost the lock.
+func TestLock_UnlockStopsTheRenewal(t *testing.T) {
+	for name, hangs := range map[string]bool{"between two attempts": false, "during an attempt": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var attempts atomic.Int32
+				l := newTestLock(t, 0, io.Discard, func(ctx context.Context, _ time.Duration) (int64, error) {
+					attempts.Add(1)
+					if hangs {
+						<-ctx.Done()
+						return 0, ctx.Err()
+					}
+					return 0, errors.New("the database is down")
+				})
+				lost, err := l.Lock(nil)
+				require.NoError(t, err)
+				time.Sleep(5*time.Second + 100*time.Millisecond)
+				require.Equal(t, int32(1), attempts.Load())
+
+				require.NoError(t, l.Unlock())
+				time.Sleep(time.Minute)
+				assert.Equal(t, int32(1), attempts.Load())
+				select {
+				case <-lost:
+					t.Error("told that the lock was lost")
+				default:
+				}
+			})
 		})
 	}
 }
