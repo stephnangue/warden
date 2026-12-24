@@ -7,9 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/cap/jwt"
@@ -687,13 +689,50 @@ func jwksKIDs(t *testing.T, iss *OIDCIssuer) map[string]bool {
 	return out
 }
 
-// spyPublisher records the JWKS bytes of each Publish call.
-type spyPublisher struct{ jwks [][]byte }
+// spyPublisher records the JWKS bytes of each Publish call that succeeds: all
+// of them while err is nil.
+type spyPublisher struct {
+	jwks  [][]byte
+	tries []time.Time
+
+	mu  sync.Mutex
+	err error
+}
+
+// fail makes the next publishes fail with err, or succeed when it is nil.
+func (s *spyPublisher) fail(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
+}
+
+// seen returns when each publish was tried, and how many succeeded.
+func (s *spyPublisher) seen() (tries []time.Time, successes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.tries), len(s.jwks)
+}
 
 func (s *spyPublisher) Type() string { return "spy" }
 func (s *spyPublisher) Publish(_ context.Context, _, jwks []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tries = append(s.tries, time.Now())
+	if s.err != nil {
+		return s.err
+	}
 	s.jwks = append(s.jwks, append([]byte(nil), jwks...))
 	return nil
+}
+
+// published is iss's publication through a publisher that has just taken it.
+func published(t *testing.T, iss *OIDCIssuer) (*oidcPublication, *spyPublisher) {
+	t.Helper()
+	spy := &spyPublisher{}
+	publication := newOIDCPublication(spy)
+	require.NoError(t, publication.publish(context.Background(), iss))
+	require.Len(t, spy.jwks, 1)
+	return publication, spy
 }
 
 func enableIssuer(t *testing.T, core *Core) *OIDCIssuer {
@@ -845,14 +884,15 @@ func TestRotateOIDCKey_CancelDuringFloorWait(t *testing.T) {
 	iss := enableIssuer(t, core)
 
 	before, beforeNext, _ := rs256Keys(iss)
+	publication, _ := published(t, iss)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already cancelled: the floor-wait select returns immediately
 
-	// A large cache TTL forces the floor to be active: the next key was just created
-	// at enable, so it is younger than the TTL and the rotation must wait — and here
-	// the cancelled context aborts that wait.
-	err := core.rotateOIDCKey(ctx, localKeySource{}, iss, &spyPublisher{}, time.Minute, defaultRetiredKeyGrace)
+	// A large cache TTL forces the floor to be active: the next key was just
+	// published, less than the TTL ago, so the rotation must wait — and here the
+	// cancelled context aborts that wait.
+	err := core.rotateOIDCKey(ctx, localKeySource{}, iss, publication, time.Minute, defaultRetiredKeyGrace)
 	require.Error(t, err)
 
 	after, afterNext, retired := rs256Keys(iss)
@@ -875,14 +915,14 @@ func TestRotateOIDCKey_PublishesOnceWithFullKeyset(t *testing.T) {
 	core := createTestCore(t)
 	defer core.tokenStore.Close()
 	iss := enableIssuer(t, core)
-	spy := &spyPublisher{}
+	publication, spy := published(t, iss)
 	oldActive, oldNext, _ := rs256Keys(iss)
 
 	// cacheTTL=0 -> no floor wait; one publish after the flip.
-	require.NoError(t, core.rotateOIDCKey(context.Background(), localKeySource{}, iss, spy, 0, defaultRetiredKeyGrace))
+	require.NoError(t, core.rotateOIDCKey(context.Background(), localKeySource{}, iss, publication, 0, defaultRetiredKeyGrace))
 	newActive, newNext, _ := rs256Keys(iss)
 
-	require.Len(t, spy.jwks, 1, "rotation must publish exactly once")
+	require.Len(t, spy.jwks, 2, "rotation must publish exactly once")
 	var last struct {
 		Keys []struct {
 			Kid string `json:"kid"`
@@ -914,6 +954,13 @@ func TestOIDCKeyRotation_Lifecycle(t *testing.T) {
 	core.startOIDCKeyRotation(false, localKeySource{}, 0, 0, iss, nil, time.Minute, time.Hour)
 	assert.Nil(t, core.oidcRotationCancel)
 
+	// Nor once everything is published; but a failed publish needs the loop.
+	publication, spy := published(t, iss)
+	core.startOIDCKeyRotation(false, localKeySource{}, 0, 0, iss, publication, time.Minute, time.Hour)
+	assert.Nil(t, core.oidcRotationCancel)
+	core.startOIDCKeyRotation(false, localKeySource{}, 0, 0, iss, newOIDCPublication(spy), time.Minute, time.Hour)
+	assert.NotNil(t, core.oidcRotationCancel, "a failed publish must be tried again without rotation")
+
 	// Active + positive period -> loop started, with a far-future first tick so it
 	// never fires during the test.
 	core.startOIDCKeyRotation(false, localKeySource{}, time.Hour, time.Hour, iss, nil, time.Minute, time.Hour)
@@ -930,6 +977,110 @@ func TestOIDCKeyRotation_Lifecycle(t *testing.T) {
 	}
 	assert.Nil(t, core.oidcRotationCancel)
 	assert.Nil(t, core.oidcRotationDone)
+}
+
+// A failed publish is tried again, less and less often, and a next key signs only
+// once it has been published for the cache TTL, however late its rotation is.
+func TestOIDCKeyRotationLoop_FailedPublish(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	iss := enableIssuer(t, core)
+	storage := NewBarrierView(core.barrier, oidcIssuerStorePrefix)
+	const period, cacheTTL = time.Hour, time.Minute
+
+	synctest.Test(t, func(t *testing.T) {
+		spy := &spyPublisher{err: errors.New("the bucket is down")}
+		publication := newOIDCPublication(spy)
+		require.Error(t, publication.publish(t.Context(), iss))
+		first, second, _ := rs256Keys(iss)
+		active := func() string {
+			synctest.Wait()
+			key, _, _ := rs256Keys(iss)
+			return key.kid
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go core.oidcKeyRotationLoop(ctx, done, localKeySource{}, period, 10*time.Minute, iss, publication, cacheTTL, defaultRetiredKeyGrace)
+		defer func() { cancel(); <-done }()
+
+		// The rotation is due after ten minutes, and waits.
+		time.Sleep(40 * time.Minute)
+		assert.Equal(t, first.kid, active(), "an unpublished key must not sign")
+		st, err := loadOIDCKeyRotationState(ctx, storage)
+		require.NoError(t, err)
+		assert.Contains(t, st.LastError, "aren't published yet")
+		tries, _ := spy.seen()
+		assert.Greater(t, len(tries), 12)
+		want := time.Second
+		for i := 1; i < len(tries); i++ {
+			gap := tries[i].Sub(tries[i-1])
+			assert.GreaterOrEqual(t, gap, want, "try %d", i)
+			assert.Less(t, gap, want+want/5, "try %d", i)
+			want = min(2*want, 5*time.Minute)
+		}
+
+		// Published, the key signs a cache TTL later.
+		spy.fail(nil)
+		for successes := 0; successes == 0; _, successes = spy.seen() {
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		time.Sleep(cacheTTL - 2*time.Second)
+		assert.Equal(t, first.kid, active(), "verifiers may still hold the keys published before")
+		time.Sleep(3 * time.Second)
+		assert.Equal(t, second.kid, active(), "the rotation that was due must take place")
+		_, successes := spy.seen()
+		assert.Equal(t, 2, successes)
+		st, err = loadOIDCKeyRotationState(ctx, storage)
+		require.NoError(t, err)
+		assert.Empty(t, st.LastError)
+
+		// The publish of the next rotation fails: its keys had been published, those
+		// it makes haven't, and wait in turn.
+		spy.fail(errors.New("the bucket is down again"))
+		_, third, _ := rs256Keys(iss)
+		time.Sleep(period + time.Second)
+		assert.Equal(t, third.kid, active())
+		_, fourth, _ := rs256Keys(iss)
+		time.Sleep(3 * period)
+		assert.Equal(t, third.kid, active(), "an unpublished key must not sign")
+		spy.fail(nil)
+		time.Sleep(6*time.Minute + cacheTTL + time.Second)
+		assert.Equal(t, fourth.kid, active())
+
+		// Nothing is left to try again.
+		before, _ := spy.seen()
+		time.Sleep(period / 2)
+		synctest.Wait()
+		after, _ := spy.seen()
+		assert.Len(t, after, len(before))
+	})
+}
+
+// With no rotation, the loop publishes what couldn't be and rotates nothing.
+func TestOIDCKeyRotationLoop_NoRotation(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	iss := enableIssuer(t, core)
+	before, _, _ := rs256Keys(iss)
+
+	synctest.Test(t, func(t *testing.T) {
+		spy := &spyPublisher{err: errors.New("the bucket is down")}
+		publication := newOIDCPublication(spy)
+		require.Error(t, publication.publish(t.Context(), iss))
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go core.oidcKeyRotationLoop(ctx, done, localKeySource{}, 0, 0, iss, publication, time.Minute, defaultRetiredKeyGrace)
+		time.Sleep(10 * time.Second)
+		spy.fail(nil)
+		time.Sleep(24 * time.Hour)
+		cancel()
+		<-done
+		assert.Len(t, spy.jwks, 1)
+	})
+	after, _, _ := rs256Keys(iss)
+	assert.Equal(t, before.kid, after.kid)
 }
 
 // TestOIDCIssuer_Rotation checks that installing a new active key retires the old
@@ -1029,8 +1180,8 @@ func TestOIDCKeyRotation_FirstTickAnchor(t *testing.T) {
 }
 
 // TestRotateOIDCKey_AppliesFloor is the one end-to-end check that the computed floor is
-// actually waited out: a young next key (created ~now) with a publisher must delay rotation
-// by most of the cache TTL. It asserts only a LOWER bound, so a slow/parallel runner can't
+// actually waited out: a next key published ~now must delay rotation by most of the cache
+// TTL. It asserts only a LOWER bound, so a slow/parallel runner can't
 // make it flaky. The floor's *no-wait* cases (which conflated "no floor" with "rotation is
 // fast" and were flaky on loaded runners) are covered deterministically — no wall-clock, no
 // RSA keygen — by TestPropagationFloor below.
@@ -1038,66 +1189,63 @@ func TestRotateOIDCKey_AppliesFloor(t *testing.T) {
 	const cacheTTL = 600 * time.Millisecond
 	core := createTestCore(t)
 	defer core.tokenStore.Close()
-	iss := enableIssuer(t, core) // next created ~now
+	iss := enableIssuer(t, core)
 	start := time.Now()
-	require.NoError(t, core.rotateOIDCKey(context.Background(), localKeySource{}, iss, &spyPublisher{}, cacheTTL, defaultRetiredKeyGrace))
-	assert.GreaterOrEqual(t, time.Since(start), 450*time.Millisecond, "a young next key must wait out most of the floor")
+	publication, _ := published(t, iss)
+	require.NoError(t, core.rotateOIDCKey(context.Background(), localKeySource{}, iss, publication, cacheTTL, defaultRetiredKeyGrace))
+	assert.GreaterOrEqual(t, time.Since(start), 450*time.Millisecond, "a next key just published must wait out most of the floor")
 }
 
 // TestPropagationFloor covers the floor computation deterministically: 0 with no publisher /
-// non-positive TTL / an old-enough next key, the full remaining TTL for a young next key
-// (the youngest across algorithms wins), and an error for a missing next key.
+// non-positive TTL / next keys published long enough ago, the remaining TTL for next keys
+// published since, and an error for those never published or for a missing one.
 func TestPropagationFloor(t *testing.T) {
 	const cacheTTL = 600 * time.Millisecond
 	now := time.Now()
-	pub := &spyPublisher{}
 
-	// keysets builds a next key per supported alg, each aged by the given amount.
-	keysets := func(ages map[string]time.Duration) map[string]*algKeyset {
+	// keysets builds a next key per supported alg, all created long ago: only when
+	// they were published counts.
+	keysets := func() map[string]*algKeyset {
 		m := make(map[string]*algKeyset, len(oidcSupportedAlgs))
 		for _, alg := range oidcSupportedAlgs {
-			m[alg] = &algKeyset{next: &signingKey{createdAt: now.Add(-ages[alg])}}
+			m[alg] = &algKeyset{next: &signingKey{createdAt: now.Add(-time.Hour)}}
 		}
 		return m
 	}
-	sameAge := func(age time.Duration) map[string]time.Duration {
-		out := map[string]time.Duration{}
-		for _, alg := range oidcSupportedAlgs {
-			out[alg] = age
-		}
-		return out
+	publishedFor := func(d time.Duration) *oidcPublication {
+		return &oidcPublication{publisher: &spyPublisher{}, nextSince: now.Add(-d)}
 	}
 
 	t.Run("no publisher means no floor", func(t *testing.T) {
-		wait, err := propagationFloor(now, keysets(sameAge(0)), nil, cacheTTL)
+		wait, err := propagationFloor(now, keysets(), nil, cacheTTL)
 		require.NoError(t, err)
 		assert.Zero(t, wait)
 	})
 	t.Run("non-positive cacheTTL means no floor", func(t *testing.T) {
-		wait, err := propagationFloor(now, keysets(sameAge(0)), pub, 0)
+		wait, err := propagationFloor(now, keysets(), publishedFor(0), 0)
 		require.NoError(t, err)
 		assert.Zero(t, wait)
 	})
-	t.Run("old-enough next key does not wait", func(t *testing.T) {
-		wait, err := propagationFloor(now, keysets(sameAge(time.Hour)), pub, cacheTTL)
+	t.Run("next keys published long enough ago do not wait", func(t *testing.T) {
+		wait, err := propagationFloor(now, keysets(), publishedFor(time.Hour), cacheTTL)
 		require.NoError(t, err)
 		assert.Zero(t, wait)
 	})
-	t.Run("young next key waits out the full remaining TTL", func(t *testing.T) {
-		wait, err := propagationFloor(now, keysets(sameAge(0)), pub, cacheTTL)
+	t.Run("next keys published since wait out the remaining TTL", func(t *testing.T) {
+		wait, err := propagationFloor(now, keysets(), publishedFor(200*time.Millisecond), cacheTTL)
 		require.NoError(t, err)
-		assert.Equal(t, cacheTTL, wait)
+		assert.Equal(t, 400*time.Millisecond, wait)
 	})
-	t.Run("youngest next across algorithms wins", func(t *testing.T) {
-		ages := map[string]time.Duration{oidcAlgRS256: 500 * time.Millisecond, oidcAlgES256: 0}
-		wait, err := propagationFloor(now, keysets(ages), pub, cacheTTL)
-		require.NoError(t, err)
-		assert.Equal(t, cacheTTL, wait) // ES256 is youngest → the full TTL remains
+	t.Run("next keys never published are an error, whatever the TTL", func(t *testing.T) {
+		for _, ttl := range []time.Duration{0, cacheTTL} {
+			_, err := propagationFloor(now, keysets(), newOIDCPublication(&spyPublisher{}), ttl)
+			assert.ErrorIs(t, err, errNextKeysUnpublished)
+		}
 	})
 	t.Run("missing next key is an error", func(t *testing.T) {
-		m := keysets(sameAge(0))
+		m := keysets()
 		m[oidcAlgES256].next = nil
-		_, err := propagationFloor(now, m, pub, cacheTTL)
+		_, err := propagationFloor(now, m, publishedFor(0), cacheTTL)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "next")
 	})

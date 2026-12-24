@@ -270,9 +270,10 @@ type Core struct {
 	//
 	// oidcMu guards all the oidc* fields below against the concurrent rotation
 	// goroutine, config writes (setupOIDCIssuer), and the mint/publish paths.
-	oidcMu        sync.RWMutex
-	oidcIssuer    *OIDCIssuer
-	oidcPublisher JWKSPublisher
+	oidcMu     sync.RWMutex
+	oidcIssuer *OIDCIssuer
+	// oidcPublication is nil when the issuer has no publisher.
+	oidcPublication *oidcPublication
 
 	// externalBase caches the protected-resource resource_url — the external
 	// base clients reach Warden at — for provider backends that build links to
@@ -295,7 +296,8 @@ type Core struct {
 
 	// oidcRotationCancel stops the active node's signing-key rotation loop, and
 	// oidcRotationDone is closed when the loop goroutine has exited (so stop can
-	// join it). nil when rotation is disabled or the node is a standby.
+	// join it). nil when the node is a standby, or when rotation is disabled and
+	// the loop has no failed publish to try again.
 	oidcRotationCancel context.CancelFunc
 	oidcRotationDone   chan struct{}
 	// oidcPubRotationCancel/oidcPubRotationDone are the same pair for the active
@@ -1151,8 +1153,9 @@ func (c *Core) closeOIDCSignBackend() {
 
 // setupOIDCIssuer (re)builds the issuer from the persisted config. configWrite is
 // true when called from the operator config-write path (which surfaces a remote
-// bootstrap failure synchronously) and false from unseal/promotion (which degrades
-// to not-ready rather than bricking startup).
+// bootstrap failure synchronously, and a failed publish as an *oidcPublishError)
+// and false from unseal/promotion (which degrades to not-ready rather than
+// bricking startup).
 func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) error {
 	// Serialize issuer setup/teardown so concurrent config writes (or a write racing
 	// seal/promotion) cannot interleave rotation-loop start/stop and leak a goroutine.
@@ -1190,7 +1193,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 		}
 		c.oidcMu.Lock()
 		c.oidcIssuer = nil
-		c.oidcPublisher = nil
+		c.oidcPublication = nil
 		c.oidcMu.Unlock()
 		return nil
 	}
@@ -1204,10 +1207,15 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 	// serves. It is validated up front on the config-write path instead, so a
 	// persisted-but-invalid publisher (e.g. a directory that later disappears)
 	// degrades to endpoint-only rather than bricking the node.
+	// It isn't an issuer with no publisher, though: verifiers go on reading what
+	// was last published, so no key may start to sign that isn't in it. Its
+	// publication is one that always fails.
 	publisher, perr := newJWKSPublisher(cfg.Publisher, cacheControl, c.assertionGate)
+	publication := newOIDCPublication(publisher)
 	if perr != nil {
-		c.logger.Warn("oidc issuer: publisher config invalid; serving from the built-in endpoint only", logger.Err(perr))
+		c.logger.Warn("oidc issuer: publisher config invalid; serving from the built-in endpoint only, and no signing key is rotated", logger.Err(perr))
 		publisher = nil
+		publication = newOIDCPublication(unusablePublisher{perr})
 	}
 
 	issuer := NewOIDCIssuer(cfg.IssuerURL, c.assertionGate)
@@ -1272,7 +1280,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 			issuer.RestoreKeys(keysets)
 			c.oidcMu.Lock()
 			c.oidcIssuer = issuer
-			c.oidcPublisher = publisher
+			c.oidcPublication = publication
 			c.oidcMu.Unlock()
 			return nil
 		}
@@ -1299,7 +1307,7 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 				issuer.RestoreKeys(keysets)
 				c.oidcMu.Lock()
 				c.oidcIssuer = issuer
-				c.oidcPublisher = publisher
+				c.oidcPublication = publication
 				c.oidcMu.Unlock()
 				return nil
 			}
@@ -1321,18 +1329,20 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 
 	c.oidcMu.Lock()
 	c.oidcIssuer = issuer
-	c.oidcPublisher = publisher
+	c.oidcPublication = publication
 	c.oidcJWKSCacheTTL = cfg.jwksCacheTTL()
 	c.oidcRetiredKeyGrace = cfg.retiredKeyGrace()
 	c.oidcMu.Unlock()
 	c.logger.Info("oidc issuer setup complete", logger.String("issuer", cfg.IssuerURL))
 
-	// Push the current documents to the external surface on the active node.
-	// Best-effort here: a publish failure must not fail unseal (the built-in
-	// endpoint still serves), but the config-write path surfaces it explicitly.
+	// Push the current documents to the external surface on the active node, before
+	// the loop that publishes from here on starts. A publish failure must not fail
+	// unseal (the built-in endpoint still serves): the loop tries again, and the
+	// config-write path surfaces it below.
+	var publishErr error
 	if !standby {
-		if err := c.publishOIDCFor(ctx, issuer, publisher); err != nil {
-			c.logger.Warn("oidc issuer: initial publish failed", logger.Err(err))
+		if publishErr = publication.publish(ctx, issuer); publishErr != nil {
+			c.logger.Warn("oidc issuer: initial publish failed", logger.Err(publishErr))
 		}
 	}
 
@@ -1340,49 +1350,23 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 	// (re)setup so a config change or promotion picks up the current settings.
 	period := cfg.keyRotationPeriod()
 	firstTick := oidcRotationFirstTick(keysets, period)
-	c.startOIDCKeyRotation(standby, keySource, period, firstTick, issuer, publisher, cfg.jwksCacheTTL(), cfg.retiredKeyGrace())
+	c.startOIDCKeyRotation(standby, keySource, period, firstTick, issuer, publication, cfg.jwksCacheTTL(), cfg.retiredKeyGrace())
 
 	// Publisher-credential rotation (active node, credential-bearing publishers only).
 	c.startPublisherCredRotation(standby, cfg.Publisher.rotationPeriod(), publisher)
+	if configWrite && publishErr != nil {
+		return &oidcPublishError{publishErr}
+	}
 	return nil
 }
 
-// publishOIDC pushes the current discovery + JWKS documents to the configured
-// publisher, reading the current issuer/publisher under the lock.
-func (c *Core) publishOIDC(ctx context.Context) error {
-	c.oidcMu.RLock()
-	issuer, publisher := c.oidcIssuer, c.oidcPublisher
-	c.oidcMu.RUnlock()
-	return c.publishOIDCFor(ctx, issuer, publisher)
-}
-
-// publishOIDCFor publishes a specific issuer's documents. It is a no-op when no
-// publisher is configured or the issuer is not ready. Taking explicit arguments
-// lets the rotation loop publish the issuer it was started with, never a
-// concurrently-swapped one. A JWT the publisher signs to obtain its token is
-// recorded for ctx's request, a config write's, or else under the publish trigger.
-func (c *Core) publishOIDCFor(ctx context.Context, issuer *OIDCIssuer, publisher JWKSPublisher) error {
-	if publisher == nil || issuer == nil || !issuer.Ready() {
-		return nil
-	}
-	ctx = credential.WithAssertionTrigger(ctx, credential.TriggerPublish)
-	discovery, err := issuer.DiscoveryDocument(issuer.IssuerURL() + "/" + oidcJWKSObjectPath)
-	if err != nil {
-		return err
-	}
-	jwks, err := issuer.JWKS()
-	if err != nil {
-		return err
-	}
-	return publisher.Publish(ctx, discovery, jwks)
-}
-
 // startOIDCKeyRotation (re)starts the signing-key rotation loop. It runs only on
-// the active node and only when a positive period is configured; any existing
-// loop is stopped (and joined) first. The loop operates on the issuer/publisher
-// it is handed, so a later config swap never affects an in-flight rotation. The
-// context is parented on the active context so leadership loss cancels it.
-func (c *Core) startOIDCKeyRotation(standby bool, keySource oidcKeySource, period, firstTick time.Duration, issuer *OIDCIssuer, publisher JWKSPublisher, cacheTTL, grace time.Duration) {
+// the active node and only when a positive period is configured, or a publish that
+// failed must be tried again; any existing loop is stopped (and joined) first. The
+// loop operates on the issuer and the publication it is handed, so a later config
+// swap never affects an in-flight rotation. The context is parented on the active
+// context so leadership loss cancels it.
+func (c *Core) startOIDCKeyRotation(standby bool, keySource oidcKeySource, period, firstTick time.Duration, issuer *OIDCIssuer, publication *oidcPublication, cacheTTL, grace time.Duration) {
 	c.stopOIDCKeyRotation()
 	if standby || issuer == nil {
 		// A standby must not touch the active-node-owned status anchor.
@@ -1395,11 +1379,13 @@ func (c *Core) startOIDCKeyRotation(standby bool, keySource oidcKeySource, perio
 		if err := clearOIDCKeyRotationState(c.activeContext, storage); err != nil {
 			c.logger.Warn("oidc issuer: key rotation: clearing status anchor failed", logger.Err(err))
 		}
-		return
-	}
-	// Seed the status anchor (display only) if absent, from the loop's real schedule anchor
-	// (earliest next-key createdAt), so next_rotation matches the loop's first tick.
-	if err := c.seedOIDCKeyRotationState(c.activeContext, storage, issuer); err != nil {
+		if !publication.pending() {
+			return
+		}
+	} else if err := c.seedOIDCKeyRotationState(c.activeContext, storage, issuer); err != nil {
+		// The status anchor (display only) is seeded if absent, from the loop's real
+		// schedule anchor (earliest next-key createdAt), so next_rotation matches the
+		// loop's first tick.
 		c.logger.Warn("oidc issuer: key rotation: seeding status anchor failed", logger.Err(err))
 	}
 	if firstTick < 0 {
@@ -1411,8 +1397,10 @@ func (c *Core) startOIDCKeyRotation(standby bool, keySource oidcKeySource, perio
 	c.oidcRotationCancel = cancel
 	c.oidcRotationDone = done
 	c.oidcMu.Unlock()
-	go c.oidcKeyRotationLoop(ctx, done, keySource, period, firstTick, issuer, publisher, cacheTTL, grace)
-	c.logger.Info("oidc issuer: signing-key rotation enabled", logger.String("period", period.String()))
+	go c.oidcKeyRotationLoop(ctx, done, keySource, period, firstTick, issuer, publication, cacheTTL, grace)
+	if period > 0 {
+		c.logger.Info("oidc issuer: signing-key rotation enabled", logger.String("period", period.String()))
+	}
 }
 
 // oidcRotationFirstTick returns the delay until the first rotation should fire.
@@ -1465,64 +1453,110 @@ func (c *Core) stopOIDCKeyRotation() {
 	}
 }
 
-func (c *Core) oidcKeyRotationLoop(ctx context.Context, done chan struct{}, keySource oidcKeySource, period, firstTick time.Duration, issuer *OIDCIssuer, publisher JWKSPublisher, cacheTTL, grace time.Duration) {
+// oidcKeyRotationLoop rotates the signing keys every period, never when it isn't
+// positive, and publishes again what couldn't be, until it is. A rotation due
+// while the next keys aren't published takes place once they are.
+func (c *Core) oidcKeyRotationLoop(ctx context.Context, done chan struct{}, keySource oidcKeySource, period, firstTick time.Duration, issuer *OIDCIssuer, publication *oidcPublication, cacheTTL, grace time.Duration) {
 	defer close(done)
-	timer := time.NewTimer(firstTick)
-	defer timer.Stop()
+	rotate := time.NewTimer(firstTick)
+	defer rotate.Stop()
+	if period <= 0 {
+		rotate.Stop()
+	}
+
+	retry := time.NewTimer(oidcPublishRetryMax)
+	defer retry.Stop()
+	failures := 0
+	schedule := func() {
+		if !publication.pending() {
+			failures = 0
+			retry.Stop()
+			return
+		}
+		failures++
+		retry.Reset(oidcPublishRetryWait(failures))
+	}
+	schedule()
+
+	overdue := false // a rotation waits for the next keys to be published
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
-			rotErr := c.rotateOIDCKey(ctx, keySource, issuer, publisher, cacheTTL, grace)
-			// Record the outcome (skip if the loop is tearing down — ctx cancellation is
-			// not a rotation failure worth persisting, and the state write would fail).
-			if ctx.Err() == nil {
-				c.recordOIDCKeyRotationOutcome(ctx, rotErr)
+		case <-retry.C:
+			err := publication.publish(ctx, issuer)
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err != nil:
+				c.logger.Warn("oidc issuer: publish failed again", logger.Int("failures", failures+1), logger.Err(err))
+			default:
+				c.logger.Info("oidc issuer: published after failing", logger.Int("failures", failures))
 			}
-			if rotErr != nil {
-				c.logger.Warn("oidc issuer: key rotation failed", logger.Err(rotErr))
+			schedule()
+			if publication.pending() || !overdue {
+				continue
 			}
-			timer.Reset(period)
+		case <-rotate.C:
+		}
+
+		rotErr := c.rotateOIDCKey(ctx, keySource, issuer, publication, cacheTTL, grace)
+		// Record the outcome (skip if the loop is tearing down — ctx cancellation is
+		// not a rotation failure worth persisting, and the state write would fail).
+		if ctx.Err() == nil {
+			c.recordOIDCKeyRotationOutcome(ctx, rotErr)
+		}
+		if rotErr != nil {
+			c.logger.Warn("oidc issuer: key rotation failed", logger.Err(rotErr))
+		}
+		// The retry already scheduled brings the rotation back.
+		if overdue = errors.Is(rotErr, errNextKeysUnpublished); overdue {
+			continue
+		}
+		schedule()
+		rotate.Reset(period)
+	}
+}
+
+// propagationFloor returns how long key rotation must wait so the next keys have been
+// published for at least cacheTTL before they sign (giving any CDN cache and verifier time
+// to refresh the JWKS). It returns 0 when there is no external publisher (the built-in
+// endpoint serves live), and 0 once they have been — the steady state, where they were
+// published ~one rotation period ago. Keys that aren't published are an
+// errNextKeysUnpublished, whatever their age. `now` is passed in so the computation is
+// deterministic and unit-testable without wall-clock. Iterating the supported alg set (not
+// whatever storage held) means a stray/unknown held alg can never break rotation of the
+// healthy ones.
+func propagationFloor(now time.Time, keysets map[string]*algKeyset, publication *oidcPublication, cacheTTL time.Duration) (time.Duration, error) {
+	if publication == nil {
+		return 0, nil
+	}
+	for _, alg := range oidcSupportedAlgs {
+		if ks := keysets[alg]; ks == nil || ks.next == nil {
+			return 0, fmt.Errorf("oidc issuer: cannot rotate without a next %s key", alg)
 		}
 	}
+	since := publication.nextKeysSince()
+	if since.IsZero() {
+		return 0, errNextKeysUnpublished
+	}
+	return max(0, cacheTTL-now.Sub(since)), nil
 }
 
 // rotateOIDCKey performs one signing-key rotation on the given issuer by promoting
 // its pre-published next key. The next key has already been in the JWKS for a full
 // rotation period, so promotion is an instant flip — no propagation wait in the
 // steady state. The steps: (optionally) wait out the propagation floor if the next
-// key is younger than the JWKS cache TTL, generate a fresh next key, PERSIST the
-// post-rotation keyset BEFORE flipping in memory, flip, then publish once. The
-// promoted key was persisted as `next` by the previous rotation and the fresh next
-// is persisted here before it can ever be promoted, so Warden never signs with a
-// key absent from storage.
-// propagationFloor returns how long key rotation must wait so a fresh next key is published
-// at least cacheTTL before it signs (giving any CDN cache and verifier time to refresh the
-// JWKS). It returns 0 when there is no external publisher (the built-in endpoint serves
-// live) or cacheTTL <= 0, and 0 once the youngest next key across algorithms is already
-// older than cacheTTL — the steady state, where each next is ~one rotation period old. `now`
-// is passed in so the computation is deterministic and unit-testable without wall-clock.
-// Iterating the supported alg set (not whatever storage held) means a stray/unknown held
-// alg can never break rotation of the healthy ones.
-func propagationFloor(now time.Time, keysets map[string]*algKeyset, publisher JWKSPublisher, cacheTTL time.Duration) (time.Duration, error) {
-	if publisher == nil || cacheTTL <= 0 {
-		return 0, nil
-	}
-	var wait time.Duration
-	for _, alg := range oidcSupportedAlgs {
-		ks := keysets[alg]
-		if ks == nil || ks.next == nil {
-			return 0, fmt.Errorf("oidc issuer: cannot rotate without a next %s key", alg)
-		}
-		if rem := cacheTTL - now.Sub(ks.next.createdAt); rem > wait {
-			wait = rem
-		}
-	}
-	return wait, nil
-}
-
-func (c *Core) rotateOIDCKey(ctx context.Context, keySource oidcKeySource, issuer *OIDCIssuer, publisher JWKSPublisher, cacheTTL, grace time.Duration) error {
+// key was published less than the JWKS cache TTL ago, generate a fresh next key,
+// PERSIST the post-rotation keyset BEFORE flipping in memory, flip, then publish
+// once. The promoted key was persisted as `next` by the previous rotation and the
+// fresh next is persisted here before it can ever be promoted, so Warden never signs
+// with a key absent from storage.
+//
+// It fails with errNextKeysUnpublished, and changes nothing, while the next keys
+// aren't published. A failure to publish the fresh ones isn't its own: they are
+// left pending, for the caller to publish.
+func (c *Core) rotateOIDCKey(ctx context.Context, keySource oidcKeySource, issuer *OIDCIssuer, publication *oidcPublication, cacheTTL, grace time.Duration) error {
 	if issuer == nil || !issuer.Ready() {
 		return nil
 	}
@@ -1540,9 +1574,9 @@ func (c *Core) rotateOIDCKey(ctx context.Context, keySource oidcKeySource, issue
 
 	// Propagation floor: a fresh next key must be published at least cacheTTL before it
 	// signs, so any CDN cache and verifier have refreshed the JWKS. propagationFloor
-	// computes how long to wait (0 with no external publisher, or once the next keys are
-	// already old enough — the steady state, where each next is ~one rotation period old).
-	wait, err := propagationFloor(time.Now(), keysets, publisher, cacheTTL)
+	// computes how long to wait (0 with no external publisher, or once the next keys were
+	// published long enough ago — the steady state, where that is ~one rotation period).
+	wait, err := propagationFloor(time.Now(), keysets, publication, cacheTTL)
 	if err != nil {
 		return err
 	}
@@ -1592,12 +1626,13 @@ func (c *Core) rotateOIDCKey(ctx context.Context, keySource oidcKeySource, issue
 		return fmt.Errorf("persist rotated keyset: %w", err)
 	}
 
+	publication.nextKeysReplaced()
 	for alg, newNext := range newNextByAlg {
 		if err := issuer.Rotate(alg, newNext, cutoff); err != nil {
 			return err
 		}
 	}
-	if err := c.publishOIDCFor(ctx, issuer, publisher); err != nil {
+	if err := publication.publish(ctx, issuer); err != nil {
 		c.logger.Warn("oidc issuer: republish after rotation failed", logger.Err(err))
 	}
 	c.logger.Info("oidc issuer rotated signing keys", logger.Int("algorithms", len(keysets)))
@@ -1615,7 +1650,7 @@ func (c *Core) stopOIDCIssuer() error {
 	c.closeOIDCSignBackend()
 	c.oidcMu.Lock()
 	c.oidcIssuer = nil
-	c.oidcPublisher = nil
+	c.oidcPublication = nil
 	c.oidcMu.Unlock()
 	return nil
 }

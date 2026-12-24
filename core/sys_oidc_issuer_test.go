@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,16 +238,31 @@ func TestSysOIDCIssuerConfig_InvalidPublisherNotPersisted(t *testing.T) {
 }
 
 // TestSysOIDCIssuerConfig_PublishFailureSurfaces verifies a publish failure at
-// config time is returned to the operator (not silently swallowed).
+// config time is returned to the operator (not silently swallowed), shows in a
+// read, and is made good without another write.
 func TestSysOIDCIssuerConfig_PublishFailureSurfaces(t *testing.T) {
-	backend, ctx, _ := setupTestSystemBackend(t)
+	backend, ctx, core := setupTestSystemBackend(t)
 	schema := backend.pathOIDCIssuer()[0].Fields
 
+	var refused atomic.Int32
+	var accepts atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusForbidden) // origin rejects the write
+		if !accepts.Load() {
+			refused.Add(1)
+			w.WriteHeader(http.StatusForbidden) // origin rejects the write
+		}
 	}))
 	defer srv.Close()
+	defer core.stopOIDCKeyRotation()
+	publication := func() map[string]any {
+		t.Helper()
+		resp, err := backend.handleOIDCIssuerConfigRead(ctx, createTestRequest(logical.ReadOperation, "oidc-issuer/config", nil), nil)
+		require.NoError(t, err)
+		require.False(t, resp.IsError())
+		out, _ := resp.Data["publication"].(map[string]any)
+		return out
+	}
 
 	raw := map[string]any{
 		"enabled":    true,
@@ -257,6 +273,16 @@ func TestSysOIDCIssuerConfig_PublishFailureSurfaces(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.IsError(), "a publish failure must surface at config time")
 	assert.Contains(t, resp.Err.Error(), "publishing failed")
+	assert.EqualValues(t, 1, refused.Load(), "a write publishes once")
+
+	status := publication()
+	assert.Contains(t, status["last_error"], "403")
+	assert.NotEmpty(t, status["last_error_at"])
+	assert.NotContains(t, status, "last_published_at")
+
+	accepts.Store(true)
+	require.Eventually(t, func() bool { return publication()["last_published_at"] != nil }, 10*time.Second, 50*time.Millisecond)
+	assert.NotContains(t, publication(), "last_error")
 }
 
 // An issuer config write whose GCS publisher signs a grant no audit device
@@ -271,6 +297,7 @@ func TestSysOIDCIssuerConfig_UnrecordedPublishGrantIsAnInternalError(t *testing.
 
 	tokenSrv, received := grantTokenServer(t, log)
 	stg, puts := countingStorage(t)
+	defer core.stopOIDCKeyRotation()
 	raw := map[string]any{
 		"enabled":    true,
 		"issuer_url": "https://iss.example",
@@ -309,11 +336,24 @@ func TestSetupOIDCIssuer_BadPublisherDoesNotFailUnseal(t *testing.T) {
 		Publisher: publisherConfig{Type: "s3", Bucket: "b", Region: "r"}, // missing keys
 	}))
 
-	// Setup (as unseal would) must NOT fail; the issuer comes up, publisher is nil.
+	// Setup (as unseal would) must NOT fail; the issuer comes up, and publishes
+	// nothing.
 	require.NoError(t, core.setupOIDCIssuer(ctx, false, false))
-	require.NotNil(t, core.OIDCIssuer())
-	assert.True(t, core.OIDCIssuer().Ready())
-	assert.Nil(t, core.oidcPublisher, "an invalid publisher degrades to endpoint-only")
+	defer core.stopOIDCKeyRotation()
+	iss := core.OIDCIssuer()
+	require.NotNil(t, iss)
+	assert.True(t, iss.Ready())
+
+	// Verifiers read what was last published, so no other key starts to sign.
+	assert.True(t, core.oidcPublication.pending())
+	assert.Contains(t, core.oidcPublication.outcome().LastError, "access_key_id")
+	before, _, _ := rs256Keys(iss)
+	for range 2 {
+		err := core.rotateOIDCKey(ctx, localKeySource{}, iss, core.oidcPublication, 0, defaultRetiredKeyGrace)
+		assert.ErrorIs(t, err, errNextKeysUnpublished)
+	}
+	after, _, _ := rs256Keys(iss)
+	assert.Equal(t, before.kid, after.kid)
 }
 
 // TestSysOIDCIssuerConfig_RotationValidation verifies a rotation period that does

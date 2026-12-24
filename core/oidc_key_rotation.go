@@ -58,8 +58,9 @@ func clearOIDCKeyRotationState(ctx context.Context, storage sdklogical.Storage) 
 }
 
 // oidcKeyRotationActive reports whether the signing-key rotation loop is running on this
-// node (true only on the active node with a positive key_rotation_period). Used by the
-// read API to show whether rotation is actually in effect here.
+// node (true only on the active node). Used by the read API, for an issuer with a positive
+// key_rotation_period, to show whether rotation is actually in effect here: without one,
+// the loop may still run, to publish what couldn't be.
 func (c *Core) oidcKeyRotationActive() bool {
 	c.oidcMu.RLock()
 	defer c.oidcMu.RUnlock()
