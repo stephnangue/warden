@@ -82,10 +82,12 @@ type Config struct {
 	CredentialCacheMegabytes int `hcl:"credential_cache_megabytes,optional"`
 
 	// KeylessEnforcementLevel controls operator writes to credential sources and
-	// specs that would leave a long-lived secret stored on the server.
-	// Valid values: "off" (accept), "warn" (accept with a warning), "enforce"
-	// (refuse). Defaults to "warn". Existing sources and specs keep serving at
-	// every level.
+	// specs, and to the OIDC issuer's publisher, that would leave a long-lived
+	// secret stored on the server. Valid values: "off" (accept), "warn" (accept
+	// with a warning), "enforce" (refuse). Defaults to "warn". What is stored
+	// already keeps serving at every level. A start warns, but for "off", of a
+	// static secret that the storage, a transit seal or the signer signs in with
+	// and a badge would replace; it is refused at no level.
 	KeylessEnforcementLevel string `hcl:"keyless_enforcement_level,optional"`
 
 	// HA cluster tuning — all values are Go duration strings (e.g., "30s", "1h").

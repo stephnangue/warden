@@ -65,6 +65,9 @@ Usage: warden oidc-issuer set-publisher -type=<type> [-config=key=value ...]
   -rotation-period. Every node's config file must declare the badge. Send
   badge empty, with the credentials, to store them again.
 
+  A server whose keyless_enforcement_level is enforce refuses a publisher that
+  stores a credential; under warn, the default, it warns.
+
   Automatic credential rotation (gcs, s3, azure_blob) is enabled with
   -rotation-period: on that cadence Warden mints a fresh write credential, verifies
   it, swaps it in, and deletes the old one. gcs needs

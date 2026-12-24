@@ -97,9 +97,21 @@ var publisherCredentialFields = []string{
 	"client_id", "client_secret", "secret_id", "auth_value",
 }
 
-// storesSecret reports whether the config holds a secret.
-func (c *publisherConfig) storesSecret() bool {
-	return c.SecretAccessKey != "" || c.CredentialsJSON != "" || c.ClientSecret != "" || c.AuthValue != ""
+// storedSecrets returns the names of the fields that hold a secret, nil when
+// none does: with a badge, or for a type that takes no credentials.
+func (c *publisherConfig) storedSecrets() []string {
+	var names []string
+	for _, f := range []struct{ name, value string }{
+		{"secret_access_key", c.SecretAccessKey},
+		{"credentials_json", c.CredentialsJSON},
+		{"client_secret", c.ClientSecret},
+		{"auth_value", c.AuthValue},
+	} {
+		if f.value != "" {
+			names = append(names, f.name)
+		}
+	}
+	return names
 }
 
 // checkTarget checks that the fields that say where the documents go are set.

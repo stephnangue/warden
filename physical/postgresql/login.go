@@ -97,6 +97,32 @@ func CheckLoginURL(conf map[string]string) error {
 	return err
 }
 
+// PasswordIn says where the password is that a storage with no badge signs in
+// with: "connection_url" or the name of a variable, "" when it finds none. conf
+// is the storage's config, its connection_url resolved. It reads no password
+// file, and leaves what is wrong with the URL to the driver.
+func PasswordIn(conf map[string]string) string {
+	_, password, err := urlLogin(connectionURL(conf))
+	switch {
+	case err != nil:
+		return ""
+	case password:
+		return connectionURLIn()
+	case os.Getenv("PGPASSWORD") != "":
+		return "PGPASSWORD"
+	default:
+		return ""
+	}
+}
+
+// connectionURLIn is where connectionURL takes the URL from.
+func connectionURLIn() string {
+	if os.Getenv(connectionURLEnv) != "" {
+		return connectionURLEnv
+	}
+	return "connection_url"
+}
+
 // urlUser returns the user connURL names, "" for none, and refuses a password
 // in it. The driver can't tell: it fills in what the URL leaves out from
 // PGUSER, PGPASSWORD and files.
@@ -106,11 +132,7 @@ func urlUser(connURL string) (string, error) {
 		return "", err
 	}
 	if password {
-		where := "connection_url"
-		if os.Getenv(connectionURLEnv) != "" {
-			where = connectionURLEnv
-		}
-		return "", fmt.Errorf("%s holds a password, and the storage's badge gives it one; take it out of the URL", where)
+		return "", fmt.Errorf("%s holds a password, and the storage's badge gives it one; take it out of the URL", connectionURLIn())
 	}
 	return user, nil
 }

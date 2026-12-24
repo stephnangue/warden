@@ -3,6 +3,7 @@
 package credential
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -65,6 +66,21 @@ func TestKeylessEnforcementLevel(t *testing.T) {
 		}
 		if strings.Contains(string(body), "keyless_enforcement_level") {
 			t.Fatalf("a keyless spec must carry no keyless warning: %s", body)
+		}
+	})
+
+	t.Run("KeyedPublisherRefused", func(t *testing.T) {
+		port := h.GetLeaderPort(t)
+		read := func() interface{} {
+			_, body := h.APIRequest(t, "GET", "sys/oidc-issuer/config", port, "")
+			return h.JSONPath(h.ParseJSON(t, body), "data.publisher")
+		}
+		before := read()
+		status, body := h.APIRequest(t, "POST", "sys/oidc-issuer/config", port, `{"publisher":{
+			"type":"s3","bucket":"b","region":"us-east-1","access_key_id":"AKIAE2E","secret_access_key":"e2e-secret"}}`)
+		requireKeylessRefusal(t, status, body)
+		if after := read(); !reflect.DeepEqual(before, after) {
+			t.Fatalf("a refused publisher must not be stored: %v became %v", before, after)
 		}
 	})
 
