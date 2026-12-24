@@ -125,6 +125,15 @@ func (l Login) String() string { return l.User }
 // GoString is String, for %#v.
 func (l Login) GoString() string { return l.User }
 
+// KVEntry is what a kv badge yields: the fields of one entry of a key-value
+// store. The badge holds nothing between two reads.
+type KVEntry interface {
+	// Entry reads the entry and returns the fields named, and no other, without
+	// the space around their values. A field that is missing, empty or not text
+	// is an error, which holds no value.
+	Entry(ctx context.Context, fields ...string) (map[string]string, error)
+}
+
 // yields reports whether b implements the interface of typ, so that a consumer
 // may assert it without a check.
 func yields(typ Type, b Badge) bool {
@@ -134,6 +143,9 @@ func yields(typ Type, b Badge) bool {
 		return ok
 	case TypeDatabase:
 		_, ok := b.(DatabaseLogin)
+		return ok
+	case TypeKV:
+		_, ok := b.(KVEntry)
 		return ok
 	default:
 		// No custodian issues the other types yet, and they have no interface.

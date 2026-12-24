@@ -105,7 +105,8 @@ func (e *engine) RoundTrip(r *http.Request) (*http.Response, error) {
 	return answer(200, body)
 }
 
-func newDatabase(tb testing.TB, e *engine, log *logger.GatedLogger) *databaseBadge {
+// custodianOver is a custodian whose requests to its server go through next.
+func custodianOver(tb testing.TB, next http.RoundTripper, log *logger.GatedLogger) *custodian {
 	tb.Helper()
 	made, err := CustodianType{}.NewCustodian(map[string]string{
 		"auth_method": "client_cert", "address": "https://vault.example.com:8200", "auth_mount": "cert",
@@ -113,8 +114,13 @@ func newDatabase(tb testing.TB, e *engine, log *logger.GatedLogger) *databaseBad
 	}, badge.Options{Log: log})
 	require.NoError(tb, err)
 	c := made.(*custodian)
-	c.conn = &connection{http: &http.Client{Transport: e}}
-	b, err := c.NewBadge(badge.TypeDatabase, "warden-storage", map[string]string{"auth_role": "storage-role", "static_role": "warden"})
+	c.conn = &connection{http: &http.Client{Transport: next}}
+	return c
+}
+
+func newDatabase(tb testing.TB, e *engine, log *logger.GatedLogger) *databaseBadge {
+	tb.Helper()
+	b, err := custodianOver(tb, e, log).NewBadge(badge.TypeDatabase, "warden-storage", map[string]string{"auth_role": "storage-role", "static_role": "warden"})
 	require.NoError(tb, err)
 	return b.(*databaseBadge)
 }

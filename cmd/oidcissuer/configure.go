@@ -139,6 +139,7 @@ func runConfigure(cmd *cobra.Command, args []string) error {
 	} else if resource != nil {
 		data = resource.Data
 	}
+	showWarnings(data, resource)
 	return helpers.RenderMap(data, func() {
 		fmt.Println("Success! OIDC issuer configured.")
 		printOIDCIssuerTable(data)

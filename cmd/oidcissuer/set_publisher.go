@@ -46,6 +46,20 @@ Usage: warden oidc-issuer set-publisher -type=<type> [-config=key=value ...]
       gcs          bucket, credentials_json, prefix, endpoint
       none         (removes the publisher)
 
+  http_put, s3, azure_blob and gcs also take badge: the name of a kv badge that
+  the server's config file declares and no block of that file names. Warden then
+  stores no credential for the publisher. At each publish it reads the ones it
+  needs from the entry the badge points to, in fields named as above:
+
+      http_put     auth_value
+      s3           access_key_id, secret_access_key
+      azure_blob   client_id, client_secret
+      gcs          credentials_json
+
+  Setting badge drops the credentials stored so far, and refuses new ones and
+  -rotation-period. Every node's config file must declare the badge. Send
+  badge empty, with the credentials, to store them again.
+
   Automatic credential rotation (gcs, s3, azure_blob) is enabled with
   -rotation-period: on that cadence Warden mints a fresh write credential, verifies
   it, swaps it in, and deletes the old one. gcs needs
@@ -79,6 +93,16 @@ Usage: warden oidc-issuer set-publisher -type=<type> [-config=key=value ...]
       $ warden oidc-issuer set-publisher -type=gcs -rotation-period=720h \
           -config=bucket=my-jwks \
           -config=credentials_json=@/run/secrets/sa.json
+
+  S3-compatible store, with its key read through a badge:
+
+      $ warden oidc-issuer set-publisher -json '{
+          "type": "s3",
+          "bucket": "warden-jwks",
+          "region": "auto",
+          "endpoint": "https://<account>.r2.cloudflarestorage.com",
+          "badge": "jwks"
+        }'
 
   Remove the publisher:
 
@@ -178,6 +202,7 @@ func runSetPublisher(cmd *cobra.Command, args []string) error {
 	} else if resource != nil {
 		data = resource.Data
 	}
+	showWarnings(data, resource)
 	return helpers.RenderMap(data, func() {
 		fmt.Println("Success! OIDC issuer publisher configured.")
 		printOIDCIssuerTable(data)

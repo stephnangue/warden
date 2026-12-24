@@ -11,6 +11,7 @@ package oidc_signer
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -19,6 +20,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -321,6 +323,152 @@ func TestOIDCSigner_GCSPublisherGrantsAreAudited(t *testing.T) {
 			t.Errorf("a grant signed on promotion is in node %d's log, want the promoted node's, node %d", g.node, h.NodeNumberForPort(promoted))
 		}
 		checkGrant(t, g.entry.Assertion, email, tokenURL, "publish")
+	}
+}
+
+// TestOIDCSigner_PublisherBadge: a publisher that names a kv badge stores no
+// credential. Each publish reads the entry again, and leaves no token behind. A
+// node whose config doesn't declare the badge comes up, says so in its log and,
+// once it is active, in the issuer's read, and serves the documents itself.
+func TestOIDCSigner_PublisherBadge(t *testing.T) {
+	const role = "e2e-publisher"
+	entry := func(name string, fields map[string]any) {
+		t.Helper()
+		h.VaultRoot(t, "POST", "secret/data/e2e-publisher/"+name, map[string]any{"data": fields})
+	}
+	entry("origin", map[string]any{"auth_value": "Bearer one"})
+	entry("bucket", map[string]any{"access_key_id": "E2EKEY", "secret_access_key": "e2e-secret"})
+	t.Cleanup(func() {
+		for _, name := range []string{"origin", "bucket"} {
+			h.VaultDirectRequest(t, "DELETE", "secret/metadata/e2e-publisher/"+name, "")
+		}
+	})
+	platform := h.NewVaultPlatform(t, "e2e-publisher-platform")
+	platform.Role(role, `path "secret/data/e2e-publisher/*" { capabilities = ["read"] }`, "1h")
+
+	var mu sync.Mutex
+	var with []string
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		with = append(with, r.URL.Path+" "+r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(receiver.Close)
+	// published checks the two requests of the publish since the last call.
+	published := func(paths [2]string, auth string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(with) != 2 || !strings.HasPrefix(with[0], paths[0]+" "+auth) || !strings.HasPrefix(with[1], paths[1]+" "+auth) {
+			t.Errorf("the receiver was sent %q, want %q with %q", with, paths, auth)
+		}
+		with = nil
+	}
+
+	certFile, keyFile := h.OperatorCertFiles()
+	operator, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatalf("load the operator's certificate: %v", err)
+	}
+	c := h.NewBootstrapCluster(t, &h.BootstrapBlock{
+		Auths: []h.BootstrapAuth{{Type: "cert", Path: "operators", Config: map[string]any{
+			"trusted_ca_pem": "file://" + filepath.Join(filepath.Dir(certFile), "client-ca.crt"),
+		}}},
+		AutoAuthPath: "auth/operators/",
+		Groups: []h.BootstrapGroup{{Name: "operators", Roles: []string{"warden-admin"},
+			Rules: []map[string][]string{{"mount": {"auth/operators/"}, "cn": {"e2e-operator"}}}}},
+	})
+	issuer := func(port int, method, config string) (int, map[string]any) {
+		t.Helper()
+		status, body := h.DoMTLSRequest(t, method, h.NodeURL(h.BootstrapDirectPort(port))+"/v1/sys/oidc-issuer/config",
+			map[string]string{"X-Warden-Role": "warden-admin"}, config, operator)
+		return status, h.ParseJSON(t, body)
+	}
+	write := func(port int, config string) map[string]any {
+		t.Helper()
+		status, resp := issuer(port, "POST", config)
+		if status != 200 {
+			t.Fatalf("write %s: %d: %v", config, status, resp)
+		}
+		return resp
+	}
+
+	storage := fmt.Sprintf("storage \"postgres\" {\n  connection_url = %q\n  ha_enabled     = \"true\"\n}\n", h.PostgresURL(h.BootstrapDatabase))
+	badge := func(name, entry string) string {
+		return fmt.Sprintf("  badge \"kv\" %q {\n    auth_role = %q\n    path      = \"secret/data/e2e-publisher/%s\"\n  }\n", name, role, entry)
+	}
+	c.SetStorage(platform.Custodian(badge("origin", "origin")+badge("bucket", "bucket")+badge("denied", "../e2e-other")) + storage)
+	if out, err := c.Validate(1); err == nil {
+		t.Errorf("a path with .. passes: %s", out)
+	}
+	c.SetStorage(platform.Custodian(badge("origin", "origin")+badge("bucket", "bucket")+badge("missing", "missing")) + storage)
+	c.Start(1, 2)
+	c.WaitUnsealed(1, 2)
+	leader := c.WaitActive()
+
+	put := func(badge string) string {
+		return fmt.Sprintf(`{"enabled":true,"issuer_url":"https://issuer.example.com","publisher":{"type":"http_put","base_url":%q,%s}}`, receiver.URL, badge)
+	}
+	documents := [2]string{"/.well-known/openid-configuration", "/oidc/jwks"}
+	write(leader, put(`"auth_value":"Bearer stored"`))
+	published(documents, "Bearer stored")
+
+	// A badge that can't be used is refused, and the stored credential stays.
+	for name, want := range map[string]string{
+		"nope":    `no badge named "nope" in this server's config; declared: bucket, missing, origin`,
+		"missing": "the server answered 404",
+		"bucket":  "the entry has no field auth_value",
+	} {
+		if status, resp := issuer(leader, "POST", put(fmt.Sprintf(`"badge":%q`, name))); status != 400 || !strings.Contains(fmt.Sprint(resp), want) {
+			t.Errorf("badge %s: %d: %v, want 400 with %q", name, status, resp, want)
+		}
+	}
+	write(leader, `{"assertion_ttl":"10m"}`)
+	published(documents, "Bearer stored")
+
+	if resp := write(leader, put(`"badge":"origin"`)); !strings.Contains(fmt.Sprint(resp), "stored credential was dropped") {
+		t.Errorf("the write that drops the credential doesn't say so: %v", resp)
+	}
+	published(documents, "Bearer one")
+	entry("origin", map[string]any{"auth_value": "Bearer two"})
+	write(leader, `{"assertion_ttl":"5m"}`)
+	published(documents, "Bearer two")
+	_, resp := issuer(leader, "GET", "")
+	if got := h.JSONPath(resp, "data.publisher"); fmt.Sprint(got) != fmt.Sprint(map[string]any{"type": "http_put", "badge": "origin", "base_url": receiver.URL}) {
+		t.Errorf("the issuer's read shows the publisher %v", got)
+	}
+
+	write(leader, fmt.Sprintf(`{"publisher":{"type":"s3","bucket":"jwks","region":"auto","endpoint":%q,"badge":"bucket"}}`, receiver.URL))
+	published([2]string{"/jwks" + documents[0], "/jwks" + documents[1]}, "AWS4-HMAC-SHA256 Credential=E2EKEY/")
+	if n := platform.LiveTokens(role); n != 0 {
+		t.Errorf("%d tokens are left after the publishes, want 0", n)
+	}
+
+	// Node 3's config has no badge.
+	c.SetStorage(storage)
+	c.Start(3)
+	c.WaitUnsealed(3)
+	const reason = `publisher "s3": no badge named "bucket" in this server's config; declared: none`
+	if e := c.WaitLog(3, "oidc issuer: the publisher can't be used on this node", 0); e["level"] != "error" || !strings.Contains(fmt.Sprint(e), reason) {
+		t.Errorf("node 3 logged %v", e)
+	}
+	kid := jwksActiveKids(t, leader)["RS256"]
+	c.Stop(3 - c.Node(leader))
+	c.Stop(c.Node(leader))
+	last := c.WaitActive(3)
+	if got := jwksActiveKids(t, last)["RS256"]; got != kid {
+		t.Errorf("node 3 serves the active key %q, want %q", got, kid)
+	}
+	if _, resp := issuer(last, "GET", ""); h.JSONPath(resp, "data.publisher_error") != reason || h.JSONPath(resp, "data.ready") != true {
+		t.Errorf("the issuer's read on node 3 shows %v", resp)
+	}
+	for n := 1; n <= 3; n++ {
+		for _, secret := range []string{"Bearer one", "Bearer two", "e2e-secret", "hvs."} {
+			if strings.Contains(c.Log(n), secret) {
+				t.Errorf("node %d logged %q", n, secret)
+			}
+		}
 	}
 }
 

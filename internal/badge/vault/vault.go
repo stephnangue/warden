@@ -42,7 +42,7 @@ type CustodianType struct{}
 
 // Issues implements badge.CustodianType.
 func (CustodianType) Issues() []badge.Type {
-	return []badge.Type{badge.TypeToken, badge.TypeDatabase}
+	return []badge.Type{badge.TypeToken, badge.TypeDatabase, badge.TypeKV}
 }
 
 // The values of auth_method: what the server signs in with.
@@ -325,6 +325,7 @@ func (c *custodian) Describe() string {
 var badgeAttrs = map[badge.Type]struct{ required, optional []string }{
 	badge.TypeToken:    {},
 	badge.TypeDatabase: {required: []string{"static_role"}, optional: []string{"database_mount"}},
+	badge.TypeKV:       {required: []string{"path"}},
 }
 
 // NewBadge implements badge.Custodian.
@@ -339,6 +340,8 @@ func (c *custodian) NewBadge(typ badge.Type, name string, attrs map[string]strin
 		return newTokenBadge(c, name, attrs["auth_role"]), nil
 	case badge.TypeDatabase:
 		return newDatabaseBadge(c, name, attrs)
+	case badge.TypeKV:
+		return newKVBadge(c, name, attrs)
 	default:
 		return nil, fmt.Errorf("internal: no %s badge", typ)
 	}

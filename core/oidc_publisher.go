@@ -29,6 +29,11 @@ type publisherConfig struct {
 	// "http_put", "s3", "azure_blob", or "gcs".
 	Type string `json:"type,omitempty"`
 
+	// Badge names a badge of the server's config that yields the credentials of
+	// an s3, gcs, azure_blob or http_put publisher, in place of the ones below
+	// (publisherCredentialFields), of which none is then stored.
+	Badge string `json:"badge,omitempty"`
+
 	// local_file: an external process (with its own credentials) syncs the
 	// directory to the bucket/CDN, so Warden holds no bucket write-credential.
 	Dir string `json:"dir,omitempty"`
@@ -83,6 +88,49 @@ type publisherConfig struct {
 	// publisher's write key on that cadence (gcs and s3). Empty/0 disables it.
 	// A duration string ("720h"); validated and floored server-side.
 	RotationPeriod string `json:"rotation_period,omitempty"`
+}
+
+// publisherCredentialFields are the fields of publisherConfig that hold what a
+// publisher writes with, the secret and what identifies it.
+var publisherCredentialFields = []string{
+	"access_key_id", "secret_access_key", "credentials_json",
+	"client_id", "client_secret", "secret_id", "auth_value",
+}
+
+// storesSecret reports whether the config holds a secret.
+func (c *publisherConfig) storesSecret() bool {
+	return c.SecretAccessKey != "" || c.CredentialsJSON != "" || c.ClientSecret != "" || c.AuthValue != ""
+}
+
+// checkTarget checks that the fields that say where the documents go are set.
+// The credentials are not its concern: a badge may yield them.
+func (c *publisherConfig) checkTarget() error {
+	switch c.Type {
+	case "", "none":
+	case "local_file":
+		if c.Dir == "" {
+			return fmt.Errorf("oidc publisher: local_file requires 'dir'")
+		}
+	case "http_put":
+		if c.BaseURL == "" {
+			return fmt.Errorf("oidc publisher: http_put requires 'base_url'")
+		}
+	case "s3":
+		if c.Bucket == "" || c.Region == "" {
+			return fmt.Errorf("oidc publisher: s3 requires 'bucket' and 'region'")
+		}
+	case "azure_blob":
+		if c.AccountName == "" || c.Container == "" || c.TenantID == "" {
+			return fmt.Errorf("oidc publisher: azure_blob requires 'account_name', 'container' and 'tenant_id'")
+		}
+	case "gcs":
+		if c.Bucket == "" {
+			return fmt.Errorf("oidc publisher: gcs requires 'bucket'")
+		}
+	default:
+		return fmt.Errorf("oidc publisher: unsupported type %q", c.Type)
+	}
+	return nil
 }
 
 // rotationPeriod parses the configured publisher-credential rotation cadence; 0
@@ -144,19 +192,20 @@ type RotatablePublisher interface {
 	RollbackRotation(ctx context.Context, newFields map[string]string) error
 }
 
-// newJWKSPublisher builds the configured publisher, or (nil, nil) when none is
-// configured (the built-in HTTP endpoint remains the surface). cacheControl is
+// newJWKSPublisher builds the publisher that writes with the credentials in cfg,
+// or (nil, nil) when none is configured (the built-in HTTP endpoint remains the
+// surface). Core.newPublisher is the way to one that may name a badge. cacheControl is
 // the Cache-Control header value Warden derives from the JWKS cache TTL and sends
 // on uploads, so a verifier refreshes the JWKS before a newly published key signs.
 // gate releases the JWTs a publisher signs to obtain its tokens.
 func newJWKSPublisher(cfg publisherConfig, cacheControl string, gate *credential.AssertionGate) (JWKSPublisher, error) {
+	if err := cfg.checkTarget(); err != nil {
+		return nil, err
+	}
 	switch cfg.Type {
 	case "", "none":
 		return nil, nil
 	case "local_file":
-		if cfg.Dir == "" {
-			return nil, fmt.Errorf("oidc publisher: local_file requires 'dir'")
-		}
 		return &localFilePublisher{dir: cfg.Dir}, nil
 	case "http_put":
 		return newHTTPPutPublisher(cfg, cacheControl)

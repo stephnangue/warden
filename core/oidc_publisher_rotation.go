@@ -285,9 +285,11 @@ func (c *Core) persistRotatedPublisherFields(ctx context.Context, newFields, pre
 	return saveIssuerConfig(ctx, storage, cfg)
 }
 
-// publisherFieldValue / setPublisherField map a rotated-credential field key to its slot
+// publisherFieldValue / setPublisherField map a credential field key to its slot
 // on publisherConfig, keeping persistRotatedPublisherFields free of any per-provider
-// credential-format knowledge. Extend the switches when a new rotatable publisher lands.
+// credential-format knowledge. The first knows the fields a rotation replaces, the
+// second all of publisherCredentialFields. Extend the switches when a new rotatable
+// publisher lands.
 func publisherFieldValue(pc *publisherConfig, key string) (string, bool) {
 	switch key {
 	case "credentials_json":
@@ -317,8 +319,12 @@ func setPublisherField(pc *publisherConfig, key, val string) error {
 		pc.ClientSecret = val
 	case "secret_id":
 		pc.SecretID = val
+	case "client_id":
+		pc.ClientID = val
+	case "auth_value":
+		pc.AuthValue = val
 	default:
-		return fmt.Errorf("unexpected rotated publisher field %q", key)
+		return fmt.Errorf("unexpected publisher credential field %q", key)
 	}
 	return nil
 }
