@@ -210,8 +210,13 @@ type custodian struct {
 
 // connection is how every badge reaches the server.
 type connection struct {
-	tls  *tls.Config
+	// http is for the custodian's own calls, the sign-ins above all.
 	http *http.Client
+
+	// consumers is what the consumers' requests go through. It keeps its
+	// connections open, each with the client certificate it began with, so a
+	// sign-in must never go through it.
+	consumers http.RoundTripper
 }
 
 // Check implements badge.Custodian: the CA bundle, the client certificate and
@@ -293,13 +298,17 @@ func (c *custodian) connect() (*connection, error) {
 			return nil, fmt.Errorf("tls_ca_cert %s: holds no PEM certificate", c.caFile)
 		}
 	}
-	// The transport changes its configuration as it enables HTTP/2: a consumer
-	// is given a copy of this one, not of the transport's.
+	// Each transport changes its configuration as it enables HTTP/2, so each
+	// has its own.
 	client := httputil.BuildHTTPClientTLS(conf.Clone(), requestTimeout)
 	// A redirect would take the proof, or a token, to another address than the
 	// one configured.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	c.conn = &connection{tls: conf, http: client}
+	c.conn = &connection{
+		http: client,
+		// The consumer's client bounds its own calls.
+		consumers: httputil.BuildHTTPClientTLS(conf, 0).Transport,
+	}
 	return c.conn, nil
 }
 

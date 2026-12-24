@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -105,13 +106,29 @@ func attrsFor(t *testing.T, address string) map[string]string {
 	}
 }
 
-func newBadge(t *testing.T, attrs map[string]string, opts badge.Options) badge.TokenSession {
+// tokenSession is a token badge, with the token it keeps from its consumer.
+type tokenSession interface {
+	badge.Badge
+	badge.TokenSession
+	Token(context.Context) (string, error)
+	TokenRefused(context.Context, string) (string, error)
+}
+
+func newBadge(t *testing.T, attrs map[string]string, opts badge.Options) tokenSession {
 	t.Helper()
 	c, err := CustodianType{}.NewCustodian(attrs, opts)
 	require.NoError(t, err)
 	b, err := c.NewBadge(badge.TypeToken, "warden-seal", map[string]string{"auth_role": "seal-role"})
 	require.NoError(t, err)
-	return b.(badge.TokenSession)
+	return b.(tokenSession)
+}
+
+// clientOf is a consumer's HTTP client.
+func clientOf(t *testing.T, b badge.TokenSession) *http.Client {
+	t.Helper()
+	transport, err := b.Transport()
+	require.NoError(t, err)
+	return &http.Client{Transport: transport}
 }
 
 func TestNewCustodian_Attributes(t *testing.T) {
@@ -238,7 +255,7 @@ func TestToken_EachBadgeSignsInAlone(t *testing.T) {
 	for _, role := range []string{"seal", "signer"} {
 		b, err := c.NewBadge(badge.TypeToken, role, map[string]string{"auth_role": role})
 		require.NoError(t, err)
-		token, err := b.(badge.TokenSession).Token(t.Context())
+		token, err := b.(tokenSession).Token(t.Context())
 		require.NoError(t, err)
 		tokens[token] = true
 		requests := srv.seen()
@@ -359,18 +376,10 @@ func TestToken_TLS(t *testing.T) {
 	_, err = b.Token(t.Context())
 	require.NoError(t, err)
 
-	// A consumer's own client reaches the server with the same settings, and
-	// what it changes stays its own.
-	conf, err := b.TLS()
-	require.NoError(t, err)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: conf}}
-	resp, err := client.Get(srv.URL)
+	// A consumer's own client reaches the server with the same settings.
+	resp, err := clientOf(t, b).Get(srv.URL)
 	require.NoError(t, err)
 	resp.Body.Close()
-	conf.InsecureSkipVerify = true
-	again, err := b.TLS()
-	require.NoError(t, err)
-	assert.False(t, again.InsecureSkipVerify)
 
 	attrs["tls_server_name"] = "example.com" // the name in httptest's certificate
 	_, err = newBadge(t, attrs, badge.Options{}).Token(t.Context())
@@ -378,6 +387,242 @@ func TestToken_TLS(t *testing.T) {
 	attrs["tls_server_name"] = "other.internal"
 	_, err = newBadge(t, attrs, badge.Options{}).Token(t.Context())
 	assert.ErrorContains(t, err, "other.internal")
+}
+
+// consumed is a vault server that a consumer calls, and that takes one token
+// only, or none. It is a transport, for a test's fake clock.
+type consumed struct {
+	takes    string
+	code     int // of an answer to a token it takes
+	location string
+	logins   int
+	fail     bool // whether a login fails
+
+	mu      sync.Mutex // a revocation may come beside a call
+	calls   []string
+	revoked []string
+	open    int // the answers whose body isn't closed
+}
+
+func (s *consumed) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := ""
+	if r.Body != nil {
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		body = string(b)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	answer := func(code int, text string) (*http.Response, error) {
+		s.open++
+		return &http.Response{
+			StatusCode: code, Request: r, Header: http.Header{"Location": {s.location}},
+			Body: struct {
+				io.Reader
+				io.Closer
+			}{strings.NewReader(text), closer(func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.open--
+			})},
+		}, nil
+	}
+	switch {
+	case r.URL.Path == "/v1/auth/cert/login" && s.fail:
+		return answer(503, "")
+	case r.URL.Path == "/v1/auth/cert/login":
+		s.logins++
+		return answer(200, fmt.Sprintf(`{"auth":{"client_token":"hvs.%d","lease_duration":60}}`, s.logins))
+	}
+	token := r.Header.Get("X-Vault-Token")
+	if r.URL.Path == "/v1/auth/token/revoke-self" {
+		s.revoked = append(s.revoked, token)
+		return answer(204, "")
+	}
+	s.calls = append(s.calls, fmt.Sprintf("%s %s %s %s", r.Method, r.URL, token, body))
+	if token != s.takes {
+		return answer(403, "refused")
+	}
+	return answer(s.code, "taken")
+}
+
+type closer func()
+
+func (c closer) Close() error { c(); return nil }
+
+// newConsumed is a consumer's client for s, and the badge under it.
+func newConsumed(tb testing.TB, s http.RoundTripper) (*http.Client, *tokenBadge) {
+	tb.Helper()
+	made, err := CustodianType{}.NewCustodian(map[string]string{
+		"auth_method": "client_cert", "address": "https://vault.example.com:8200", "auth_mount": "cert",
+		"tls_client_cert": "/tls.crt", "tls_client_key": "/tls.key",
+	}, badge.Options{})
+	require.NoError(tb, err)
+	c := made.(*custodian)
+	c.conn = &connection{http: &http.Client{Transport: s}, consumers: s}
+	b, err := c.NewBadge(badge.TypeToken, "warden-seal", map[string]string{"auth_role": "seal-role"})
+	require.NoError(tb, err)
+	transport, err := b.(badge.TokenSession).Transport()
+	require.NoError(tb, err)
+	return &http.Client{Transport: transport}, b.(*tokenBadge)
+}
+
+// Each request of a consumer carries the token of the moment, whatever its
+// client put there, across the token's expiry.
+func TestTransport_SignsRequestsIn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &consumed{takes: "hvs.1", code: 200}
+		client, _ := newConsumed(t, s)
+		send := func() string {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "https://vault.example.com:8200/v1/transit/encrypt/k", strings.NewReader("plain"))
+			require.NoError(t, err)
+			req.Header.Set("X-Vault-Token", "hvs.env")
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, "hvs.env", req.Header.Get("X-Vault-Token"), "the consumer's request is not changed")
+			answer, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			return fmt.Sprintf("%d %s", resp.StatusCode, answer)
+		}
+		assert.Equal(t, "200 taken", send())
+		assert.Equal(t, "200 taken", send())
+		assert.Equal(t, 1, s.logins)
+		time.Sleep(time.Minute)
+		s.takes = "hvs.2"
+		assert.Equal(t, "200 taken", send())
+		const call = "PUT https://vault.example.com:8200/v1/transit/encrypt/k "
+		assert.Equal(t, []string{call + "hvs.1 plain", call + "hvs.1 plain", call + "hvs.2 plain"}, s.calls)
+		assert.Zero(t, s.open)
+	})
+}
+
+// A token the server refuses is replaced once, and the request sent again whole.
+func TestTransport_Refused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		age    time.Duration // of the token refused
+		takes  string
+		body   io.Reader
+		fail   bool
+		ended  bool // whether the request ends as it is refused
+		want   int
+		calls  int
+		logins int
+	}{
+		"revoked":                {time.Minute / 2, "hvs.2", strings.NewReader("plain"), false, false, 200, 2, 2},
+		"revoked, with no body":  {time.Minute / 2, "hvs.2", nil, false, false, 200, 2, 2},
+		"by the policy":          {time.Minute / 2, "", strings.NewReader("plain"), false, false, 403, 2, 2},
+		"a new token":            {time.Second, "hvs.2", strings.NewReader("plain"), false, false, 403, 1, 1},
+		"a body that is spent":   {time.Minute / 2, "hvs.2", io.MultiReader(strings.NewReader("plain")), false, false, 403, 1, 1},
+		"no other token":         {time.Minute / 2, "hvs.2", strings.NewReader("plain"), true, false, 403, 1, 1},
+		"a request that is over": {time.Minute / 2, "hvs.2", strings.NewReader("plain"), false, true, 403, 1, 1},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			s := &consumed{takes: tc.takes, code: 200}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			_, b := newConsumed(t, roundTripper(func(r *http.Request) (*http.Response, error) {
+				resp, err := s.RoundTrip(r)
+				if tc.ended && resp.StatusCode == http.StatusForbidden {
+					cancel()
+				}
+				return resp, err
+			}))
+			_, err := b.Token(ctx)
+			require.NoError(t, err)
+			s.fail = tc.fail
+			time.Sleep(tc.age)
+
+			transport, err := b.Transport()
+			require.NoError(t, err)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://vault.example.com:8200/v1/transit/encrypt/k", tc.body)
+			require.NoError(t, err)
+			resp, err := transport.RoundTrip(req)
+			require.NoError(t, err, name)
+			assert.Equal(t, tc.want, resp.StatusCode, name)
+			text, err := io.ReadAll(resp.Body)
+			require.NoError(t, err, name)
+			assert.NotEmpty(t, text, name+": the answer is whole")
+			resp.Body.Close()
+			synctest.Wait() // for a sign-in or a revocation nobody waits for
+			var revoked []string
+			if tc.logins == 2 {
+				revoked = []string{"hvs.1"}
+			}
+			assert.Equal(t, revoked, s.revoked, name+": a token that is replaced is given up")
+			assert.Zero(t, s.open, name)
+			assert.Len(t, s.calls, tc.calls, name)
+			assert.Equal(t, tc.logins, s.logins, name)
+			for _, call := range s.calls {
+				assert.Equal(t, tc.body != nil, strings.HasSuffix(call, " plain"), name)
+			}
+		})
+	}
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The token goes to the custodian's address and nowhere else, whatever address
+// the consumer's client was given, and a request it can't sign in isn't sent.
+func TestTransport_NotSent(t *testing.T) {
+	s := &consumed{takes: "hvs.1", code: 200}
+	client, b := newConsumed(t, s)
+	for _, url := range []string{"http://vault.example.com:8200/v1/x", "https://vault.example.com/v1/x", "https://other.example.com:8200/v1/x"} {
+		_, err := client.Get(url)
+		assert.ErrorContains(t, err, `custodian "vault": badge "token" "warden-seal": a request to `, url)
+		assert.ErrorContains(t, err, "the token is for https://vault.example.com:8200 only", url)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	transport, err := b.Transport()
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(ended, http.MethodGet, "https://vault.example.com:8200/v1/x", nil)
+	require.NoError(t, err)
+	_, err = transport.RoundTrip(req)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, s.logins)
+
+	s.code, s.location = 307, "https://other.example.com:8200/v1/x"
+	_, err = client.Get("https://vault.example.com:8200/v1/x")
+	assert.ErrorContains(t, err, `/v1/x: the server redirects elsewhere (307), which is not followed`)
+	assert.Len(t, s.calls, 1)
+	assert.Zero(t, s.open)
+
+	b.Forget()
+	s.fail = true
+	_, err = client.Post("https://vault.example.com:8200/v1/x", "", strings.NewReader("plain"))
+	assert.ErrorContains(t, err, `badge "token" "warden-seal": sign-in failed: auth/cert/login: the server answered 503`)
+	assert.NotContains(t, strings.Join(s.calls, "\n"), "plain")
+}
+
+// What a badge adds to a request of its consumer's, each signature of the
+// issuer's among them. It is compared with the transport alone.
+func BenchmarkTransport(b *testing.B) {
+	answers := roundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/auth/cert/login" {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"auth":{"client_token":"hvs.1","lease_duration":3600}}`))}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})
+	client, _ := newConsumed(b, answers)
+	for name, transport := range map[string]http.RoundTripper{"alone": answers, "badge": client.Transport} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				req, err := http.NewRequest(http.MethodPut, "https://vault.example.com:8200/v1/transit/sign/k", nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for pb.Next() {
+					if _, err := transport.RoundTrip(req); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }
 
 // Check reads the CA bundle and the token file, and reaches no server.

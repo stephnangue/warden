@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -521,6 +522,93 @@ func TestCore_OIDCSignBackend_ResolvesTokenReference(t *testing.T) {
 	t.Cleanup(backend.Close)
 	_, _ = backend.EnsureKey(context.Background(), oidcAlgRS256)
 	assert.Equal(t, "s.from-the-file", got.Load(), "the token the file holds, trimmed")
+}
+
+// fakeSignerSession is a signer's session that signs in as s.1, s.2 and so on,
+// once per Forget.
+type fakeSignerSession struct {
+	address      string
+	transportErr error
+	onForget     func()
+
+	mu        sync.Mutex
+	signIns   int
+	signedIn  bool
+	forgotten int
+}
+
+func (s *fakeSignerSession) Address() string   { return s.address }
+func (s *fakeSignerSession) Namespace() string { return "team/warden" }
+func (s *fakeSignerSession) Transport() (http.RoundTripper, error) {
+	return s, s.transportErr
+}
+
+func (s *fakeSignerSession) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if !s.signedIn {
+		s.signIns++
+		s.signedIn = true
+	}
+	r = r.Clone(r.Context())
+	r.Header.Set("X-Vault-Token", fmt.Sprintf("s.%d", s.signIns))
+	s.mu.Unlock()
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func (s *fakeSignerSession) Forget() {
+	s.onForget()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.signedIn = false
+	s.forgotten++
+}
+
+// A signer with a badge calls its KMS through the badge's session. Once the
+// node is no longer active the session is forgotten, and a signature still
+// under way signs in no more.
+func TestCore_OIDCSignBackend_Badge(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	t.Setenv("VAULT_TOKEN", "s.env")
+	var got atomic.Value
+	transit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("X-Vault-Token") + " " + r.Header.Get("X-Vault-Namespace") + " " + r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(transit.Close)
+	core.rawConfig.Store(&config.Config{Signer: &config.SignerBlock{Type: "transit", Badge: "warden-signer", MountPath: "transit"}})
+
+	_, _, err := core.ensureOIDCSignBackend()
+	require.EqualError(t, err, `signer "transit": nothing to sign in with badge "warden-signer"`)
+	session := &fakeSignerSession{address: transit.URL, transportErr: errors.New("tls_ca_cert /ca.pem: no such file")}
+	core.signerSession = session
+	_, _, err = core.ensureOIDCSignBackend()
+	require.EqualError(t, err, "tls_ca_cert /ca.pem: no such file")
+	require.Nil(t, core.oidcSignBackend)
+	core.closeOIDCSignBackend()
+	assert.Zero(t, session.forgotten, "a standby has nothing to forget")
+
+	session.transportErr = nil
+	for i := 1; i <= 2; i++ {
+		backend, _, err := core.ensureOIDCSignBackend()
+		require.NoError(t, err)
+		require.NotNil(t, backend)
+		_, _ = backend.EnsureKey(t.Context(), oidcAlgRS256)
+		assert.Equal(t, fmt.Sprintf("s.%d team/warden /v1/transit/keys/warden-oidc-rs256", i), got.Load())
+
+		session.onForget = func() {
+			_, err := backend.EnsureKey(t.Context(), oidcAlgRS256)
+			assert.ErrorIs(t, err, context.Canceled, "the backend is closed first")
+		}
+		require.NoError(t, core.stopOIDCIssuer())
+		assert.Equal(t, i, session.forgotten)
+		_, err = backend.EnsureKey(t.Context(), oidcAlgRS256)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, i, session.signIns)
+	}
 }
 
 // TestCore_OIDCSignBackend_ClosedOnDisableAndStop asserts the KMS backend is closed

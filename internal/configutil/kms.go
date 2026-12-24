@@ -19,6 +19,7 @@ import (
 	"github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core/seal"
+	"github.com/stephnangue/warden/internal/badge"
 	"github.com/stephnangue/warden/logger"
 )
 
@@ -39,10 +40,17 @@ type Entropy struct {
 	Mode EntropyMode
 }
 
-func configureWrapper(configKMS *config.KMS, infoKeys *[]string, info *map[string]string, logger *logger.GatedLogger, opts ...wrapping.Option) (wrapping.Wrapper, error) {
+// configureWrapper builds the seal configKMS declares. session is what the badge
+// it names yields, nil when it names none.
+func configureWrapper(ctx context.Context, configKMS *config.KMS, session badge.TokenSession, infoKeys *[]string, info *map[string]string, logger *logger.GatedLogger, opts ...wrapping.Option) (wrapping.Wrapper, error) {
 	var wrapper wrapping.Wrapper
 	var kmsInfo map[string]string
 	var err error
+
+	// A seal must never fall back to a credential it finds elsewhere.
+	if configKMS.Badge != "" && (session == nil || wrapping.WrapperType(configKMS.Type) != transit.Type) {
+		return nil, fmt.Errorf("seal %q: can't sign in with badge %q", configKMS.Type, configKMS.Badge)
+	}
 
 	switch wrapping.WrapperType(configKMS.Type) {
 	case seal.WrapperTypeShamir:
@@ -67,6 +75,14 @@ func configureWrapper(configKMS *config.KMS, infoKeys *[]string, info *map[strin
 		wrapper, kmsInfo, err = GetOCIKMSKMSFunc(configKMS, opts...)
 
 	case transit.Type:
+		if configKMS.Badge != "" {
+			w, err := newBadgeTransit(ctx, configKMS, session)
+			if err != nil {
+				return nil, fmt.Errorf("seal %q with badge %q: %w", configKMS.Type, configKMS.Badge, err)
+			}
+			wrapper, kmsInfo = w, w.info()
+			break
+		}
 		wrapper, kmsInfo, err = GetTransitKMSFunc(configKMS, opts...)
 
 	case kmip.Type:

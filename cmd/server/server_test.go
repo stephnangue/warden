@@ -8,11 +8,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,14 +25,18 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	wrapping "github.com/openbao/go-kms-wrapping/v2"
+	aead "github.com/openbao/go-kms-wrapping/v2/aead"
 	phy "github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	authhelper "github.com/stephnangue/warden/auth/helper"
+	"github.com/stephnangue/warden/cmd/helpers"
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/core"
 	"github.com/stephnangue/warden/internal/badge"
+	"github.com/stephnangue/warden/internal/configutil"
 	log "github.com/stephnangue/warden/logger"
 	wardenlogical "github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/physical"
@@ -1013,7 +1019,7 @@ func TestValidateConfig_StorageBadge(t *testing.T) {
 		if tc.want == "" {
 			require.NoError(t, err, "%s: %s", name, out.String())
 			assert.NotContains(t, out.String(), "max_idle_connections", name)
-			assert.NotContains(t, out.String(), "nothing names it", name)
+			assert.NotContains(t, out.String(), `"warden-storage": nothing names it`, name)
 			continue
 		}
 		require.Error(t, err, name)
@@ -1029,6 +1035,117 @@ func TestValidateConfig_StorageBadge(t *testing.T) {
 	require.NoError(t, validateConfig(loadStorage(t, `storage "postgres" { connection_url = "postgres://warden:s3cret@db/warden" }`), &out))
 	assert.Contains(t, out.String(), `badge "database" "warden-storage": nothing names it`)
 	assert.NotContains(t, out.String(), "max_idle_connections")
+}
+
+// loadSealAndSigner loads a config with those blocks and custodian "test",
+// which holds the token badges warden-seal and warden-signer and a database
+// badge.
+func loadSealAndSigner(t *testing.T, blocks string) *config.Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "warden.hcl")
+	require.NoError(t, os.WriteFile(path, []byte(preflightBase+blocks+`
+custodian "test" {
+  badge "token" "warden-seal" {}
+  badge "token" "warden-signer" {}
+  badge "database" "warden-storage" {}
+}
+`), 0o600))
+	conf, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	return conf
+}
+
+// -validate-config checks the badges a seal and a signer name, and that they
+// leave to the custodian what is its own.
+func TestValidateConfig_SealAndSignerBadges(t *testing.T) {
+	saved := custodianTypes
+	t.Cleanup(func() { custodianTypes = saved })
+	custodianTypes = map[string]badge.CustodianType{"test": testCustodian{}}
+	seal := func(typ, attrs string) string {
+		return fmt.Sprintf("seal %q {\n  key_name = \"k\"\n%s\n}\n", typ, attrs)
+	}
+	signer := func(attrs string) string {
+		return "signer \"transit\" {\n  mount_path = \"transit\"\n" + attrs + "\n}\n"
+	}
+	const named, signerNamed = `badge = "warden-seal"`, `badge = "warden-signer"`
+
+	for name, tc := range map[string]struct {
+		blocks   string
+		sealType string // WARDEN_SEAL_TYPE
+		want     []string
+	}{
+		"good": {seal("transit", named) + signer(signerNamed), "", nil},
+		// The old seal and the new one, on one KMS, are one consumer.
+		"two seals": {seal("transit", named) + seal("transit", named) + signer(signerNamed), "", nil},
+		"one badge for both": {seal("transit", named) + signer(named), "",
+			[]string{`signer "transit": badge "warden-seal" is already named by seal "transit" at `}},
+		"a database badge": {seal("transit", `badge = "warden-storage"`), "",
+			[]string{`seal "transit": badge "warden-storage" is a database badge; this seal takes a token badge`}},
+		"another seal type":             {seal("awskms", named), "", []string{`seal "awskms" takes no badge`}},
+		"another type by the variable":  {seal("transit", named), "awskms", []string{`seal "awskms" takes no badge`}},
+		"transit by the variable alone": {seal("awskms", named), "transit", nil},
+		"what the custodian has": {seal("transit", named+"\ntoken = \"s.x\"\naddress = \"https://kms\"") + signer(signerNamed+"\ntls_skip_verify = \"true\""), "",
+			[]string{
+				`seal "transit": token, address can't be set beside badge: the custodian says how to reach the server and signs in to it`,
+				`signer "transit": tls_skip_verify can't be set beside badge: the custodian says how to reach the server and signs in to it`,
+			}},
+	} {
+		t.Setenv("WARDEN_SEAL_TYPE", tc.sealType)
+		var out bytes.Buffer
+		err := validateConfig(loadSealAndSigner(t, tc.blocks), &out)
+		if tc.want == nil {
+			require.NoError(t, err, "%s: %s", name, out.String())
+			assert.NotContains(t, out.String(), `badge "token" "warden-seal": nothing names it`, name)
+			continue
+		}
+		require.Error(t, err, name)
+		assert.Equal(t, len(tc.want), strings.Count(out.String(), "error: "), "%s: %s", name, out.String())
+		for _, want := range tc.want {
+			assert.Regexp(t, `error: \S+warden\.hcl:\d+,1-\d+: `+regexp.QuoteMeta(want), out.String(), name)
+		}
+	}
+}
+
+// The seal is built with the badge it names, and the signer is given its own.
+func TestSetSeal_Badge(t *testing.T) {
+	savedTypes, savedWrapper := custodianTypes, configutil.ConfigureWrapper
+	t.Cleanup(func() { custodianTypes, configutil.ConfigureWrapper = savedTypes, savedWrapper })
+	custodianTypes = map[string]badge.CustodianType{"test": testCustodian{}}
+	var got []string
+	configutil.ConfigureWrapper = func(_ context.Context, kms *config.KMS, session badge.TokenSession, _ *[]string, _ *map[string]string, _ *log.GatedLogger, _ ...wrapping.Option) (wrapping.Wrapper, error) {
+		name := "none"
+		if session != nil {
+			name = session.(badge.Badge).Name()
+		}
+		got = append(got, kms.Type+" "+name)
+		return aead.NewWrapper(), nil
+	}
+	conf := loadSealAndSigner(t, `
+seal "static" {}
+seal "transit" {
+  badge = "warden-seal"
+}
+signer "transit" {
+  badge      = "warden-signer"
+  mount_path = "transit"
+}
+`)
+	logger := buildGatedLogger(conf)
+	badges, err := buildBadges(conf, logger)
+	require.NoError(t, err)
+	var keys []string
+	_, _, _, _, _, err = setSeal(t.Context(), conf, badges, logger, &keys, map[string]string{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"static none", "transit warden-seal"}, got)
+
+	b, err := lookupToken(badges, conf.Signer.Badge, kindSigner, conf.Signer.Type)
+	require.NoError(t, err)
+	assert.Equal(t, "warden-signer", b.Name())
+	b, err = lookupToken(badges, "", kindSigner, "transit")
+	require.NoError(t, err)
+	assert.Nil(t, b)
+	_, err = lookupToken(badges, "warden-seal", kindSigner, "transit")
+	assert.ErrorContains(t, err, "already named by seal")
 }
 
 // -validate-config checks the custodians and their badges: each finding is an
@@ -1059,11 +1176,12 @@ func TestValidateConfig_Custodians(t *testing.T) {
 	assert.Equal(t, 2, strings.Count(out, "error: "))
 
 	const block = "custodian \"test\" {\n  badge \"token\" \"warden-seal\" {}\n}\n"
+	badgeConsumers = nil
 	out, err = validate(block)
 	require.NoError(t, err)
 	assert.NotContains(t, out, "nothing names it", "no block of the config takes a token badge")
 
-	badgeConsumers = map[string][]badge.Type{"seal.transit": {badge.TypeToken}}
+	badgeConsumers = savedConsumers
 	custodianTypes["test"] = testCustodian{checkErr: errors.New("token_file: no such file")}
 	out, err = validate(block)
 	require.NoError(t, err, "CI holds no token file")
@@ -1085,6 +1203,54 @@ func TestValidateConfig_Custodians(t *testing.T) {
 `)
 	require.NoError(t, err)
 	assert.Contains(t, out, `custodian "vault": token_file /no/such/token: no such file; it is checked again at start`)
+}
+
+// A custodian's server that is down stops the start, with a hint about this
+// server's own config: the CLI's is for a client of Warden's.
+func TestHintUnreachable(t *testing.T) {
+	enc := base64.RawURLEncoding
+	claims := fmt.Sprintf(`{"aud":"warden","exp":%d}`, time.Now().Add(time.Hour).Unix())
+	dir := t.TempDir()
+	token, path := filepath.Join(dir, "token"), filepath.Join(dir, "warden.hcl")
+	require.NoError(t, os.WriteFile(token, []byte(enc.EncodeToString([]byte(`{"alg":"RS256"}`))+"."+enc.EncodeToString([]byte(claims))+".c2ln"), 0o600))
+	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, `%s
+seal "transit" {
+  badge      = "warden-seal"
+  key_name   = "k"
+  mount_path = "transit/"
+}
+custodian "vault" {
+  auth_method = "token_file"
+  address     = "http://127.0.0.1:1"
+  audience    = "warden"
+  auth_mount  = "kubernetes"
+  token_file  = %q
+  badge "token" "warden-seal" { auth_role = "warden-seal" }
+}
+`, preflightBase, token), 0o600))
+	conf, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	badges, err := buildBadges(conf, buildGatedLogger(conf))
+	require.NoError(t, err)
+	_, err = badges.SignIn(t.Context(), kindSeal, kindStorage)
+	require.ErrorContains(t, err, "sign-in failed")
+
+	var out bytes.Buffer
+	helpers.SetErrorWriter(&out)
+	t.Cleanup(func() { helpers.SetErrorWriter(os.Stderr) })
+	assert.Equal(t, helpers.ExitNetwork, helpers.RenderError(hintUnreachable(err)))
+	assert.Contains(t, out.String(), "what the server's config names: a custodian, a seal, the storage")
+	assert.NotContains(t, out.String(), "WARDEN_ADDR")
+
+	assert.NoError(t, hintUnreachable(nil))
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer taken.Close()
+	_, inUse := net.Listen("tcp", taken.Addr().String())
+	require.Error(t, inUse)
+	for _, other := range []error{errors.New("tls_ca_cert /ca.pem: no such file"), inUse} {
+		assert.Equal(t, other, hintUnreachable(other))
+	}
 }
 
 // The seal -validate-config reads is the one setSeal would build: Shamir

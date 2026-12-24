@@ -126,6 +126,41 @@ type SignerBlock struct {
 	TlsClientKey  string `hcl:"tls_client_key,optional"`
 	TlsServerName string `hcl:"tls_server_name,optional"`
 	TlsSkipVerify string `hcl:"tls_skip_verify,optional"`
+
+	// Badge names the badge the signer signs in to its KMS with, in place of
+	// the attributes ReplacedByBadge knows.
+	Badge string `hcl:"badge,optional"`
+
+	DefRange hcl.Range `hcl:",def_range"`
+}
+
+// ReplacedByBadge returns the names of the attributes set that a badge
+// replaces: how the KMS is reached and signed in to, which its custodian has.
+func (s *SignerBlock) ReplacedByBadge() []string {
+	return namesSet(
+		"token", s.Token,
+		"address", s.Address,
+		"namespace", s.Namespace,
+		"disable_renewal", s.DisableRenewal,
+		"tls_ca_cert", s.TlsCaCert,
+		"tls_ca_path", s.TlsCaPath,
+		"tls_client_cert", s.TlsClientCert,
+		"tls_client_key", s.TlsClientKey,
+		"tls_server_name", s.TlsServerName,
+		"tls_skip_verify", s.TlsSkipVerify,
+	)
+}
+
+// namesSet returns the names in pairs, a name then its value, whose value
+// isn't empty.
+func namesSet(pairs ...string) []string {
+	var names []string
+	for i := 0; i < len(pairs); i += 2 {
+		if pairs[i+1] != "" {
+			names = append(names, pairs[i])
+		}
+	}
+	return names
 }
 
 // ResolvedToken returns the signer's token, resolved and trimmed when it is a
@@ -211,6 +246,30 @@ type KMS struct {
 
 	// config for alicloudkms seal
 	Domain string `hcl:"domain,optional"`
+
+	// Badge names the badge the seal signs in to its KMS with, in place of the
+	// attributes ReplacedByBadge knows. It isn't in Config: the server looks it
+	// up, not the seal.
+	Badge string `hcl:"badge,optional"`
+
+	DefRange hcl.Range `hcl:",def_range"`
+}
+
+// ReplacedByBadge returns the names of the attributes set that a badge
+// replaces: how the KMS is reached and signed in to, which its custodian has.
+func (k *KMS) ReplacedByBadge() []string {
+	return namesSet(
+		"token", k.Token,
+		"address", k.Address,
+		"namespace", k.Namespace,
+		"disable_renewal", k.DisableRenewal,
+		"tls_ca_cert", k.TlsCaCert,
+		"tls_ca_path", k.TlsCaPath,
+		"tls_client_cert", k.TlsClientCert,
+		"tls_client_key", k.TlsClientKey,
+		"tls_server_name", k.TlsServerName,
+		"tls_skip_verify", k.TlsSkipVerify,
+	)
 }
 
 // Config returns the KMS configuration as a map
@@ -938,7 +997,8 @@ func validateConfig(config *Config) error {
 		if s.MountPath == "" {
 			return fmt.Errorf("signer %q: mount_path is required", s.Type)
 		}
-		if s.Address == "" && os.Getenv("VAULT_ADDR") == "" {
+		// With a badge, its custodian has the address.
+		if s.Badge == "" && s.Address == "" && os.Getenv("VAULT_ADDR") == "" {
 			return fmt.Errorf("signer %q: address is required (or set VAULT_ADDR)", s.Type)
 		}
 		if strings.Contains(s.KeyNamePrefix, "/") {

@@ -405,8 +405,9 @@ var signingImports = []struct {
 	path  string
 	files []string
 }{
-	// The playground's stand-in for an IdP outside Warden: its tokens are the IdP's.
-	{"github.com/go-jose", []string{"internal/playground/idp.go"}},
+	// Stand-ins for what is outside Warden, whose tokens are its own: the
+	// playground's IdP, and the platform the e2e tests' nodes run on.
+	{"github.com/go-jose", []string{"internal/playground/idp.go", "e2e/helpers/platform_helpers.go"}},
 	{"gopkg.in/square/go-jose", nil},
 	{"github.com/golang-jwt", nil},
 	{"github.com/lestrrat-go/jwx", nil},
