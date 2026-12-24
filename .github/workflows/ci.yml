@@ -290,6 +290,57 @@ jobs:
             -f deploy/helm/warden/ci/smoke-pebbledb-values.yaml \
             | kubeconform -strict -summary -verbose
 
+      - name: helm lint and kubeconform (custodian values)
+        run: |
+          # kubeconform takes the nothing of a render that failed for valid.
+          set -o pipefail
+          values="-f deploy/helm/warden/ci/smoke-values.yaml -f deploy/helm/warden/ci/smoke-custodian-values.yaml"
+          helm lint deploy/helm/warden $values
+          helm template warden deploy/helm/warden --namespace warden $values > custodian.yaml
+          kubeconform -strict -summary -verbose custodian.yaml
+          if grep -q '^kind: Secret$' custodian.yaml; then
+            echo "a release whose storage and seal have badges rendered a Secret"; exit 1
+          fi
+          # A pod certificate: a volume source of Kubernetes 1.37.
+          helm template warden deploy/helm/warden --namespace warden $values \
+            --set custodians.vault.authMethod=client_cert \
+            --set custodians.vault.clientCert.podCertificate.signerName=example.com/client \
+            | kubeconform -strict -summary -verbose -kubernetes-version 1.37.0
+
+      # What the chart fills in itself, and what would put a password in the
+      # ConfigMap. The server checks the rest: see the preflight below.
+      - name: custodian refusals
+        run: |
+          refused() {
+            want="$1"; shift
+            if out=$(helm template warden deploy/helm/warden \
+                -f deploy/helm/warden/ci/smoke-values.yaml \
+                -f deploy/helm/warden/ci/smoke-custodian-values.yaml "$@" 2>&1); then
+              echo "not refused: $*"; exit 1
+            fi
+            case "$out" in
+              *"$want"*) ;;
+              *) echo "refused for another reason: $out"; exit 1 ;;
+            esac
+          }
+          refused 'connectionUrl holds a password' --set storage.connectionUrl='postgres://u:p@db:5432/warden'
+          refused 'connectionUrl holds a password' --set storage.connectionUrl='host=db password=p'
+          refused "seal.transit.token can't be set beside seal.transit.badge" --set seal.transit.token=t
+          refused "tokenFile is the chart's to fill in" --set custodians.vault.tokenFile=/token
+          refused "tlsCaCert is the chart's to fill in" --set custodians.vault.tlsCaCert=/ca.pem
+          refused 'keys are in camel case: tokenFile' --set custodians.vault.token_file=/token
+          refused 'custodians.vault.authMount must be text' --set custodians.vault.authMount=1234567
+          refused 'custodians.vault.badges[0].authRole must be text' \
+            --set 'custodians.vault.badges[0].type=token,custodians.vault.badges[0].name=b,custodians.vault.badges[0].authRole=1234567'
+          refused 'both hold the URL that goes with storage.badge' \
+            --set storage.existingSecret=db --set storage.connectionUrl=postgres://db/warden
+          refused 'sets both existingSecret and podCertificate' \
+            --set custodians.vault.clientCert.existingSecret=client \
+            --set custodians.vault.clientCert.podCertificate.signerName=example.com/client
+          refused 'set address, or token.audience' --set custodians.vault.address=
+          refused 'no caBundles entry is named "other"' --set custodians.vault.caBundle=other
+          refused 'would hide the image' --set 'caBundles[0].name=certs'
+
       # Several replicas on pebbledb would each be a Warden of its own.
       - name: pebbledb refusals
         run: |
@@ -352,29 +403,38 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # The server's preflight on the config the dev profile renders, its
-      # bootstrap block included: a block the server would refuse fails here,
-      # not in a pod that never turns Ready. Each ConfigMap entry is a block
-      # scalar indented by four spaces; a reference to a file the pod mounts
-      # is a warning.
-      - name: preflight (dev values)
+      # The server's preflight on the config the dev profile and a custodian's
+      # values render, the dev profile's bootstrap block included: a block the
+      # server would refuse fails here, not in a pod that never turns Ready.
+      # Each ConfigMap entry is a block scalar indented by four spaces; a
+      # reference to a file the pod mounts is a warning.
+      - name: preflight (dev and custodian values)
         run: |
-          dir="$(mktemp -d)"
-          helm template warden deploy/helm/warden \
+          preflight() {
+            want="$1"; shift
+            dir="$(mktemp -d)"
+            helm template warden deploy/helm/warden "$@" \
+              --show-only templates/configmap-config.yaml \
+              | awk -v dir="$dir" '
+                  /^data:/ { in_data = 1; next }
+                  in_data && /^  [^ #][^:]*: \|-?$/ { file = dir "/" substr($1, 1, length($1) - 1); printf "" > file; next }
+                  in_data && /^[^ ]/ { in_data = 0; file = "" }
+                  file != "" { sub(/^    /, ""); print >> file }
+                '
+            test -s "$dir/$want"
+            go run . server -validate-config -config-dir "$dir"
+          }
+          preflight 30-bootstrap.hcl \
             -f deploy/helm/warden/values-dev.yaml \
             --set tls.existingSecret=warden-tls \
             --set storage.connectionUrl='postgres://example' \
             --set seal.static.existingSecret=warden-seal \
-            --set seal.static.keyId=dev \
-            --show-only templates/configmap-config.yaml \
-            | awk -v dir="$dir" '
-                /^data:/ { in_data = 1; next }
-                in_data && /^  [^ #][^:]*: \|-?$/ { file = dir "/" substr($1, 1, length($1) - 1); printf "" > file; next }
-                in_data && /^[^ ]/ { in_data = 0; file = "" }
-                file != "" { sub(/^    /, ""); print >> file }
-              '
-          test -s "$dir/30-bootstrap.hcl"
-          go run . server -validate-config -config-dir "$dir"
+            --set seal.static.keyId=dev
+          custodian="-f deploy/helm/warden/ci/smoke-values.yaml -f deploy/helm/warden/ci/smoke-custodian-values.yaml"
+          preflight 25-custodians.hcl $custodian
+          preflight 25-custodians.hcl $custodian \
+            --set custodians.vault.authMethod=client_cert \
+            --set custodians.vault.clientCert.podCertificate.signerName=example.com/client
 
   helm-smoke:
     name: helm-smoke

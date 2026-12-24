@@ -106,10 +106,78 @@ tls:
     labels: {}
     annotations: {}
 
+# Custodians. Warden signs in to a vault server as its own ServiceAccount, and
+# has it yield what the storage, the seal and the OIDC issuer's publisher sign
+# in with: no Secret of this cluster holds a password or a token for them.
+#
+# The map's key is the custodian's type; this release has vault. The chart
+# writes each entry to 25-custodians.hcl as one custodian block, its badges
+# inside. Keys are the server's attributes in camel case (authMount is
+# auth_mount), and the server refuses one it doesn't know as a pod starts.
+custodians: {}
+#  vault:
+#    # token_file: the pod's own token, for the server's kubernetes or jwt auth
+#    # method. client_cert: the certificate below, for its cert auth method.
+#    authMethod: token_file
+#    address: https://vault.example.com:8200
+#    # The auth method's mount on the server.
+#    authMount: kubernetes
+#    # Optional: the server's namespace, and the name its certificate has when
+#    # that isn't the address's.
+#    namespace: ""
+#    tlsServerName: ""
+#    # The caBundles entry that signed the server's certificate. Empty: the
+#    # image's public CAs.
+#    caBundle: vault
+#    # With token_file. Kubernetes issues the token for this audience, which
+#    # the server's auth roles must name, and replaces it before it expires.
+#    token:
+#      audience: ""              # empty: the address
+#      expirationSeconds: 3600   # Kubernetes takes 600 or more
+#    # The proof with client_cert, and with token_file for a listener that
+#    # demands one. Set one of the two.
+#    clientCert:
+#      # A certificate of the pod's own, which Kubernetes requests, mounts and
+#      # renews: no Secret holds its key. It needs Kubernetes 1.37 (an older
+#      # one mounts no certificate, and the pods don't start), and a signer
+#      # installed in the cluster that issues client certificates. The keys
+#      # are those of a podCertificate volume source; keyType is ECDSAP256
+#      # when it isn't set.
+#      podCertificate:
+#        signerName: example.com/client
+#        maxExpirationSeconds: 86400
+#      # Or a kubernetes.io/tls Secret, such as cert-manager renews.
+#      existingSecret: ""
+#    # What is read from the server, and as which of its auth roles. A badge
+#    # is named by one consumer: storage.badge, seal.transit.badge, or the
+#    # issuer's publisher, which is configured through the API.
+#    badges:
+#      - type: token
+#        name: unseal
+#        authRole: warden-unseal
+#      - type: database
+#        name: storage
+#        authRole: warden-storage
+#        staticRole: warden-storage
+#        databaseMount: database
+#      - type: aws               # or gcp, azure, kv
+#        name: jwks
+#        authRole: warden-jwks
+#        path: aws/sts/warden-jwks
+
+# CA certificates, PEM, for a custodian (caBundle) or the database
+# (sslrootcert in storage.connectionUrl). Each is mounted read-only as
+# /etc/ssl/<name>/ca.pem. Set exactly one of configMap and secret.
+caBundles: []
+#  - name: vault
+#    configMap: vault-ca
+#    key: ca.crt                 # the default
+
 # Storage backend (PostgreSQL is the only supported backend for HA).
-# For postgres, provide either storage.existingSecret (recommended) or a
-# literal storage.connectionUrl. The chart never bundles PostgreSQL — bring
-# your own (Bitnami postgresql, CloudNativePG, RDS, …).
+# For postgres, provide storage.badge with a storage.connectionUrl that holds
+# no password (recommended), storage.existingSecret, or a literal
+# storage.connectionUrl. The chart never bundles PostgreSQL — bring your own
+# (Bitnami postgresql, CloudNativePG, RDS, …).
 storage:
   # type: postgres | pebbledb
   #
@@ -133,16 +201,25 @@ storage:
   table: warden_kv_store
   haEnabled: "true"
   haTable: warden_ha_locks
+  # Connections each pod keeps open. 0: the server's default, 2. With a badge,
+  # a larger pool rides out an outage of the custodian.
+  maxIdleConnections: 0
 
-  # Recommended: reference an existing Secret containing the full
+  # Recommended: the name of a custodian's badge of type database, which
+  # yields the user and the password. connectionUrl then holds no password,
+  # and goes into the ConfigMap:
+  #   postgres://db.example.com:5432/warden?sslmode=verify-full&sslrootcert=/etc/ssl/<caBundle>/ca.pem
+  badge: ""
+
+  # Or reference an existing Secret containing the full
   # postgres:// connection URL. The chart mounts only that key, read-only,
   # at /secrets/postgres/<connectionUrlKey>; the server trims surrounding
   # whitespace, a trailing newline included.
   existingSecret: ""
   connectionUrlKey: connection_url
 
-  # Or pass a literal URL (chart will create a Secret of its own).
-  # Avoid in production — values files are rarely encrypted.
+  # The URL itself. With no badge the chart creates a Secret of its own to
+  # hold it: avoid that in production — values files are rarely encrypted.
   connectionUrl: ""
 
 # Seal configuration. A restarted pod unseals itself with either type.
@@ -153,12 +230,18 @@ seal:
   type: transit
 
   transit:
-    address: ""               # e.g. https://vault.example.com:8200
     keyName: ""               # transit key used for unsealing
     mountPath: "transit/"
+
+    # Recommended: the name of a custodian's badge of type token. The
+    # custodian says how to reach the server and signs in to it: leave the
+    # rest of this section empty.
+    badge: ""
+
+    address: ""               # e.g. https://vault.example.com:8200
     namespace: ""
 
-    # Vault token. Reference an existing Secret (recommended) or pass
+    # With no badge, the token. Reference an existing Secret or pass
     # a literal token (chart creates a Secret). The chart mounts only that
     # key, read-only, at /secrets/seal/<tokenKey>; the server trims
     # surrounding whitespace, a trailing newline included.

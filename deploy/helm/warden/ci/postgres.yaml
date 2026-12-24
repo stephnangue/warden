@@ -66,7 +66,9 @@ spec:
             - containerPort: 5432
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "warden", "-d", "warden"]
+              # Over TCP: the image first sets the database up with a server
+              # that listens on the socket alone, then restarts it.
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "warden", "-d", "warden"]
             initialDelaySeconds: 2
             periodSeconds: 2
             timeoutSeconds: 2
