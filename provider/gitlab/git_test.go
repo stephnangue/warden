@@ -427,3 +427,28 @@ func TestRefuseRequest_MethodField(t *testing.T) {
 		})
 	}
 }
+
+// TestRefuseRequest_GitRequestType: a POST to a Git path is forwarded only when
+// it is a Git request.
+func TestRefuseRequest_GitRequestType(t *testing.T) {
+	for _, tc := range []struct {
+		name, service, contentType string
+		status                     int
+	}{
+		{"fetch", "git-upload-pack", "application/x-git-upload-pack-request", 0},
+		{"push", "git-receive-pack", "application/x-git-receive-pack-request", 0},
+		{"form", "git-receive-pack", "application/x-www-form-urlencoded", 415},
+		{"multipart", "git-receive-pack", "multipart/form-data; boundary=b", 415},
+		{"no Content-Type", "git-upload-pack", "", 415},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/v1/gitlab/role/r/gateway/group/repo.git/"+tc.service, strings.NewReader("x"))
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, "https://gitlab.example.com", nil)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
+		})
+	}
+}

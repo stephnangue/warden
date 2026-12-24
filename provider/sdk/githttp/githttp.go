@@ -16,6 +16,7 @@ package githttp
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -57,6 +58,39 @@ func IsSmartHTTPPath(apiPath string) bool {
 		}
 	}
 	return false
+}
+
+// errRequestType answers a POST to a Git smart-HTTP path that is not labelled
+// as the Git request its path takes.
+var errRequestType = errors.New("a Git smart HTTP POST carries one Content-Type, application/x-git-upload-pack-request or application/x-git-receive-pack-request, as its path names")
+
+// CheckRequestType refuses a POST to a Git smart-HTTP path whose Content-Type
+// is not the one Git sends there: one header, the request type of the path's
+// service, no parameter. info/refs takes no POST. Core parses no body on these
+// paths (Dispatch.BypassBodyParsing), so nothing else reads the label. Any
+// other path and any other method pass. The path is cut as ResolveUpstream
+// cuts it. Allocates nothing.
+func CheckRequestType(r *http.Request) (int, error) {
+	if r.Method != http.MethodPost {
+		return 0, nil
+	}
+	apiPath := pathAfterGateway(r.URL.Path)
+	if !IsSmartHTTPPath(apiPath) {
+		return 0, nil
+	}
+	// info/refs, and a suffix added to smartHTTPSuffixes without a case here,
+	// has no request type: want stays empty and the POST is refused.
+	var want string
+	switch {
+	case strings.HasSuffix(apiPath, ".git/git-upload-pack"):
+		want = "application/x-git-upload-pack-request"
+	case strings.HasSuffix(apiPath, ".git/git-receive-pack"):
+		want = "application/x-git-receive-pack-request"
+	}
+	if labels := r.Header["Content-Type"]; want == "" || len(labels) != 1 || labels[0] != want {
+		return http.StatusUnsupportedMediaType, errRequestType
+	}
+	return 0, nil
 }
 
 // UserCredential returns the user principal's credential from a git

@@ -2,6 +2,7 @@ package githttp
 
 import (
 	"encoding/base64"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -35,6 +36,75 @@ func TestIsSmartHTTPPath(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			assert.Equal(t, tc.want, IsSmartHTTPPath(tc.path))
 		})
+	}
+}
+
+// A POST to a Git smart-HTTP path carries the one Content-Type Git sends there.
+func TestCheckRequestType(t *testing.T) {
+	const (
+		upload  = "application/x-git-upload-pack-request"
+		receive = "application/x-git-receive-pack-request"
+		form    = "application/x-www-form-urlencoded"
+
+		uploadPath  = "/v1/gitlab/gateway/group/repo.git/git-upload-pack"
+		receivePath = "/v1/gitlab/gateway/group/repo.git/git-receive-pack"
+		refsPath    = "/v1/gitlab/gateway/group/repo.git/info/refs"
+	)
+	request := func(method, path string, labels ...string) *http.Request {
+		r := httptest.NewRequest(method, path, strings.NewReader("x"))
+		if labels != nil {
+			r.Header["Content-Type"] = labels
+		}
+		return r
+	}
+	gzipped := request("POST", uploadPath, upload)
+	gzipped.Header.Set("Content-Encoding", "gzip")
+
+	for _, tc := range []struct {
+		name    string
+		r       *http.Request
+		refused bool
+	}{
+		{"fetch", request("POST", uploadPath, upload), false},
+		{"push", request("POST", receivePath, receive), false},
+		{"push, role in the path", request("POST", "/v1/gitlab/role/r/gateway/group/repo.git/git-receive-pack", receive), false},
+		{"fetch, gzip", gzipped, false},
+		{"GET info/refs", request("GET", refsPath), false},
+		{"GET with a form label", request("GET", receivePath, form), false},
+		{"form on a REST path", request("POST", "/v1/gitlab/gateway/api/v4/projects/1/issues", form), false},
+		{"a trailing slash is not a Git path", request("POST", receivePath+"/", form), false},
+
+		{"the other service's type on a push", request("POST", receivePath, upload), true},
+		{"the other service's type on a fetch", request("POST", uploadPath, receive), true},
+		{"a parameter", request("POST", receivePath, receive+"; charset=utf-8"), true},
+		{"another letter case", request("POST", receivePath, "application/x-Git-receive-pack-request"), true},
+		{"two headers", request("POST", receivePath, receive, form), true},
+		{"no header", request("POST", receivePath), true},
+		{"form", request("POST", receivePath, form), true},
+		{"form, role in the path", request("POST", "/v1/gitlab/role/r/gateway/group/repo.git/git-receive-pack", form), true},
+		{"multipart", request("POST", uploadPath, "multipart/form-data; boundary=b"), true},
+		{"JSON", request("POST", receivePath, "application/json"), true},
+		{"POST info/refs", request("POST", refsPath, upload), true},
+		{"POST info/refs, no header", request("POST", refsPath), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, err := CheckRequestType(tc.r)
+			if tc.refused {
+				assert.Equal(t, http.StatusUnsupportedMediaType, status)
+				assert.ErrorIs(t, err, errRequestType)
+				return
+			}
+			assert.Zero(t, status)
+			assert.NoError(t, err)
+			assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = CheckRequestType(tc.r) }))
+		})
+	}
+
+	// Every path whose body core skips is one the check covers.
+	for _, suffix := range smartHTTPSuffixes {
+		status, err := CheckRequestType(request("POST", "/v1/gitlab/gateway/group/repo"+suffix, form))
+		assert.Equal(t, http.StatusUnsupportedMediaType, status, suffix)
+		assert.Error(t, err, suffix)
 	}
 }
 
