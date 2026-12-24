@@ -47,12 +47,20 @@ EOF
 # postgres.yaml's superuser sets warden_storage's password; Warden never
 # sees the superuser's.
 bao secrets enable database
-bao write database/config/warden \
+# This write connects to the database. Its Service can refuse connections for a
+# moment after its pod is Ready, until the node routes to the pod.
+tries=1
+until bao write database/config/warden \
   plugin_name=postgresql-database-plugin \
   allowed_roles=warden-storage \
   connection_url="postgresql://{{username}}:{{password}}@warden-postgres.${NS}.svc:5432/warden?sslmode=disable" \
   username=warden \
   password=smoke-password
+do
+  [ "$tries" -lt 30 ] || { echo "the database took no connection in $tries tries" >&2; exit 1; }
+  tries=$((tries + 1))
+  sleep 1
+done
 bao write database/static-roles/warden-storage \
   db_name=warden \
   username=warden_storage \
