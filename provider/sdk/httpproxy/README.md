@@ -103,7 +103,7 @@ Both paths perform implicit authentication and credential injection. The only di
 | `UserAgent` | `"warden-{Name}-proxy"` | User-Agent header on proxied requests, when the client sent none. |
 | `ExtractToken` | `DefaultTokenExtractor` | Override how the agent (and, on a mount with `user_auth_path`, the user) principal is read from the request. See [Custom token extraction](#custom-token-extraction). |
 | `ExtraHeadersToRemove` | `[]` | Provider-specific headers to strip beyond the [base set](#base-headers-removed). |
-| `DefaultHeaders` | `nil` | Static headers always set on proxied requests, overriding the client's value (e.g., `{"Content-Type": "application/vnd.api+json"}` for TFE). |
+| `DefaultHeaders` | `nil` | Static headers always set on proxied requests, overriding the client's value (e.g., `{"Content-Type": "application/vnd.api+json"}` for TFE). With a `Content-Type` here and `ParseStreamBody` set, a body the client labels as another type is refused with 415, since policy read it by the client's label. Any JSON media type, or none, counts as JSON. |
 | `DynamicHeaders` | `nil` | Function returning headers derived from config state, called on every request. They are fallbacks: set only when the client did not send that header. Per-request dispatches can opt out via `Dispatch.SkipDynamicHeaders`. |
 | `DefaultAccept` | `"application/json"` | Override the Accept header injected when the client sent none. Per-request overrides are available via `Dispatch.Accept` and `Dispatch.SkipDefaultAccept`. |
 | `ExtraConfigFields` | `nil` | Additional config fields beyond the [standard nine](#extra-config-fields). |

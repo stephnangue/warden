@@ -116,6 +116,8 @@ type ProviderSpec struct {
 	ExtraHeaderPrefixesToRemove []string
 
 	// DefaultHeaders are static headers always set on proxied requests (e.g., tfe's "Content-Type").
+	// With a Content-Type here, a body the client labels as another type is
+	// refused with 415: policy read it by the client's label.
 	DefaultHeaders map[string]string
 
 	// DynamicHeaders returns headers to set based on current config state.
