@@ -159,6 +159,22 @@ type GCPToken interface {
 	AccessToken(ctx context.Context) (token string, expiry time.Time, err error)
 }
 
+// AzureClientSecret is what an azure badge yields: a client secret of an
+// application, new at each call, which the custodian has deleted minutes later.
+// Entra ID may refuse it for up to a minute.
+type AzureClientSecret interface {
+	ClientSecret(ctx context.Context) (AzureSecret, error)
+}
+
+// AzureSecret is an application and one of its client secrets.
+type AzureSecret struct{ ClientID, ClientSecret string }
+
+// String leaves the secret out, for whatever prints an AzureSecret.
+func (s AzureSecret) String() string { return s.ClientID }
+
+// GoString is String, for %#v.
+func (s AzureSecret) GoString() string { return s.ClientID }
+
 // yields reports whether b implements the interface of typ, so that a consumer
 // may assert it without a check.
 func yields(typ Type, b Badge) bool {
@@ -178,8 +194,10 @@ func yields(typ Type, b Badge) bool {
 	case TypeGCP:
 		_, ok := b.(GCPToken)
 		return ok
+	case TypeAzure:
+		_, ok := b.(AzureClientSecret)
+		return ok
 	default:
-		// The other types have no interface yet, and no custodian issues them.
 		return false
 	}
 }

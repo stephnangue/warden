@@ -29,6 +29,7 @@ type fakeAzure struct {
 	newSecretID        string
 	failTokenForSecret string                    // token requests for this client_secret fail...
 	failTokenRemaining int                       // ...this many times (verify propagation)
+	tokens             int                       // token requests, refused ones included
 	passwords          []azurePasswordCredential // returned by the single-app GET (for prune)
 	added              []string
 	removed            []string
@@ -45,6 +46,7 @@ func (s *fakeAzure) handler() http.HandlerFunc {
 			body, _ := io.ReadAll(r.Body)
 			form, _ := url.ParseQuery(string(body))
 			s.mu.Lock()
+			s.tokens++
 			fail := form.Get("client_secret") == s.failTokenForSecret && s.failTokenRemaining > 0
 			if fail {
 				s.failTokenRemaining--
@@ -161,6 +163,45 @@ func TestAzureBlobPublisher(t *testing.T) {
 	// Content type / cache control ride on x-ms-blob-* headers.
 	assert.Equal(t, "application/json", az.uploadCT["/jwks/prod/.well-known/openid-configuration"])
 	assert.Equal(t, "public, max-age=60", az.uploadCC["/jwks/prod/.well-known/openid-configuration"])
+}
+
+// A publish with a client secret issued a moment ago waits until Entra ID accepts
+// it, and then asks for no other token. When it never does, or the caller gives
+// up, the error is what Entra ID last answered, and nothing is uploaded.
+func TestAzureBlobPublisher_NewSecret(t *testing.T) {
+	az := &fakeAzure{failTokenForSecret: "new", failTokenRemaining: 1}
+	srv := httptest.NewServer(az.handler())
+	defer srv.Close()
+	withAzureFake(t, srv.URL)
+	cfg := publisherConfig{
+		Type: "azure_blob", AccountName: "acct", Container: "jwks", TenantID: "tenant",
+		ClientID: "client", ClientSecret: "new", Endpoint: srv.URL,
+	}
+	publish := func(ctx context.Context) error {
+		p, err := newAzureBlobNewSecretPublisher(cfg, "")
+		require.NoError(t, err)
+		return p.Publish(ctx, []byte(`{}`), []byte(`{}`))
+	}
+	require.NoError(t, publish(t.Context()))
+	assert.Equal(t, 2, az.tokens, "one refused, one for both uploads")
+	assert.Equal(t, []string{"/jwks/.well-known/openid-configuration", "/jwks/oidc/jwks"}, az.uploads)
+
+	const refused = `oidc publisher: azure_blob: no token with a new client secret: token endpoint status 400: {"error":"invalid_client","error_description":"secret not yet valid"}`
+	az.uploads, az.failTokenRemaining = nil, 1<<30
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	assert.EqualError(t, publish(ctx), refused)
+
+	withAzureVerifyTimeout(t, 300*time.Millisecond)
+	assert.EqualError(t, publish(t.Context()), refused)
+	assert.Empty(t, az.uploads)
+
+	srv.Close()
+	assert.ErrorContains(t, publish(t.Context()), "no token with a new client secret: ")
+
+	cfg.ClientSecret = ""
+	_, err := newAzureBlobNewSecretPublisher(cfg, "")
+	assert.ErrorContains(t, err, "azure_blob requires 'client_id' and 'client_secret'")
 }
 
 func TestAzureBlobPublisher_RotateFullCycle(t *testing.T) {

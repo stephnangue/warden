@@ -16,6 +16,18 @@ const (
 	oidcPublishRetryMax = 5 * time.Minute
 )
 
+// A setup of the issuer waits on its publish no longer than this, and leaves
+// the rest to the rotation loop, which has no such bound. A publish may be slow
+// and work: Entra ID can take a minute to accept a new client secret. They are
+// vars so that tests can shorten them.
+var (
+	// oidcUnsealPublishTimeout is for a node that becomes active, and serves no
+	// request until it has.
+	oidcUnsealPublishTimeout = 5 * time.Second
+	// oidcWritePublishTimeout is for a config write, whose client waits.
+	oidcWritePublishTimeout = 25 * time.Second
+)
+
 // errNextKeysUnpublished means a rotation can't promote the next keys: no
 // verifier can have them yet.
 var errNextKeysUnpublished = errors.New("oidc issuer: the next signing keys aren't published yet; the current ones go on signing until they are")

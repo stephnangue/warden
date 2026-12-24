@@ -83,6 +83,7 @@ type fakeBadge struct {
 	KVEntry
 	AWSCredentials
 	GCPToken
+	AzureClientSecret
 }
 
 var (
@@ -177,10 +178,10 @@ func TestNewSet_Blocks(t *testing.T) {
 	bareDatabase.Attrs["yields"] = "nothing"
 	bareKV := badgeBlock(2, TypeKV, "x")
 	bareKV.Attrs["yields"] = "nothing"
-	for typ, what := range map[Type]string{TypeAWS: "an aws", TypeGCP: "a gcp"} {
+	for typ, what := range map[Type]string{TypeAWS: "an aws", TypeGCP: "a gcp", TypeAzure: "an azure"} {
 		bare := badgeBlock(2, typ, "x")
 		bare.Attrs["yields"] = "nothing"
-		_, err := NewSet([]config.CustodianBlock{custodianBlock(1, "clouds", bare)}, nil, map[string]CustodianType{"clouds": fakeType{TypeAWS, TypeGCP}}, Options{})
+		_, err := NewSet([]config.CustodianBlock{custodianBlock(1, "clouds", bare)}, nil, map[string]CustodianType{"clouds": fakeType{TypeAWS, TypeGCP, TypeAzure}}, Options{})
 		assert.EqualError(t, err, fmt.Sprintf(`warden.hcl:2,1-1: custodian "clouds": badge %q "x": internal: badge.bareBadge doesn't yield what %s badge does`, typ, what))
 	}
 	badAddress := custodianBlock(1, "vault")
@@ -320,8 +321,9 @@ func TestSet_Describe(t *testing.T) {
 func TestYields_PrintNoSecret(t *testing.T) {
 	login := Login{User: "warden", Password: "s3cret"}
 	keys := AWSKeys{AccessKeyID: "warden", SecretAccessKey: "s3cret", SessionToken: "s3cret"}
+	secret := AzureSecret{ClientID: "warden", ClientSecret: "s3cret"}
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
-		for _, value := range []any{login, &login, keys, &keys} {
+		for _, value := range []any{login, &login, keys, &keys, secret, &secret} {
 			printed := fmt.Sprintf(verb, value)
 			assert.NotContains(t, printed, "s3cret", verb)
 			assert.Contains(t, printed, "warden", verb)

@@ -26,7 +26,7 @@ type BadgeSet interface {
 var publisherBadgeTypes = map[string][]badge.Type{
 	"s3":         {badge.TypeAWS, badge.TypeKV},
 	"gcs":        {badge.TypeGCP, badge.TypeKV},
-	"azure_blob": {badge.TypeKV},
+	"azure_blob": {badge.TypeAzure, badge.TypeKV},
 	"http_put":   {badge.TypeKV},
 }
 
@@ -136,6 +136,14 @@ func (p *badgePublisher) keyed(ctx context.Context) (JWKSPublisher, error) {
 			return nil, fmt.Errorf("oidc publisher: %w", err)
 		}
 		return newGCSTokenPublisher(cfg, &oauth2.Token{AccessToken: token, Expiry: expiry}, p.cacheControl), nil
+
+	case badge.TypeAzure:
+		secret, err := p.badge.(badge.AzureClientSecret).ClientSecret(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("oidc publisher: %w", err)
+		}
+		cfg.ClientID, cfg.ClientSecret = secret.ClientID, secret.ClientSecret
+		return newAzureBlobNewSecretPublisher(cfg, p.cacheControl)
 
 	default:
 		return nil, fmt.Errorf("internal: publisher %q: no way to use %s", cfg.Type, badge.ABadge(typ))

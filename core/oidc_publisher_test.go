@@ -30,7 +30,7 @@ type kvBadges struct {
 }
 
 func (k *kvBadges) Issues() []badge.Type {
-	return []badge.Type{badge.TypeKV, badge.TypeToken, badge.TypeAWS, badge.TypeGCP}
+	return []badge.Type{badge.TypeKV, badge.TypeToken, badge.TypeAWS, badge.TypeGCP, badge.TypeAzure}
 }
 func (k *kvBadges) NewCustodian(map[string]string, badge.Options) (badge.Custodian, error) {
 	return k, nil
@@ -102,6 +102,11 @@ func (b kvBadge) Keys(ctx context.Context) (badge.AWSKeys, error) {
 func (b kvBadge) AccessToken(ctx context.Context) (string, time.Time, error) {
 	e, err := b.Entry(ctx, "token")
 	return e["token"], time.Now().Add(time.Hour), err
+}
+
+func (b kvBadge) ClientSecret(ctx context.Context) (badge.AzureSecret, error) {
+	e, err := b.Entry(ctx, "client_id", "client_secret")
+	return badge.AzureSecret{ClientID: e["client_id"], ClientSecret: e["client_secret"]}, err
 }
 
 // badgeSet is the badges of a config whose custodian is k: the kv badges named,
@@ -193,6 +198,11 @@ func TestBadgePublisher_ReadsAtEachPublish(t *testing.T) {
 			map[string]string{"token": "ya29.1"}, map[string]string{"token": "ya29.2"},
 			[2][]string{{"PUT Bearer ya29.1", "PUT Bearer ya29.1"}, {"PUT Bearer ya29.2", "PUT Bearer ya29.2"}},
 		},
+		"azure_blob azure": {
+			publisherConfig{AccountName: "a", Container: "c", TenantID: "t", Endpoint: u.URL},
+			map[string]string{"client_id": "app1", "client_secret": "s1"}, map[string]string{"client_id": "app1", "client_secret": "s2"},
+			[2][]string{{"POST app1 s1", "PUT Bearer tok", "PUT Bearer tok"}, {"POST app1 s2", "PUT Bearer tok", "PUT Bearer tok"}},
+		},
 		"http_put": {
 			publisherConfig{BaseURL: u.URL},
 			map[string]string{"auth_value": "Bearer 1"}, map[string]string{"auth_value": "Bearer 2"},
@@ -276,9 +286,9 @@ func TestBadgePublisher_BadCredentials(t *testing.T) {
 // block of the config names it. All but its credentials are checked with that.
 func TestNewPublisher_Badge(t *testing.T) {
 	c := &Core{badges: badgeSet(t, &kvBadges{}, "jwks", "spare")}
-	clouds := &Core{badges: badgeSet(t, &kvBadges{}, "aws:amazon", "gcp:google")}
-	for typ, takes := range map[string]string{"s3": "amazon", "gcs": "google", "azure_blob": "", "http_put": ""} {
-		for _, name := range []string{"amazon", "google"} {
+	clouds := &Core{badges: badgeSet(t, &kvBadges{}, "aws:amazon", "gcp:google", "azure:microsoft")}
+	for typ, takes := range map[string]string{"s3": "amazon", "gcs": "google", "azure_blob": "microsoft", "http_put": ""} {
+		for _, name := range []string{"amazon", "google", "microsoft"} {
 			cfg := publisherConfig{Type: typ, Badge: name, Bucket: "b", Region: "r", AccountName: "a", Container: "c", TenantID: "t", BaseURL: "https://x"}
 			_, err := clouds.newPublisher(cfg, "")
 			if name == takes {

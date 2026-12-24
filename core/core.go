@@ -1355,7 +1355,14 @@ func (c *Core) setupOIDCIssuer(ctx context.Context, standby, configWrite bool) e
 	// config-write path surfaces it below.
 	var publishErr error
 	if !standby {
-		if publishErr = publication.publish(ctx, issuer); publishErr != nil {
+		timeout := oidcUnsealPublishTimeout
+		if configWrite {
+			timeout = oidcWritePublishTimeout
+		}
+		publishCtx, cancel := context.WithTimeout(ctx, timeout)
+		publishErr = publication.publish(publishCtx, issuer)
+		cancel()
+		if publishErr != nil {
 			c.logger.Warn("oidc issuer: initial publish failed", logger.Err(publishErr))
 		}
 	}
