@@ -112,14 +112,14 @@ var headerReaders = map[string]bool{
 // TestOnlyStripHopByHopReadsConnection guards the order every gateway
 // depends on: the headers a client's Connection lines name are removed before
 // Warden sets its own, so a client cannot name, and so remove, a credential or
-// a scope header Warden set. StripHopByHop is the one place that reads
-// Connection; a second reader, run after Warden set its headers, could remove
-// them.
+// a scope header Warden set. connectionNames, which StripHopByHop removes by,
+// is the one place that reads Connection; a second reader, run after Warden set
+// its headers, could remove them.
 //
 // A read is a Get or Values call, or an index into a header, with a constant
 // equal to Connection in any case.
 func TestOnlyStripHopByHopReadsConnection(t *testing.T) {
-	const allowed = "provider/sdk/upstream/headers.go:StripHopByHop"
+	const allowed = "provider/sdk/upstream/headers.go:connectionNames"
 	seen := false
 	files := 0
 	for _, sf := range sourceFiles(t, "./provider/...", "./framework/...") {
