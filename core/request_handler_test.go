@@ -400,7 +400,9 @@ func TestHandleRequest_ProviderHeader_NoSuchMount(t *testing.T) {
 // X-Warden-Provider with a SigV4-shaped Authorization header is rejected
 // with 400. The synthesis rewrites URL.Path, which would silently invalidate
 // the client's signature under SigV4 — better to fail loudly with a clear
-// error than to surface as a confusing 401.
+// error than to surface as a confusing 401. The error names the mount's
+// gateway URL, which every provider that takes a signed request routes; the
+// aws provider routes no URL with a role in it.
 func TestHandleRequest_ProviderHeader_SigV4Rejected(t *testing.T) {
 	core := createTestCore(t)
 
@@ -425,6 +427,9 @@ func TestHandleRequest_ProviderHeader_SigV4Rejected(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			require.Error(t, resp.Err)
+			assert.Contains(t, resp.Err.Error(), "/v1/<mount>/gateway/<api>")
+			assert.NotContains(t, resp.Err.Error(), "/role/")
 		})
 	}
 }
