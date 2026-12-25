@@ -288,8 +288,7 @@ func VaultProvider(t *testing.T, port int, namespace, mount, authMount string) s
 	}))
 	policy := mount + "-access"
 	MustNS(t, port, namespace, "POST", "sys/policies/cbp/"+policy, JSON(t, map[string]any{
-		"policy": fmt.Sprintf("path %q {\n  capabilities = [\"read\"]\n}\npath %q {\n  capabilities = [\"read\"]\n}\n",
-			mount+"/role/+/gateway*", mount+"/gateway*"),
+		"policy": fmt.Sprintf("path %q {\n  capabilities = [\"read\"]\n}\n", mount+"/gateway*"),
 	}))
 	t.Cleanup(func() { NSRequestBestEffort(port, namespace, "DELETE", "sys/policies/cbp/"+policy) })
 	return policy

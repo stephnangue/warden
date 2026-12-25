@@ -190,7 +190,7 @@ func setupMounts(t *testing.T, port int) {
 	}
 
 	h.MustNS(t, port, "", "POST", "sys/policies/cbp/"+policy, fmt.Sprintf(
-		`{"policy":"path \"%[1]s/role/+/gateway*\" {\n  capabilities = [\"read\"]\n}\npath \"%[1]s/gateway*\" {\n  capabilities = [\"read\"]\n}\npath \"%[2]s/role/+/gateway*\" {\n  capabilities = [\"read\"]\n}\npath \"%[2]s/gateway*\" {\n  capabilities = [\"read\"]\n}"}`,
+		`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\"]\n}\npath \"%s/gateway*\" {\n  capabilities = [\"read\"]\n}"}`,
 		provider, userProvider))
 	t.Cleanup(func() { h.APIRequest(t, "DELETE", "sys/policies/cbp/"+policy, port, "") })
 

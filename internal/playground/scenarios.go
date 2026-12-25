@@ -87,7 +87,11 @@ func gatewayPath(mount, role string) string {
 // withdrawal limit. It stays apart from scenario 4's numbers (500 under a
 // premium customer's 1000), so the reader does not take that scenario's
 // success for this edit carried over to another role's policy.
-var liveLimitPolicy = gatewayMCP(MountBank, atmToolRules(400))
+//
+// Its path is the whole mount, not bank/gateway*: the website prints this
+// command for readers on the last release too, where bank/gateway* does not
+// cover the tour's URLs.
+var liveLimitPolicy = "path \"" + MountBank + "/*\" {\n" + atmToolRules(400) + "\n}\n"
 
 // githubCommands give the bootstrapped github role the one thing the bootstrap
 // cannot: the reader's PAT. It is stored on the spec, the quickest start, which

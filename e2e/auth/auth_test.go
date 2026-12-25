@@ -140,7 +140,7 @@ func TestPolicyWildcardSegments(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
 	h.APIRequest(t, "POST", "sys/policies/cbp/e2e-wildcard", port,
-		`{"policy":"path \"vault/role/e2e-reader/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n}"}`)
+		`{"policy":"path \"vault/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n}"}`)
 
 	readStatus, _ := h.APIRequest(t, "GET", "sys/policies/cbp/e2e-wildcard", port, "")
 	if readStatus != 200 {
@@ -183,7 +183,7 @@ func TestConditionsSourceIPDenied(t *testing.T) {
 	port := h.GetLeaderPort(t)
 
 	h.APIRequest(t, "POST", "sys/policies/cbp/e2e-cond-deny", port,
-		`{"policy":"path \"vault/role/e2e-reader/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"cidrContains('10.0.0.0/8', request.client_ip)\"\n}"}`)
+		`{"policy":"path \"vault/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"cidrContains('10.0.0.0/8', request.client_ip)\"\n}"}`)
 	h.GrantRole(t, port, "auth/jwt/", "e2e-cond-deny-test",
 		h.Role{Policies: []string{"e2e-cond-deny"}, CredSpec: "vault-token-reader"}, nil)
 
@@ -223,9 +223,7 @@ func TestConditionRejectsInvalidCEL(t *testing.T) {
 }
 
 // TestConditionRecordedInAudit verifies that a path-level CEL condition's
-// decision and referenced inputs are recorded in the audit log. The policy path
-// matches the role used for the request so the condition is actually reached
-// (T-073).
+// decision and referenced inputs are recorded in the audit log (T-073).
 func TestConditionRecordedInAudit(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	node := h.NodeNumberForPort(port)
@@ -233,7 +231,7 @@ func TestConditionRecordedInAudit(t *testing.T) {
 	// Condition always holds (request.path is non-empty) → allow, and records
 	// request.path in the audited inputs.
 	h.APIRequest(t, "POST", "sys/policies/cbp/e2e-cond-audit", port,
-		`{"policy":"path \"vault/role/e2e-cond-audit-role/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"request.path != ''\"\n}"}`)
+		`{"policy":"path \"vault/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"request.path != ''\"\n}"}`)
 	h.GrantRole(t, port, "auth/jwt/", "e2e-cond-audit-role",
 		h.Role{Policies: []string{"e2e-cond-audit"}, CredSpec: "vault-token-reader"}, nil)
 	defer func() {
@@ -275,14 +273,14 @@ func TestConditionRequestNamespaceEnforced(t *testing.T) {
 
 	// Root request → request.namespace == "" → condition matches → allow.
 	h.APIRequest(t, "POST", "sys/policies/cbp/e2e-cond-ns", port,
-		`{"policy":"path \"vault/role/e2e-cond-ns-role/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"request.namespace == ''\"\n}"}`)
+		`{"policy":"path \"vault/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"request.namespace == ''\"\n}"}`)
 	if status, _ := h.VaultTransparentRequest(t, "GET", "secret/data/e2e/app-config", "e2e-cond-ns-role", port, jwt); status != 200 {
 		t.Fatalf("root-namespace match: expected 200, got %d", status)
 	}
 
 	// Same request, condition now requires a different namespace → deny.
 	h.APIRequest(t, "POST", "sys/policies/cbp/e2e-cond-ns", port,
-		`{"policy":"path \"vault/role/e2e-cond-ns-role/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"request.namespace == 'other/'\"\n}"}`)
+		`{"policy":"path \"vault/gateway/*\" {\n  capabilities = [\"read\",\"list\"]\n  condition = \"request.namespace == 'other/'\"\n}"}`)
 	if status, _ := h.VaultTransparentRequest(t, "GET", "secret/data/e2e/app-config", "e2e-cond-ns-role", port, jwt); status != 403 {
 		t.Fatalf("cross-namespace mismatch: expected 403, got %d", status)
 	}
@@ -291,6 +289,10 @@ func TestConditionRequestNamespaceEnforced(t *testing.T) {
 const (
 	denyProbe = "secret/data/e2e/app-config"
 	denyOther = "secret/data/e2e/database"
+
+	// vaultGateway is the policy path of the vault mount's gateway, whatever
+	// role a request names.
+	vaultGateway = "vault/gateway/"
 
 	// conditionHolds and conditionFails are true and false on every request.
 	conditionHolds = "request.path != ''"
@@ -370,9 +372,8 @@ func TestPolicyCondition_GatesOnlyItsOwnStanza(t *testing.T) {
 		{"true allows", "e2e-bound-true", conditionHolds, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gateway := "vault/role/" + tc.role + "/gateway/*"
-			names := grantPolicies(t, port, tc.role, map[string]string{"mixed": stanza(gateway, `"read"`, tc.condition) +
-				stanza(gateway, `"create", "update", "list"`, "")})
+			names := grantPolicies(t, port, tc.role, map[string]string{"mixed": stanza(vaultGateway+"*", `"read"`, tc.condition) +
+				stanza(vaultGateway+"*", `"create", "update", "list"`, "")})
 
 			status, body := h.VaultTransparentRequest(t, "GET", denyProbe, tc.role, port, jwt)
 			if status != tc.want {
@@ -434,8 +435,8 @@ func TestPolicyDeny_PlainBeatsAMoreSpecificGrant(t *testing.T) {
 	jwt := h.GetDefaultJWT(t)
 	const role = "e2e-deny-plain"
 	names := grantPolicies(t, port, role, map[string]string{
-		"reader": stanza("vault/role/"+role+"/gateway/v1/"+denyProbe, `"read"`, ""),
-		"closed": stanza("vault/role/"+role+"/gateway/*", `"deny"`, ""),
+		"reader": stanza(vaultGateway+"v1/"+denyProbe, `"read"`, ""),
+		"closed": stanza(vaultGateway+"*", `"deny"`, ""),
 	})
 
 	if status, body := h.VaultTransparentRequest(t, "GET", denyProbe, role, port, jwt); status != 403 {
@@ -466,10 +467,9 @@ func TestPolicyDeny_ConditionDecidesWhenItApplies(t *testing.T) {
 		{"a narrower deny stands aside and hides nothing", "e2e-deny-narrow-aside", "*", "v1/" + denyProbe, conditionFails, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prefix := "vault/role/" + tc.role + "/gateway/"
 			names := grantPolicies(t, port, tc.role, map[string]string{
-				"grant": stanza(prefix+tc.grant, `"read"`, ""),
-				"guard": stanza(prefix+tc.deny, `"deny"`, tc.condition),
+				"grant": stanza(vaultGateway+tc.grant, `"read"`, ""),
+				"guard": stanza(vaultGateway+tc.deny, `"deny"`, tc.condition),
 			})
 
 			status, body := h.VaultTransparentRequest(t, "GET", denyProbe, tc.role, port, jwt)
@@ -499,10 +499,9 @@ func TestPolicyDeny_ErroringConditionRefuses(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	jwt := h.GetDefaultJWT(t)
 	const role = "e2e-deny-error"
-	gateway := "vault/role/" + role + "/gateway/*"
 	names := grantPolicies(t, port, role, map[string]string{
-		"grant": stanza(gateway, `"read"`, ""),
-		"guard": stanza(gateway, `"deny"`, "request.data.tier == 'gold'"),
+		"grant": stanza(vaultGateway+"*", `"read"`, ""),
+		"guard": stanza(vaultGateway+"*", `"deny"`, "request.data.tier == 'gold'"),
 	})
 
 	if status, body := h.VaultTransparentRequest(t, "GET", denyProbe, role, port, jwt); status != 403 {
@@ -522,10 +521,9 @@ func TestPolicyDeny_CarveOutInsideTheDeny(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	jwt := h.GetDefaultJWT(t)
 	const role = "e2e-deny-carveout"
-	gateway := "vault/role/" + role + "/gateway/"
 	grantPolicies(t, port, role, map[string]string{
-		"grant": stanza(gateway+"*", `"read"`, ""),
-		"guard": stanza(gateway+"*", `"deny"`, "request.path != '"+gateway+"v1/"+denyProbe+"'"),
+		"grant": stanza(vaultGateway+"*", `"read"`, ""),
+		"guard": stanza(vaultGateway+"*", `"deny"`, "request.path != '"+vaultGateway+"v1/"+denyProbe+"'"),
 	})
 
 	if status, body := h.VaultTransparentRequest(t, "GET", denyProbe, role, port, jwt); status != 200 {
@@ -553,10 +551,9 @@ func TestPolicyDeny_AppliesThroughAStandby(t *testing.T) {
 	standby := h.GetStandbyPort(t)
 	jwt := h.GetDefaultJWT(t)
 	const role = "e2e-deny-standby"
-	prefix := "vault/role/" + role + "/gateway/"
 	names := grantPolicies(t, leader, role, map[string]string{
-		"grant": stanza(prefix+"*", `"read"`, ""),
-		"guard": stanza(prefix+"v1/"+denyProbe, `"deny"`, ""),
+		"grant": stanza(vaultGateway+"*", `"read"`, ""),
+		"guard": stanza(vaultGateway+"v1/"+denyProbe, `"deny"`, ""),
 	})
 
 	if status, body := h.VaultTransparentRequest(t, "GET", denyProbe, role, standby, jwt); status != 403 {

@@ -335,12 +335,11 @@ func mcpMountGovernedBy(t *testing.T, mount, rules string) h.ProviderEnv {
 	return env
 }
 
-// attachMCPContract writes a second MCP policy for env's gateway shapes, each
-// followed by suffix, and adds it to the role the test calls under.
+// attachMCPContract writes a second MCP policy for env's gateway path followed
+// by suffix, and adds it to the role the test calls under.
 func attachMCPContract(t *testing.T, env h.ProviderEnv, name, suffix, rules string) {
 	t.Helper()
-	doc := fmt.Sprintf("path %q {\n%s\n}\npath %q {\n%s\n}\n",
-		env.Mount+"/gateway"+suffix, rules, env.Mount+"/role/+/gateway"+suffix, rules)
+	doc := fmt.Sprintf("path %q {\n%s\n}\n", env.Mount+"/gateway"+suffix, rules)
 	if status, body := h.APIRequest(t, "POST", "sys/policies/mcp/"+name, leaderPort, fmt.Sprintf(`{"policy":%q}`, doc)); status >= 300 {
 		t.Fatalf("write mcp policy %s: %d: %s", name, status, body)
 	}

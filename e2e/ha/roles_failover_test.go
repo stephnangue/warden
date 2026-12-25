@@ -75,7 +75,7 @@ func TestFailover_RolesGroupsAndAdmissions(t *testing.T) {
 	h.MustNS(t, leader, "", "POST", failoverProvider+"/config", fmt.Sprintf(
 		`{"vault_address":"http://127.0.0.1:8200","tls_skip_verify":true,"timeout":"30s","auto_auth_path":%q}`, failoverK8sMount))
 	h.MustNS(t, leader, "", "POST", "sys/policies/cbp/"+failoverPolicy, fmt.Sprintf(
-		`{"policy":"path \"%s/role/+/gateway*\" {\n  capabilities = [\"read\"]\n}"}`, failoverProvider))
+		`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\"]\n}"}`, failoverProvider))
 	t.Cleanup(func() { h.APIRequest(t, "DELETE", "sys/policies/cbp/"+failoverPolicy, h.GetLeaderPort(t), "") })
 	h.WriteRoleInNS(t, leader, "", failoverRole, h.Role{Policies: []string{failoverPolicy}, CredSpec: "vault-token-reader"})
 	t.Cleanup(func() { h.APIRequest(t, "DELETE", "sys/roles/"+failoverRole, h.GetLeaderPort(t), "") })
