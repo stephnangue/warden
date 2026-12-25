@@ -215,9 +215,10 @@ func TestHA_BootstrapAppliesOnActivation(t *testing.T) {
 		return g.Description
 	}
 	want := map[*Core]string{core1: "node1", core2: "node2"}
-	require.Eventually(t, func() bool { return description(active) == want[active] }, 10*time.Second, 20*time.Millisecond)
+	// A run stores its report at its end, after it has written the group.
+	require.Eventually(t, func() bool { return active.bootstrap.last.Load() != nil }, 10*time.Second, 20*time.Millisecond)
+	assert.Equal(t, want[active], description(active))
 	report := active.bootstrap.last.Load()
-	require.NotNil(t, report)
 	for _, o := range report.Objects {
 		assert.Equal(t, bootstrapApplied, o.Status, "%s %s: %s", o.Kind, o.Name, o.Error)
 	}
