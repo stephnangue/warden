@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/provider/sdk/httpproxy"
 )
 
 var (
@@ -21,8 +22,8 @@ var (
 //   - A body with no Content-Type is JSON to core and a form to GitLab.
 //
 // It reads req.Data, which core filled from a form before policy. A _method in
-// the URL or in a JSON body is an ordinary field to GitLab. A multipart body is
-// not parsed by core and not checked here.
+// the URL or in a JSON body is an ordinary field to GitLab. Core does not parse
+// a multipart body: checkForm refuses a _method there.
 func refuseMethodField(req *logical.Request) (int, error) {
 	r := req.HTTPRequest
 	if r.Method != http.MethodPost {
@@ -39,10 +40,30 @@ func refuseMethodField(req *logical.Request) (int, error) {
 		return 0, nil
 	}
 	for k := range req.Data {
-		// GitLab drops spaces before a field name and brackets around it.
-		if strings.Trim(k, " []") == "_method" {
+		if isMethodFieldName(k) {
 			return http.StatusBadRequest, errMethodField
 		}
 	}
 	return 0, nil
+}
+
+// checkForm refuses a multipart POST that carries a _method field, which GitLab
+// reads there as in any other form. A file part of that name is refused too: no
+// client sends one.
+func checkForm(req *logical.Request, form *httpproxy.Form, _ map[string]any) (int, error) {
+	if req.HTTPRequest.Method != http.MethodPost {
+		return 0, nil
+	}
+	for _, part := range form.Parts {
+		if isMethodFieldName(part.Name) {
+			return http.StatusBadRequest, errMethodField
+		}
+	}
+	return 0, nil
+}
+
+// isMethodFieldName reports whether GitLab reads a form field of this name as
+// _method: it drops spaces before a field name and brackets around it.
+func isMethodFieldName(name string) bool {
+	return strings.Trim(name, " []") == "_method"
 }

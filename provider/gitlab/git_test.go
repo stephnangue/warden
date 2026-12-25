@@ -448,6 +448,39 @@ func TestRefuseRequest_MethodField(t *testing.T) {
 	}
 }
 
+// TestCheckForm_MethodField: a multipart POST may not carry a _method field
+// either. A file named after it passes, and so does another method.
+func TestCheckForm_MethodField(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		part         httpproxy.FormPart
+		status       int
+	}{
+		{"_method", "POST", httpproxy.FormPart{Name: "_method", Content: []byte("delete")}, 400},
+		{"a space before the name", "POST", httpproxy.FormPart{Name: " _method", Content: []byte("delete")}, 400},
+		{"a name in brackets", "POST", httpproxy.FormPart{Name: "[_method]", Content: []byte("put")}, 400},
+		{"a file part of that name", "POST", httpproxy.FormPart{Name: "_method", FileName: "x.txt", IsFile: true, Content: []byte("delete")}, 400},
+		{"an upload", "POST", httpproxy.FormPart{Name: "file", FileName: "hello.txt", IsFile: true, Content: []byte("hello")}, 0},
+		{"an upload of test_method.go", "POST", httpproxy.FormPart{Name: "file", FileName: "test_method.go", IsFile: true, Content: []byte("package p")}, 0},
+		{"another field", "POST", httpproxy.FormPart{Name: "merge_method", Content: []byte("_method")}, 0},
+		{"PUT", "PUT", httpproxy.FormPart{Name: "_method", Content: []byte("delete")}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, "/v1/gitlab/role/r/gateway/api/v4/projects/1/uploads", nil)
+			form := &httpproxy.Form{Parts: []httpproxy.FormPart{{Name: "title", Content: []byte("t")}, tc.part}}
+			status, err := Spec.CheckForm(&logical.Request{HTTPRequest: r}, form, nil)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
+		})
+	}
+	t.Run("empty form", func(t *testing.T) {
+		r := httptest.NewRequest("POST", "/v1/gitlab/role/r/gateway/api/v4/projects/1/uploads", nil)
+		status, err := Spec.CheckForm(&logical.Request{HTTPRequest: r}, &httpproxy.Form{}, nil)
+		assert.Equal(t, 0, status)
+		assert.NoError(t, err)
+	})
+}
+
 // TestRefuseRequest_GitRequestType: a POST to a Git path is forwarded only when
 // it is a Git request.
 func TestRefuseRequest_GitRequestType(t *testing.T) {
