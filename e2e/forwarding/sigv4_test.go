@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/stephnangue/warden/audit"
 	h "github.com/stephnangue/warden/e2e/helpers"
 	"github.com/stephnangue/warden/helper"
 )
@@ -159,6 +161,7 @@ func TestSigV4ThroughStandbyForwarding(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+	sent := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("request through standby failed: %v", err)
@@ -180,6 +183,11 @@ func TestSigV4ThroughStandbyForwarding(t *testing.T) {
 	} else {
 		t.Logf("standby forwarding: status %d (SigV4 verification passed)", resp.StatusCode)
 	}
+	// The role is the access key, and the policy on aws/gateway* grants it.
+	h.AwaitAuditEntries(t, h.NodeNumberForPort(leader), "e2e-aws-gateway", 1, func(e audit.LogEntry) bool {
+		return !e.Timestamp.Before(sent) && e.Auth != nil && e.Auth.PolicyResults != nil && e.Auth.PolicyResults.Allowed &&
+			slices.Contains(e.Auth.PolicyResults.GrantingPolicies, "e2e-aws-gateway")
+	})
 
 	// --- Test 2: Send SigV4-signed request directly to LEADER (control) ---
 	leaderURL := fmt.Sprintf("%s/v1/aws/gateway", h.NodeURL(leader))

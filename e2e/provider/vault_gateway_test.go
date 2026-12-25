@@ -130,3 +130,60 @@ func TestNSVaultTransparentProviderHeader(t *testing.T) {
 		t.Fatalf("provider header: expected 200, got %d", status)
 	}
 }
+
+// TestNSVaultOneStanzaCoversEveryRoleSource verifies, in a namespace, that one
+// stanza on vault/gateway grants a request however it names its role, and that
+// one deny refuses it however it names its role, on the leader and through a
+// standby.
+func TestNSVaultOneStanzaCoversEveryRoleSource(t *testing.T) {
+	leader, standby := h.GetLeaderPort(t), h.GetStandbyPort(t)
+
+	h.SetupNSVaultEnv(t, leader)
+	t.Cleanup(func() { h.TeardownNSVaultEnv(t, leader) })
+	h.MustNS(t, leader, h.NSVaultNS, "PUT", "vault/config",
+		`{"vault_address":"http://127.0.0.1:8200","tls_skip_verify":true,"timeout":"30s","auto_auth_path":"auth/jwt/","default_role":"e2e-reader"}`)
+
+	const role, open, guarded = "e2e-reader", "secret/data/e2e/app-config", "secret/data/e2e/database"
+	jwt := h.GetDefaultJWT(t)
+	sources := []struct {
+		name string
+		get  func(port int, path string) (int, []byte)
+	}{
+		{"the URL", func(port int, path string) (int, []byte) {
+			return h.NSVaultTransparentRequest(t, "GET", path, role, h.NSVaultNS, port, jwt)
+		}},
+		{"X-Warden-Role", func(port int, path string) (int, []byte) {
+			return h.NSVaultTransparentHeaderRequest(t, "GET", path, role, h.NSVaultNS, port, jwt)
+		}},
+		{"X-Warden-Role over the URL", func(port int, path string) (int, []byte) {
+			return h.NSVaultTransparentRequestWithHeaderRole(t, "GET", path, "nonexistent-role-in-url", role, h.NSVaultNS, port, jwt)
+		}},
+		{"X-Warden-Role with X-Warden-Provider", func(port int, path string) (int, []byte) {
+			return h.NSVaultTransparentProviderRequest(t, "GET", path, role, h.NSVaultNS, port, jwt)
+		}},
+		{"default_role", func(port int, path string) (int, []byte) {
+			return h.DoRequest(t, "GET", h.NodeURL(port)+"/v1/vault/gateway/v1/"+path,
+				map[string]string{"Authorization": "Bearer " + jwt, "X-Warden-Namespace": h.NSVaultNS}, "")
+		}},
+	}
+	check := func(when, path string, want int) {
+		t.Helper()
+		for _, source := range sources {
+			for node, port := range map[string]int{"the leader": leader, "a standby": standby} {
+				if status, body := source.get(port, path); status != want {
+					t.Errorf("%s, role from %s, %s on %s: status %d, want %d: %s", when, source.name, path, node, status, want, body)
+				}
+			}
+		}
+	}
+
+	check("one grant", open, 200)
+	check("one grant", guarded, 200)
+
+	h.MustNS(t, leader, h.NSVaultNS, "POST", "sys/policies/cbp/vault-gateway-access", h.JSON(t, map[string]string{
+		"policy": "path \"vault/gateway*\" {\n  capabilities = [\"read\"]\n}\n" +
+			"path \"vault/gateway/v1/" + guarded + "\" {\n  capabilities = [\"deny\"]\n}\n",
+	}))
+	check("one grant and one deny", open, 200)
+	check("one grant and one deny", guarded, 403)
+}
