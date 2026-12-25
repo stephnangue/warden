@@ -1038,7 +1038,9 @@ func TestNamespaceStore_TaintedNamespace(t *testing.T) {
 	err := core.namespaceStore.SetNamespace(ctx, ns)
 	require.NoError(t, err)
 
-	// Delete it (which should taint it)
+	// Delete it (which should taint it). With its jobs stopped, the store keeps
+	// the deletion queued: run, it would free the path.
+	core.namespaceStore.deletionDispatcher.Stop()
 	_, err = core.namespaceStore.DeleteNamespace(ctx, "to-taint/")
 	require.NoError(t, err)
 
