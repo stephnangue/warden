@@ -135,7 +135,7 @@ type ProviderEnv struct {
 
 	// MCPPolicyRules is the body of an MCP policy stanza — methods, tools,
 	// resources, prompts, condition. When set, a second policy is written to
-	// sys/policies/mcp/ covering the same gateway shapes and attached to every
+	// sys/policies/mcp/ covering the same gateway path and attached to every
 	// role alongside the capability policy. Left empty, the mount gets no MCP
 	// contract at all, which is what a test wants when it means to exercise an
 	// ungoverned path.
@@ -483,30 +483,21 @@ func SetupFullChainProvider(t *testing.T, port int, upstreamURL string, p Provid
 	}
 }
 
-// gatewayPolicy grants both gateway shapes: the bare one, used when the role
-// arrives in a header, and the role-in-path one. extraRules is appended inside
-// each stanza, so a provider's finer-grained rules apply however the role was
-// selected.
+// gatewayPolicy grants the mount's gateway. Its one stanza covers a request
+// however it names its role, in a header or in the URL. extraRules is appended
+// inside the stanza.
 func gatewayPolicy(mount, extraRules string) string {
-	stanza := func(path string) string {
-		body := "  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n"
-		if extraRules != "" {
-			body += extraRules + "\n"
-		}
-		return fmt.Sprintf("path %q {\n%s}\n", path, body)
+	body := "  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n"
+	if extraRules != "" {
+		body += extraRules + "\n"
 	}
-	return stanza(mount+"/gateway*") + stanza(mount+"/role/+/gateway*")
+	return fmt.Sprintf("path %q {\n%s}\n", mount+"/gateway*", body)
 }
 
-// gatewayMCPPolicy is gatewayPolicy's counterpart for the tool contract. It
-// covers both gateway shapes for the same reason: the contract has to apply
-// however the role was selected, and the two indexes are matched against the
-// request path independently.
+// gatewayMCPPolicy is gatewayPolicy's counterpart for the tool contract, on the
+// same path.
 func gatewayMCPPolicy(mount, rules string) string {
-	stanza := func(path string) string {
-		return fmt.Sprintf("path %q {\n%s\n}\n", path, rules)
-	}
-	return stanza(mount+"/gateway*") + stanza(mount+"/role/+/gateway*")
+	return fmt.Sprintf("path %q {\n%s\n}\n", mount+"/gateway*", rules)
 }
 
 // CertAgentPath is the default agent leg: the agent proves itself with a client

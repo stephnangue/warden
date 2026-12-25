@@ -117,7 +117,7 @@ warden cred spec create cloudflare-ops \
 
 # Create policy
 warden policy write cloudflare-access - <<EOF
-path "cloudflare/role/+/gateway*" {
+path "cloudflare/gateway*" {
   capabilities = ["create", "read", "update", "delete", "patch"]
 }
 EOF

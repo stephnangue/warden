@@ -49,7 +49,7 @@ func TestTokenTypes_AuditAndCEL(t *testing.T) {
 		var rules strings.Builder
 		for _, p := range []string{jwtVault, k8sVault} {
 			fmt.Fprintf(&rules, "path %q {\n  capabilities = [\"read\"]\n  condition = %q\n}\n",
-				p+"/role/+/gateway*", `agent.token_type == "`+tokenType+`"`)
+				p+"/gateway*", `agent.token_type == "`+tokenType+`"`)
 		}
 		h.MustNS(t, port, "", "POST", "sys/policies/cbp/"+name, mustJSON(t, map[string]any{"policy": rules.String()}))
 		t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/policies/cbp/"+name) })

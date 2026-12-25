@@ -8,13 +8,15 @@ import (
 	"cel.dev/cel-go/cel"
 	celast "cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/types"
+	"github.com/stephnangue/warden/logical"
 )
 
 // This file finds, when a policy is parsed, what it writes in the role form: a
 // path <mount>/role/<role>/gateway/<api>, or a condition comparing request.path
-// with one. The role form is deprecated; <mount>/gateway/<api> is the policy
-// path of a gateway request. The URL /v1/<mount>/role/<role>/gateway/<api> is
-// not deprecated.
+// with one. The role form is deprecated: a write that holds it is refused, and a
+// policy stored with it keeps working. <mount>/gateway/<api> is the policy path
+// of a gateway request. The URL /v1/<mount>/role/<role>/gateway/<api> is not
+// deprecated.
 //
 // Two readings of a stanza's path, on purpose. readGatewayPattern reads the
 // path as the operator wrote it, and says what to write instead.
@@ -613,18 +615,40 @@ func rulesOnRolePath(sets []*CBPMCPRules) []*CBPMCPRules {
 const roleFormNotice = "the policy path <mount>/role/<role>/gateway/... is deprecated and stops working in v0.25.0; " +
 	"write <mount>/gateway/... instead. The URL /v1/<mount>/role/<role>/gateway/... is not deprecated"
 
-// roleFormWarnings lists what p writes in the role form, each with what to write
-// instead, after one line that says what is deprecated.
+// refuseRoleForm is the answer to a write of p when a path or a condition of p
+// is in the role form: it names each with what to write instead. One that only
+// may be in that form is not refused.
+func refuseRoleForm(p *Policy) error {
+	var refused []string
+	for i := range p.roleForm {
+		if f := &p.roleForm[i]; f.pattern.form == pathFormRole {
+			refused = append(refused, f.advice())
+		}
+	}
+	if len(refused) == 0 {
+		return nil
+	}
+	return logical.ErrBadRequestf("policy %q was not written: since v0.24.0 a policy can't hold the path <mount>/role/<role>/gateway/...; "+
+		"write <mount>/gateway/... instead. The URL /v1/<mount>/role/<role>/gateway/... is not deprecated.\n  %s",
+		p.Name, strings.Join(refused, "\n  "))
+}
+
+// roleFormWarnings lists what p writes in the role form, or may, each with what
+// to write instead, after one line that says what is deprecated.
 func roleFormWarnings(p *Policy) []string {
 	if len(p.roleForm) == 0 {
 		return nil
 	}
-	warnings := make([]string, 1, 1+len(p.roleForm))
-	warnings[0] = fmt.Sprintf("policy %q: %s", p.Name, roleFormNotice)
+	return append([]string{fmt.Sprintf("policy %q: %s", p.Name, roleFormNotice)}, p.roleFormAdvice()...)
+}
+
+// roleFormAdvice is the advice on each finding of p.
+func (p *Policy) roleFormAdvice() []string {
+	advice := make([]string, len(p.roleForm))
 	for i := range p.roleForm {
-		warnings = append(warnings, p.roleForm[i].advice())
+		advice[i] = p.roleForm[i].advice()
 	}
-	return warnings
+	return advice
 }
 
 // advice says what the finding is and what to write instead.

@@ -161,6 +161,9 @@ func (ps *PolicyStore) SetPolicy(ctx context.Context, p *Policy, casVersion *int
 	if isReservedPolicyName(p.Name) && !isBuiltinPolicy(p.Name, p.Type) {
 		return errReservedPolicyName
 	}
+	if err := refuseRoleForm(p); err != nil {
+		return err
+	}
 
 	return ps.setPolicyInternal(ctx, p, casVersion)
 }
@@ -460,6 +463,15 @@ func (ps *PolicyStore) switchedGetPolicy(ctx context.Context, name string, polic
 	policy.roleForm, policy.roleSpelling = parsed.roleForm, parsed.roleSpelling
 	if policyEntry.Version >= policyVersionShortForm {
 		policy.markShortForm()
+	}
+	// Once for each load into the cache, not for each request. One written since
+	// this version holds at most what the write already warned about.
+	if len(policy.roleForm) > 0 && !policy.shortForm {
+		ps.logger.Warn("stored policy: "+roleFormNotice,
+			logger.String("namespace", ns.Path),
+			logger.String("policy", policy.Name),
+			logger.String("type", policy.Type.String()),
+			logger.Any("found", policy.roleFormAdvice()))
 	}
 
 	policy.finalize()

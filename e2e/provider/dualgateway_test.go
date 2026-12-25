@@ -90,9 +90,7 @@ func setupDualGateway(t *testing.T, port int, upstreamURL string, extraConfig ma
 	}), "create credential spec")
 
 	policy := fmt.Sprintf(
-		"path %q {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\n"+
-			"path %q {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\n",
-		dgMount+"/gateway*", dgMount+"/role/+/gateway*")
+		"path %q {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\n", dgMount+"/gateway*")
 	mustDG(t, port, "POST", "sys/policies/cbp/"+dgMount+"-access",
 		mustJSONBody(t, map[string]any{"policy": policy}), "create policy")
 

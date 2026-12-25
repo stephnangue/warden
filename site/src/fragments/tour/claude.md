@@ -68,7 +68,7 @@ Then: Raise the limit to 400, live, and ask again.
 
 ```bash
 warden policy write -type mcp atm-tools - <<EOF
-path "bank/role/+/gateway*" {
+path "bank/*" {
   methods { allowed = ["tools/list", "tools/call"] }
   tools   { allowed = ["get_balance", "get_transactions", "withdraw", "deposit"] }
   condition = "call.tool != 'withdraw' || (has(call.args.amount) && call.args.amount <= 400)"

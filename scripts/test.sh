@@ -277,9 +277,6 @@ EOF
 path "+/gateway*" {
   capabilities = ["read", "create", "update", "delete", "patch"]
 }
-path "+/role/+/gateway*" {
-  capabilities = ["read", "create", "update", "delete", "patch"]
-}
 EOF
 
 ./warden -n PROD/SEC cred spec create vault_reader \
@@ -396,9 +393,6 @@ export VAULT_ADDR=http://localhost:8400/v1/PROD/SEC/vault-auto/role/ephemeral/ga
 
 ./warden -n PROD/DEV policy write streaming - <<EOF
 path "+/gateway*" {
-  capabilities = ["read", "create", "update", "delete", "patch"]
-}
-path "+/role/+/gateway*" {
   capabilities = ["read", "create", "update", "delete", "patch"]
 }
 EOF

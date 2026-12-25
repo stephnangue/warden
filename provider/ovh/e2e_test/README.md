@@ -207,7 +207,7 @@ Other mint methods: `oauth2_token` (API only), `dynamic_s3` (S3 only).
 ```bash
 # Create policy
 warden policy write ovh-access - <<EOF
-path "ovh/role/+/gateway*" {
+path "ovh/gateway*" {
   capabilities = ["create", "read", "update", "delete", "patch"]
 }
 EOF

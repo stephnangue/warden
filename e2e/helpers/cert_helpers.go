@@ -187,7 +187,7 @@ func SetupCertVaultEnv(t *testing.T, port int) (caCertPEM string, caKey *ecdsa.P
 
 	// Policy for vault-cert gateway access
 	APIRequest(t, "POST", "sys/policies/cbp/vault-cert-gateway-access", port,
-		`{"policy":"path \"vault-cert/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\npath \"vault-cert/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
+		`{"policy":"path \"vault-cert/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
 
 	grantCertReader(t, port)
 
@@ -290,7 +290,7 @@ func SetupCertVaultEnvWithCA(t *testing.T, port int, caCertPEM string) {
 
 	// Policy for vault-cert gateway access
 	APIRequest(t, "POST", "sys/policies/cbp/vault-cert-gateway-access", port,
-		`{"policy":"path \"vault-cert/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\npath \"vault-cert/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
+		`{"policy":"path \"vault-cert/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
 
 	grantCertReader(t, port)
 }
@@ -402,7 +402,7 @@ func SetupCertVaultEnvWithMTLSCA(t *testing.T, port int) {
 
 	// Policy for vault-cert gateway access
 	APIRequest(t, "POST", "sys/policies/cbp/vault-cert-gateway-access", port,
-		`{"policy":"path \"vault-cert/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\npath \"vault-cert/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
+		`{"policy":"path \"vault-cert/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
 
 	grantCertReader(t, port)
 }

@@ -614,7 +614,7 @@ func SetupNSVaultEnv(t *testing.T, port int) {
 
 	// Policies
 	NSAPIRequest(t, "POST", "sys/policies/cbp/vault-gateway-access", ns, port,
-		`{"policy":"path \"vault/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\npath \"vault/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
+		`{"policy":"path \"vault/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`)
 	// JWT auth method
 	NSAPIRequest(t, "POST", "sys/auth/jwt", ns, port, `{"type":"jwt"}`)
 	NSAPIRequest(t, "PUT", "auth/jwt/config", ns, port,
