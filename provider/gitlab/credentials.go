@@ -39,12 +39,13 @@ func mutatesOwnCredentials(query string) bool {
 //
 //   - personal_access_tokens/self and, under a project or a group,
 //     access_tokens/self: the injected token itself;
-//   - the same by id, when the id is the injected token's;
+//   - the same by id, when the id is the injected token's or may be;
 //   - user/personal_access_tokens and a POST to user/keys: another token, or
 //     an SSH key, for that user.
 //
-// GET and HEAD only read, and pass. Another token's id passes: a role may
-// manage tokens that are not its own.
+// GET and HEAD only read, and pass. Another token's id passes when the
+// credential says which id is its own (isOwnToken): a role may manage tokens
+// that are not its own.
 //
 // api is the decoded path after the gateway segment. Nothing is allocated
 // unless the path holds an escape that is forwarded.
@@ -93,7 +94,8 @@ func managesOwnCredentials(req *logical.Request, api string, state map[string]an
 // isOwnToken reports whether a path segment names the injected token: "self",
 // or its id. GitLab takes a format after a dot (self.json), and reads other
 // spellings of a number (+58, 058) as the id, so a segment that is not a plain
-// number counts as the injected token's.
+// number counts as the injected token's. So does every id when the credential
+// has no token_id, as a stored api_key usually doesn't: any may be its own.
 func isOwnToken(req *logical.Request, segment string) bool {
 	id, _, _ := strings.Cut(segment, ".")
 	if id == "" || id[0] == '0' {
@@ -104,7 +106,11 @@ func isOwnToken(req *logical.Request, segment string) bool {
 			return true
 		}
 	}
-	return req.Credential != nil && req.Credential.Data["token_id"] == id
+	if req.Credential == nil {
+		return false
+	}
+	own := req.Credential.Data["token_id"]
+	return own == "" || own == id
 }
 
 // pathSegment returns segment n, counted from 0, of a path that starts with a

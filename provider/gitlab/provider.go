@@ -79,6 +79,14 @@ func extractTokens(r *http.Request, userLeg bool) (agent, user string) {
 	return "", ""
 }
 
+// tokenFields are the credential types the mount takes, each with the field that
+// holds the GitLab access token: one minted by a gitlab source, or one kept in a
+// store (OpenBao, Vault, AWS Secrets Manager) or a spec and read as an api_key.
+var tokenFields = map[string]string{
+	credential.TypeGitLabAccessToken: "access_token",
+	credential.TypeAPIKey:            "api_key",
+}
+
 // gitHooks bundles the three ProviderSpec hooks the mount wires for git
 // smart-HTTP. GitLab serves REST under /api/v4/* and git under
 // /<group>/<repo>.git, both off the same host root, so the configured
@@ -90,8 +98,7 @@ func extractTokens(r *http.Request, userLeg bool) (agent, user string) {
 // tokens. Parallels GitHub's "x-access-token".
 var gitHooks = githttp.BuildHooks(githttp.Options{
 	BasicAuthUsername: "oauth2",
-	CredentialType:    credential.TypeGitLabAccessToken,
-	TokenField:        "access_token",
+	Tokens:            tokenFields,
 })
 
 // Spec defines the GitLab provider configuration for the httpproxy framework.
@@ -103,7 +110,7 @@ var Spec = &httpproxy.ProviderSpec{
 	ParseStreamBody:      true,
 	UserAgent:            "warden-gitlab-proxy",
 	HelpText:             gitlabBackendHelp,
-	ExtractCredentials:   httpproxy.TypedTokenExtractor(credential.TypeGitLabAccessToken, "access_token", "Authorization", "Bearer "),
+	ExtractCredentials:   httpproxy.MultiTypeTokenExtractor(tokenFields, "Authorization", "Bearer "),
 	ExtractToken:         extractTokens,
 	ExtraHeadersToRemove: []string{"PRIVATE-TOKEN"},
 	ExtraConfigFields: map[string]*framework.FieldSchema{
@@ -235,9 +242,15 @@ dispatches per-request based on path shape:
     HTTP Basic Auth carrying oauth2:<access-token> as the credential.
 
 Warden performs implicit authentication on every request and obtains a
-GitLab access token from the credential manager — either a personal
-access token (PAT) or an OAuth2 token depending on the source
-configuration. Clients never hold a long-lived token.
+GitLab access token from the credential manager — a personal access
+token (PAT) or an OAuth2 token minted by a gitlab source, or a stored
+token read as an api_key (from OpenBao, Vault, AWS Secrets Manager or
+an apikey source). Clients never hold a long-lived token.
+
+A role can't rotate or revoke its own token through the gateway. Warden
+recognises that token by its token_id, which a stored one usually
+lacks: such a role can't rotate or revoke any token by id. An apikey
+source supplies the id with credential_fields=token_id.
 
 The REST gateway path format is:
   /gitlab/gateway/{api-path}

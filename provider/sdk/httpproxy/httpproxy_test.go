@@ -228,6 +228,33 @@ func TestTypedTokenExtractor(t *testing.T) {
 	})
 }
 
+func TestMultiTypeTokenExtractor(t *testing.T) {
+	extractor := MultiTypeTokenExtractor(map[string]string{
+		credential.TypeGitLabAccessToken: "access_token",
+		credential.TypeAPIKey:            "api_key",
+	}, "Authorization", "Bearer ")
+	for _, tc := range []struct {
+		name, header, err string
+		cred              *credential.Credential
+	}{
+		{"nil credential", "", "no credential available", nil},
+		{"first type", "Bearer glpat-minted", "", &credential.Credential{Type: credential.TypeGitLabAccessToken, Data: map[string]string{"access_token": "glpat-minted"}}},
+		{"second type", "Bearer glpat-stored", "", &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "glpat-stored"}}},
+		{"another type's field", "", "missing api_key field", &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"access_token": "glpat"}}},
+		{"unlisted type", "", "unsupported credential type: " + credential.TypeGitHubToken, &credential.Credential{Type: credential.TypeGitHubToken, Data: map[string]string{"token": "ghp"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers, err := extractor(&logical.Request{Credential: tc.cred})
+			if tc.err != "" {
+				assert.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"Authorization": tc.header}, headers)
+		})
+	}
+}
+
 func TestMultiFieldAPIKeyExtractor(t *testing.T) {
 	extractor := MultiFieldAPIKeyExtractor(
 		map[string]string{"api_key": "X-Api-Key"},
