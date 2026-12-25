@@ -183,8 +183,7 @@ func testHooks(t *testing.T) Hooks {
 	t.Helper()
 	return BuildHooks(Options{
 		BasicAuthUsername: "x-access-token",
-		CredentialType:    credential.TypeGitHubToken,
-		TokenField:        "token",
+		Tokens:            map[string]string{credential.TypeGitHubToken: "token"},
 		DeriveGitURL: func(s string) string {
 			if s == "https://api.github.com" {
 				return "https://github.com"
@@ -248,6 +247,37 @@ func TestBuildHooks_CredentialExtractor(t *testing.T) {
 	})
 }
 
+// Each type in Options.Tokens is read from its own field.
+func TestBuildHooks_CredentialTypes(t *testing.T) {
+	h := BuildHooks(Options{
+		BasicAuthUsername: "oauth2",
+		Tokens: map[string]string{
+			credential.TypeGitLabAccessToken: "access_token",
+			credential.TypeAPIKey:            "api_key",
+		},
+	})
+	r := httptest.NewRequest("POST", "/v1/gitlab/gateway/group/repo.git/git-upload-pack", nil)
+	d, ok := h.ResolveUpstream(r, "https://gitlab.com", map[string]any{})
+	require.True(t, ok)
+
+	for credType, field := range map[string]string{credential.TypeGitLabAccessToken: "access_token", credential.TypeAPIKey: "api_key"} {
+		headers, err := d.ExtractCredentials(&logical.Request{
+			Credential: &credential.Credential{Type: credType, Data: map[string]string{field: "glpat"}},
+		})
+		require.NoError(t, err, credType)
+		assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("oauth2:glpat")), headers["Authorization"], credType)
+
+		_, err = d.ExtractCredentials(&logical.Request{
+			Credential: &credential.Credential{Type: credType, Data: map[string]string{"token": "glpat"}},
+		})
+		assert.ErrorContains(t, err, "credential missing "+field+" field", credType)
+	}
+	_, err := d.ExtractCredentials(&logical.Request{
+		Credential: &credential.Credential{Type: credential.TypeGitHubToken, Data: map[string]string{"token": "ghp"}},
+	})
+	assert.ErrorContains(t, err, "unsupported credential type")
+}
+
 func TestBuildHooks_ResolveUpstream(t *testing.T) {
 	h := testHooks(t)
 
@@ -289,8 +319,7 @@ func TestBuildHooks_ResolveUpstream(t *testing.T) {
 func TestBuildHooks_NilDeriveGitURLSubstitutesIdentity(t *testing.T) {
 	h := BuildHooks(Options{
 		BasicAuthUsername: "oauth2",
-		CredentialType:    credential.TypeGitLabAccessToken,
-		TokenField:        "access_token",
+		Tokens:            map[string]string{credential.TypeGitLabAccessToken: "access_token"},
 		// DeriveGitURL intentionally nil.
 	})
 	r := httptest.NewRequest("GET", "/v1/gitlab/gateway/group/repo.git/info/refs", nil)

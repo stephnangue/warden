@@ -83,13 +83,22 @@ func MultiFieldAPIKeyExtractor(requiredFields map[string]string, optionalFields 
 // TypedTokenExtractor creates an extractor for non-APIKey credential types
 // (e.g., TypeGitHubToken, TypeGitLabAccessToken). It validates the credential type,
 // extracts a single field, and injects it with the given header prefix.
-// Used by: GitHub (token -> "token {val}"), GitLab (access_token -> "Bearer {val}").
+// Used by: GitHub (token -> "token {val}").
 func TypedTokenExtractor(credType string, credField string, headerName string, headerPrefix string) CredentialExtractor {
+	return MultiTypeTokenExtractor(map[string]string{credType: credField}, headerName, headerPrefix)
+}
+
+// MultiTypeTokenExtractor is TypedTokenExtractor for a provider that takes more
+// than one credential type. tokens maps each type to the credential field that
+// holds its token; any other type is refused.
+// Used by: GitLab (a minted gitlab_access_token or a stored api_key).
+func MultiTypeTokenExtractor(tokens map[string]string, headerName string, headerPrefix string) CredentialExtractor {
 	return func(req *logical.Request) (map[string]string, error) {
 		if req.Credential == nil {
 			return nil, fmt.Errorf("no credential available")
 		}
-		if req.Credential.Type != credType {
+		credField, ok := tokens[req.Credential.Type]
+		if !ok {
 			return nil, fmt.Errorf("unsupported credential type: %s", req.Credential.Type)
 		}
 		val := req.Credential.Data[credField]

@@ -9,9 +9,9 @@
 //
 // Each consumer supplies host-specific knobs via Options: the Basic Auth
 // username (GitHub uses "x-access-token", GitLab uses "oauth2"), the
-// credential type and token field name, and a closure that derives the
-// git host URL from the configured REST URL. Everything else is provided
-// by the SDK.
+// credential types it takes with the field each keeps its token in, and a
+// closure that derives the git host URL from the configured REST URL.
+// Everything else is provided by the SDK.
 package githttp
 
 import (
@@ -178,13 +178,10 @@ type Options struct {
 	// "oauth2" (GitLab).
 	BasicAuthUsername string
 
-	// CredentialType is the credential.Type string the extractor will
-	// accept (e.g. credential.TypeGitHubToken).
-	CredentialType string
-
-	// TokenField is the credential.Data key holding the token string
-	// (e.g. "token" for GitHub, "access_token" for GitLab).
-	TokenField string
+	// Tokens maps each credential.Type the extractor accepts to the
+	// credential.Data key holding its token string (e.g.
+	// credential.TypeGitHubToken: "token"). Any other type is refused.
+	Tokens map[string]string
 
 	// DeriveGitURL transforms the configured REST API URL into the git
 	// host URL. Host-specific: GitHub strips "api." and "/api/v3"; GitLab
@@ -214,12 +211,13 @@ func BuildHooks(opts Options) Hooks {
 		if req.Credential == nil {
 			return nil, fmt.Errorf("no credential available")
 		}
-		if req.Credential.Type != opts.CredentialType {
+		field, ok := opts.Tokens[req.Credential.Type]
+		if !ok {
 			return nil, fmt.Errorf("unsupported credential type: %s", req.Credential.Type)
 		}
-		tok := req.Credential.Data[opts.TokenField]
+		tok := req.Credential.Data[field]
 		if tok == "" {
-			return nil, fmt.Errorf("credential missing %s field", opts.TokenField)
+			return nil, fmt.Errorf("credential missing %s field", field)
 		}
 		basic := base64.StdEncoding.EncodeToString([]byte(opts.BasicAuthUsername + ":" + tok))
 		return map[string]string{"Authorization": "Basic " + basic}, nil

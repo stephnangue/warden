@@ -174,14 +174,23 @@ For non-APIKey credential types. Validates the credential type, extracts a field
 ExtractCredentials: httpproxy.TypedTokenExtractor(
     credential.TypeGitHubToken, "token", "Authorization", "token ",
 )
-
-// GitLab: access_token field -> "Authorization: Bearer {val}"
-ExtractCredentials: httpproxy.TypedTokenExtractor(
-    credential.TypeGitLabAccessToken, "access_token", "Authorization", "Bearer ",
-)
 ```
 
-Used by: GitHub, GitLab, Kubernetes.
+Used by: GitHub, Kubernetes.
+
+### `MultiTypeTokenExtractor(tokens, headerName, headerPrefix)`
+
+The same for a provider that takes more than one credential type. `tokens` maps each type to the field that holds its token, and any other type is refused.
+
+```go
+// GitLab: a minted token or a stored one -> "Authorization: Bearer {val}"
+ExtractCredentials: httpproxy.MultiTypeTokenExtractor(map[string]string{
+    credential.TypeGitLabAccessToken: "access_token",
+    credential.TypeAPIKey:            "api_key",
+}, "Authorization", "Bearer ")
+```
+
+Used by: GitLab.
 
 ### Custom extractor
 

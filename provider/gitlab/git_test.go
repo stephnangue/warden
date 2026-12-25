@@ -165,6 +165,25 @@ func TestSpec_DispatchExtractorRoundTrip(t *testing.T) {
 	assert.Equal(t, "oauth2:glpat_test", string(decoded))
 }
 
+// TestSpec_StoredToken: a GitLab token read from a store as an api_key goes out
+// as a minted one does, to the REST API and to Git.
+func TestSpec_StoredToken(t *testing.T) {
+	req := &logical.Request{Credential: &credential.Credential{
+		Type: credential.TypeAPIKey,
+		Data: map[string]string{"api_key": "glpat_stored"},
+	}}
+	headers, err := Spec.ExtractCredentials(req)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer glpat_stored", headers["Authorization"])
+
+	r := httptest.NewRequest("POST", "/v1/gitlab/gateway/group/repo.git/git-upload-pack", nil)
+	d, ok := Spec.ResolveUpstream(r, "https://gitlab.com", map[string]any{})
+	require.True(t, ok)
+	headers, err = d.ExtractCredentials(req)
+	require.NoError(t, err)
+	assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_stored")), headers["Authorization"])
+}
+
 func TestSpec_DispatchExtractor_NilCredentialRejected(t *testing.T) {
 	r := httptest.NewRequest("POST", "/v1/gitlab/gateway/group/repo.git/git-upload-pack", nil)
 	d, ok := Spec.ResolveUpstream(r, "https://gitlab.com", map[string]any{})
@@ -400,11 +419,39 @@ func TestRefuseRequest_OwnCredentials(t *testing.T) {
 		assert.Equal(t, 403, refuse("POST", "projects/1%2Faccess_tokens/self/rotate", cred, nil), "forwarded as projects/1/access_tokens/self/rotate")
 		assert.Equal(t, 0, refuse("POST", "projects/1%2Faccess_tokens/self/rotate", cred, keep), "forwarded as one segment, which names no such route")
 	})
-	t.Run("no credential, or one without an id", func(t *testing.T) {
-		for _, cred := range []*credential.Credential{nil, {Data: map[string]string{"access_token": "glpat"}}} {
-			assert.Equal(t, 403, refuse("DELETE", "personal_access_tokens/self", cred, keep))
-			assert.Equal(t, 0, refuse("DELETE", "personal_access_tokens/58", cred, keep))
+	t.Run("no credential", func(t *testing.T) {
+		assert.Equal(t, 403, refuse("DELETE", "personal_access_tokens/self", nil, keep))
+		assert.Equal(t, 0, refuse("DELETE", "personal_access_tokens/58", nil, keep))
+	})
+	// Without a token_id any id may be the injected token's, so none passes.
+	t.Run("a credential without an id", func(t *testing.T) {
+		for _, cred := range []*credential.Credential{
+			{Type: credential.TypeGitLabAccessToken, Data: map[string]string{"access_token": "glpat"}},
+			{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "glpat"}},
+		} {
+			for _, tc := range []struct {
+				method, api string
+				status      int
+			}{
+				{"DELETE", "personal_access_tokens/self", 403},
+				{"DELETE", "personal_access_tokens/58", 403},
+				{"POST", "personal_access_tokens/58/rotate", 403},
+				{"DELETE", "projects/1/access_tokens/58", 403},
+				{"POST", "projects/team%2Fproject/access_tokens/58/rotate", 403},
+				{"DELETE", "groups/7/access_tokens/58", 403},
+				{"POST", "groups/team/access_tokens/58/rotate", 403},
+				{"GET", "personal_access_tokens/58", 0},
+				{"POST", "projects/1/access_tokens", 0},
+				{"POST", "projects/1/issues", 0},
+			} {
+				assert.Equal(t, tc.status, refuse(tc.method, tc.api, cred, keep), "%s: %s %s", cred.Type, tc.method, tc.api)
+			}
 		}
+	})
+	t.Run("a stored token with its id", func(t *testing.T) {
+		cred := &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "glpat", "token_id": "58"}}
+		assert.Equal(t, 403, refuse("DELETE", "personal_access_tokens/58", cred, keep))
+		assert.Equal(t, 0, refuse("DELETE", "personal_access_tokens/59", cred, keep))
 	})
 	t.Run("allocates nothing", func(t *testing.T) {
 		for _, api := range []string{"projects/1/issues", "projects/1/access_tokens/59", "personal_access_tokens/59", "user/status"} {

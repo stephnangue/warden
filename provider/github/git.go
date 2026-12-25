@@ -43,7 +43,6 @@ func deriveGitURL(apiURL string) string {
 // only the host-specific URL derivation and credential type.
 var gitHooks = githttp.BuildHooks(githttp.Options{
 	BasicAuthUsername: "x-access-token",
-	CredentialType:    credential.TypeGitHubToken,
-	TokenField:        "token",
+	Tokens:            map[string]string{credential.TypeGitHubToken: "token"},
 	DeriveGitURL:      deriveGitURL,
 })
