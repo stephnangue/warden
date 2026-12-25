@@ -299,23 +299,6 @@ func TestStreamingBackend_IsTransparentPath(t *testing.T) {
 	assert.False(t, sb.IsTransparentPath("config"))
 }
 
-func TestDefaultPathRewriter(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"role/admin/gateway/v1/messages", "gateway/v1/messages"},
-		{"role/reader/gateway", "gateway"},
-		{"gateway/v1/messages", "gateway/v1/messages"}, // no role prefix, unchanged
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			assert.Equal(t, tc.expected, DefaultPathRewriter(tc.input))
-		})
-	}
-}
-
 func TestStreamingBackend_InitProxy(t *testing.T) {
 	sb := &StreamingBackend{
 		Backend: &Backend{},

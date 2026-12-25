@@ -688,9 +688,6 @@ func (b *proxyBackend) handleGatewayStreaming(ctx context.Context, req *logical.
 // handleTransparentGatewayStreaming handles gateway requests with implicit auth.
 func (b *proxyBackend) handleTransparentGatewayStreaming(ctx context.Context, req *logical.Request, fd *framework.FieldData) error {
 	req.Path = b.StreamingBackend.RewriteTransparentPath(req.Path)
-	if req.HTTPRequest != nil && req.HTTPRequest.URL != nil {
-		req.HTTPRequest.URL.Path = b.StreamingBackend.RewriteTransparentPath(req.HTTPRequest.URL.Path)
-	}
 	b.handleGateway(ctx, req)
 	return nil
 }

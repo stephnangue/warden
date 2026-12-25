@@ -34,16 +34,6 @@ const (
 	DefaultTimeout     = 30 * time.Second
 )
 
-// DefaultAuthRolePattern is the default pattern for extracting the auth role from transparent paths.
-// Matches: role/{role}/gateway... and extracts the auth role name.
-var DefaultAuthRolePattern = regexp.MustCompile(`^role/([^/]+)/gateway`)
-
-// DefaultPathRewriter rewrites transparent paths to standard paths.
-// Converts: role/X/gateway/... -> gateway/...
-func DefaultPathRewriter(path string) string {
-	return DefaultAuthRolePattern.ReplaceAllString(path, "gateway")
-}
-
 // TransparentConfig holds the authentication configuration for implicit auth.
 // When set on a StreamingBackend, the provider performs implicit JWT or cert
 // authentication on every request — no explicit login step is needed.
@@ -53,15 +43,6 @@ type TransparentConfig struct {
 
 	// DefaultAuthRole is the auth role to use when not specified in URL path
 	DefaultAuthRole string
-
-	// AuthRolePattern is the regex pattern to extract the auth role from path (optional)
-	// If nil, uses DefaultAuthRolePattern: `^role/([^/]+)/gateway`
-	// First capture group is used as the auth role name
-	AuthRolePattern *regexp.Regexp
-
-	// PathRewriter converts transparent paths to standard paths (optional)
-	// If nil, uses DefaultPathRewriter: role/X/gateway/... -> gateway/...
-	PathRewriter func(path string) string
 
 	// UserAuthPath is the auth mount that authenticates the secondary (user)
 	// principal from a second request header (secondary transparent auth). Empty
@@ -704,21 +685,11 @@ func (b *StreamingBackend) GetAutoAuthPath() string {
 // "" when the path does not encode a role; the mount-level default_role
 // is returned separately by GetDefaultAuthRole.
 func (b *StreamingBackend) GetAuthRole(path string, _ *logical.Request) string {
-	tc := b.transparentConfig.Load()
-	if tc == nil {
+	if b.transparentConfig.Load() == nil {
 		return ""
 	}
-
-	pattern := tc.AuthRolePattern
-	if pattern == nil {
-		pattern = DefaultAuthRolePattern
-	}
-
-	matches := pattern.FindStringSubmatch(path)
-	if len(matches) > 1 {
-		return matches[1]
-	}
-	return ""
+	role, _, _ := SplitGatewayPath(path)
+	return role
 }
 
 // GetDefaultAuthRole returns the mount-level default_role config value.
@@ -754,18 +725,17 @@ func (b *StreamingBackend) UserAuthRefusal() error {
 	return nil
 }
 
-// RewriteTransparentPath rewrites a transparent path to standard path
+// RewriteTransparentPath drops the role from a mount-relative gateway path:
+// role/<role>/gateway/<api> becomes gateway/<api>. Any other path is returned
+// unchanged.
 func (b *StreamingBackend) RewriteTransparentPath(path string) string {
-	tc := b.transparentConfig.Load()
-	if tc == nil {
+	if b.transparentConfig.Load() == nil {
 		return path
 	}
-
-	rewriter := tc.PathRewriter
-	if rewriter == nil {
-		rewriter = DefaultPathRewriter
+	if _, tail, ok := SplitGatewayPath(path); ok {
+		return tail
 	}
-	return rewriter(path)
+	return path
 }
 
 // SetTransparentConfig updates the implicit auth configuration at runtime.
@@ -948,6 +918,26 @@ func AfterGatewaySegment(path string) (string, bool) {
 		}
 		from = end
 	}
+}
+
+// SplitGatewayPath reads a mount-relative path the way the gateway routes do,
+// by position: "gateway" and "gateway/<api>" name no role, and
+// "role/<role>/gateway" and "role/<role>/gateway/<api>" name one, which may
+// itself be "gateway". tail is the path from its gateway segment on. ok is
+// false for any other shape, a segment that only starts with "gateway"
+// included. role and tail are slices of path: nothing is allocated.
+func SplitGatewayPath(path string) (role, tail string, ok bool) {
+	tail = path
+	if rest, found := strings.CutPrefix(path, "role/"); found {
+		role, tail, found = strings.Cut(rest, "/")
+		if !found || role == "" {
+			return "", "", false
+		}
+	}
+	if tail != "gateway" && !strings.HasPrefix(tail, "gateway/") {
+		return "", "", false
+	}
+	return role, tail, true
 }
 
 // EscapedTail returns the client's escaping of decodedTail, the decoded end of
