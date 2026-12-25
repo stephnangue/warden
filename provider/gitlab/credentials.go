@@ -39,7 +39,9 @@ func mutatesOwnCredentials(query string) bool {
 //
 //   - personal_access_tokens/self and, under a project or a group,
 //     access_tokens/self: the injected token itself;
-//   - the same by id, when the id is the injected token's or may be;
+//   - the same by id, when the id is the injected token's or may be, there and
+//     on the other routes that take one: a service account's tokens, a user's
+//     impersonation tokens, and those a group manages for its users;
 //   - user/personal_access_tokens and a POST to user/keys: another token, or
 //     an SSH key, for that user.
 //
@@ -67,27 +69,37 @@ func managesOwnCredentials(req *logical.Request, api string, state map[string]an
 		route, _, _ = strings.Cut(route, ".")
 		return route == "personal_access_tokens" || (route == "keys" && method == http.MethodPost)
 	}
-	if !strings.HasPrefix(rest, "projects/") && !strings.HasPrefix(rest, "groups/") {
+	if !strings.HasPrefix(rest, "projects/") && !strings.HasPrefix(rest, "groups/") && !strings.HasPrefix(rest, "users/") {
 		return false
 	}
 
-	// /api/v4/projects/<id>/access_tokens/<token>. The id may be a path, and
-	// so may a file name further on: only the slashes GitLab receives tell
-	// team%2Fproject/access_tokens/self from files/access_tokens%2Fself. So the
-	// segments are those of the path as it is forwarded, escaped when the
-	// gateway keeps the client's escaping.
+	// /api/v4/projects/<id>/access_tokens/<token>, and the longer routes below.
+	// The id may be a path, and so may a file name further on: only the slashes
+	// GitLab receives tell team%2Fproject/access_tokens/self from
+	// files/access_tokens%2Fself. So the segments are those of the path as it is
+	// forwarded, escaped when the gateway keeps the client's escaping.
 	path, escaped := api, false
 	if u := req.HTTPRequest.URL; u.RawPath != "" && preserveEscapedPath(state) {
 		if tail, ok := framework.EscapedTail(u, api); ok {
 			path, escaped = tail, true
 		}
 	}
-	if pathSegment(path, 4, escaped) != "access_tokens" {
-		return false
+	var token string
+	switch pathSegment(path, 4, escaped) {
+	case "access_tokens", "impersonation_tokens":
+		token = pathSegment(path, 5, escaped)
+	case "service_accounts": // service_accounts/<user>/personal_access_tokens/<token>
+		if pathSegment(path, 6, escaped) == "personal_access_tokens" {
+			token = pathSegment(path, 7, escaped)
+		}
+	case "manage": // manage/personal_access_tokens/<token>
+		switch pathSegment(path, 5, escaped) {
+		case "personal_access_tokens", "resource_access_tokens":
+			token = pathSegment(path, 6, escaped)
+		}
 	}
-	// No segment after it creates a project or group token, which is for policy
-	// to allow.
-	token := pathSegment(path, 5, escaped)
+	// A path that ends before the token's segment creates one, which is for
+	// policy to allow.
 	return token != "" && isOwnToken(req, token)
 }
 

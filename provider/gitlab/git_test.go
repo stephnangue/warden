@@ -405,8 +405,31 @@ func TestRefuseRequest_OwnCredentials(t *testing.T) {
 		{"POST", "projects/1/access_tokens/", 0},
 		{"GET", "projects/1/access_tokens/self", 0},
 
+		{"POST", "projects/1/service_accounts/9/personal_access_tokens/58/rotate", 403},
+		{"POST", "projects/team%2Fproject/service_accounts/9/personal_access_tokens/58/rotate.json", 403},
+		{"POST", "projects/1/%73ervice_accounts/9/personal%5Faccess_tokens/%358/rotate", 403},
+		{"DELETE", "projects/1/service_accounts/9/personal_access_tokens/058", 403},
+		{"POST", "groups/team%2Fsub/service_accounts/9/personal_access_tokens/58/rotate", 403},
+		{"DELETE", "groups/7/service_accounts/9/personal_access_tokens/58", 403},
+		{"POST", "projects/1/service_accounts/9/personal_access_tokens/59/rotate", 0},
+		{"POST", "projects/1/service_accounts/9/personal_access_tokens", 0},
+		{"POST", "projects/1/service_accounts", 0},
+		{"DELETE", "groups/7/service_accounts/58", 0},
+		{"DELETE", "groups/7/service_accounts/9/ssh_keys/58", 0},
+		{"GET", "projects/1/service_accounts/9/personal_access_tokens/58", 0},
+		{"POST", "groups/7/manage/personal_access_tokens/58/rotate", 403},
+		{"DELETE", "groups/7/manage/resource_access_tokens/58", 403},
+		{"DELETE", "groups/7/manage/personal_access_tokens/59", 0},
+		{"DELETE", "groups/7/manage/ssh_keys/58", 0},
+		{"DELETE", "users/9/impersonation_tokens/58", 403},
+		{"DELETE", "users/9/impersonation_tokens/59", 0},
+		{"POST", "users/9/impersonation_tokens", 0},
+		{"DELETE", "users/9/keys/58", 0},
+
 		// A file, a branch or a project may be named like the route.
 		{"PUT", "projects/1/repository/files/access_tokens%2Fself", 0},
+		{"PUT", "projects/1/repository/files/service_accounts%2F9%2Fpersonal_access_tokens%2F58", 0},
+		{"POST", "projects/team%2Fservice_accounts/issues/9/personal_access_tokens/58", 0},
 		{"POST", "projects/team%2Faccess_tokens/issues", 0},
 		{"POST", "projects/1/issues", 0},
 	} {
@@ -440,6 +463,11 @@ func TestRefuseRequest_OwnCredentials(t *testing.T) {
 				{"POST", "projects/team%2Fproject/access_tokens/58/rotate", 403},
 				{"DELETE", "groups/7/access_tokens/58", 403},
 				{"POST", "groups/team/access_tokens/58/rotate", 403},
+				{"POST", "projects/1/service_accounts/9/personal_access_tokens/58/rotate", 403},
+				{"DELETE", "groups/7/service_accounts/9/personal_access_tokens/58", 403},
+				{"POST", "groups/7/manage/resource_access_tokens/58/rotate", 403},
+				{"DELETE", "users/9/impersonation_tokens/58", 403},
+				{"POST", "projects/1/service_accounts/9/personal_access_tokens", 0},
 				{"GET", "personal_access_tokens/58", 0},
 				{"POST", "projects/1/access_tokens", 0},
 				{"POST", "projects/1/issues", 0},
@@ -454,7 +482,7 @@ func TestRefuseRequest_OwnCredentials(t *testing.T) {
 		assert.Equal(t, 0, refuse("DELETE", "personal_access_tokens/59", cred, keep))
 	})
 	t.Run("allocates nothing", func(t *testing.T) {
-		for _, api := range []string{"projects/1/issues", "projects/1/access_tokens/59", "personal_access_tokens/59", "user/status"} {
+		for _, api := range []string{"projects/1/issues", "projects/1/access_tokens/59", "projects/1/service_accounts/9/personal_access_tokens/59", "personal_access_tokens/59", "user/status"} {
 			req := &logical.Request{HTTPRequest: httptest.NewRequest("POST", "/v1/gitlab/role/r/gateway/api/v4/"+api, nil), Credential: cred}
 			assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = Spec.RefuseRequest(req, "", keep) }), api)
 		}
