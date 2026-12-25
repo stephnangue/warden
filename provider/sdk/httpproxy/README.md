@@ -12,7 +12,7 @@ The `httpproxy` package provides a configuration-driven framework for building W
 - HTTP/2 transport with connection pooling and lazy initialization
 - Config validation (URL — https, or http with `tls_skip_verify` — `timeout`, `max_body_size`, `auto_auth_path`, `default_role`, `user_auth_path`, `tls_skip_verify`/`ca_data`, and the removed `user_auth_role` refused)
 - Optional per-request dispatch for multi-protocol providers (different upstream, credentials, header policy, or body cap per request)
-- Opt-in hooks for refusing requests, rewriting responses, MCP policy enforcement, and answering Warden's own failures in the upstream's error shape
+- Opt-in hooks for refusing requests, checking multipart forms, rewriting responses, MCP policy enforcement, and answering Warden's own failures in the upstream's error shape
 
 ## Quick start: simple API-key provider
 
@@ -115,6 +115,7 @@ Both paths perform implicit authentication and credential injection. The only di
 | `NewTransport` | `DefaultNewTransport` | Factory returning `(*http.Transport, func())`. Called lazily on first instantiation. Override for custom transport settings. |
 | `ResolveUpstream` | `nil` | Per-request override hook for upstream URL, credential extractor, Accept header, dynamic headers, body cap, and body parsing. May run several times per request, so it must be cheap and side-effect free. See [Per-request dispatch](#per-request-dispatch). |
 | `RefuseRequest` | `nil` | Refuse a request the provider will not forward, before any credential is extracted. See [Refusing requests](#refusing-requests). |
+| `CheckForm` | `nil` | Check the parts of a `multipart/form-data` body, and forward the form the gateway read. See [Checking multipart forms](#checking-multipart-forms). |
 | `RewriteResponse` | `nil` | Decide per request whether the upstream response is rewritten. See [Rewriting responses](#rewriting-responses). |
 | `ModifyResponse` | `nil` | Rewrite the upstream response. Both this and `RewriteResponse` must be set. See [Rewriting responses](#rewriting-responses). |
 | `RewriteWithoutPrefix` | `false` | Run `ModifyResponse` even when Warden's external address is unknown, with an empty `Prefix`. See [Rewriting responses](#rewriting-responses). |
@@ -284,7 +285,7 @@ var Spec = &httpproxy.ProviderSpec{
 }
 ```
 
-**State rules.** `OnConfigWrite` and `OnFirstConfig` receive a clone of the state and may mutate it. Every hook that runs on the request path — `DynamicHeaders`, `ResolveUpstream`, `RefuseRequest`, `RewriteResponse`, `SelectTimeout` — receives the live map and must only read it: writers replace the reference under a lock, so an in-place mutation would race. Numbers round-trip through storage as `float64` or `json.Number`; read them back with `ReadInt64Config`.
+**State rules.** `OnConfigWrite` and `OnFirstConfig` receive a clone of the state and may mutate it. Every hook that runs on the request path — `DynamicHeaders`, `ResolveUpstream`, `RefuseRequest`, `CheckForm`, `RewriteResponse`, `SelectTimeout` — receives the live map and must only read it: writers replace the reference under a lock, so an in-place mutation would race. Numbers round-trip through storage as `float64` or `json.Number`; read them back with `ReadInt64Config`.
 
 ### Create-time defaults
 
@@ -444,6 +445,38 @@ RefuseRequest: func(req *logical.Request, _ string, _ map[string]any) (int, erro
     return 0, nil
 },
 ```
+
+## Checking multipart forms
+
+Core does not parse a `multipart/form-data` body, so policy does not see its fields. A provider that must check them sets `CheckForm`:
+
+```go
+CheckForm func(req *logical.Request, form *Form, state map[string]any) (int, error)
+```
+
+The gateway then reads every such body whole into `form.Parts` (name, file name, type, content), calls the hook, and forwards a form it writes from those parts under a new boundary. The upstream reads the form the hook checked, not the bytes the client sent. This one takes PNG files only:
+
+```go
+CheckForm: func(_ *logical.Request, form *httpproxy.Form, _ map[string]any) (int, error) {
+    for _, part := range form.Parts {
+        if part.IsFile && part.ContentType != "image/png" {
+            return http.StatusUnsupportedMediaType, errors.New("uploads are PNG images")
+        }
+    }
+    return 0, nil
+},
+```
+
+It runs after `RefuseRequest` and before any credential is extracted, and refuses as `RefuseRequest` does. It is not called for a request without a body, nor on a dispatch with `BypassBodyParsing`, whose body is forwarded unread. The form is read only: a change to it is not forwarded, and nothing of it may be kept after the call.
+
+With the hook set, on every method:
+
+- **Memory:** the body is held until the request ends, one buffer of its size, under `max_body_size`. Contents are forwarded from it without a copy. A request that is not multipart pays one header check and no allocation.
+- **Refused before the hook runs:** another `multipart/*` type or a `Content-Encoding` (415), a body over `max_body_size` (413), a body not received within the mount's `timeout` (408), and a form the gateway does not read (400): a preamble, lines ending in a bare LF, more than 1000 parts, a boundary right after a part's blank line, a part parameter other than `name`, `filename` and `charset`, a field name outside printable ASCII.
+- **File names** that servers read in more than one way are refused too (400): one with a `/` or a `\`, a percent escape such as `%20`, the text of a part header such as `Content-Type:`, or bytes that are not UTF-8. So `My%20File.pdf` has to be sent as `My File.pdf`.
+- **Not forwarded:** part headers other than `Content-Disposition` and `Content-Type`, request trailers, and the headers that describe the body as sent: `Content-MD5`, `Digest`, `Content-Digest`, `Repr-Digest`.
+
+`ValidateSpec` refuses the hook on a spec with a `Content-Type` in `DefaultHeaders`, which would replace the form's.
 
 ## Rewriting responses
 

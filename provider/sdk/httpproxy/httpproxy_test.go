@@ -1,12 +1,15 @@
 package httpproxy
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2214,6 +2217,371 @@ func TestHandleGateway_ReplacedContentType(t *testing.T) {
 		r.Header.Set("Content-Type", jsonAPI)
 		assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = pb.refuseBodyLabel(r, Dispatch{}) }))
 	})
+}
+
+// unreadBody fails the test when the gateway reads it.
+type unreadBody struct{ t *testing.T }
+
+func (b unreadBody) Read([]byte) (int, error) {
+	b.t.Error("the body was read")
+	return 0, io.EOF
+}
+func (unreadBody) Close() error { return nil }
+
+// A spec that checks forms forwards the form the gateway read, or nothing.
+func TestHandleGateway_CheckForm(t *testing.T) {
+	type forwarded struct {
+		contentType, body, trailer string
+		length                     int64
+	}
+	var mu sync.Mutex
+	var got []forwarded
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, forwarded{r.Header.Get("Content-Type"), string(b), r.Trailer.Get("X-Sum"), r.ContentLength})
+	}))
+	defer upstream.Close()
+	// sent returns what reached the upstream since the last call.
+	sent := func() []forwarded {
+		mu.Lock()
+		defer mu.Unlock()
+		defer func() { got = nil }()
+		return got
+	}
+
+	errRefused := errors.New("not this form")
+	mount := func(t *testing.T, edit func(*ProviderSpec)) *proxyBackend {
+		spec := testSpec()
+		spec.CheckForm = func(_ *logical.Request, form *Form, _ map[string]any) (int, error) {
+			for _, p := range form.Parts {
+				if p.Name == "refused" {
+					return http.StatusForbidden, errRefused
+				}
+			}
+			return 0, nil
+		}
+		if edit != nil {
+			edit(spec)
+		}
+		pb := setupBackend(t, spec).(*proxyBackend)
+		pb.providerURL = upstream.URL
+		return pb
+	}
+	key := &credential.Credential{Type: credential.TypeAPIKey, Data: map[string]string{"api_key": "k"}}
+	request := func(body string) *http.Request {
+		r := httptest.NewRequest("POST", "/test/gateway/v1/upload", strings.NewReader(body))
+		r.Header.Set("Content-Type", formType)
+		return r
+	}
+	serve := func(pb *proxyBackend, req *logical.Request) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req.ResponseWriter = rec
+		if req.Credential == nil {
+			req.Credential = key
+		}
+		pb.handleGateway(context.Background(), req)
+		return rec
+	}
+	// rewritten asserts one form reached the upstream, that it is body under a
+	// boundary the client did not choose, and that its length was announced.
+	rewritten := func(t *testing.T, body string) {
+		t.Helper()
+		all := sent()
+		require.Len(t, all, 1)
+		boundary, ok := strings.CutPrefix(all[0].contentType, "multipart/form-data; boundary=")
+		require.True(t, ok, all[0].contentType)
+		assert.Len(t, boundary, 26)
+		assert.Equal(t, strings.ReplaceAll(body, "--b", "--"+boundary), all[0].body)
+		assert.EqualValues(t, len(all[0].body), all[0].length)
+		assert.Empty(t, all[0].trailer)
+	}
+
+	field := formBody("b", formData+`name="a"`)
+	_, upload := uploadBody(1 << 20)
+	pb := mount(t, nil)
+
+	t.Run("forwarded", func(t *testing.T) {
+		assert.Equal(t, http.StatusOK, serve(pb, &logical.Request{HTTPRequest: request(field)}).Code)
+		rewritten(t, field)
+	})
+	t.Run("the hook refuses", func(t *testing.T) {
+		rec := serve(pb, &logical.Request{HTTPRequest: request(formBody("b", formData+`name="refused"`))})
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), errRefused.Error())
+		assert.Empty(t, sent())
+	})
+	t.Run("the hook refuses with a status that is no error", func(t *testing.T) {
+		pb := mount(t, func(s *ProviderSpec) {
+			s.CheckForm = func(*logical.Request, *Form, map[string]any) (int, error) { return http.StatusOK, errRefused }
+		})
+		assert.Equal(t, http.StatusBadRequest, serve(pb, &logical.Request{HTTPRequest: request(field)}).Code)
+		assert.Empty(t, sent())
+	})
+	t.Run("not a form the gateway reads", func(t *testing.T) {
+		assert.Equal(t, http.StatusBadRequest, serve(pb, &logical.Request{HTTPRequest: request("x" + field)}).Code)
+		assert.Empty(t, sent())
+	})
+	t.Run("another multipart type", func(t *testing.T) {
+		r := request(field)
+		r.Header.Set("Content-Type", "multipart/mixed; boundary=b")
+		assert.Equal(t, http.StatusUnsupportedMediaType, serve(pb, &logical.Request{HTTPRequest: r}).Code)
+		assert.Empty(t, sent())
+	})
+	t.Run("a second Content-Type that is multipart", func(t *testing.T) {
+		r := request(field)
+		r.Header["Content-Type"] = []string{"text/plain", formType}
+		assert.Equal(t, http.StatusBadRequest, serve(pb, &logical.Request{HTTPRequest: r}).Code)
+		assert.Empty(t, sent())
+	})
+	t.Run("a refusal is rendered", func(t *testing.T) {
+		pb := mount(t, func(s *ProviderSpec) {
+			s.RenderGatewayError = func(_ *http.Request, f *logical.GatewayFailure) *logical.Response {
+				return &logical.Response{StatusCode: f.Status, Body: []byte("rendered: " + f.Err.Error())}
+			}
+		})
+		rec := serve(pb, &logical.Request{HTTPRequest: request("x")})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, "rendered: "+errFormFraming.Error(), rec.Body.String())
+	})
+
+	t.Run("order", func(t *testing.T) {
+		pb := mount(t, func(s *ProviderSpec) {
+			s.RefuseRequest = func(*logical.Request, string, map[string]any) (int, error) {
+				return http.StatusTeapot, errRefused
+			}
+		})
+		r := request(field)
+		r.Body = unreadBody{t}
+		assert.Equal(t, http.StatusTeapot, serve(pb, &logical.Request{HTTPRequest: r}).Code, "RefuseRequest answers first")
+
+		// This credential would be answered 401.
+		req := &logical.Request{HTTPRequest: request("x"), Credential: &credential.Credential{Type: "unknown"}}
+		assert.Equal(t, http.StatusBadRequest, serve(mount(t, nil), req).Code, "the form is read before the credential")
+		assert.Empty(t, sent())
+	})
+
+	t.Run("over the cap", func(t *testing.T) {
+		pb := mount(t, nil)
+		pb.SetMaxBodySize(int64(len(field)))
+		assert.Equal(t, http.StatusOK, serve(pb, &logical.Request{HTTPRequest: request(field)}).Code, "at the cap")
+		rewritten(t, field)
+		pb.SetMaxBodySize(int64(len(field)) - 1)
+
+		r := request(field)
+		r.Body = unreadBody{t}
+		assert.Equal(t, http.StatusRequestEntityTooLarge, serve(pb, &logical.Request{HTTPRequest: r}).Code, "refused by its length, unread")
+
+		r = request(field)
+		r.ContentLength = -1
+		assert.Equal(t, http.StatusRequestEntityTooLarge, serve(pb, &logical.Request{HTTPRequest: r}).Code, "of unknown length")
+
+		// Core buffers under its own cap.
+		req := &logical.Request{HTTPRequest: request(field)}
+		req.SetBufferedBody([]byte(field))
+		assert.Equal(t, http.StatusRequestEntityTooLarge, serve(pb, req).Code, "buffered by core")
+		assert.Empty(t, sent())
+	})
+
+	t.Run("a body core buffered is not read again", func(t *testing.T) {
+		r := request(field)
+		r.Body = unreadBody{t}
+		req := &logical.Request{HTTPRequest: r}
+		req.SetBufferedBody([]byte(field))
+		assert.Equal(t, http.StatusOK, serve(pb, req).Code)
+		rewritten(t, field)
+	})
+	t.Run("an unauthenticated request is read", func(t *testing.T) {
+		req := &logical.Request{HTTPRequest: request("x"), StreamUnauthenticated: true}
+		assert.Equal(t, http.StatusBadRequest, serve(pb, req).Code)
+		assert.Empty(t, sent())
+	})
+	t.Run("a dispatch that bypasses parsing is not", func(t *testing.T) {
+		pb := mount(t, func(s *ProviderSpec) {
+			s.ResolveUpstream = func(*http.Request, string, map[string]any) (Dispatch, bool) {
+				return Dispatch{BypassBodyParsing: true}, true
+			}
+		})
+		assert.Equal(t, http.StatusOK, serve(pb, &logical.Request{HTTPRequest: request("not a form")}).Code)
+		assert.Equal(t, []forwarded{{contentType: formType, body: "not a form", length: 10}}, sent())
+	})
+	t.Run("another type and no body are left alone", func(t *testing.T) {
+		r := request("text")
+		r.Header.Set("Content-Type", "text/plain")
+		assert.Equal(t, http.StatusOK, serve(pb, &logical.Request{HTTPRequest: r}).Code)
+		assert.Equal(t, http.StatusOK, serve(pb, &logical.Request{HTTPRequest: request("")}).Code)
+		assert.Equal(t, []forwarded{{contentType: "text/plain", body: "text", length: 4}, {contentType: formType}}, sent())
+	})
+
+	t.Run("concurrent forms keep apart", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Go(func() {
+				for j := range 25 {
+					body := formBody("b", fmt.Sprintf(`%sname="n%d-%d"`, formData, i, j))
+					assert.Equal(t, http.StatusOK, serve(pb, &logical.Request{HTTPRequest: request(body)}).Code)
+				}
+			})
+		}
+		wg.Wait()
+		names := map[string]bool{}
+		for _, f := range sent() {
+			_, name, _ := strings.Cut(f.body, `name="`)
+			name, _, _ = strings.Cut(name, `"`)
+			names[name] = true
+		}
+		assert.Len(t, names, 16*25)
+	})
+
+	// Over real connections: what net/http does with the body and its deadline.
+	front := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pb.handleGateway(r.Context(), &logical.Request{HTTPRequest: r, ResponseWriter: w, Credential: key})
+	}))
+	front.EnableHTTP2 = true
+	front.StartTLS()
+	defer front.Close()
+	const target = "/test/gateway/v1/upload"
+
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		client := front.Client()
+		if proto == "HTTP/1.1" {
+			tr := client.Transport.(*http.Transport).Clone()
+			tr.ForceAttemptHTTP2, tr.TLSClientConfig.NextProtos = false, []string{"http/1.1"}
+			client = &http.Client{Transport: tr}
+			defer tr.CloseIdleConnections()
+		}
+		for _, chunked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, unknown length %v", proto, chunked), func(t *testing.T) {
+				r, err := http.NewRequest("POST", front.URL+target, strings.NewReader(string(upload)))
+				require.NoError(t, err)
+				r.Header.Set("Content-Type", formType)
+				if chunked {
+					r.ContentLength = -1
+					r.Trailer = http.Header{"X-Sum": {"1"}}
+				}
+				resp, err := client.Do(r)
+				require.NoError(t, err)
+				resp.Body.Close()
+				assert.Equal(t, proto, resp.Proto)
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				rewritten(t, string(upload))
+			})
+		}
+	}
+
+	dial := func(t *testing.T) (net.Conn, *bufio.Reader) {
+		c, err := tls.Dial("tcp", front.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+		require.NoError(t, err)
+		t.Cleanup(func() { c.Close() })
+		require.NoError(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+		return c, bufio.NewReader(c)
+	}
+	status := func(t *testing.T, br *bufio.Reader) int {
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		return resp.StatusCode
+	}
+	head := func(contentType, headers string) string {
+		return "POST " + target + " HTTP/1.1\r\nHost: x\r\nContent-Type: " + contentType + "\r\n" + headers + "\r\n"
+	}
+
+	t.Run("Expect: 100-continue", func(t *testing.T) {
+		expect := fmt.Sprintf("Expect: 100-continue\r\nContent-Length: %d\r\n", len(field))
+		c, br := dial(t)
+		_, _ = io.WriteString(c, head(formType, expect))
+		assert.Equal(t, http.StatusContinue, status(t, br))
+		_, _ = io.WriteString(c, field)
+		// The upstream may send a 100 of its own, which the proxy relays.
+		code := status(t, br)
+		for code == http.StatusContinue {
+			code = status(t, br)
+		}
+		assert.Equal(t, http.StatusOK, code)
+		rewritten(t, field)
+
+		c, br = dial(t)
+		_, _ = io.WriteString(c, head("multipart/mixed; boundary=b", expect))
+		assert.Equal(t, http.StatusUnsupportedMediaType, status(t, br), "refused by its label: the body is not asked for")
+	})
+	t.Run("a cut chunked body", func(t *testing.T) {
+		c, br := dial(t)
+		_, _ = fmt.Fprintf(c, "%s%x\r\n%s\r\n", head(formType, "Transfer-Encoding: chunked\r\n"), len(field), field)
+		require.NoError(t, c.(*tls.Conn).CloseWrite())
+		assert.Equal(t, http.StatusBadRequest, status(t, br))
+		assert.Empty(t, sent())
+	})
+	t.Run("a stalled client", func(t *testing.T) {
+		pb.SetTimeout(200 * time.Millisecond)
+		defer pb.SetTimeout(30 * time.Second)
+		for _, headers := range []string{fmt.Sprintf("Content-Length: %d\r\n", len(field)), "Transfer-Encoding: chunked\r\n"} {
+			c, br := dial(t)
+			_, _ = io.WriteString(c, head(formType, headers)+"3\r\n")
+			assert.Equal(t, http.StatusRequestTimeout, status(t, br), headers)
+		}
+		// A form refused before it is read is answered too.
+		c, br := dial(t)
+		_, _ = io.WriteString(c, head("multipart/mixed; boundary=b", "Content-Length: 1000\r\n")+"abc")
+		assert.Equal(t, http.StatusUnsupportedMediaType, status(t, br), "refused by its label")
+		pb.SetMaxBodySize(999)
+		defer pb.SetMaxBodySize(framework.DefaultMaxBodySize)
+		c, br = dial(t)
+		_, _ = io.WriteString(c, head(formType, "Content-Length: 1000\r\n")+"abc")
+		assert.Equal(t, http.StatusRequestEntityTooLarge, status(t, br), "refused by its length")
+		assert.Empty(t, sent())
+	})
+	t.Run("the read deadline", func(t *testing.T) {
+		read := func(body string, timeout time.Duration) []time.Time {
+			r := request(body)
+			r.ContentLength = int64(len(field))
+			if timeout > 0 {
+				ctx, cancel := context.WithTimeout(r.Context(), timeout)
+				defer cancel()
+				r = r.WithContext(ctx)
+			}
+			w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+			_, _ = pb.readForm(&logical.Request{HTTPRequest: r, ResponseWriter: w}, nil, 1<<20)
+			return w.deadlines
+		}
+		got := read(field, time.Hour)
+		require.Len(t, got, 2)
+		assert.WithinDuration(t, time.Now().Add(time.Hour), got[0], time.Minute, "the mount's timeout")
+		assert.Zero(t, got[1], "cleared once the body is read")
+
+		got = read(field[:3], 0)
+		require.Len(t, got, 1, "kept when the read fails")
+		assert.WithinDuration(t, time.Now().Add(formReadWindow), got[0], 30*time.Second, "a mount without a timeout")
+
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		req := &logical.Request{HTTPRequest: request(field), ResponseWriter: w}
+		req.SetBufferedBody([]byte(field))
+		_, err := pb.readForm(req, nil, 1<<20)
+		require.NoError(t, err)
+		assert.Empty(t, w.deadlines, "none for a body core buffered")
+	})
+	t.Run("what described the body as sent is dropped", func(t *testing.T) {
+		r := request(field)
+		r.ContentLength, r.TransferEncoding, r.Trailer = -1, []string{"chunked"}, http.Header{"X-Sum": {"1"}}
+		for _, name := range []string{"Trailer", "Content-Length", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "X-Kept"} {
+			r.Header.Set(name, "x")
+		}
+		_, err := pb.readForm(&logical.Request{HTTPRequest: r}, nil, 1<<20)
+		require.NoError(t, err)
+		assert.Nil(t, r.TransferEncoding)
+		assert.Nil(t, r.Trailer)
+		assert.Equal(t, http.Header{"Content-Type": r.Header["Content-Type"], "X-Kept": {"x"}}, r.Header)
+	})
+}
+
+// deadlineRecorder records the read deadlines set on the connection.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.deadlines = append(d.deadlines, t)
+	return nil
 }
 
 // The rewrite prefix is the client's own gateway URL: Warden's configured base,

@@ -76,6 +76,17 @@ func TestValidateSpec(t *testing.T) {
 		s.RewriteResponse = func(*http.Request, map[string]any) bool { return true }
 		assert.NoError(t, ValidateSpec(&s))
 	})
+
+	// The form the gateway writes has its own Content-Type.
+	t.Run("CheckForm with a Content-Type in DefaultHeaders", func(t *testing.T) {
+		s := *testSpec()
+		s.CheckForm = func(*logical.Request, *Form, map[string]any) (int, error) { return 0, nil }
+		s.DefaultHeaders = map[string]string{"X-Default": "v"}
+		assert.NoError(t, ValidateSpec(&s))
+
+		s.DefaultHeaders = map[string]string{"content-type": "application/json"}
+		assert.ErrorContains(t, ValidateSpec(&s), "CheckForm")
+	})
 }
 
 func TestNewFactory_InvalidSpec(t *testing.T) {

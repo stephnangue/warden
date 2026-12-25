@@ -6,8 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/provider/sdk/githttp"
 	"github.com/stephnangue/warden/provider/sdk/httpproxy"
@@ -118,6 +120,24 @@ func TestSpec_ResolveUpstream(t *testing.T) {
 		d, ok := Spec.ResolveUpstream(r, "https://gitlab.com", map[string]any{})
 		assert.False(t, ok)
 		assert.Equal(t, httpproxy.Dispatch{}, d)
+	})
+
+	// The repository files API takes the file's path as one segment, so a REST
+	// path can end like a Git one.
+	t.Run("REST path that ends like a Git one → REST, body read for policy", func(t *testing.T) {
+		gl, _ := logger.NewGatedLogger(&logger.Config{Level: logger.ErrorLevel, Format: logger.DefaultFormat}, logger.GatedWriterConfig{InitialState: logger.GateOpen})
+		b, err := httpproxy.NewFactory(Spec)(t.Context(), &logical.BackendConfig{StorageView: &sdklogical.InmemStorage{}, Logger: gl})
+		require.NoError(t, err)
+		for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {
+			for _, file := range []string{"x.git%2Finfo%2Frefs", "x.git%2Fgit-upload-pack", "x.git%2Fgit-receive-pack"} {
+				r := httptest.NewRequest(method, "/v1/gitlab/role/r/gateway/api/v4/projects/1/repository/files/"+file, strings.NewReader("{}"))
+				r.Header.Set("Content-Type", "application/json")
+				assert.True(t, b.(logical.StreamBodyParser).ShouldParseStreamBody(r), "%s %s", method, file)
+				assert.Equal(t, framework.DefaultMaxBodySize, b.(logical.StreamBodyLimiter).StreamBodyLimit(r), "%s %s", method, file)
+				_, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, "https://gitlab.com", nil)
+				assert.NoError(t, err, "%s %s", method, file)
+			}
+		}
 	})
 }
 
@@ -422,6 +442,31 @@ func TestRefuseRequest_MethodField(t *testing.T) {
 				r.Header.Set("Content-Type", tc.contentType)
 			}
 			status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r, Data: tc.data}, "https://gitlab.example.com", nil)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
+		})
+	}
+}
+
+// TestRefuseRequest_GitRequestType: a POST to a Git path is forwarded only when
+// it is a Git request.
+func TestRefuseRequest_GitRequestType(t *testing.T) {
+	for _, tc := range []struct {
+		name, service, contentType string
+		status                     int
+	}{
+		{"fetch", "git-upload-pack", "application/x-git-upload-pack-request", 0},
+		{"push", "git-receive-pack", "application/x-git-receive-pack-request", 0},
+		{"form", "git-receive-pack", "application/x-www-form-urlencoded", 415},
+		{"multipart", "git-receive-pack", "multipart/form-data; boundary=b", 415},
+		{"no Content-Type", "git-upload-pack", "", 415},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/v1/gitlab/role/r/gateway/group/repo.git/"+tc.service, strings.NewReader("x"))
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, "https://gitlab.example.com", nil)
 			assert.Equal(t, tc.status, status)
 			assert.Equal(t, tc.status != 0, err != nil)
 		})

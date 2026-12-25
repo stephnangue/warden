@@ -33,6 +33,7 @@ import (
 	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
+	upstreamsdk "github.com/stephnangue/warden/provider/sdk/upstream"
 )
 
 const (
@@ -1245,6 +1246,14 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 			return logical.ErrorResponse(logical.ErrNotFoundf("no handler for path %q", req.Path)), nil, logical.ErrNotFoundf("no handler for path %q", req.Path)
 		}
 
+		// A gateway removes the headers Connection names before it forwards a
+		// request, so the upstream would get this body without the label core
+		// and the provider read it by. Checked for every backend and every
+		// body, parsed here or not: some are judged by their label alone.
+		if req.HTTPRequest != nil && upstreamsdk.NamedByConnection(req.HTTPRequest.Header, "Content-Type") {
+			return logical.ErrorResponse(errConnectionNamesContentType), nil, nil
+		}
+
 		// Opt-in body parsing for streaming requests.
 		// Backends that implement StreamBodyParser and return true get req.Data
 		// populated before policy evaluation. The body is restored after parsing
@@ -1822,6 +1831,10 @@ var errFieldInURLAndBody = logical.ErrBadRequest("request carries the same field
 // errQueryNotRead answers a forwarded request whose query string Go can't read
 // in full.
 var errQueryNotRead = logical.ErrBadRequest("request's query string can't be read in full: separate its parameters with & and escape ; and % in them")
+
+// errConnectionNamesContentType answers a gateway request whose Connection
+// header names Content-Type.
+var errConnectionNamesContentType = logical.ErrBadRequest("request's Connection header names Content-Type")
 
 // errFieldName answers a forwarded request with a query or form field whose name
 // isn't plain (isPlainFieldName).

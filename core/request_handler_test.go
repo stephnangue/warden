@@ -2827,6 +2827,60 @@ func TestHandleNonLoginRequest_StreamingBodyParsing(t *testing.T) {
 	})
 }
 
+// A gateway removes the headers Connection names, so a gateway request that
+// names Content-Type there is refused, before its body is read and whether or
+// not the backend parses bodies.
+func TestHandleNonLoginRequest_StreamingConnectionNamesContentType(t *testing.T) {
+	core := createTestCore(t)
+	ctx := namespace.ContextWithNamespace(context.Background(), namespace.RootNamespace)
+	for name, parses := range map[string]bool{"parses": true, "noparse": false} {
+		entry := &MountEntry{
+			Path: name + "/", Type: "vault", Class: mountClassProvider,
+			UUID: name + "-uuid", Accessor: "vault_" + name,
+			NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace,
+		}
+		require.NoError(t, core.router.Mount(name+"/", &mockStreamBodyParserBackend{parseStreamBody: parses}, entry, &mockBarrierView{prefix: "provider/" + name + "-uuid/"}))
+	}
+	send := func(mount, method, contentType string, connection ...string) (*logical.Request, *logical.Response) {
+		httpReq := httptest.NewRequest(method, "/v1/"+mount+"/gateway/x", strings.NewReader(`{"key": "value"}`))
+		httpReq.Header.Set("Content-Type", contentType)
+		httpReq.Header["Connection"] = connection
+		req := &logical.Request{Path: mount + "/gateway/x", Operation: logical.CreateOperation, HTTPRequest: httpReq}
+		resp, _, _ := core.handleNonLoginRequest(ctx, req)
+		return req, resp
+	}
+
+	for _, tc := range []struct {
+		name, mount, method, contentType string
+		connection                       []string
+	}{
+		{"parsed body", "parses", http.MethodPost, "application/json", []string{"Content-Type"}},
+		{"label core doesn't parse", "parses", http.MethodPost, "multipart/form-data; boundary=b", []string{"Content-Type"}},
+		{"any case, on a later line", "parses", http.MethodPut, "application/json", []string{"keep-alive", "close, content-type"}},
+		{"backend that parses nothing", "noparse", http.MethodPost, "application/json", []string{"Content-Type"}},
+		{"method core parses no body on", "parses", http.MethodDelete, "application/json", []string{"Content-Type"}},
+	} {
+		t.Run(tc.name+" is refused", func(t *testing.T) {
+			req, resp := send(tc.mount, tc.method, tc.contentType, tc.connection...)
+			require.NotNil(t, resp)
+			require.ErrorIs(t, resp.Error(), errConnectionNamesContentType)
+			assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Error()))
+			assert.Empty(t, req.Data)
+			body, err := io.ReadAll(req.HTTPRequest.Body)
+			require.NoError(t, err)
+			assert.Equal(t, `{"key": "value"}`, string(body), "refused before the body is read")
+		})
+	}
+
+	t.Run("other names are not", func(t *testing.T) {
+		req, resp := send("parses", http.MethodPost, "application/json", "keep-alive, X-Trace", "Upgrade")
+		assert.Equal(t, "value", req.Data["key"])
+		if resp != nil {
+			assert.NotErrorIs(t, resp.Error(), errConnectionNamesContentType)
+		}
+	})
+}
+
 // limitedStreamBodyParserBackend is a body-parsing streaming backend that reports its
 // own body cap, as an httpproxy mount does.
 type limitedStreamBodyParserBackend struct {
