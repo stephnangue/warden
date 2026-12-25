@@ -40,6 +40,33 @@ type routeEntry struct {
 	streamingPaths atomic.Value // stores *radix.Tree for streaming paths
 	identityPaths  atomic.Value // stores *radix.Tree for identity paths
 	l              sync.RWMutex
+
+	// gatewayRoleRoute is whether the backend routes role/<role>/gateway and
+	// role/<role>/gateway/<api>; gatewayNamed is whether a segment of the
+	// mount's path or of its namespace's starts with "gateway". Mount sets both
+	// before the entry is published, and nothing writes them afterwards: they
+	// are read without l.
+	gatewayRoleRoute bool
+	gatewayNamed     bool
+}
+
+// streamingPathRouter is a backend that says which mount-relative paths its
+// streaming patterns route.
+type streamingPathRouter interface {
+	RoutesStreamingPath(path string) bool
+}
+
+// routesGatewayRole reports whether backend routes both gateway paths with a
+// role. It asks the backend's own matcher: the streaming paths the router holds
+// are prefixes ("role/*") and can't tell.
+func routesGatewayRole(backend logical.Backend) bool {
+	sr, ok := backend.(streamingPathRouter)
+	return ok && sr.RoutesStreamingPath("role/r/gateway") && sr.RoutesStreamingPath("role/r/gateway/a")
+}
+
+// hasGatewaySegment reports whether a segment of path starts with "gateway".
+func hasGatewaySegment(path string) bool {
+	return strings.HasPrefix(path, "gateway") || strings.Contains(path, "/gateway")
 }
 
 type wildcardPath struct {
@@ -165,6 +192,8 @@ func (r *Router) Mount(prefix string, backend logical.Backend, mountEntry *Mount
 		return err
 	}
 	re.identityPaths.Store(pathsToRadix(paths.Identity))
+	re.gatewayRoleRoute = routesGatewayRole(backend)
+	re.gatewayNamed = hasGatewaySegment(prefix)
 
 	switch {
 	case prefix == "":
@@ -528,9 +557,18 @@ func (r *Router) matchingBackendSubpath(ctx context.Context, path string) (logic
 
 // MatchingBackend returns the backend used for a path
 func (r *Router) MatchingBackend(ctx context.Context, path string) logical.Backend {
+	backend, _, _ := r.MatchingGatewayBackend(ctx, path)
+	return backend
+}
+
+// MatchingGatewayBackend is MatchingBackend for a streaming request: from the
+// same lookup, it also returns whether the backend routes gateway paths with a
+// role, and whether a segment of the mount's path or of its namespace's starts
+// with "gateway".
+func (r *Router) MatchingGatewayBackend(ctx context.Context, path string) (backend logical.Backend, roleRoute, gatewayNamed bool) {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
-		return nil
+		return nil, false, false
 	}
 	path = ns.Path + path
 
@@ -542,14 +580,14 @@ func (r *Router) MatchingBackend(ctx context.Context, path string) logical.Backe
 		r.logger.Error("no route found for the provided path",
 			logger.String("path", path),
 		)
-		return nil
+		return nil, false, false
 	}
 
 	re := raw.(*routeEntry)
 	re.l.RLock()
 	defer re.l.RUnlock()
 
-	return re.backend
+	return re.backend, re.gatewayRoleRoute, re.gatewayNamed
 }
 
 func (r *Router) MatchingMountByAPIPath(ctx context.Context, path string) string {

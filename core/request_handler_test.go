@@ -25,6 +25,7 @@ import (
 	"github.com/stephnangue/warden/config"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/profiles"
+	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/listener"
@@ -430,6 +431,406 @@ func TestHandleRequest_ProviderHeader_SigV4Rejected(t *testing.T) {
 			require.Error(t, resp.Err)
 			assert.Contains(t, resp.Err.Error(), "/v1/<mount>/gateway/<api>")
 			assert.NotContains(t, resp.Err.Error(), "/role/")
+		})
+	}
+}
+
+// routedGateway is a gateway provider on the real streaming backend, routing
+// the paths the providers route. It answers each request itself and keeps what
+// its handler was given.
+type routedGateway struct {
+	*framework.StreamingBackend
+	// roleOf reads the role from the request, as the git and SigV4 providers do.
+	roleOf func(*http.Request) string
+
+	reached                int
+	path, urlPath, rawPath string
+}
+
+func (g *routedGateway) GetAuthRoleFromRequest(r *http.Request) string {
+	if g.roleOf == nil {
+		return ""
+	}
+	return g.roleOf(r)
+}
+
+// newRoutedGateway returns a gateway authenticating through auth/jwt/ that
+// routes gateway paths, with a role in them too when roleRoute is set.
+func newRoutedGateway(t *testing.T, c *Core, roleRoute bool) *routedGateway {
+	t.Helper()
+	g := &routedGateway{}
+	handler := func(_ context.Context, req *logical.Request, _ *framework.FieldData) error {
+		g.reached++
+		g.path, g.urlPath, g.rawPath = req.Path, req.HTTPRequest.URL.Path, req.HTTPRequest.URL.RawPath
+		req.ResponseWriter.WriteHeader(http.StatusOK)
+		return nil
+	}
+	patterns := []string{"gateway", "gateway/.*"}
+	if roleRoute {
+		patterns = append(patterns, "role/[^/]+/gateway", "role/[^/]+/gateway/.*")
+	}
+	g.StreamingBackend = &framework.StreamingBackend{
+		Backend: &framework.Backend{BackendType: "routed", BackendClass: logical.ClassProvider},
+	}
+	for _, p := range patterns {
+		g.StreamingPaths = append(g.StreamingPaths, &framework.StreamingPath{Pattern: p, Handler: handler})
+	}
+	require.NoError(t, g.Setup(rootCtx(), &logical.BackendConfig{Logger: c.logger}))
+	g.SetTransparentConfig(&framework.TransparentConfig{AutoAuthPath: "auth/jwt/"})
+	return g
+}
+
+// routedGatewayEnv is a jwtEnv whose role "reader" may do anything through the
+// mounts under gw, and an audit recorder.
+type routedGatewayEnv struct {
+	*jwtEnv
+	audit *accessAuditRecorder
+	jwt   string
+}
+
+func newRoutedGatewayEnv(t *testing.T, nsPath string) *routedGatewayEnv {
+	t.Helper()
+	e := &routedGatewayEnv{jwtEnv: newJWTEnv(t, nsPath), audit: &accessAuditRecorder{}}
+	e.c.auditManager = e.audit
+	e.jwtEnv.mount("jwt/", nil)
+	p, err := ParseCBPPolicy(e.ns, `path "gw*" { capabilities = ["create", "read", "update"] }`)
+	require.NoError(t, err)
+	p.Name, p.Type = "open", PolicyTypeCBP
+	require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
+	require.NoError(t, e.c.credConfigStore.CreateSource(e.ctx, &credential.CredSource{Name: "src", Type: "local"}))
+	require.NoError(t, e.c.credConfigStore.CreateSpec(e.ctx, &credential.CredSpec{
+		Name: "spec", Type: credential.TypeAPIKey, Source: "src",
+		Config: credential.NewConfig(map[string]string{"api_key": "k"}),
+	}))
+	grantRole(t, e.c, e.ctx, testGrant{Role: "reader", Policies: []string{"open"}, Spec: "spec", Mount: "auth/jwt/"})
+	e.jwt = e.token("agent-1", "")
+	return e
+}
+
+// gateway mounts g at path in namespace ns.
+func (e *routedGatewayEnv) gateway(ns *namespace.Namespace, path string, g *routedGateway) *routedGateway {
+	e.t.Helper()
+	id := strings.ReplaceAll(ns.Path+path, "/", "-")
+	require.NoError(e.t, e.c.router.Mount(path, g, &MountEntry{
+		Path: path, Type: "routed", Class: mountClassProvider, UUID: id + "uuid", Accessor: id + "acc",
+		NamespaceID: ns.ID, namespace: ns,
+	}, &mockBarrierView{prefix: "provider/" + id + "uuid/"}))
+	return g
+}
+
+// send runs target, an escaped path with no leading slash, through
+// HandleRequest as the HTTP layer hands it over.
+func (e *routedGatewayEnv) send(method, target string, headers map[string]string) (*logical.Request, *logical.Response, error) {
+	e.t.Helper()
+	hr := httptest.NewRequest(method, "/v1/"+target, nil)
+	for k, v := range headers {
+		hr.Header.Set(k, v)
+	}
+	op := logical.ReadOperation
+	if method == http.MethodPost {
+		op = logical.UpdateOperation
+	}
+	req := &logical.Request{
+		Path: strings.TrimPrefix(hr.URL.Path, "/v1/"), Operation: op, HTTPRequest: hr,
+		ResponseWriter: httptest.NewRecorder(), RequestID: "req-routed",
+	}
+	resp, err := e.c.HandleRequest(context.Background(), req)
+	return req, resp, err
+}
+
+// Routing records how a gateway request's path reads, whatever names its role,
+// and changes nothing else: the handler and the audit get the path as it was
+// routed, escapes included.
+func TestHandleRequest_GatewayPath_RoleSources(t *testing.T) {
+	const api = "repos/acme%2Fwidgets/x"
+	const decoded = "repos/acme/widgets/x"
+	e := newRoutedGatewayEnv(t, "")
+	plain := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+
+	byDefault := e.gateway(e.ns, "gwd/", newRoutedGateway(t, e.c, true))
+	byDefault.SetTransparentConfig(&framework.TransparentConfig{AutoAuthPath: "auth/jwt/", DefaultAuthRole: "reader"})
+
+	basic := newRoutedGateway(t, e.c, true)
+	basic.roleOf = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
+	basic.TokenExtractor = func(r *http.Request, _ bool) (string, string) { _, jwt, _ := r.BasicAuth(); return jwt, "" }
+	e.gateway(e.ns, "gwb/", basic)
+
+	signed := newRoutedGateway(t, e.c, false)
+	signed.roleOf = func(r *http.Request) string {
+		_, rest, _ := strings.Cut(r.Header.Get("Authorization"), "Credential=")
+		key, _, _ := strings.Cut(rest, "/")
+		return key
+	}
+	signed.TokenExtractor = func(r *http.Request, _ bool) (string, string) { return r.Header.Get("X-Amz-Security-Token"), "" }
+	e.gateway(e.ns, "gws/", signed)
+
+	bearer := func(more ...string) map[string]string {
+		h := map[string]string{"Authorization": "Bearer " + e.jwt}
+		for i := 0; i < len(more); i += 2 {
+			h[more[i]] = more[i+1]
+		}
+		return h
+	}
+	short := func(mount string, roleRoute bool) logical.GatewayPath {
+		return logical.GatewayPath{Shape: logical.GatewayShapeShort, RoleRoute: roleRoute, Head: mount, Tail: "gateway/" + decoded}
+	}
+	role := logical.GatewayPath{Shape: logical.GatewayShapeRole, RoleRoute: true, Head: "gw/", Role: "reader", Tail: "gateway/" + decoded}
+
+	for _, tc := range []struct {
+		name, target string
+		g            *routedGateway
+		headers      map[string]string
+		want         logical.GatewayPath
+		rel          string // the routed path, escaped, after the mount
+	}{
+		{"the URL", "gw/role/reader/gateway/" + api, plain, bearer(), role, "role/reader/gateway/" + api},
+		{"X-Warden-Role", "gw/gateway/" + api, plain, bearer("X-Warden-Role", "reader"), short("gw/", true), "gateway/" + api},
+		{"X-Warden-Role over the URL's", "gw/role/other/gateway/" + api, plain, bearer("X-Warden-Role", "reader"), role, "role/reader/gateway/" + api},
+		{"X-Warden-Provider and X-Warden-Role", api, plain, bearer("X-Warden-Provider", "gw", "X-Warden-Role", "reader"), role, "role/reader/gateway/" + api},
+		{"X-Warden-Provider and default_role", api, byDefault, bearer("X-Warden-Provider", "gwd"), short("gwd/", true), "gateway/" + api},
+		{"default_role", "gwd/gateway/" + api, byDefault, bearer(), short("gwd/", true), "gateway/" + api},
+		{"the Basic username", "gwb/gateway/" + api, basic,
+			map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("reader:"+e.jwt))}, short("gwb/", true), "gateway/" + api},
+		{"the SigV4 access key", "gws/gateway/" + api, signed,
+			map[string]string{"Authorization": "AWS4-HMAC-SHA256 Credential=reader/20261225/us-east-1/s3/aws4_request", "X-Amz-Security-Token": e.jwt}, short("gws/", false), "gateway/" + api},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.audit.requests, tc.g.reached = nil, 0
+			req, resp, err := e.send(http.MethodGet, tc.target, tc.headers)
+			require.NoError(t, err)
+			require.NoError(t, resp.Err)
+			assert.Equal(t, tc.want, *req.GatewayPath())
+			assert.Equal(t, "reader", req.RoleGrant().Role.Name)
+
+			rel := strings.ReplaceAll(tc.rel, "%2F", "/")
+			assert.Equal(t, 1, tc.g.reached)
+			assert.Equal(t, rel, tc.g.path, "the path the handler gets")
+			assert.Equal(t, "/v1/"+tc.want.Head+rel, tc.g.urlPath)
+			assert.Equal(t, "/v1/"+tc.want.Head+tc.rel, tc.g.rawPath)
+			assert.Equal(t, rel, req.AuditPath)
+			e.audit.requestFor(t, rel)
+		})
+	}
+}
+
+// The path is read against the mount's own path, in a child namespace, on a
+// mount of two segments, and whatever a write does to the mount point later.
+func TestHandleRequest_GatewayPath_NestedMountInNamespace(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "team-a/")
+	g := e.gateway(e.ns, "gw/gateway-prod/", newRoutedGateway(t, e.c, true))
+	headers := map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Role": "reader"}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		for target, want := range map[string]logical.GatewayPath{
+			"gateway/x":             {Shape: logical.GatewayShapeShort, RoleRoute: true, GatewayNamed: true, Head: "gw/gateway-prod/", Tail: "gateway/x"},
+			"gateway":               {Shape: logical.GatewayShapeShort, RoleRoute: true, GatewayNamed: true, Head: "gw/gateway-prod/", Tail: "gateway"},
+			"role/reader/gateway/x": {Shape: logical.GatewayShapeRole, RoleRoute: true, GatewayNamed: true, Head: "gw/gateway-prod/", Role: "reader", Tail: "gateway/x"},
+			"role/reader/gateway":   {Shape: logical.GatewayShapeRole, RoleRoute: true, GatewayNamed: true, Head: "gw/gateway-prod/", Role: "reader", Tail: "gateway"},
+		} {
+			t.Run(method+" "+target, func(t *testing.T) {
+				g.reached = 0
+				req, resp, err := e.send(method, "team-a/gw/gateway-prod/"+target, headers)
+				require.NoError(t, err)
+				require.NoError(t, resp.Err)
+				assert.Equal(t, want, *req.GatewayPath())
+				assert.Equal(t, 1, g.reached)
+				assert.Equal(t, target, g.path)
+			})
+		}
+	}
+}
+
+// A streaming path the gateway routes do not route is recorded as no gateway
+// path, and the backend answers it as before: a role path on a mount that
+// routes none, too.
+func TestHandleRequest_GatewayPath_Unrouted(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	routed := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+	// It streams role/<role>/other, so the router streams its role/* paths, and
+	// it routes no gateway path with a role.
+	shortOnly := newRoutedGateway(t, e.c, false)
+	shortOnly.StreamingPaths = append(shortOnly.StreamingPaths, &framework.StreamingPath{Pattern: "role/[^/]+/other"})
+	e.gateway(e.ns, "gwo/", shortOnly)
+
+	for _, tc := range []struct {
+		g      *routedGateway
+		target string
+	}{
+		{routed, "gw/role/a/b/gateway/x"},
+		{routed, "gw/role/reader/gateway-prod/x"},
+		{shortOnly, "gwo/role/reader/gateway/x"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			req, resp, err := e.send(http.MethodGet, tc.target, map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Role": "reader"})
+			assert.True(t, req.Streamed)
+			assert.Equal(t, logical.GatewayPath{Shape: logical.GatewayShapeOther}, *req.GatewayPath())
+			assert.Zero(t, tc.g.reached)
+			assert.True(t, err != nil || resp.Err != nil, "the backend routes no such path")
+			assert.NotErrorIs(t, err, ErrInternalError)
+		})
+	}
+
+	// The reading itself: the request's record, without the request path.
+	for _, tc := range []struct {
+		rel       string
+		roleRoute bool
+		want      logical.GatewayShape
+	}{
+		{"role/a/b/gateway/x", true, logical.GatewayShapeOther},
+		{"role/reader/gateway-prod/x", true, logical.GatewayShapeOther},
+		{"mcp", true, logical.GatewayShapeOther},
+		{"role/reader/gateway/x", false, logical.GatewayShapeOther},
+		{"role/reader/gateway/x", true, logical.GatewayShapeRole},
+		{"role/gateway/gateway/x", true, logical.GatewayShapeRole},
+		{"gateway/x", false, logical.GatewayShapeShort},
+	} {
+		req := &logical.Request{Path: "gw/" + tc.rel, MountPoint: "gw/"}
+		entry := &MountEntry{Path: "gw/", NamespaceID: e.ns.ID, namespace: e.ns}
+		require.NoError(t, readGatewayPath(e.ctx, req, entry, tc.roleRoute, false))
+		assert.Equal(t, tc.want, req.GatewayPath().Shape, "%s, roleRoute %v", tc.rel, tc.roleRoute)
+	}
+}
+
+// A path that does not start with its mount, and a mount that is gone, are
+// internal errors: the path is never read as if it had no mount.
+func TestReadGatewayPath_MountMismatch(t *testing.T) {
+	entry := &MountEntry{Path: "gw/", NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace}
+	for name, tc := range map[string]struct {
+		mountPoint string
+		entry      *MountEntry
+	}{
+		"another mount": {"other/", entry},
+		"no mount":      {"", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := &logical.Request{Path: "gw/gateway/x", MountPoint: tc.mountPoint}
+			require.ErrorIs(t, readGatewayPath(rootCtx(), req, tc.entry, true, false), ErrInternalError)
+			assert.Equal(t, logical.GatewayShapeUnset, req.GatewayPath().Shape)
+		})
+	}
+}
+
+// Reading the path allocates nothing on either shape.
+func TestReadGatewayPath_Allocations(t *testing.T) {
+	ctx := rootCtx()
+	entry := &MountEntry{Path: "gw/", NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace}
+	for _, path := range []string{"gw/gateway/repos/acme/x", "gw/role/reader/gateway/repos/acme/x"} {
+		req := &logical.Request{Path: path, MountPoint: "gw/", HTTPRequest: httptest.NewRequest(http.MethodGet, "/v1/"+path, nil)}
+		require.NoError(t, readGatewayPath(ctx, req, entry, true, false))
+		assert.Zero(t, testing.AllocsPerRun(1000, func() { _ = readGatewayPath(ctx, req, entry, true, false) }), path)
+	}
+}
+
+func BenchmarkReadGatewayPath(b *testing.B) {
+	ctx := rootCtx()
+	entry := &MountEntry{Path: "gw/", NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace}
+	for name, path := range map[string]string{"short": "gw/gateway/repos/acme/x", "role": "gw/role/reader/gateway/repos/acme/x"} {
+		b.Run(name, func(b *testing.B) {
+			req := &logical.Request{Path: path, MountPoint: "gw/", HTTPRequest: httptest.NewRequest(http.MethodGet, "/v1/"+path, nil)}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = readGatewayPath(ctx, req, entry, true, false)
+			}
+		})
+	}
+}
+
+// X-Warden-Provider names a mount of the request's own namespace. One naming a
+// mount of a child namespace is told how to name it, and is not authenticated;
+// the same mount named through its namespace is served.
+func TestHandleRequest_ProviderHeader_OtherNamespaceMount(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	child := &namespace.Namespace{Path: "gw-team/"}
+	require.NoError(t, e.c.namespaceStore.SetNamespace(rootCtx(), child))
+	g := e.gateway(child, "gh/", newRoutedGateway(t, e.c, true))
+
+	for name, more := range map[string]string{"with a role": "reader", "with none": ""} {
+		t.Run(name, func(t *testing.T) {
+			h := map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Provider": "gw-team/gh"}
+			if more != "" {
+				h["X-Warden-Role"] = more
+			}
+			req, resp, err := e.send(http.MethodGet, "repos/acme/x", h)
+			require.NoError(t, err)
+			require.Error(t, resp.Err)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Contains(t, resp.Err.Error(), `"gw-team/"`)
+			assert.Contains(t, resp.Err.Error(), "X-Warden-Namespace")
+			assert.Zero(t, g.reached)
+			assert.Nil(t, req.RoleGrant(), "refused before the credential is looked at")
+			assert.Equal(t, logical.GatewayShapeUnset, req.GatewayPath().Shape)
+		})
+	}
+
+	t.Run("named through its namespace", func(t *testing.T) {
+		req, _, _ := e.send(http.MethodGet, "repos/acme/x", map[string]string{
+			"Authorization": "Bearer " + e.jwt, "X-Warden-Namespace": "gw-team", "X-Warden-Provider": "gh", "X-Warden-Role": "reader",
+		})
+		assert.Equal(t, logical.GatewayPath{Shape: logical.GatewayShapeRole, RoleRoute: true, Head: "gh/", Role: "reader", Tail: "gateway/repos/acme/x"}, *req.GatewayPath())
+	})
+}
+
+// The first segment "gateway" of the URL is the one routed: a URL with another
+// before it is refused, whatever names the role and before the credential is
+// looked at. One after it is part of the upstream's path.
+func TestHandleRequest_GatewayPath_FirstGatewaySegment(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	g := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+	named := e.gateway(e.ns, "gateway/", newRoutedGateway(t, e.c, true))
+	nested := e.gateway(e.ns, "acme/gateway/prod/", newRoutedGateway(t, e.c, true))
+
+	for _, tc := range []struct {
+		name, target, role, provider string
+		g                            *routedGateway
+	}{
+		{"a role", "gw/role/gateway/gateway/x", "", "", g},
+		{"a role, X-Warden-Role naming another", "gw/role/gateway/gateway/x", "reader", "", g},
+		{"a role, no API path", "gw/role/gateway/gateway", "reader", "", g},
+		{"a role, a trailing slash", "gw/role/gateway/gateway/", "reader", "", g},
+		{"a role, the API path starting the same", "gw/role/gateway/gateway/gateway/x", "reader", "", g},
+		{"a role in X-Warden-Role", "x", "gateway", "gw", g},
+		{"a mount", "gateway/gateway/x", "reader", "", named},
+		{"a mount, with a role", "gateway/role/reader/gateway/x", "", "", named},
+		{"a mount, in X-Warden-Provider", "x", "reader", "gateway", named},
+		{"a mount of several segments", "acme/gateway/prod/gateway/x", "reader", "", nested},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.g.reached = 0
+			h := map[string]string{"Authorization": "Bearer " + e.jwt}
+			if tc.role != "" {
+				h["X-Warden-Role"] = tc.role
+			}
+			if tc.provider != "" {
+				h["X-Warden-Provider"] = tc.provider
+			}
+			req, resp, err := e.send(http.MethodGet, tc.target, h)
+			require.NoError(t, err)
+			require.Error(t, resp.Err)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Contains(t, resp.Err.Error(), `a segment "gateway" before its gateway segment`)
+			assert.Zero(t, tc.g.reached)
+			assert.Nil(t, req.RoleGrant(), "refused before the credential is looked at")
+			assert.Equal(t, logical.GatewayShapeUnset, req.GatewayPath().Shape)
+		})
+	}
+
+	for target, tail := range map[string]string{
+		"gw/gateway/":                          "gateway",
+		"gw/gateway/x/":                        "gateway/x",
+		"gw/gateway/gateway":                   "gateway/gateway",
+		"gw/gateway/gateway/":                  "gateway/gateway",
+		"gw/gateway/gateway/x":                 "gateway/gateway/x",
+		"gw/gateway/role/gateway/gateway/x":    "gateway/role/gateway/gateway/x",
+		"gw/role/reader/gateway/gateway/x":     "gateway/gateway/x",
+		"gw/role/reader/gateway/a%2Fgateway/x": "gateway/a/gateway/x",
+		"gw/role/gateway-bot/gateway/x":        "gateway/x",
+	} {
+		t.Run(target, func(t *testing.T) {
+			g.reached = 0
+			req, resp, err := e.send(http.MethodGet, target, map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Role": "reader"})
+			require.NoError(t, err)
+			require.NoError(t, resp.Err)
+			assert.Equal(t, 1, g.reached)
+			assert.Equal(t, tail, req.GatewayPath().Tail)
 		})
 	}
 }
