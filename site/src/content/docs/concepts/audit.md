@@ -25,12 +25,12 @@ Between them they capture:
 - **How the role was granted** — the [role](/identity/roles/) the request ran under, the
   [group](/identity/groups/) that granted it (or why none did), the caller's groups, and
   the policies the role carries.
-- **Why a decision went the way it did** — when a [`deny`](/identity/policies/#deny)
+- **Why a decision went the way it did** — when a [`deny`](/identity/policies/capability/#deny)
   refused the request, `auth.policy_results.denying_policy` names the policy that holds it.
   When a policy `condition` decided the request, the
   values it read are recorded under `auth.policy_results.condition.inputs`, keyed by CEL path.
   This is the *only* route by which a token's login-derived
-  [`agent.metadata`](/identity/policies/#fine-grained-access) reaches the log: there is no
+  [`agent.metadata`](/identity/policies/capability/#fine-grained-access) reaches the log: there is no
   `auth.metadata` field, so a metadata attribute appears only if a condition referenced it.
 - **Request** — operation, path, HTTP method, client IP, mount point, type and class,
   and whether it was transparent/unauthenticated/streamed.
@@ -283,7 +283,7 @@ fields in `admitted_by[]` too: they are the same identity.
 |---|---|
 | `allowed` | Whether the request was permitted. |
 | `granting_policies` | Which policies allowed it. |
-| `denying_policy` | The policy whose [`deny`](/identity/policies/#deny) refused it. Absent when nothing granted the request, and when a grant's own condition failed: no policy denied it then. |
+| `denying_policy` | The policy whose [`deny`](/identity/policies/capability/#deny) refused it. Absent when nothing granted the request, and when a grant's own condition failed: no policy denied it then. |
 | `condition` | The path-level CEL decision, when a condition applied. |
 | `mcp_decision` | The MCP rule decision, for MCP traffic. |
 | `mcp_client` | The client's **self-reported** name and version. |
@@ -323,7 +323,7 @@ On **allow**, evaluation stops at the first rule-set that permits the call, so t
 policy that allowed it — others may also have allowed it and were never consulted.
 
 On a **deny by a `denied` list** (`rule_type` starts with `denied_`), it names the policy
-that holds the list. The list is [final](/concepts/mcp/#several-mcp-policies): no other
+that holds the list. The list is [final](/identity/policies/mcp/#several-mcp-policies): no other
 policy can allow the call.
 
 On **any other deny**, every rule-set refused and the most informative refusal is reported,
@@ -807,7 +807,7 @@ operator-level operation, not something a tenant configures.
 ## See Also
 
 - [Policies](/identity/policies/) — the authorization decisions recorded in each entry.
-- [MCP](/concepts/mcp/) — the rule types `mcp_decision` reports.
+- [MCP policies](/identity/policies/mcp/#denial-reasons) — the rule types `mcp_decision` reports.
 - [Credentials](/concepts/credentials/) — what "credential issued" in the log refers to.
 - [Tokens](/identity/tokens/) — the identity fields logged per request.
 - [Namespaces](/concepts/namespaces/) — recorded per entry; devices are root-scoped.

@@ -1,11 +1,13 @@
 ---
 title: "CEL Condition Cookbook"
 description: "Recipes for Warden's CEL conditions — gating on the agent, binding an agent to the user it acts for, shaping requests, and constraining MCP tool calls."
+sidebar:
+  label: CEL conditions
 ---
 
 Authorization in Warden has a **structural** layer and a **condition** layer. The
 structural layer — `capabilities` on a capability policy, the method and tool families on
-an [MCP policy](/concepts/mcp/) — decides *which rule applies* and *what it permits*
+an [MCP policy](/identity/policies/mcp/) — decides *which rule applies* and *what it permits*
 without seeing a concrete request. The condition layer refines that grant with a
 [Google CEL](https://cel.dev) expression evaluated against the actual request: its values,
 its network and time context, and the verified identities behind it.
@@ -19,13 +21,13 @@ A `condition` can appear in two places, and they use **separate CEL environments
 
 A rule passes only if its structural gates pass **and** its condition evaluates to `true`.
 Evaluation is **fail-closed**: `false`, a type mismatch, or reading an absent key all deny.
-On a [`deny`](/identity/policies/#deny), the condition says when the deny applies, and
+On a [`deny`](/identity/policies/capability/#deny), the condition says when the deny applies, and
 failing closed means that an error applies it
 ([recipe 23](#23-write-an-exception-to-a-deny)).
 
 This page is the cookbook. For the full semantics — the activation contract, cost bounds,
 how inputs reach the audit log — see
-[Policies → Fine-grained access](/identity/policies/#fine-grained-access).
+[Capability policies → Fine-grained access](/identity/policies/capability/#fine-grained-access).
 
 ## Quick reference
 
@@ -489,7 +491,7 @@ condition = "request.operation in ['read', 'list'] || agent.namespace == request
 
 ## Conditions on a deny
 
-A [`deny`](/identity/policies/#deny) refuses whatever else is granted. With a condition,
+A [`deny`](/identity/policies/capability/#deny) refuses whatever else is granted. With a condition,
 it refuses only when the condition holds, so these conditions say what is **refused**,
 where the others say what is allowed.
 
@@ -536,7 +538,7 @@ error**, not a silent deny — the two layers use separate CEL environments by d
 :::
 
 A condition gates only what its stanza allows. It has no effect on a `denied` list, which is
-[final](/concepts/mcp/#several-mcp-policies).
+[final](/identity/policies/mcp/#several-mcp-policies).
 
 ### 25. Gate a single tool
 
@@ -637,8 +639,8 @@ MCP policies only restrict.
 
 ## See also
 
-- [Policies → Fine-grained access](/identity/policies/#fine-grained-access) — condition
-  semantics and cost bounds.
-- [MCP](/concepts/mcp/) — the MCP policy type, its grammar, and the `call.*` namespace.
+- [Capability policies → Fine-grained access](/identity/policies/capability/#fine-grained-access) —
+  condition semantics and cost bounds.
+- [MCP policies](/identity/policies/mcp/) — the grammar, and the `call.*` namespace.
 - [Delegation](/concepts/delegation/) — the user principal and how consent is established.
 - [Audit](/concepts/audit/) — how a condition's inputs are recorded and salted.

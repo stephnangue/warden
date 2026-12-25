@@ -307,5 +307,5 @@ These are not breaking, but they change what you will observe in production.
   entirely.
 
 See [CEL Conditions](/identity/cel-conditions/) for the rewritten condition cookbook,
-[MCP](/concepts/mcp/) for the policy type, and [Delegation](/concepts/delegation/) for the
+[MCP policies](/identity/policies/mcp/) for the policy type, and [Delegation](/concepts/delegation/) for the
 user principal.

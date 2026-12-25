@@ -543,7 +543,7 @@ The gateway automatically prepends `/v1` to API paths when not already present:
 /vault/gateway/sys/health               → /v1/sys/health
 ```
 
-A policy sees the path before this, as the caller wrote it. A [`deny`](/identity/policies/#deny) on a Vault path therefore needs two stanzas, one for each spelling:
+A policy sees the path before this, as the caller wrote it. A [`deny`](/identity/policies/capability/#deny) on a Vault path therefore needs two stanzas, one for each spelling:
 
 ```hcl
 path "vault/role/+/gateway/secret/data/hr/*" {

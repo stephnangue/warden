@@ -8,8 +8,8 @@ may do. Warden has **two policy types**, and every subcommand selects one with
 
 | Type | Governs | Stored at |
 |---|---|---|
-| `cbp` *(default)* | Paths and operations. Grants `capabilities` (`create`, `read`, `update`, …) on path globs. | `sys/policies/cbp/<name>` |
-| `mcp` | Individual [MCP](/concepts/mcp/) calls — methods, tool/resource/prompt names, and arguments. | `sys/policies/mcp/<name>` |
+| [`cbp`](/identity/policies/capability/) *(default)* | Paths and operations. Grants `capabilities` (`create`, `read`, `update`, …) on path globs. | `sys/policies/cbp/<name>` |
+| [`mcp`](/identity/policies/mcp/) | Individual [MCP](/concepts/mcp/) calls — methods, tool/resource/prompt names, and arguments. | `sys/policies/mcp/<name>` |
 
 [Roles](/identity/roles/) bind capability policies to authenticated identities.
 MCP policies are purely restrictive: access is the **intersection** of both types,
@@ -67,7 +67,7 @@ EOF
 ```
 
 A policy can also **deny**. What it denies is refused whatever else the role is granted
-(see [Deny](/identity/policies/#deny)):
+(see [Deny](/identity/policies/capability/#deny)):
 
 ```bash
 warden policy write no-hr - <<'EOF'
@@ -166,7 +166,7 @@ EOF
 ```
 
 For the full variable namespaces, functions, and the worked recipes, see
-[Fine-grained access](/identity/policies/#fine-grained-access) and the
+[Fine-grained access](/identity/policies/capability/#fine-grained-access) and the
 [CEL Condition Cookbook](/identity/cel-conditions/).
 
 ## See Also
