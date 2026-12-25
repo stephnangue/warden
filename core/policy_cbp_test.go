@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/armon/go-radix"
 
@@ -2642,4 +2643,798 @@ func TestCheckPolicy_PathsThatMeet(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, notes, 1)
 	assert.Equal(t, covers("mcp/*", `"mcp/gateway/y"`), notes[0].Message)
+}
+
+// =============================================================================
+// A gateway request is judged on its <mount>/gateway path, and on its role path
+// under a policy written for role paths
+// =============================================================================
+
+// shortFormPolicy is finalizedPolicy for a policy this version stored, where
+// finalizedPolicy's is one stored before.
+func shortFormPolicy(t *testing.T, name string, typ PolicyType, rules string) *Policy {
+	t.Helper()
+	p := finalizedPolicy(t, name, typ, rules)
+	p.markShortForm()
+	p.finalize()
+	return p
+}
+
+// gatewayRequest is a streaming request for url on the mount gw/, read as
+// routing reads it and granted role.
+func gatewayRequest(t testing.TB, op logical.Operation, url, role string, roleRoute bool) *logical.Request {
+	t.Helper()
+	req := &logical.Request{Operation: op, Path: url, Streamed: true, MountPoint: "gw/"}
+	entry := &MountEntry{Path: "gw/", NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace}
+	require.NoError(t, readGatewayPath(testContext(), req, entry, roleRoute, false))
+	req.SetRoleGrant(logical.RoleGrant{RoleName: role, Role: &logical.Role{Name: role}, GrantedBy: "group:g"})
+	return req
+}
+
+// Every case is asked on the short URL and on the role URL, and decides alike.
+func TestAllowOperation_GatewayPaths(t *testing.T) {
+	const read, update = logical.ReadOperation, logical.UpdateOperation
+	stanza := func(p string, capabilities ...string) string {
+		return fmt.Sprintf("path %q { capabilities = [\"%s\"] }\n", p, strings.Join(capabilities, `", "`))
+	}
+	conditional := func(p, capability, cond string) string {
+		return fmt.Sprintf("path %q {\n  capabilities = [%q]\n  condition = %q\n}\n", p, capability, cond)
+	}
+	type decision struct {
+		allowed  bool
+		roleForm bool
+		denying  string
+		granting string // the granting policies, joined
+		path     string // the audited request.path of the condition that decided
+	}
+
+	for _, tc := range []struct {
+		name string
+		// Policies "stored" (before this version) and "written" (by it).
+		stored, written string
+		op              logical.Operation
+		api             string
+		want            decision
+	}{
+		{"a written grant", "", stanza("gw/gateway/*", "read"), read, "x",
+			decision{allowed: true, granting: "written"}},
+		{"a written deny", "", stanza("gw/gateway*", "read") + stanza("gw/gateway/x*", "deny"), read, "x",
+			decision{denying: "written"}},
+		{"a written condition reads the short path", "", conditional("gw/gateway/*", "read", "request.path == 'gw/gateway/x'"), read, "x",
+			decision{allowed: true, granting: "written", path: "gw/gateway/x"}},
+		{"a written deny condition reads the short path", "", stanza("gw/*", "read") + conditional("gw/*", "deny", "request.path == 'gw/gateway/x'"), read, "x",
+			decision{denying: "written", path: "gw/gateway/x"}},
+
+		{"a stored grant on the role path", stanza("gw/role/+/gateway*", "read"), "", read, "x",
+			decision{allowed: true, roleForm: true, granting: "stored"}},
+		{"a stored grant on the short path", stanza("gw/gateway*", "read") + stanza("gw/role/+/gateway*", "update"), "", read, "x",
+			decision{allowed: true, granting: "stored"}},
+		{"a stored grant naming the role", stanza("gw/role/reader/gateway*", "read"), "", read, "x",
+			decision{allowed: true, roleForm: true, granting: "stored"}},
+		{"a stored grant naming another role", stanza("gw/role/writer/gateway*", "read"), "", read, "x", decision{}},
+		{"a stored deny on the role path", stanza("gw/gateway*", "read") + stanza("gw/role/+/gateway/x", "deny"), "", read, "x",
+			decision{denying: "stored", roleForm: true}},
+		{"a stored deny on the short path", stanza("gw/role/+/gateway*", "read") + stanza("gw/gateway/x", "deny"), "", read, "x",
+			decision{denying: "stored"}},
+		{"a stored deny naming another role", stanza("gw/gateway*", "read") + stanza("gw/role/writer/gateway/x", "deny"), "", read, "x",
+			decision{allowed: true, granting: "stored"}},
+		{"a written deny under a stored grant on the role path", stanza("gw/role/+/gateway*", "read"), stanza("gw/gateway/x", "deny"), read, "x",
+			decision{denying: "written"}},
+
+		{"a stored condition reads the path of its stanza", conditional("gw/role/+/gateway/*", "read", "request.path == 'gw/role/reader/gateway/x'"), "", read, "x",
+			decision{allowed: true, roleForm: true, granting: "stored", path: "gw/role/reader/gateway/x"}},
+		{"a deny condition naming a role path", stanza("gw/gateway*", "read") + conditional("gw/*", "deny", "request.path == 'gw/role/reader/gateway/x'"), "", read, "x",
+			decision{denying: "stored", roleForm: true, path: "gw/role/reader/gateway/x"}},
+		{"a deny condition naming the short path", stanza("gw/role/+/gateway*", "read") + conditional("gw/*", "deny", "request.path == 'gw/gateway/x'"), "", read, "x",
+			decision{denying: "stored", path: "gw/gateway/x"}},
+		{"a deny condition on the other path than the grant's", stanza("gw/role/+/gateway*", "read") + conditional("gw/gateway/x", "deny", "agent.role == 'reader'"), "", read, "x",
+			decision{denying: "stored"}},
+		{"a deny condition on the role path alone", stanza("gw/gateway*", "read") + conditional("gw/role/+/gateway/x", "deny", "agent.role == 'reader'"), "", read, "x",
+			decision{denying: "stored", roleForm: true}},
+		{"a deny condition on the short path, a grant on both", stanza("gw/*", "read") + conditional("gw/gateway/x", "deny", "agent.role == 'reader'"), "", read, "x",
+			decision{denying: "stored"}},
+		{"a written deny condition holding a role's name", "", stanza("gw/*", "read") + conditional("*", "deny", "request.path.contains('/reader/gateway/x')"), read, "x",
+			decision{denying: "written", roleForm: true, path: "gw/role/reader/gateway/x"}},
+
+		// A stanza of a written policy takes part in choosing which stanza
+		// decides the role path, and grants nothing there.
+		{"a narrower written stanza over a stored one", stanza("*", "read", "update"), stanza("gw/*", "read"), update, "x", decision{}},
+		{"the same, for what both grant", stanza("*", "read", "update"), stanza("gw/*", "read"), read, "x",
+			decision{allowed: true, granting: "written"}},
+		{"a wide written stanza over a narrower one", stanza("sys/*", "read"), stanza("gw/*", "read", "update") + stanza("gw/gateway/x/*", "read"), update, "x/y", decision{}},
+		{"a wide stored stanza over a narrower one", stanza("gw/*", "read", "update") + stanza("gw/gateway/x/*", "read"), "", update, "x/y",
+			decision{allowed: true, roleForm: true, granting: "stored"}},
+		{"a written grant that can't be read either way", "", stanza("gw/+/+/gateway/*", "read"), read, "x", decision{}},
+		{"the same, stored", stanza("gw/+/+/gateway/*", "read"), "", read, "x",
+			decision{allowed: true, roleForm: true, granting: "stored"}},
+		{"one stanza of each, for the stored one's", stanza("gw/+/+/gateway/*", "read"), stanza("gw/+/+/gateway/*", "read", "update"), read, "x",
+			decision{allowed: true, roleForm: true, granting: "stored"}},
+		{"one stanza of each, for the written one's", stanza("gw/+/+/gateway/*", "read"), stanza("gw/+/+/gateway/*", "read", "update"), update, "x", decision{}},
+		{"one stanza of each, the stored one's condition false", conditional("gw/+/+/gateway/*", "read", "agent.role == 'writer'"), stanza("gw/+/+/gateway/*", "read"), read, "x", decision{}},
+
+		// Refused on both paths: what is reported.
+		{"a condition on the role path, nothing on the short one", conditional("gw/role/+/gateway*", "read", "request.path == 'x'"), "", read, "x",
+			decision{path: "gw/role/reader/gateway/x"}},
+		{"a condition on the short path, nothing on the role one", stanza("sys/*", "read") + conditional("gw/gateway*", "read", "request.path == 'x'"), "", read, "x",
+			decision{path: "gw/gateway/x"}},
+		{"a condition on both", conditional("gw/*", "read", "request.path == 'x'"), "", read, "x",
+			decision{path: "gw/gateway/x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var policies []*Policy
+			if tc.stored != "" {
+				policies = append(policies, finalizedPolicy(t, "stored", PolicyTypeCBP, tc.stored))
+			}
+			if tc.written != "" {
+				written := shortFormPolicy(t, "written", PolicyTypeCBP, tc.written)
+				require.True(t, written.shortForm)
+				policies = append(policies, written)
+			}
+			// Which policy comes first decides whose stanza owns an entry both
+			// write.
+			for range len(policies) {
+				slices.Reverse(policies)
+				cbp, err := NewCBP(testContext(), policies)
+				require.NoError(t, err)
+				for _, url := range []string{"gw/gateway/", "gw/role/reader/gateway/"} {
+					res := cbp.allowOperation(testContext(), gatewayRequest(t, tc.op, url+tc.api, "reader", true), &logical.TokenEntry{RoleName: "reader"}, false, true)
+					got := decision{allowed: res.Allowed, roleForm: res.RoleForm, denying: res.DenyingPolicy}
+					var granting []string
+					for _, g := range res.GrantingPolicies {
+						granting = append(granting, g.Name)
+					}
+					got.granting = strings.Join(granting, ",")
+					if res.Condition != nil {
+						got.path = res.Condition.Inputs["request.path"]
+					}
+					assert.Equal(t, tc.want, got, "%s%s", url, tc.api)
+				}
+			}
+		})
+	}
+}
+
+// sudo, like any capability, comes to a role path from policies written for role
+// paths only.
+func TestAllowOperation_RolePathSudo(t *testing.T) {
+	stored := finalizedPolicy(t, "stored", PolicyTypeCBP, `path "gw/+/+/gateway/*" { capabilities = ["read"] }`)
+	written := shortFormPolicy(t, "written", PolicyTypeCBP, `path "gw/+/+/gateway/*" { capabilities = ["read", "sudo"] }`)
+	for _, policies := range [][]*Policy{{stored, written}, {written, stored}} {
+		cbp, err := NewCBP(testContext(), policies)
+		require.NoError(t, err)
+		res := cbp.allowOperation(testContext(), gatewayRequest(t, logical.ReadOperation, "gw/gateway/x", "reader", true), &logical.TokenEntry{}, false, true)
+		assert.True(t, res.Allowed)
+		assert.False(t, res.RootPrivs)
+	}
+}
+
+// The role path holds the role granted, which the URL's need not be, and is
+// asked about only where it can be routed.
+func TestPolicyPaths(t *testing.T) {
+	stored, err := NewCBP(testContext(), []*Policy{finalizedPolicy(t, "p", PolicyTypeCBP, `path "gw/role/+/gateway*" { capabilities = ["read"] }`)})
+	require.NoError(t, err)
+	written, err := NewCBP(testContext(), []*Policy{shortFormPolicy(t, "p", PolicyTypeCBP, `path "gw/*" { capabilities = ["read"] }`)})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name         string
+		cbp          *CBP
+		url          string
+		roleRoute    bool
+		path, onRole string
+	}{
+		{"short", stored, "gw/gateway/x", true, "gw/gateway/x", "gw/role/reader/gateway/x"},
+		{"short, no api path", stored, "gw/gateway", true, "gw/gateway", "gw/role/reader/gateway"},
+		{"role", stored, "gw/role/reader/gateway/x", true, "gw/gateway/x", "gw/role/reader/gateway/x"},
+		{"another role in the URL", stored, "gw/role/writer/gateway/x", true, "gw/gateway/x", "gw/role/reader/gateway/x"},
+		{"a role named gateway in the URL", stored, "gw/role/gateway/gateway/x", true, "gw/gateway/x", "gw/role/reader/gateway/x"},
+		{"a role path after the gateway", stored, "gw/gateway/role/a/gateway/x", true, "gw/gateway/role/a/gateway/x", "gw/role/reader/gateway/role/a/gateway/x"},
+		{"no role route", stored, "gw/gateway/x", false, "gw/gateway/x", ""},
+		{"no role route, role in the URL", stored, "gw/role/reader/gateway/x", false, "gw/role/reader/gateway/x", ""},
+		{"no gateway path", stored, "gw/role/reader/other", true, "gw/role/reader/other", ""},
+		{"written, short", written, "gw/gateway/x", true, "gw/gateway/x", ""},
+		{"written, role", written, "gw/role/reader/gateway/x", true, "gw/gateway/x", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := gatewayRequest(t, logical.ReadOperation, tc.url, "reader", tc.roleRoute)
+			for _, ns := range []string{"", "team-a/"} {
+				path, onRole := tc.cbp.policyPaths(ns, req)
+				assert.Equal(t, ns+tc.path, path)
+				if tc.onRole == "" {
+					assert.Empty(t, onRole)
+				} else {
+					assert.Equal(t, ns+tc.onRole, onRole)
+				}
+			}
+
+			// On a mount whose path has a segment that starts with "gateway",
+			// a policy's text doesn't say whether it needs the role path.
+			g := *req.GatewayPath()
+			g.GatewayNamed = true
+			req.SetGatewayPath(g)
+			_, onRole := tc.cbp.policyPaths("", req)
+			gateway := g.Shape == logical.GatewayShapeShort || g.Shape == logical.GatewayShapeRole
+			assert.Equal(t, gateway && tc.roleRoute, onRole != "")
+		})
+	}
+}
+
+// Which policies ask for a gateway request to be judged on its role path.
+func TestPolicy_NeedsRolePath(t *testing.T) {
+	const wide = `path "gw/*" { capabilities = ["read"] }`
+	for _, tc := range []struct {
+		name            string
+		rules           string
+		stored, written bool // needs it
+		shortForm       bool // once written
+	}{
+		{"short", `path "gw/gateway*" { capabilities = ["read"] }`, false, false, true},
+		{"no stanza", ``, false, false, true},
+		{"wide", wide, true, false, true},
+		{"role", `path "gw/role/+/gateway*" { capabilities = ["read"] }`, true, true, false},
+		{"wide and role", wide + "\n" + `path "gw/role/+/gateway*" { capabilities = ["read"] }`, true, true, false},
+		{"a condition on a role path", "path \"gw/gateway*\" {\n  capabilities = [\"read\"]\n  condition = \"request.path == 'gw/role/a/gateway'\"\n}", false, false, false},
+		{"unclear", `path "gw/+/+/gateway*" { capabilities = ["read"] }`, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := finalizedPolicy(t, "p", PolicyTypeCBP, tc.rules)
+			assert.False(t, stored.shortForm)
+			assert.Equal(t, tc.stored, stored.needsRolePath(), "stored")
+			written := shortFormPolicy(t, "p", PolicyTypeCBP, tc.rules)
+			assert.Equal(t, tc.shortForm, written.shortForm)
+			assert.Equal(t, tc.written, written.needsRolePath(), "written")
+			assert.Equal(t, written.shortForm, written.ShallowClone().shortForm)
+
+			for _, p := range []*Policy{stored, written} {
+				cbp, err := NewCBP(testContext(), []*Policy{shortFormPolicy(t, "short", PolicyTypeCBP, `path "sys/mcp" { capabilities = ["read"] }`), p})
+				require.NoError(t, err)
+				assert.Equal(t, p.needsRolePath(), cbp.rolePaths)
+			}
+		})
+	}
+
+	// A policy no parser read is judged on both, and is never marked.
+	unread := &Policy{Name: "p", Type: PolicyTypeCBP}
+	unread.markShortForm()
+	assert.False(t, unread.shortForm)
+	assert.True(t, unread.needsRolePath())
+}
+
+// A refused judgement leaves the request as it came: only the one that allows
+// clamps the page size.
+func TestAllowOperation_RefusedPathLeavesRequest(t *testing.T) {
+	cbp, err := NewCBP(testContext(), []*Policy{finalizedPolicy(t, "p", PolicyTypeCBP, `
+path "gw/gateway*" {
+  capabilities = ["list"]
+  condition = "agent.role == 'writer'"
+  pagination_limit = 5
+}
+path "gw/role/+/gateway*" {
+  capabilities = ["list"]
+  pagination_limit = 50
+}
+path "gw/role/+/gateway/x*" { capabilities = ["read"] }
+`)})
+	require.NoError(t, err)
+	req := gatewayRequest(t, logical.ListOperation, "gw/gateway/y", "reader", true)
+	res := cbp.AllowOperation(testContext(), req, &logical.TokenEntry{RoleName: "reader"}, false)
+	require.True(t, res.Allowed)
+	assert.Equal(t, "50", req.Data[limitParameterName])
+	assert.Nil(t, res.Condition, "the condition that refused the first path decided nothing")
+
+	req = gatewayRequest(t, logical.ListOperation, "gw/gateway/x", "reader", true)
+	require.False(t, cbp.AllowOperation(testContext(), req, &logical.TokenEntry{RoleName: "reader"}, false).Allowed)
+	assert.Empty(t, req.Data)
+}
+
+// Policies compiled for one request are shared with every other: judging both
+// paths writes none of them.
+func TestAllowOperation_RolePathConcurrent(t *testing.T) {
+	policies := []*Policy{
+		finalizedPolicy(t, "stored", PolicyTypeCBP, `path "gw/+/+/gateway/*" { capabilities = ["read"] }`),
+		shortFormPolicy(t, "written", PolicyTypeCBP, `path "gw/+/+/gateway/*" { capabilities = ["read", "update"] }`),
+	}
+	cbp, err := NewCBP(testContext(), policies)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 200 {
+				own, err := NewCBP(testContext(), policies)
+				if !assert.NoError(t, err) {
+					return
+				}
+				for _, c := range []*CBP{cbp, own} {
+					req := gatewayRequest(t, logical.ReadOperation, "gw/gateway/x", "reader", true)
+					assert.True(t, c.AllowOperation(testContext(), req, &logical.TokenEntry{}, false).Allowed)
+					req = gatewayRequest(t, logical.UpdateOperation, "gw/gateway/x", "reader", true)
+					assert.False(t, c.AllowOperation(testContext(), req, &logical.TokenEntry{}, false).Allowed)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// A bool beside the others: a pointer would cost every request 16 bytes.
+func TestCBPResults_Size(t *testing.T) {
+	assert.Equal(t, uintptr(80), unsafe.Sizeof(CBPResults{}))
+}
+
+// allowOperationAsSent is what allowOperation was before a gateway request was
+// judged on its <mount>/gateway path: one evaluation, on the path as sent. It is
+// kept as it was, but for what the comparison below never reaches: the root
+// policy, help, a capability check, operations other than a read and an update,
+// a path with a leading "/", and a request routing did not read.
+func (a *CBP) allowOperationAsSent(ctx context.Context, req *logical.Request, te *logical.TokenEntry, needSudo bool) (ret *CBPResults) {
+	ret = new(CBPResults)
+	op := req.Operation
+
+	var permissions *CBPPermissions
+
+	ns, err := namespace.FromContext(ctx)
+	if err != nil {
+		return ret
+	}
+	path := ns.Path + req.Path
+
+	for i := range a.plainDenies {
+		if r := &a.plainDenies[i]; r.appliesTo(path, op) {
+			ret.DenyingPolicy = r.policy.Name
+			ret.CapabilitiesBitmap = DenyCapabilityInt
+			return ret
+		}
+	}
+
+	var capabilities uint32
+	if e, ok := a.exactRules[path]; ok {
+		permissions = e
+		capabilities = permissions.CapabilitiesBitmap
+		goto CHECK
+	}
+	permissions = a.CheckAllowedFromNonExactPaths(path, false)
+	if permissions != nil {
+		capabilities = permissions.CapabilitiesBitmap
+		goto CHECK
+	}
+	return ret
+
+CHECK:
+	ret.RootPrivs = capabilities&SudoCapabilityInt > 0
+
+	var grantCap uint32
+	switch op {
+	case logical.ReadOperation:
+		grantCap = ReadCapabilityInt
+	case logical.UpdateOperation:
+		grantCap = UpdateCapabilityInt
+	default:
+		return ret
+	}
+	if capabilities&grantCap == 0 {
+		return ret
+	}
+
+	now := time.Now()
+
+	for i := range a.conditionalDenies {
+		r := &a.conditionalDenies[i]
+		if !r.appliesTo(path, op) {
+			continue
+		}
+		if fired, res := evaluateDenyCondition(r.stanza.Permissions.Condition, req, req.Path, te, now, ns.Path); fired {
+			ret.Condition, ret.DenyingPolicy, ret.RootPrivs = res, r.policy.Name, false
+			return ret
+		}
+	}
+
+	var passed *compiledCondition
+	if permissions.unconditionalCaps&grantCap == 0 {
+		var buf [4]*compiledCondition
+		conds := permissions.conditionsFor(grantCap, buf[:0])
+		if len(conds) == 0 {
+			return ret
+		}
+		var allowed bool
+		allowed, ret.Condition, passed = evaluatePathConditions(conds, req, req.Path, te, now, ns.Path)
+		if !allowed {
+			return ret
+		}
+	}
+
+	if ret.RootPrivs {
+		held, res := permissions.sudoHeld(passed, needSudo, req, req.Path, te, now, ns.Path)
+		ret.RootPrivs = held
+		if res != nil && (!held || ret.Condition == nil) {
+			ret.Condition = res
+		}
+	}
+
+	mcpSets := a.mcpRulesForPath(path)
+	var mcpDenies []*CBPMCPRules
+	if mcpDescriptorPopulated(req) {
+		mcpDenies = a.mcpDeniesForPath(path, "")
+	}
+	switch {
+	case len(mcpSets) > 0 || len(mcpDenies) > 0:
+		ret.MCPDecision = decideMCP(mcpSets, mcpDenies, req, req.Path, te, now, ns.Path)
+		if ret.MCPDecision != nil && ret.MCPDecision.Decision == "deny" {
+			return ret
+		}
+		if ret.MCPDecision != nil && ret.MCPDecision.Decision == "allow" {
+			if d := attachMCPListFilter(req, mcpSets, mcpDenies); d != nil {
+				sanitizeMCPDecision(d)
+				ret.MCPDecision = d
+				return ret
+			}
+		}
+
+	case mcpDescriptorPopulated(req):
+		ret.MCPDecision = &logical.MCPDecision{
+			Decision: "deny",
+			RuleType: mcpRuleTypeNoMCPPolicy,
+		}
+		return ret
+	}
+
+	ret.GrantingPolicies = permissions.grantingFor(grantCap, passed)
+	ret.Allowed = true
+	return ret
+}
+
+// gatewayAsk is one gateway request of the comparison: role is the one granted,
+// tail what follows <mount>/gateway, tool the tool it calls, "" when it is no MCP
+// call.
+type gatewayAsk struct {
+	role, tail string
+	op         logical.Operation
+	tool       string
+}
+
+func (a gatewayAsk) shortURL() string { return "gw/gateway" + a.tail }
+func (a gatewayAsk) roleURL() string  { return "gw/role/" + a.role + "/gateway" + a.tail }
+
+func gatewayAsks() []gatewayAsk {
+	var out []gatewayAsk
+	for _, role := range []string{"reader", "writer"} {
+		for _, tail := range []string{"", "/a", "/a/b", "/secret/x", "/pub/x", "/role/reader/gateway/a", "/gateway/a"} {
+			for _, op := range []logical.Operation{logical.ReadOperation, logical.UpdateOperation} {
+				out = append(out, gatewayAsk{role: role, tail: tail, op: op})
+			}
+			for _, tool := range []string{"get", "delete"} {
+				out = append(out, gatewayAsk{role: role, tail: tail, op: logical.UpdateOperation, tool: tool})
+			}
+		}
+	}
+	return out
+}
+
+// randomGatewayPattern is a stanza's path, mostly one that means something on the
+// mount gw/.
+func randomGatewayPattern(rng *rand.Rand) string {
+	patterns := []string{
+		// Short.
+		"gw/gateway*", "gw/gateway/*", "gw/gateway/a*", "gw/gateway/a/b", "gw/gateway/secret/*", "gw/gateway/+/x",
+		"gw/gateway/+/b", "+/gateway/*", "gw/gateway", "gw/gateway/pub/*", "gw/gateway/role/+/gateway/*",
+		// Role.
+		"gw/role/+/gateway*", "gw/role/+/gateway/*", "gw/role/reader/gateway*", "gw/role/writer/gateway/a*",
+		"gw/role/+/gateway/secret/*", "gw/role/+/gateway/+/x", "gw/role/reader/gateway/a/b", "+/role/+/gateway*",
+		"gw/role/*", "gw/role*", "gw/role/+/gateway", "gw/role/+/gateway/pub/*",
+		// Either, or both.
+		"gw/+/+/gateway/*", "gw/r*", "gw/+/reader/gateway*", "gw/+/*", "*", "gw/*", "g*", "+/*",
+	}
+	if rng.Intn(5) > 0 {
+		return patterns[rng.Intn(len(patterns))]
+	}
+	words := []string{"gw", "+", "role", "reader", "writer", "gateway", "a", "b", "secret", "x", "pub"}
+	for {
+		segs := make([]string, 1+rng.Intn(6))
+		for i := range segs {
+			segs[i] = words[rng.Intn(len(words))]
+		}
+		p := strings.Join(segs, "/") + []string{"", "", "*", "/*"}[rng.Intn(4)]
+		if !strings.Contains(p, "+*") {
+			return p
+		}
+	}
+}
+
+func randomGatewayCondition(rng *rand.Rand) string {
+	conditions := []string{
+		"agent.role == 'reader'",
+		"agent.role != 'reader'",
+		"request.operation == 'read'",
+		"request.path.contains('/gateway/secret/')",
+		"request.path.startsWith('gw/role/')",
+		"request.path.startsWith('gw/gateway/')",
+		"!request.path.startsWith('gw/gateway/pub/')",
+		"request.path.startsWith('gw/role/reader/gateway/a')",
+		"request.path.endsWith('/x')",
+		// A role named without the word.
+		"request.path.contains('/reader/gateway/a')",
+		"request.path.matches('^gw/[^/]+/reader/gateway/secret')",
+		"request.path.endsWith('reader/gateway/a/b')",
+	}
+	return conditions[rng.Intn(len(conditions))]
+}
+
+// randomGatewayPolicies is one to three capability policies and up to two MCP
+// ones. written tells which this version stored; one it is asked to write in the
+// role form is drawn again.
+func randomGatewayPolicies(t *testing.T, rng *rand.Rand, written func() bool) (policies []*Policy, text string) {
+	draw := func(name string, typ PolicyType, body func() string) {
+		w := written()
+		for {
+			rules := body()
+			parse := ParseCBPPolicy
+			if typ == PolicyTypeMCP {
+				parse = ParseMCPPolicy
+			}
+			p, err := parse(namespace.RootNamespace, rules)
+			require.NoError(t, err, rules)
+			p.Name = name
+			if w {
+				if p.markShortForm(); !p.shortForm {
+					continue
+				}
+			}
+			p.finalize()
+			policies = append(policies, p)
+			text += fmt.Sprintf("# %s, written %v\n%s", name, w, rules)
+			return
+		}
+	}
+	capabilities := []string{`"read"`, `"update"`, `"read", "update"`, `"read", "update", "create"`}
+	for n := range 1 + rng.Intn(3) {
+		draw(fmt.Sprintf("cbp-%d", n), PolicyTypeCBP, func() string {
+			var b strings.Builder
+			for range 1 + rng.Intn(5) {
+				c := capabilities[rng.Intn(len(capabilities))]
+				if rng.Intn(4) == 0 {
+					c = `"deny"`
+				}
+				fmt.Fprintf(&b, "path %q {\n  capabilities = [%s]\n", randomGatewayPattern(rng), c)
+				if rng.Intn(10) < 3 {
+					fmt.Fprintf(&b, "  condition = %q\n", randomGatewayCondition(rng))
+				}
+				b.WriteString("}\n")
+			}
+			return b.String()
+		})
+	}
+	tools := []string{
+		`allowed = ["*"]`, `allowed = ["get"]`, `allowed = ["get", "delete"]`,
+		"allowed = [\"*\"]\n    denied = [\"delete\"]", `denied = ["delete"]`, `denied = ["get"]`,
+	}
+	for n := range rng.Intn(3) {
+		draw(fmt.Sprintf("mcp-%d", n), PolicyTypeMCP, func() string {
+			var b strings.Builder
+			for range 1 + rng.Intn(3) {
+				list := tools[rng.Intn(len(tools))]
+				fmt.Fprintf(&b, "path %q {\n", randomGatewayPattern(rng))
+				if strings.HasPrefix(list, "allowed") {
+					b.WriteString("  methods {\n    allowed = [\"tools/call\"]\n  }\n")
+				}
+				fmt.Fprintf(&b, "  tools {\n    %s\n  }\n", list)
+				if strings.HasPrefix(list, "allowed") && rng.Intn(5) == 0 {
+					fmt.Fprintf(&b, "  condition = %q\n", randomGatewayCondition(rng))
+				}
+				b.WriteString("}\n")
+			}
+			return b.String()
+		})
+	}
+	return policies, text
+}
+
+// refusedByDeny names the policy whose deny stanza or denied list refused, "" when
+// none did.
+func refusedByDeny(r *CBPResults) string {
+	if r.DenyingPolicy != "" {
+		return r.DenyingPolicy
+	}
+	if d := r.MCPDecision; d != nil && d.Decision == "deny" && strings.HasPrefix(d.RuleType, "denied_") {
+		return d.PolicyName
+	}
+	return ""
+}
+
+// decisionText is a decision as the audit sees it. allowedBy lists the policies
+// an allow came from, the capability's and the MCP contract's.
+func decisionText(r *CBPResults) (text string, allowedBy []string) {
+	for _, g := range r.GrantingPolicies {
+		allowedBy = append(allowedBy, g.Name)
+	}
+	text = fmt.Sprint(r.Allowed, r.RootPrivs, r.DenyingPolicy)
+	if d := r.MCPDecision; d != nil {
+		text += fmt.Sprint(" mcp ", d.Decision, d.RuleType, d.PolicyName)
+		if d.Decision == "allow" && d.PolicyName != "" {
+			allowedBy = append(allowedBy, d.PolicyName)
+		}
+	}
+	if c := r.Condition; c != nil {
+		text += fmt.Sprint(" condition ", c.Decision, c.Expression, c.Inputs)
+	}
+	return text + fmt.Sprint(allowedBy), allowedBy
+}
+
+// On random policies, what the evaluation decides against what it decided when
+// it judged a request on its path as sent.
+//
+// "Today" is that evaluation, on the two URLs of a request; "after" is this one,
+// which must decide them alike. A policy is "written" when this version stored
+// it, "stored" when an earlier one did.
+func TestAllowOperation_AgainstThePathAsSent(t *testing.T) {
+	descriptors := map[string]*logical.MCPRequestDescriptor{}
+	for _, tool := range []string{"get", "delete"} {
+		req := buildE2ERequest(t, `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"`+tool+`"},"id":1}`)
+		runExtract(req, &mcpMockBackend{enforce: true, cap: 1 << 20})
+		require.NotNil(t, req.MCPDescriptor)
+		descriptors[tool] = req.MCPDescriptor
+	}
+	ctx := testContext()
+
+	for _, kind := range []struct {
+		name    string
+		written func(*rand.Rand) bool
+	}{
+		{"stored", func(*rand.Rand) bool { return false }},
+		{"written", func(*rand.Rand) bool { return true }},
+		{"mixed", func(rng *rand.Rand) bool { return rng.Intn(2) == 0 }},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewSource(20261225))
+			// How often each outcome the properties speak of came up.
+			var onePath, twoPaths, onRolePath, nowAllowed, nowDenied, nowNotGranted int
+			for range 2500 {
+				policies, text := randomGatewayPolicies(t, rng, func() bool { return kind.written(rng) })
+				written := map[string]bool{}
+				for _, p := range policies {
+					written[p.Name] = p.shortForm
+				}
+				fromWritten := func(names []string) bool {
+					return slices.ContainsFunc(names, func(n string) bool { return written[n] })
+				}
+				cbp, err := NewCBP(ctx, policies)
+				require.NoError(t, err)
+
+				for _, a := range gatewayAsks() {
+					request := func(url string, roleRoute bool) *logical.Request {
+						req := gatewayRequest(t, a.op, url, a.role, roleRoute)
+						if a.tool != "" {
+							req.MCPDescriptor = descriptors[a.tool]
+						}
+						return req
+					}
+					te := &logical.TokenEntry{RoleName: a.role}
+					todayShort := cbp.allowOperationAsSent(ctx, request(a.shortURL(), true), te, true)
+					todayRole := cbp.allowOperationAsSent(ctx, request(a.roleURL(), true), te, true)
+					afterShort := cbp.AllowOperation(ctx, request(a.shortURL(), true), te, false)
+					afterRole := cbp.AllowOperation(ctx, request(a.roleURL(), true), te, false)
+					noRoute := cbp.AllowOperation(ctx, request(a.shortURL(), false), te, false)
+
+					fail := func(why string) {
+						t.Helper()
+						t.Fatalf("%s\n%+v\ntoday, short URL: %+v\ntoday, role URL:  %+v\nafter, short URL: %+v\nafter, role URL:  %+v\nno role route:    %+v\n%s",
+							why, a, *todayShort, *todayRole, *afterShort, *afterRole, *noRoute, text)
+					}
+					today, _ := decisionText(todayShort)
+					short, allowedBy := decisionText(afterShort)
+					role, _ := decisionText(afterRole)
+					routeless, _ := decisionText(noRoute)
+
+					if short != role || afterShort.RoleForm != afterRole.RoleForm {
+						fail("the two URLs decide differently")
+					}
+					if routeless != today || noRoute.RoleForm {
+						fail("on a mount that routes no role path, the decision is not today's")
+					}
+					if !cbp.rolePaths {
+						onePath++
+						if short != today || afterShort.RoleForm {
+							fail("judged on one path, the decision is not today's on the short URL")
+						}
+						// Nothing asks about the role path, so nothing written
+						// for it may be lost. A written condition that excepts
+						// a short path from a deny does except it on the role
+						// URL.
+						if denier := refusedByDeny(todayRole); denier != "" && afterRole.Allowed {
+							excepts := todayRole.Condition != nil && strings.HasPrefix(todayRole.Condition.Expression, "!")
+							if !written[denier] || !excepts {
+								fail("judged on one path, a deny that refuses the role URL today does not")
+							}
+						}
+						continue
+					}
+					twoPaths++
+
+					if afterShort.Allowed && !todayShort.Allowed && !todayRole.Allowed {
+						fail("allowed, where today refuses both URLs")
+					}
+					if afterShort.Allowed && afterShort.RoleForm {
+						onRolePath++
+						if fromWritten(allowedBy) {
+							fail("a written policy granted on the role path")
+						}
+					}
+					for _, before := range []*CBPResults{todayShort, todayRole} {
+						_, grantedBefore := decisionText(before)
+						switch {
+						case refusedByDeny(before) != "" && afterShort.Allowed:
+							fail("a deny that refuses today does not")
+						case before.Allowed == afterShort.Allowed:
+						case afterShort.Allowed:
+							nowAllowed++
+						case refusedByDeny(afterShort) != "":
+							nowDenied++
+						case before == todayRole && fromWritten(grantedBefore):
+							nowNotGranted++
+						default:
+							fail("refused, where today allows it, by no deny and with no written policy")
+						}
+					}
+				}
+			}
+			assert.NotZero(t, onePath)
+			assert.NotZero(t, twoPaths)
+			assert.NotZero(t, nowAllowed)
+			assert.NotZero(t, nowDenied)
+			assert.Equal(t, kind.name == "written", onRolePath == 0, "allowed on the role path: %d", onRolePath)
+			assert.Equal(t, kind.name == "stored", nowNotGranted == 0, "no longer granted by a written policy: %d", nowNotGranted)
+			t.Logf("one path %d, two %d; on the role path %d; now allowed %d, now denied %d, now not granted %d", onePath, twoPaths, onRolePath, nowAllowed, nowDenied, nowNotGranted)
+		})
+	}
+}
+
+func BenchmarkAllowOperation_GatewayPaths(b *testing.B) {
+	const all = `capabilities = ["create", "read", "update", "delete", "patch"]`
+	const tail = "gateway/repos/acme/widgets/contents/README.md"
+	const short = `
+path "gw/gateway/*" { ` + all + ` }
+path "gw/gateway/repos/acme/secret/*" { capabilities = ["deny"] }`
+	const pair = `
+path "gw/role/+/gateway*" { ` + all + ` }
+path "gw/gateway/*" { ` + all + ` }
+path "gw/role/+/gateway/repos/acme/secret/*" { capabilities = ["deny"] }`
+	const condition = `
+path "gw/*" { ` + all + ` }
+path "gw/*" {
+  capabilities = ["deny"]
+  condition    = "request.path.contains('/gateway/repos/acme/secret/')"
+}`
+	te := &logical.TokenEntry{RoleName: "reader"}
+	for _, set := range []struct {
+		name, rules string
+		written     bool
+	}{
+		{"short/written", short, true},
+		{"both/stored", pair, false},
+		{"wide condition/written", condition, true},
+		{"wide condition/stored", condition, false},
+	} {
+		p := testParsePolicy(b, set.rules)
+		p.Name = "p"
+		if set.written {
+			p.markShortForm()
+		}
+		p.finalize()
+		cbp, err := NewCBP(testContext(), []*Policy{p})
+		require.NoError(b, err)
+		for url, path := range map[string]string{"short URL": "gw/" + tail, "role URL": "gw/role/reader/" + tail} {
+			req := gatewayRequest(b, logical.ReadOperation, path, "reader", true)
+			b.Run(set.name+"/"+url+"/as sent", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					cbp.allowOperationAsSent(testContext(), req, te, true)
+				}
+			})
+			b.Run(set.name+"/"+url, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					cbp.allowOperation(testContext(), req, te, false, true)
+				}
+			})
+		}
+	}
 }

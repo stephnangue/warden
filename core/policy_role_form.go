@@ -408,8 +408,11 @@ func continuesName(s string, at int) bool {
 type roleSpelling uint8
 
 const (
+	// roleSpellingUnread is a policy no parser read. It counts as
+	// roleSpellingAlways.
+	roleSpellingUnread roleSpelling = iota
 	// roleSpellingNever can't.
-	roleSpellingNever roleSpelling = iota
+	roleSpellingNever
 	// roleSpellingWide can, only through a trailing "*" at or before the role
 	// segment, so it matches the same request's <mount>/gateway path too: "*",
 	// "github/*", "git*".
@@ -510,6 +513,99 @@ func (p *Policy) noteRoleForm(path string, pc *PathRules, cond *compiledConditio
 		}
 	}
 	p.roleSpelling = max(p.roleSpelling, spelling)
+}
+
+// markShortForm marks p as written for <mount>/gateway paths, before p is
+// published. It leaves p unmarked when one of its paths or conditions is in the
+// role form (one that only may be does not count), or when no parser read it.
+func (p *Policy) markShortForm() {
+	p.shortForm = p.roleSpelling != roleSpellingUnread
+	for i := range p.roleForm {
+		if p.roleForm[i].pattern.form == pathFormRole {
+			p.shortForm = false
+		}
+	}
+}
+
+// needsRolePath reports whether a gateway request under p must be judged on its
+// role path too. It must when a stanza of p can match one, except when p is
+// marked shortForm and only its wide stanzas can: those match the request's
+// <mount>/gateway path as well.
+func (p *Policy) needsRolePath() bool {
+	switch p.roleSpelling {
+	case roleSpellingNever:
+		return false
+	case roleSpellingWide:
+		return !p.shortForm
+	default:
+		return true
+	}
+}
+
+// onRolePath returns what the stanzas merged into this compiled entry grant on a
+// role path: what those of policies not marked shortForm bring, nil when none
+// does. A stanza of a marked policy still takes part in choosing which entry
+// decides, so nothing broader stands in for it. It allocates only for an entry
+// that mixes the two.
+func (p *CBPPermissions) onRolePath() *CBPPermissions {
+	ownerGrants := !p.owner.shortForm
+	grants := 0
+	for i := range p.extra {
+		if !p.extra[i].policy.shortForm {
+			grants++
+		}
+	}
+	switch {
+	case ownerGrants && grants == len(p.extra):
+		return p
+	case !ownerGrants && grants == 0:
+		return nil
+	}
+
+	e := *p
+	if !ownerGrants {
+		e.ownerCaps = 0
+	}
+	e.CapabilitiesBitmap, e.unconditionalCaps = e.ownerCaps, 0
+	if e.Condition == nil {
+		e.unconditionalCaps = e.ownerCaps
+	}
+	e.extra = make([]grantRef, 0, grants)
+	for _, g := range p.extra {
+		if g.policy.shortForm {
+			continue
+		}
+		e.extra = append(e.extra, g)
+		e.CapabilitiesBitmap |= g.caps
+		if g.cond == nil {
+			e.unconditionalCaps |= g.caps
+		}
+	}
+	return &e
+}
+
+// rulesOnRolePath is onRolePath for the rule-sets of the MCP entry that decides
+// a role path. sets is not written.
+func rulesOnRolePath(sets []*CBPMCPRules) []*CBPMCPRules {
+	allow := 0
+	for _, m := range sets {
+		if !m.shortForm {
+			allow++
+		}
+	}
+	switch allow {
+	case len(sets):
+		return sets
+	case 0:
+		return nil
+	}
+	out := make([]*CBPMCPRules, 0, allow)
+	for _, m := range sets {
+		if !m.shortForm {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // roleFormNotice says what is deprecated and what is not: operators know the

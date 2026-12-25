@@ -540,7 +540,9 @@ func mcpDescriptorPopulated(req *logical.Request) bool {
 // Every returned decision passes through sanitizeMCPDecision so
 // adversary-controlled bytes don't leak into audit or response
 // rendering.
-func decideMCP(sets, denies []*CBPMCPRules, req *logical.Request, te *logical.TokenEntry, now time.Time, nsPath string) *logical.MCPDecision {
+//
+// path is what request.path reads in a rule-set's condition.
+func decideMCP(sets, denies []*CBPMCPRules, req *logical.Request, path string, te *logical.TokenEntry, now time.Time, nsPath string) *logical.MCPDecision {
 	if len(sets) == 0 && len(denies) == 0 {
 		return nil
 	}
@@ -576,7 +578,7 @@ func decideMCP(sets, denies []*CBPMCPRules, req *logical.Request, te *logical.To
 			d = hd
 			break
 		}
-		d = evaluateMCPDescriptor(sets, denies, desc, req, te, now, nsPath)
+		d = evaluateMCPDescriptor(sets, denies, desc, req, path, te, now, nsPath)
 		if d == nil {
 			// Defence in depth: evaluateMCPDescriptor returns nil
 			// only for empty sets (handled above) or for a non-nil
@@ -607,7 +609,7 @@ func decideMCP(sets, denies []*CBPMCPRules, req *logical.Request, te *logical.To
 // descriptor carries no calls. The caller in AllowOperation handles
 // structural failures (nil descriptor, ParseErr non-nil) before
 // invoking this function.
-func evaluateMCPDescriptor(sets, denies []*CBPMCPRules, desc *logical.MCPRequestDescriptor, req *logical.Request, te *logical.TokenEntry, now time.Time, nsPath string) *logical.MCPDecision {
+func evaluateMCPDescriptor(sets, denies []*CBPMCPRules, desc *logical.MCPRequestDescriptor, req *logical.Request, path string, te *logical.TokenEntry, now time.Time, nsPath string) *logical.MCPDecision {
 	if len(sets) == 0 && len(denies) == 0 {
 		return nil
 	}
@@ -621,7 +623,7 @@ func evaluateMCPDescriptor(sets, denies []*CBPMCPRules, desc *logical.MCPRequest
 	var act *celActivation
 	if reqF, agtF, usrF, callF, found := mcpConditionFields(sets); found {
 		act = newCELActivation(
-			celRequestInputFromRequest(req, nsPath), reqF,
+			celRequestInputFromRequest(req, path, nsPath), reqF,
 			celAgentInput(req, te, now), agtF,
 			celUserInputFromRequest(req, now), usrF,
 			now, nil)

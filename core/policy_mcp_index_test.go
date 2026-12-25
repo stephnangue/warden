@@ -103,12 +103,22 @@ path "mcp/mixed" {
 }
 `)
 	assert.Nil(t, cbp.mcpRulesForPath("mcp/deny-only"))
-	assert.Len(t, cbp.mcpDeniesForPath("mcp/deny-only"), 1)
+	assert.Len(t, cbp.mcpDeniesForPath("mcp/deny-only", ""), 1)
 
 	assert.Len(t, cbp.mcpRulesForPath("mcp/mixed"), 1)
-	assert.Len(t, cbp.mcpDeniesForPath("mcp/mixed"), 1)
+	assert.Len(t, cbp.mcpDeniesForPath("mcp/mixed", ""), 1)
 
-	assert.Nil(t, cbp.mcpDeniesForPath("mcp/other"), "no allocation for a path no rule reaches")
+	assert.Nil(t, cbp.mcpDeniesForPath("mcp/other", ""), "no allocation for a path no rule reaches")
+
+	// A second path is asked too, and one stanza reaching both answers once.
+	assert.Len(t, cbp.mcpDeniesForPath("mcp/other", "mcp/mixed"), 1)
+	assert.Len(t, cbp.mcpDeniesForPath("mcp/deny-only", "mcp/mixed"), 2)
+	wide := mustMCPIndex(t, `
+path "*" {
+  tools { denied = ["delete_*"] }
+}
+`)
+	assert.Len(t, wide.mcpDeniesForPath("mcp/a", "mcp/b"), 1)
 }
 
 func TestMCPIndex_DenyRuleSegmentWildcard(t *testing.T) {
@@ -117,8 +127,8 @@ path "mcp/role/+/gateway*" {
   tools { denied = ["delete_*"] }
 }
 `)
-	assert.Len(t, cbp.mcpDeniesForPath("mcp/role/analyst/gateway/call"), 1)
-	assert.Nil(t, cbp.mcpDeniesForPath("mcp/role/analyst/other/call"))
+	assert.Len(t, cbp.mcpDeniesForPath("mcp/role/analyst/gateway/call", ""), 1)
+	assert.Nil(t, cbp.mcpDeniesForPath("mcp/role/analyst/other/call", ""))
 }
 
 func TestMCPIndex_SegmentWildcard(t *testing.T) {
