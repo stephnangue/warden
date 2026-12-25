@@ -8,7 +8,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/provider/sdk/httpproxy"
 )
@@ -36,7 +35,8 @@ func blockQuickActions(state map[string]any) bool {
 //
 // It reads req.Data, which core filled from the URL and from a JSON or urlencoded
 // body. checkQuickActionPart covers a multipart body. On the paths that take a
-// note or a description, a body neither of them reads is refused.
+// note or a description, a body neither of them reads is refused. What GitLab
+// stores as it is (storesContent) is not checked.
 func refuseQuickActions(req *logical.Request, api string, state map[string]any) (int, error) {
 	if !blockQuickActions(state) {
 		return 0, nil
@@ -47,14 +47,17 @@ func refuseQuickActions(req *logical.Request, api string, state map[string]any) 
 	default:
 		return 0, nil
 	}
-	rest, ok := strings.CutPrefix(api, "/api/v4/")
-	if !ok {
+	if !strings.HasPrefix(api, "/api/v4/") {
+		return 0, nil
+	}
+	path, escaped := forwardedPath(req, api, state)
+	if storesContent(path, escaped) {
 		return 0, nil
 	}
 	if carriesQuickAction(req.Data, false) {
 		return http.StatusBadRequest, errQuickAction
 	}
-	if r.ContentLength == 0 || !takesQuickActions(req, api, rest, state) {
+	if r.ContentLength == 0 || !takesQuickActions(path, escaped) {
 		return 0, nil
 	}
 	if len(r.Header["Content-Encoding"]) != 0 {
@@ -87,27 +90,34 @@ func checkQuickActionPart(part httpproxy.FormPart) (int, error) {
 	return 0, nil
 }
 
+// storesContent reports whether a REST path is under a project's packages or its
+// Terraform states. GitLab stores what it receives there and runs no quick action
+// in it, so a package's description, or an attribute of a state, is any text.
+//
+// Only the slashes GitLab receives tell projects/team%2Fpackages/issues, which is
+// checked, from projects/team/packages, so path is the forwardedPath.
+func storesContent(path string, escaped bool) bool {
+	rest, ok := strings.CutPrefix(path, "/api/v4/projects/")
+	if !ok {
+		return false
+	}
+	switch pathSegment(rest, 1, escaped) {
+	case "packages", "terraform":
+		return true
+	}
+	return false
+}
+
 // takesQuickActions reports whether a REST path is one whose note or description
 // GitLab reads quick actions from: an issue, a merge request, an epic, a work
-// item, a snippet, a commit, or a comment on one. The path of a package or of a
-// repository file is the client's to name, so it is never one. rest is api after
-// /api/v4/.
-func takesQuickActions(req *logical.Request, api, rest string, state map[string]any) bool {
-	// Only the slashes GitLab receives tell projects/team%2Fproject/issues from
-	// projects/team/issues, so the segments are those of the path as forwarded.
-	path, escaped := rest, false
-	if u := req.HTTPRequest.URL; u.RawPath != "" && preserveEscapedPath(state) {
-		if tail, ok := framework.EscapedTail(u, api); ok {
-			path, escaped = strings.TrimPrefix(tail, "/api/v4/"), true
-		}
-	}
+// item, a snippet, a commit, or a comment on one. The path of a repository file
+// is the client's to name, so it is never one. path is the forwardedPath.
+func takesQuickActions(path string, escaped bool) bool {
+	path = strings.TrimPrefix(path, "/api/v4/")
 	first := pathSegment(path, 0, escaped)
 	n := 0
 	if first == "projects" || first == "groups" {
-		switch pathSegment(path, 2, escaped) {
-		case "packages":
-			return false
-		case "repository":
+		if pathSegment(path, 2, escaped) == "repository" {
 			resource, _, _ := strings.Cut(pathSegment(path, 3, escaped), ".")
 			return resource == "commits"
 		}

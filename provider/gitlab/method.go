@@ -54,6 +54,11 @@ func refuseMethodField(req *logical.Request) (int, error) {
 func checkForm(req *logical.Request, form *httpproxy.Form, state map[string]any) (int, error) {
 	post := req.HTTPRequest.Method == http.MethodPost
 	quickActions := blockQuickActions(state)
+	if quickActions {
+		// A PyPI upload sends the package's description as a part.
+		api, _ := httpproxy.PathAfterGateway(req.HTTPRequest.URL.Path)
+		quickActions = !storesContent(forwardedPath(req, api, state))
+	}
 	for _, part := range form.Parts {
 		if post && isMethodFieldName(part.Name) {
 			return http.StatusBadRequest, errMethodField

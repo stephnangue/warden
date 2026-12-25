@@ -82,7 +82,10 @@ func TestRefuseRequest_QuickActions(t *testing.T) {
 		assert.Equal(t, status != 0, err != nil)
 		return status
 	}
-	on := map[string]any{stateBlockQuickActions: true}
+	on := map[string]any{stateBlockQuickActions: true, statePreserveEscapedPath: true}
+	tfState := map[string]any{"resources": []any{map[string]any{"instances": []any{
+		map[string]any{"attributes": map[string]any{"description": "/healthz returns ok"}},
+	}}}}
 
 	for _, tc := range []struct {
 		name, method, api string
@@ -103,6 +106,13 @@ func TestRefuseRequest_QuickActions(t *testing.T) {
 		{"a title", "PUT", mr, map[string]any{"title": "/merge"}, 0},
 		{"a file's content", "POST", "projects/1/repository/files/run.sh", map[string]any{"content": "/merge"}, 0},
 		{"GET", "GET", notes, map[string]any{"body": "/merge"}, 0},
+
+		{"a Terraform state", "POST", "projects/1/terraform/state/prod", tfState, 0},
+		{"a Terraform state, project by its path", "POST", "projects/team%2Fproject/terraform/state/prod", tfState, 0},
+		{"an npm package", "PUT", "projects/1/packages/npm/@team%2Fname", map[string]any{"description": "/name does this"}, 0},
+		{"a project path that ends in packages", "POST", "projects/team%2Fpackages/issues", map[string]any{"description": "/close"}, 400},
+		{"a project path that ends in terraform", "POST", "projects/team%2Fterraform/issues", map[string]any{"description": "/close"}, 400},
+		{"packages further on", "POST", "projects/1/issues/packages/terraform", map[string]any{"body": "/close"}, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.status, refuse(tc.method, tc.api, tc.data, on))
@@ -144,6 +154,7 @@ func TestRefuseRequest_QuickActionsUnreadBody(t *testing.T) {
 		{"a work item", "POST", "projects/1/-/work_items", plain, "", "x", 415},
 
 		{"a package", "PUT", "projects/1/packages/generic/notes/1.0/comments", bytes, "", "x", 0},
+		{"a Terraform state named notes", "POST", "projects/1/terraform/state/notes", bytes, "", "x", 0},
 		{"a repository file", "POST", "projects/1/repository/files/notes", plain, "", "x", 0},
 		{"a project named issues", "PUT", "projects/issues", plain, "", "x", 0},
 		{"a project path that ends like the route", "POST", "projects/team%2Fissues/variables", plain, "", "x", 0},
@@ -189,6 +200,29 @@ func TestCheckForm_QuickActions(t *testing.T) {
 				assert.Equal(t, 0, status, "off by default")
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+// TestCheckForm_QuickActionsStoredContent: a PyPI upload is a form with the
+// package's description as a text part, which GitLab only stores.
+func TestCheckForm_QuickActionsStoredContent(t *testing.T) {
+	on := map[string]any{stateBlockQuickActions: true, statePreserveEscapedPath: true}
+	for _, tc := range []struct {
+		name, api, field string
+		status           int
+	}{
+		{"a PyPI package", "projects/1/packages/pypi", "description", 0},
+		{"a PyPI package, project by its path", "projects/team%2Fproject/packages/pypi", "description", 0},
+		{"a project path that ends in packages", "projects/team%2Fpackages/issues", "description", 400},
+		{"a _method field", "projects/1/packages/pypi", "_method", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &logical.Request{HTTPRequest: httptest.NewRequest("POST", "/v1/gitlab/role/r/gateway/api/v4/"+tc.api, nil)}
+			form := &httpproxy.Form{Parts: []httpproxy.FormPart{{Name: tc.field, Content: []byte("/healthz returns ok")}}}
+			status, err := Spec.CheckForm(req, form, on)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
 		})
 	}
 }

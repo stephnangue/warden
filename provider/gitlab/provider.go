@@ -129,7 +129,7 @@ var Spec = &httpproxy.ProviderSpec{
 		},
 		stateBlockQuickActions: {
 			Type:        framework.TypeBool,
-			Description: "Refuse a REST write whose body, description or note has a line that starts with a GitLab quick action, such as /merge (default false). REST only: limit GraphQL with a policy on request.data.query; Git push options are not checked",
+			Description: "Refuse a REST write whose body, description or note has a line that starts with a GitLab quick action, such as /merge (default false). A project's packages and Terraform states are not checked. REST only: limit GraphQL with a policy on request.data.query; Git push options are not checked",
 		},
 	},
 	OnConfigRead: func(state map[string]any) map[string]any {
@@ -362,8 +362,9 @@ Configuration:
     gitlab_address)
 - block_quick_actions: Refuse a REST write whose body, description or
     note has a line that starts with a GitLab quick action, such as
-    /merge or /approve (default: false). REST only: limit GraphQL with
-    a policy on request.data.query; Git push options are not checked
+    /merge or /approve (default: false). A project's packages and
+    Terraform states are not checked. REST only: limit GraphQL with a
+    policy on request.data.query; Git push options are not checked
 - git_max_body_size: Cap on Git request bodies in bytes
     (default: 2 GiB, range: 1 MiB to 10 GiB)
 - max_body_size: Cap on REST request bodies (default: 10MB, max: 100MB).
