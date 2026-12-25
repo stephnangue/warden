@@ -39,7 +39,7 @@ higher-privilege role only for the one call that genuinely needs it. Nothing
 accumulates; each call is judged on its own terms.
 
 The check reaches past the path into the content of the request. A policy can gate
-an operation on its [parameters](/identity/policies/#fine-grained-access) and on
+an operation on its [parameters](/identity/policies/capability/#fine-grained-access) and on
 request context — source IP, time of day, day of week, and the caller's own
 [verified attributes](#authorize-on-whose-behalf-it-acts) — before any credential
 is minted. For [MCP](/concepts/mcp/) traffic it goes all the way inside the tool
@@ -88,7 +88,7 @@ baked into the rule — one policy stays correct for every identity that shares 
 with nothing to maintain per person. The attribute that decided each call lands in
 the [audit log](/concepts/audit/), so a grant or a denial is explainable down to
 *why*. (The condition reads
-[`agent.metadata.<name>`](/identity/policies/#fine-grained-access).)
+[`agent.metadata.<name>`](/identity/policies/capability/#fine-grained-access).)
 
 ## Benefits
 
@@ -114,12 +114,12 @@ with the exact tool that was blocked.
 
 ## See Also
 
-- [Policies](/identity/policies/) — capabilities, conditions, parameter
-  constraints, and the MCP policy grammar.
+- [Policies](/identity/policies/) — the policy types, how they combine, and how
+  paths match.
 - [Roles](/identity/roles/) — how a request selects a role, and how groups grant
   it per request.
-- [Model Context Protocol](/concepts/mcp/) — authorizing individual tool calls
-  by name and argument.
+- [MCP policies](/identity/policies/mcp/) — authorizing individual tool calls by
+  name and argument.
 - [Agent governance](/use-cases/agent-governance/) — where every allow and deny is
   recorded, with the agent and the team that answers for it.
 - [Credential brokering](/use-cases/credential-brokering/) — the credential Warden

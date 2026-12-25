@@ -423,7 +423,7 @@ path "mcp/role/+/gateway*" {
 
 Grant a skill by its folder, `skill://<name>/*`, rather than its `SKILL.md` alone. An
 `Mcp-Name` header that disagrees with the body is a `header_mismatch` on every method that
-names something. See [MCP](/concepts/mcp/).
+names something. See [MCP policies](/identity/policies/mcp/#skills).
 
 ## 7. gcp and azure forward only to `allowed_host_suffixes`; azure refuses Graph `$batch`
 

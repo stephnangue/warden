@@ -413,8 +413,8 @@ security boundary) and Warden's MCP policy (governance at the gateway).
 An MCP policy is **body-authoritative** and **deny-by-default** — Warden
 strict-parses the JSON-RPC body and a block grants only what it allow-lists
 (`initialize`, `ping`, `notifications/*` and `server/discover` stay exempt for the handshake and discovery). See
-[Body-Authoritative Authorization](/concepts/mcp/#body-authoritative-authorization)
-for the full semantics and [Denial reasons](/concepts/mcp/#denial-reasons) for the
+[Body-Authoritative Authorization](/identity/policies/mcp/#body-authoritative-authorization)
+for the full semantics and [Denial reasons](/identity/policies/mcp/#denial-reasons) for the
 `rule_type` values recorded on each decision.
 
 GitHub-flavored examples:

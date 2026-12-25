@@ -382,8 +382,8 @@ prompt names, and selected tool arguments.
 An MCP policy is **body-authoritative** and **deny-by-default** — Warden
 strict-parses the JSON-RPC body and a block grants only what it allow-lists
 (`initialize`, `ping`, `notifications/*` and `server/discover` stay exempt for the handshake and discovery). See
-[Body-Authoritative Authorization](/concepts/mcp/#body-authoritative-authorization)
-for the full semantics and [Denial reasons](/concepts/mcp/#denial-reasons) for the
+[Body-Authoritative Authorization](/identity/policies/mcp/#body-authoritative-authorization)
+for the full semantics and [Denial reasons](/identity/policies/mcp/#denial-reasons) for the
 `rule_type` values recorded on each decision.
 
 All examples below use `capabilities = ["create", "read", "delete"]` — the three
@@ -434,7 +434,7 @@ EOF
 An open-then-subtract shape — allow every method and tool, then blocklist the
 dangerous ones. Under deny-by-default the `["*"]` allow-lists are required; the
 `denied` list carves exceptions out of them. It is
-[final](/concepts/mcp/#several-mcp-policies): no other policy on the role can allow what it
+[final](/identity/policies/mcp/#several-mcp-policies): no other policy on the role can allow what it
 names.
 
 ```bash

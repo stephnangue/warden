@@ -232,8 +232,19 @@ export default defineConfig({
                     { slug: 'identity/built-in-roles' },
                   ],
                 },
-                { slug: 'identity/policies' },
-                { slug: 'identity/cel-conditions' },
+                {
+                  // What every type shares, then a page per policy type: a new
+                  // type needs a line here. cel-conditions keeps its URL under
+                  // identity/.
+                  label: 'Policies',
+                  collapsed: true,
+                  items: [
+                    { slug: 'identity/policies' },
+                    { slug: 'identity/policies/capability' },
+                    { slug: 'identity/policies/mcp' },
+                    { slug: 'identity/cel-conditions' },
+                  ],
+                },
                 { slug: 'identity/human-operators' },
               ],
             },

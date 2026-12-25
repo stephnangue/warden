@@ -96,7 +96,7 @@ credential do.
 ## Keep MCP roles small
 
 For an MCP provider, the role also decides what the agent sees. Warden
-[removes from `tools/list`](/concepts/mcp/#filtering-list-responses) every tool the
+[removes from `tools/list`](/identity/policies/mcp/#filtering-list-responses) every tool the
 role's policies don't allow. A small role therefore gives the agent a short list to
 choose from, and takes less of its context window.
 
@@ -355,5 +355,5 @@ Before you grant a role, check that:
 - [Roles](/identity/roles/): the fields, how a request selects a role, and the refusals
 - [Groups](/identity/groups/): who gets which role
 - [CEL conditions](/identity/cel-conditions/): limits on the values of a request
-- [MCP](/concepts/mcp/): tool rules and conditions in full
+- [MCP policies](/identity/policies/mcp/): tool rules and conditions in full
 - [One role per task](/tutorials/access/mcp-role-assertion/): a hands-on tutorial with an agent that holds three roles

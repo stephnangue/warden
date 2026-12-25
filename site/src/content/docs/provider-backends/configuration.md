@@ -41,7 +41,7 @@ and ITSM providers, `gws`, `msgraph`, `vault`, `kubernetes` — read a request's
 [condition](/identity/cel-conditions/) can gate on its fields as `request.data.<field>`.
 The [`rest`](/provider-backends/rest/#request-bodies-and-policy) provider does so when its
 `parse_request_body` setting is on. The `mcp` providers parse the JSON-RPC call instead, for
-[MCP policy](/concepts/mcp/); the cloud providers (`aws`, `azure`, `gcp`, …) do not parse
+[MCP policy](/identity/policies/mcp/); the cloud providers (`aws`, `azure`, `gcp`, …) do not parse
 bodies.
 
 | Body | What policy sees |
@@ -54,7 +54,7 @@ Media types are matched case-insensitively, and a body is read only up to the mo
 `max_body_size`. Because an unread body has no fields, write body conditions to fail
 closed — `has(request.data.amount) && request.data.amount <= 100` — never with a default
 such as `orValue(0)`, which lets a relabelled body through. A
-[`deny`](/identity/policies/#deny) is the other way round: leave `has()` out.
+[`deny`](/identity/policies/capability/#deny) is the other way round: leave `has()` out.
 
 Warden refuses with `400` a request that the upstream could read differently from policy:
 
