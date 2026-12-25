@@ -32,6 +32,10 @@ Examples:
   Delete a policy:
 
     $ warden policy delete my-policy
+
+  List the policy paths written in the deprecated role form:
+
+    $ warden policy check
 `,
 }
 
@@ -40,4 +44,5 @@ func init() {
 	PoliciesCmd.AddCommand(ReadCmd)
 	PoliciesCmd.AddCommand(ListCmd)
 	PoliciesCmd.AddCommand(DeleteCmd)
+	PoliciesCmd.AddCommand(CheckCmd)
 }

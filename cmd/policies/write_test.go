@@ -3,12 +3,16 @@ package policies
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -118,4 +122,183 @@ func TestRead_PrintsWarnings(t *testing.T) {
 	var out map[string]any
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &out), stdout.String())
 	assert.Equal(t, []any{"deprecated", "write this"}, out["warnings"])
+}
+
+// checkServer serves policies, by type and name, as sys/policies does, records
+// the requests, and makes the client use it. A policy whose body is "gone" is
+// listed and not found.
+func checkServer(t *testing.T, policies map[string]map[string]string) *[]string {
+	t.Helper()
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		pType, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/sys/policies/"), "/")
+		if name == "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"keys": slices.Sorted(maps.Keys(policies[pType]))}})
+			return
+		}
+		body := policies[pType][name]
+		if body == "gone" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errors":["policy not found"]}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"name": name, "policy": body}})
+	}))
+	t.Cleanup(srv.Close)
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	client.SetMaxRetries(0)
+	helpers.SetTestClient(client)
+	t.Cleanup(func() { helpers.SetTestClient(nil) })
+	return &requests
+}
+
+// runCheckJSON runs the check with flags and files, and returns its records.
+func runCheckJSON(t *testing.T, args ...string) ([]map[string]any, error) {
+	t.Helper()
+	stdout := &bytes.Buffer{}
+	helpers.SetOutputFormat("json")
+	helpers.SetOutputWriter(stdout)
+	cmd := &cobra.Command{Use: "check", RunE: runCheck, SilenceUsage: true, SilenceErrors: true}
+	addTypeFlag(cmd)
+	cmd.SetArgs(args)
+	t.Cleanup(func() {
+		helpers.SetOutputFormat("")
+		helpers.ResetWriters()
+		policyType = api.PolicyTypeCBP
+	})
+	err := cmd.Execute()
+	var items []map[string]any
+	if stdout.Len() > 0 {
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &items), stdout.String())
+	}
+	return items, err
+}
+
+const (
+	roleFormCBP  = `path "github/role/release-bot/gateway*" { capabilities = ["read"] }`
+	shortFormCBP = `path "github/gateway*" { capabilities = ["read"] }`
+	roleFormMCP  = "path \"bank/role/+/gateway*\" {\n  tools { allowed = [\"x\"] }\n}\n"
+)
+
+// With no file the check reads every policy of both types, only reads, and
+// fails as invalid input when one holds the role form.
+func TestCheck_Server(t *testing.T) {
+	requests := checkServer(t, map[string]map[string]string{
+		"cbp": {"a-short": shortFormCBP, "b-role": roleFormCBP, "c-gone": "gone"},
+		"mcp": {"tools": roleFormMCP},
+	})
+
+	items, err := runCheckJSON(t)
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+	assert.EqualError(t, err, "found 2 paths or conditions in the role form, in 2 policies: invalid input")
+	require.Len(t, items, 2)
+	assert.Equal(t, map[string]any{
+		"policy": "b-role", "type": "cbp", "path": "github/role/release-bot/gateway*", "found": "role_form", "deprecated": true,
+		"write": "github/gateway*", "role": "release-bot",
+		"message": `path "github/role/release-bot/gateway*": write path "github/gateway*" in a policy only role release-bot carries, or with condition = "agent.role == 'release-bot'"`,
+	}, items[0])
+	assert.Equal(t, map[string]any{
+		"policy": "tools", "type": "mcp", "path": "bank/role/+/gateway*", "found": "role_form", "deprecated": true,
+		"write": "bank/gateway*", "message": `path "bank/role/+/gateway*": write path "bank/gateway*"`,
+	}, items[1])
+	for _, r := range *requests {
+		assert.True(t, strings.HasPrefix(r, "GET ") || strings.HasPrefix(r, "LIST "), r)
+	}
+
+	// -type narrows it to one type.
+	*requests = nil
+	items, err = runCheckJSON(t, "--type", "mcp")
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+	require.Len(t, items, 1)
+	assert.Equal(t, "tools", items[0]["policy"])
+	for _, r := range *requests {
+		assert.Contains(t, r, "/policies/mcp")
+	}
+}
+
+// Nothing to rewrite is no error, and an empty list.
+func TestCheck_NothingFound(t *testing.T) {
+	checkServer(t, map[string]map[string]string{"cbp": {"a": shortFormCBP}})
+	items, err := runCheckJSON(t)
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{}, items)
+
+	// What is only to be read again is listed, and is no error either.
+	checkServer(t, map[string]map[string]string{"cbp": {"a": `path "github/+/+/gateway/*" { capabilities = ["read"] }`}})
+	items, err = runCheckJSON(t)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "unclear", items[0]["found"])
+	assert.Equal(t, false, items[0]["deprecated"])
+}
+
+// With files the check calls no server, and -type says what they hold.
+func TestCheck_Files(t *testing.T) {
+	requests := checkServer(t, nil)
+	dir := t.TempDir()
+	file := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+		return path
+	}
+	short, role, tools, bad := file("short.hcl", shortFormCBP), file("role.hcl", roleFormCBP), file("tools.hcl", roleFormMCP), file("bad.hcl", "path {")
+
+	items, err := runCheckJSON(t, short)
+	require.NoError(t, err)
+	assert.Empty(t, items)
+
+	items, err = runCheckJSON(t, short, role)
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+	require.Len(t, items, 1)
+	assert.Equal(t, role, items[0]["policy"])
+
+	items, err = runCheckJSON(t, "--type", "mcp", tools)
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+	require.Len(t, items, 1)
+	assert.Equal(t, "mcp", items[0]["type"])
+
+	// One that can't be parsed is listed, and the others still are.
+	items, err = runCheckJSON(t, bad, role)
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+	assert.EqualError(t, err, "found 1 path or condition in the role form, in 1 policy, and 1 policy that can't be parsed: invalid input")
+	require.Len(t, items, 2)
+	assert.Equal(t, "not_parsed", items[0]["found"])
+	assert.Equal(t, "role_form", items[1]["found"])
+
+	_, err = runCheckJSON(t, filepath.Join(dir, "missing.hcl"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = runCheckJSON(t, "--type", "acl", short)
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+
+	assert.Empty(t, *requests)
+}
+
+// The table form: one block per policy with something to say, then what is
+// deprecated and what is not.
+func TestCheck_Table(t *testing.T) {
+	check := func(name, body string) checkedPolicy {
+		return checkPolicy(policyText{name: name, policyType: "cbp", body: body})
+	}
+	out := &bytes.Buffer{}
+	bad := check("c", "path {")
+	require.Error(t, bad.err)
+	printChecked(out, []checkedPolicy{check("a", shortFormCBP), check("b", `path "github/role/+/gateway*" { capabilities = ["read"] }`), bad})
+	assert.Equal(t, `b (cbp)
+  path "github/role/+/gateway*": write path "github/gateway*"
+
+c (cbp)
+  can't be parsed: `+bad.err.Error()+`
+
+Note: the policy path <mount>/role/<role>/gateway/... is deprecated and stops working in v0.25.0; write <mount>/gateway/... instead. The URL /v1/<mount>/role/<role>/gateway/... is not deprecated
+Rewrite only once every node runs v0.24.0 or later: on an earlier version <mount>/gateway/... does not cover the URL with a role
+`, out.String())
+
+	out.Reset()
+	printChecked(out, []checkedPolicy{check("a", shortFormCBP), check("b", shortFormCBP)})
+	assert.Equal(t, "Nothing to rewrite in 2 policies\n", out.String())
 }
