@@ -835,6 +835,323 @@ func TestHandleRequest_GatewayPath_FirstGatewaySegment(t *testing.T) {
 	}
 }
 
+// stored puts a capability policy into storage as the version before left it, and
+// grants a role of the same name that carries it.
+func (e *routedGatewayEnv) stored(name, rules string) {
+	e.t.Helper()
+	putRawPolicy(e.t, e.c, e.ns, name, PolicyTypeCBP, rules)
+	grantRole(e.t, e.c, e.ctx, testGrant{Role: name, Policies: []string{name}, Spec: "spec", Mount: "auth/jwt/"})
+}
+
+// written writes a capability policy, and grants a role of the same name that
+// carries it.
+func (e *routedGatewayEnv) written(name, rules string) {
+	e.t.Helper()
+	p, err := ParseCBPPolicy(e.ns, rules)
+	require.NoError(e.t, err)
+	p.Name, p.Type = name, PolicyTypeCBP
+	require.NoError(e.t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
+	grantRole(e.t, e.c, e.ctx, testGrant{Role: name, Policies: []string{name}, Spec: "spec", Mount: "auth/jwt/"})
+}
+
+// onRolePath reports whether a request carrying the policy is judged on its role
+// path too, as the store hands the policy out.
+func (e *routedGatewayEnv) onRolePath(name string) bool {
+	e.t.Helper()
+	cbp, err := e.c.policyStore.CBP(e.ctx, map[string][]string{e.ns.ID: {name}})
+	require.NoError(e.t, err)
+	return cbp.rolePaths
+}
+
+// ask sends a request with the env's JWT, and role in X-Warden-Role unless it is
+// "". It reports whether g's handler got it, and what was audited; a request that
+// does not get there is refused with 403.
+func (e *routedGatewayEnv) ask(g *routedGateway, method, target, role string) (bool, *audit.LogEntry) {
+	e.t.Helper()
+	h := map[string]string{"Authorization": "Bearer " + e.jwt}
+	if role != "" {
+		h["X-Warden-Role"] = role
+	}
+	return e.askWith(g, method, target, h)
+}
+
+func (e *routedGatewayEnv) askWith(g *routedGateway, method, target string, headers map[string]string) (bool, *audit.LogEntry) {
+	e.t.Helper()
+	g.reached, e.audit.requests = 0, nil
+	_, resp, _ := e.send(method, target, headers)
+	require.NotNil(e.t, resp)
+	if g.reached == 0 {
+		assert.Equal(e.t, http.StatusForbidden, resp.StatusCode, "%s %s", method, target)
+	}
+	// An implicit login, when the request causes one, is audited before it.
+	require.NotEmpty(e.t, e.audit.requests, "%s %s", method, target)
+	return g.reached == 1, e.audit.requests[len(e.audit.requests)-1]
+}
+
+// A deny refuses a gateway request whatever names its role, in the form it was
+// written in and under a policy of either version; what it does not cover is
+// forwarded.
+func TestHandleRequest_GatewayPolicy_DenyOnEveryRoleSource(t *testing.T) {
+	const all = `{ capabilities = ["create", "read", "update"] }`
+	const deny = `{ capabilities = ["deny"] }`
+	for _, tc := range []struct {
+		name, rules string
+		written     bool
+		onRolePath  bool
+	}{
+		{"stored, a deny on the role path", `
+path "+/gateway*" ` + all + `
+path "+/role/+/gateway*" ` + all + `
+path "+/role/+/gateway/repos/acme/secret/*" ` + deny, false, true},
+		{"stored, a deny on the short path", `
+path "+/gateway*" ` + all + `
+path "+/role/+/gateway*" ` + all + `
+path "+/gateway/repos/acme/secret/*" ` + deny, false, true},
+		{"stored, a deny that names the role", `
+path "+/gateway*" ` + all + `
+path "+/role/deploy/gateway/repos/acme/secret/*" ` + deny, false, true},
+		{"stored, a conditional deny under a grant on the role path", `
+path "+/role/+/gateway*" ` + all + `
+path "+/gateway/repos/acme/secret/*" {
+  capabilities = ["deny"]
+  condition    = "agent.role == 'deploy'"
+}`, false, true},
+		{"stored, the short form", `
+path "+/gateway*" ` + all + `
+path "+/gateway/repos/acme/secret/*" ` + deny, false, false},
+		{"written, the short form", `
+path "+/gateway*" ` + all + `
+path "+/gateway/repos/acme/secret/*" ` + deny, true, false},
+		{"written, a condition on a wide deny", `
+path "gw*" ` + all + `
+path "gw*" {
+  capabilities = ["deny"]
+  condition    = "request.path.contains('/gateway/repos/acme/secret/')"
+}`, true, false},
+		{"written, a condition that names the role", `
+path "gw*" ` + all + `
+path "*" {
+  capabilities = ["deny"]
+  condition    = "request.path.contains('/deploy/gateway/repos/acme/secret/')"
+}`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRoutedGatewayEnv(t, "")
+			if tc.written {
+				e.written("deploy", tc.rules)
+			} else {
+				e.stored("deploy", tc.rules)
+			}
+
+			plain := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+			byDefault := e.gateway(e.ns, "gwd/", newRoutedGateway(t, e.c, true))
+			byDefault.SetTransparentConfig(&framework.TransparentConfig{AutoAuthPath: "auth/jwt/", DefaultAuthRole: "deploy"})
+			basic := newRoutedGateway(t, e.c, true)
+			basic.roleOf = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
+			basic.TokenExtractor = func(r *http.Request, _ bool) (string, string) { _, jwt, _ := r.BasicAuth(); return jwt, "" }
+			e.gateway(e.ns, "gwb/", basic)
+
+			bearer := map[string]string{"Authorization": "Bearer " + e.jwt}
+			header := map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Role": "deploy"}
+			provider := map[string]string{"Authorization": "Bearer " + e.jwt, "X-Warden-Role": "deploy", "X-Warden-Provider": "gw"}
+			git := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("deploy:"+e.jwt))}
+
+			// Asked again once the policy is read back from storage.
+			for _, from := range []string{"cache", "storage"} {
+				if from == "storage" {
+					e.c.policyStore.tokenPoliciesLRU.Purge()
+				}
+				assert.Equal(t, tc.onRolePath, e.onRolePath("deploy"), from)
+				for _, source := range []struct {
+					name    string
+					g       *routedGateway
+					prefix  string
+					headers map[string]string
+				}{
+					{"the URL", plain, "gw/role/deploy/gateway/", bearer},
+					{"X-Warden-Role", plain, "gw/gateway/", header},
+					{"X-Warden-Role over the URL's", plain, "gw/role/other/gateway/", header},
+					{"X-Warden-Provider", plain, "", provider},
+					{"default_role", byDefault, "gwd/gateway/", bearer},
+					{"the URL, over default_role", byDefault, "gwd/role/deploy/gateway/", bearer},
+					{"the Basic username", basic, "gwb/gateway/", git},
+				} {
+					for _, method := range []string{http.MethodGet, http.MethodPost} {
+						at := from + ", " + source.name + ", " + method
+						reached, entry := e.askWith(source.g, method, source.prefix+"repos/acme/secret/x", source.headers)
+						assert.False(t, reached, at)
+						require.NotNil(t, entry.Auth, at)
+						require.NotNil(t, entry.Auth.PolicyResults, at)
+						assert.Equal(t, "deploy", entry.Auth.PolicyResults.DenyingPolicy, at)
+
+						reached, _ = e.askWith(source.g, method, source.prefix+"repos/acme/widgets/x", source.headers)
+						assert.True(t, reached, at)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A policy stored in the role form keeps granting, now on the short URL too and
+// under the role granted alone. Written again in the short form, it is judged on
+// the short path only.
+func TestHandleRequest_GatewayPolicy_StoredRoleForm(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	g := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+	const rules = `
+path "gw/role/+/gateway*" { capabilities = ["read"] }
+path "gw/role/writer/gateway" { capabilities = ["read", "update"] }
+path "gw/role/writer/gateway/releases*" { capabilities = ["read", "update"] }`
+	e.stored("old", rules)
+	grantRole(t, e.c, e.ctx, testGrant{Role: "writer", Policies: []string{"old"}, Spec: "spec", Mount: "auth/jwt/"})
+	require.True(t, e.onRolePath("old"))
+
+	for _, tc := range []struct {
+		method, target, role string
+		want                 bool
+	}{
+		{http.MethodGet, "gw/role/old/gateway/x", "", true},
+		{http.MethodGet, "gw/gateway/x", "old", true},
+		{http.MethodPost, "gw/role/writer/gateway/releases", "", true},
+		{http.MethodPost, "gw/gateway/releases", "writer", true},
+		{http.MethodPost, "gw/role/old/gateway/releases", "", false},
+		{http.MethodPost, "gw/gateway/releases", "old", false},
+		// The URL's role is not the one granted.
+		{http.MethodPost, "gw/role/writer/gateway/releases", "old", false},
+		{http.MethodPost, "gw/role/old/gateway/releases", "writer", true},
+		// Nor is it with no API path, where the header doesn't rewrite the URL.
+		{http.MethodPost, "gw/role/writer/gateway", "old", false},
+		{http.MethodPost, "gw/role/old/gateway", "writer", true},
+	} {
+		reached, _ := e.ask(g, tc.method, tc.target, tc.role)
+		assert.Equal(t, tc.want, reached, "%s %s as %q", tc.method, tc.target, tc.role)
+	}
+
+	p, err := ParseCBPPolicy(e.ns, `path "gw/gateway*" { capabilities = ["read"] }`)
+	require.NoError(t, err)
+	p.Name, p.Type = "old", PolicyTypeCBP
+	require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
+	assert.False(t, e.onRolePath("old"))
+	for target, role := range map[string]string{"gw/role/old/gateway/x": "", "gw/gateway/x": "old"} {
+		reached, _ := e.ask(g, http.MethodGet, target, role)
+		assert.True(t, reached, target)
+	}
+}
+
+// A stanza that takes in both forms decides as it did under a stored policy, and
+// on the short path alone once the policy is written again: there the narrower
+// stanza beside it wins, whatever the URL.
+func TestHandleRequest_GatewayPolicy_WideStanza(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	g := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+	const rules = `
+path "gw/*" { capabilities = ["read", "update"] }
+path "gw/gateway/repos/*" { capabilities = ["read"] }`
+	e.stored("stored", rules)
+	e.written("written", rules)
+	for role, want := range map[string]bool{"stored": true, "written": false} {
+		assert.Equal(t, want, e.onRolePath(role), role)
+		for target, header := range map[string]string{"gw/role/" + role + "/gateway/repos/x": "", "gw/gateway/repos/x": role} {
+			reached, _ := e.ask(g, http.MethodPost, target, header)
+			assert.Equal(t, want, reached, "POST %s", target)
+			reached, _ = e.ask(g, http.MethodGet, target, header)
+			assert.True(t, reached, "GET %s", target)
+		}
+	}
+}
+
+// On a mount that routes no role path, a stanza for role paths decides nothing.
+func TestHandleRequest_GatewayPolicy_NoRoleRoute(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	g := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, false))
+	e.stored("shared", `
+path "gw/gateway*" { capabilities = ["read"] }
+path "+/role/+/gateway*" { capabilities = ["read", "update"] }
+path "+/role/+/gateway/x" { capabilities = ["deny"] }`)
+	reached, _ := e.ask(g, http.MethodGet, "gw/gateway/x", "shared")
+	assert.True(t, reached)
+	reached, _ = e.ask(g, http.MethodPost, "gw/gateway/x", "shared")
+	assert.False(t, reached)
+}
+
+// In a child namespace, on a mount of two segments, for a write too, which moves
+// the mount point of the request. On a mount named after the gateway, a stanza's
+// text can't tell the mount's segment from the gateway's: its requests are
+// judged on both paths whatever the policy looks to need.
+func TestHandleRequest_GatewayPolicy_NestedMountInNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		mount, deny string
+		onRolePath  bool
+	}{
+		{"gw/prod/", `path "gw/prod/role/+/gateway/secret/*" { capabilities = ["deny"] }`, true},
+		{"gw/gateway-prod/", `path "gw/gateway*" {
+  capabilities = ["deny"]
+  condition    = "request.path.contains('/role/deploy/gateway/secret/')"
+}`, false},
+	} {
+		mount := tc.mount
+		t.Run(mount, func(t *testing.T) {
+			e := newRoutedGatewayEnv(t, "team-a/")
+			g := e.gateway(e.ns, mount, newRoutedGateway(t, e.c, true))
+			e.stored("deploy", `
+path "`+mount+`gateway*" { capabilities = ["read", "update"] }
+`+tc.deny)
+			assert.Equal(t, tc.onRolePath, e.onRolePath("deploy"))
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				for _, url := range []string{"gateway/", "role/deploy/gateway/"} {
+					reached, entry := e.ask(g, method, "team-a/"+mount+url+"secret/x", "deploy")
+					assert.False(t, reached, "%s %s", method, url)
+					assert.Equal(t, "deploy", entry.Auth.PolicyResults.DenyingPolicy)
+					reached, _ = e.ask(g, method, "team-a/"+mount+url+"pub/x", "deploy")
+					assert.True(t, reached, "%s %s", method, url)
+				}
+			}
+		})
+	}
+}
+
+// A condition reads the path its stanza is judged on, and that is the path the
+// audit shows it was given. The entry's own path stays the one sent.
+func TestHandleRequest_GatewayPolicy_ConditionPath(t *testing.T) {
+	e := newRoutedGatewayEnv(t, "")
+	g := e.gateway(e.ns, "gw/", newRoutedGateway(t, e.c, true))
+	e.stored("deploy", `
+path "gw/role/+/gateway/repos/*" {
+  capabilities = ["read"]
+  condition    = "request.path.startsWith('gw/role/deploy/gateway/repos/')"
+}
+path "gw/gateway/short/*" {
+  capabilities = ["read"]
+  condition    = "request.path.startsWith('gw/gateway/short/')"
+}
+path "gw/*" {
+  capabilities = ["deny"]
+  condition    = "request.path.startsWith('gw/role/deploy/gateway/repos/admin/')"
+}
+path "gw/*" {
+  capabilities = ["deny"]
+  condition    = "request.path.contains('/gateway/repos/secret/')"
+}`)
+	for _, tc := range []struct {
+		api, input string
+		want       bool
+	}{
+		{"repos/x", "gw/role/deploy/gateway/repos/x", true},
+		{"short/x", "gw/gateway/short/x", true},
+		{"repos/admin/x", "gw/role/deploy/gateway/repos/admin/x", false},
+		{"repos/secret/x", "gw/gateway/repos/secret/x", false},
+	} {
+		for _, url := range []string{"gateway/", "role/deploy/gateway/"} {
+			reached, entry := e.ask(g, http.MethodGet, "gw/"+url+tc.api, "deploy")
+			assert.Equal(t, tc.want, reached, "%s%s", url, tc.api)
+			assert.Equal(t, url+tc.api, entry.Request.Path)
+			require.NotNil(t, entry.Auth.PolicyResults.Condition, "%s%s", url, tc.api)
+			assert.Equal(t, tc.input, entry.Auth.PolicyResults.Condition.Inputs["request.path"], "%s%s", url, tc.api)
+		}
+	}
+}
+
 // TestApplyRoleHeader covers the role-segment rewrite used in path-routing
 // mode when X-Warden-Role is set.
 func TestApplyRoleHeader(t *testing.T) {

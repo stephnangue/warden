@@ -455,6 +455,19 @@ path "pre/*" { capabilities = ["read"] }
 	// shapes cost a path outside them nothing.
 	builtins, err := c.policyStore.appendDefaultPolicies(ctx, nil)
 	require.NoError(t, err)
+
+	// A gateway request under a policy in the short form: the result, and on a
+	// role URL the short path it is judged on.
+	short := shortFormPolicy(t, "short", PolicyTypeCBP, `path "gw/gateway/*" { capabilities = ["read"] }`)
+	gateway, err := NewCBP(ctx, append([]*Policy{short}, builtins...))
+	require.NoError(t, err)
+	assert.False(t, gateway.rolePaths, "the built-ins have no stanza for a role path")
+	for path, want := range map[string]float64{"gw/gateway/repos/acme/x": 1, "gw/role/reader/gateway/repos/acme/x": 2} {
+		req := gatewayRequest(t, logical.ReadOperation, path, "reader", true)
+		require.True(t, gateway.AllowOperation(ctx, req, nil, false).Allowed, path)
+		assert.Equal(t, want, testing.AllocsPerRun(200, func() { gateway.AllowOperation(ctx, req, nil, false) }), "AllowOperation on %s", path)
+	}
+
 	withBuiltins, err := NewCBP(ctx, append([]*Policy{prefixOnly}, builtins...))
 	require.NoError(t, err)
 	req := &logical.Request{Operation: logical.ReadOperation, Path: "pre/foo/bar"}
@@ -548,6 +561,8 @@ func TestBuiltins_NoRoleForm(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, p.roleForm, r.role.Name)
 		assert.NotEqual(t, roleSpellingAlways, p.roleSpelling, r.role.Name)
+		assert.True(t, p.shortForm, r.role.Name)
+		assert.False(t, p.needsRolePath(), r.role.Name)
 	}
 }
 

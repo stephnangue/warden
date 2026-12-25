@@ -882,7 +882,7 @@ func TestCBP_RequestNamespace(t *testing.T) {
 	now := time.Now()
 
 	// Token minted in team-a/ acting in team-a/ -> allow.
-	ok, res, _ := evaluatePathConditions([]*compiledCondition{cond}, req, te, now, "team-a/")
+	ok, res, _ := evaluatePathConditions([]*compiledCondition{cond}, req, req.Path, te, now, "team-a/")
 	assert.True(t, ok)
 	require.NotNil(t, res)
 	assert.Equal(t, "allow", res.Decision)
@@ -890,7 +890,7 @@ func TestCBP_RequestNamespace(t *testing.T) {
 	assert.Equal(t, "team-a/", res.Inputs["agent.namespace"])
 
 	// Same token acting in child namespace team-a/team-b/ -> deny.
-	ok, res, _ = evaluatePathConditions([]*compiledCondition{cond}, req, te, now, "team-a/team-b/")
+	ok, res, _ = evaluatePathConditions([]*compiledCondition{cond}, req, req.Path, te, now, "team-a/team-b/")
 	assert.False(t, ok)
 	require.NotNil(t, res)
 	assert.Equal(t, "deny", res.Decision)
@@ -914,13 +914,13 @@ request.path.startsWith("sys/x/")`)
 	req := &logical.Request{Operation: logical.ReadOperation, Path: "sys/x/y"}
 	now := time.Now()
 	for _, cond := range []*compiledCondition{once, many} {
-		ok, res, _ := evaluatePathConditions([]*compiledCondition{cond}, req, nil, now, "")
+		ok, res, _ := evaluatePathConditions([]*compiledCondition{cond}, req, req.Path, nil, now, "")
 		require.True(t, ok)
 		assert.Equal(t, "sys/x/y", res.Inputs["request.path"])
 	}
 	allocs := func(cond *compiledCondition) float64 {
 		return testing.AllocsPerRun(200, func() {
-			evaluatePathConditions([]*compiledCondition{cond}, req, nil, now, "")
+			evaluatePathConditions([]*compiledCondition{cond}, req, req.Path, nil, now, "")
 		})
 	}
 	assert.Equal(t, allocs(once), allocs(many))

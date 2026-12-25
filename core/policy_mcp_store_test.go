@@ -232,6 +232,61 @@ func TestPolicyStore_CarriesRoleForm(t *testing.T) {
 			assert.Equal(t, roleSpellingAlways, got.roleSpelling, got.Name)
 			require.Len(t, got.roleForm, 1, got.Name)
 			assert.Equal(t, "github/gateway*", got.roleForm[0].pattern.short, got.Name)
+			assert.False(t, got.shortForm, got.Name)
 		}
+	}
+}
+
+// A policy this version writes is marked as written for short paths, and still
+// is once read back from storage, with every MCP rule-set it brings. One stored
+// by an earlier version is not, until it is written again; one in the role form
+// never is.
+func TestPolicyStore_MarksShortForm(t *testing.T) {
+	ctx := testContext()
+	for _, tc := range []struct {
+		policyType PolicyType
+		body       func(path string) string
+	}{
+		{PolicyTypeCBP, func(path string) string { return `path "` + path + `" { capabilities = ["read"] }` }},
+		{PolicyTypeMCP, func(path string) string { return testMCPBody(path, "x") }},
+	} {
+		t.Run(tc.policyType.String(), func(t *testing.T) {
+			core := createTestCore(t)
+			ps := core.policyStore
+			write := func(name, path string) {
+				p, err := parsePolicyForType(namespace.RootNamespace, tc.body(path), tc.policyType)
+				require.NoError(t, err)
+				p.Name, p.Type = name, tc.policyType
+				require.NoError(t, ps.SetPolicy(ctx, p, nil))
+			}
+			check := func(name string, want bool) {
+				t.Helper()
+				for _, from := range []string{"cache", "storage"} {
+					if from == "storage" {
+						ps.tokenPoliciesLRU.Purge()
+					}
+					got, err := ps.GetPolicy(ctx, name, tc.policyType)
+					require.NoError(t, err)
+					require.NotNil(t, got)
+					assert.Equal(t, want, got.shortForm, "%s, from %s", name, from)
+					for _, pc := range got.Paths {
+						for _, m := range pc.Permissions.MCP {
+							assert.Equal(t, want, m.shortForm, "%s, from %s", name, from)
+						}
+					}
+				}
+			}
+			for _, path := range []string{"github/gateway*", "github/*"} {
+				write("written", path)
+				check("written", true)
+			}
+			write("role-form", "github/role/+/gateway*")
+			check("role-form", false)
+
+			putRawPolicy(t, core, namespace.RootNamespace, "stored", tc.policyType, tc.body("github/*"))
+			check("stored", false)
+			write("stored", "github/*")
+			check("stored", true)
+		})
 	}
 }

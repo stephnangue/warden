@@ -949,13 +949,15 @@ func mcpCELEnv() (*cel.Env, error) {
 // nsPath is the request's target namespace (namespace.FromContext at eval),
 // exposed as request.namespace — distinct from agent.namespace (where the token
 // was minted). It is not derivable from mount_point, which concatenates the
-// namespace prefix with the mount path.
-func celRequestInputFromRequest(req *logical.Request, nsPath string) celRequestInput {
+// namespace prefix with the mount path. path is what request.path reads: the
+// path being judged, which for a gateway request is not always req.Path (see
+// policyPaths).
+func celRequestInputFromRequest(req *logical.Request, path, nsPath string) celRequestInput {
 	if req == nil {
 		return celRequestInput{Namespace: nsPath}
 	}
 	return celRequestInput{
-		Path:          req.Path,
+		Path:          path,
 		Operation:     string(req.Operation),
 		ClientIP:      req.ClientIP,
 		MountPoint:    req.MountPoint,
@@ -1060,8 +1062,9 @@ func celErrorKind(err error) string {
 // capability with OR semantics: the gate passes if any condition is true, and
 // the third result is that condition. An empty list is unconditional.
 // Evaluation is fail-closed — an erroring condition denies, and if no condition
-// passes the deciding result is recorded for audit (Sanitized).
-func evaluatePathConditions(conds []*compiledCondition, req *logical.Request, te *logical.TokenEntry, now time.Time, nsPath string) (bool, *logical.ConditionResult, *compiledCondition) {
+// passes the deciding result is recorded for audit (Sanitized). path is what
+// request.path reads.
+func evaluatePathConditions(conds []*compiledCondition, req *logical.Request, path string, te *logical.TokenEntry, now time.Time, nsPath string) (bool, *logical.ConditionResult, *compiledCondition) {
 	if len(conds) == 0 {
 		return true, nil, nil
 	}
@@ -1075,7 +1078,7 @@ func evaluatePathConditions(conds []*compiledCondition, req *logical.Request, te
 	}
 	usr := celUserInputFromRequest(req, now)
 	act := newCELActivation(
-		celRequestInputFromRequest(req, nsPath), reqF,
+		celRequestInputFromRequest(req, path, nsPath), reqF,
 		celAgentInput(req, te, now), agtF,
 		usr, usrF,
 		now, nil)
@@ -1115,11 +1118,12 @@ func evaluatePathConditions(conds []*compiledCondition, req *logical.Request, te
 // evaluateDenyCondition reports whether a conditional deny fires, and the
 // result to audit when it does. A true condition fires it, and so does an
 // erroring one: the rule could not be shown not to apply. A false condition
-// leaves the request to the rest of the policy and records nothing.
-func evaluateDenyCondition(c *compiledCondition, req *logical.Request, te *logical.TokenEntry, now time.Time, nsPath string) (bool, *logical.ConditionResult) {
+// leaves the request to the rest of the policy and records nothing. path is
+// what request.path reads.
+func evaluateDenyCondition(c *compiledCondition, req *logical.Request, path string, te *logical.TokenEntry, now time.Time, nsPath string) (bool, *logical.ConditionResult) {
 	usr := celUserInputFromRequest(req, now)
 	act := newCELActivation(
-		celRequestInputFromRequest(req, nsPath), c.ReqFields,
+		celRequestInputFromRequest(req, path, nsPath), c.ReqFields,
 		celAgentInput(req, te, now), c.AgtFields,
 		usr, c.UsrFields,
 		now, nil)
