@@ -255,6 +255,10 @@ func doHTTP(method, rawURL string, headers map[string]string, body string, timeo
 		Timeout:   timeout,
 		Transport: &http.Transport{TLSClientConfig: tlsConfig},
 	}
+	// The client is used once: a connection it keeps open is never used again
+	// nor closed. A test that sends hundreds of requests can then exhaust the
+	// open files of what it talks to, such as a port forwarder.
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -886,6 +890,7 @@ func doLBHTTP(method, rawURL string, headers map[string]string, body string, cli
 		Timeout:   30 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: tlsConfig},
 	}
+	defer client.CloseIdleConnections() // as doHTTP does
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -999,6 +1004,7 @@ func doMTLSHTTP(method, rawURL string, headers map[string]string, body string, c
 		Timeout:   30 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: tlsConfig},
 	}
+	defer client.CloseIdleConnections() // as doHTTP does
 
 	resp, err := client.Do(req)
 	if err != nil {
