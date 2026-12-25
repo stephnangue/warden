@@ -1,5 +1,7 @@
 ---
 title: "Roles"
+sidebar:
+  label: Overview
 ---
 
 A **role** is what a caller acts as on one request. It names what the caller may
@@ -74,6 +76,9 @@ letter, digit or `_`. Names starting `warden-` are reserved for the
 [built-in operator roles](/identity/built-in-roles/).
 
 ## Creating a role
+
+This section shows the commands. For what to put in one role and when to split it
+in two, see [Designing roles](/identity/roles/design/).
 
 Role writes need `sudo` on `sys/roles`.
 
