@@ -68,6 +68,10 @@ func runRead(cmd *cobra.Command, args []string) error {
 		"data_version": policy.DataVersion,
 		"cas_required": policy.CASRequired,
 	}
+	helpers.PrintWarnings(policy.Warnings)
+	if len(policy.Warnings) > 0 {
+		data["warnings"] = policy.Warnings
+	}
 
 	return helpers.RenderMap(data, func() {
 		fmt.Println(policy.Policy)

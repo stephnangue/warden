@@ -528,6 +528,29 @@ func TestBuiltinPolicyWarnings(t *testing.T) {
 	assert.Contains(t, w[0], "no effect")
 }
 
+// No built-in writes the role form. The built-in policies, attached to every
+// request, can't match a role path at all; a built-in role's body reaches one
+// only where it reaches the short path too.
+func TestBuiltins_NoRoleForm(t *testing.T) {
+	ns := &namespace.Namespace{ID: "ns1", UUID: "ns1", Path: "ns1/"}
+	for _, b := range builtinPolicies {
+		parse := ParseCBPPolicy
+		if b.policyType == PolicyTypeMCP {
+			parse = ParseMCPPolicy
+		}
+		p, err := parse(ns, b.body)
+		require.NoError(t, err)
+		assert.Empty(t, p.roleForm, b.name)
+		assert.Equal(t, roleSpellingNever, p.roleSpelling, b.name)
+	}
+	for i, r := range builtinRoles {
+		p, err := compileBuiltinRole(ns, i)
+		require.NoError(t, err)
+		assert.Empty(t, p.roleForm, r.role.Name)
+		assert.NotEqual(t, roleSpellingAlways, p.roleSpelling, r.role.Name)
+	}
+}
+
 // buildCBPFor fetches te's namespace and compiles its CBP, as
 // fetchCBPAndTokenEntry does for a request granted no built-in role.
 func (c *Core) buildCBPFor(ctx context.Context, te *logical.TokenEntry, withBuiltins bool) (*CBP, error) {

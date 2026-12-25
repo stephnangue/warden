@@ -108,7 +108,7 @@ func TestSys_GetPolicy(t *testing.T) {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data":{"name":"my-policy","policy":"path \"secret/*\" { capabilities = [\"read\"] }","data_version":3,"cas_required":true}}`))
+		w.Write([]byte(`{"data":{"name":"my-policy","policy":"path \"secret/*\" { capabilities = [\"read\"] }","data_version":3,"cas_required":true,"warnings":["deprecated"]}}`))
 	}))
 	defer server.Close()
 
@@ -128,6 +128,9 @@ func TestSys_GetPolicy(t *testing.T) {
 	}
 	if out.DataVersion != 3 || !out.CASRequired {
 		t.Errorf("expected data_version 3 and cas_required, got %d and %v", out.DataVersion, out.CASRequired)
+	}
+	if len(out.Warnings) != 1 || out.Warnings[0] != "deprecated" {
+		t.Errorf("expected the response's warnings, got %q", out.Warnings)
 	}
 }
 

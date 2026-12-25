@@ -333,6 +333,7 @@ func compileCELConditionWithLimits(env *cel.Env, src string, maxCost, sizeBound 
 		AgtFields:  agtF,
 		UsrFields:  usrF,
 		CallFields: callF,
+		Path:       readConditionPath(ast),
 	}, nil
 }
 
@@ -917,6 +918,8 @@ type compiledCondition struct {
 	AgtFields  fieldSet
 	UsrFields  fieldSet
 	CallFields fieldSet
+	// Path is how the expression uses request.path.
+	Path conditionPath
 }
 
 // Package-level envs, built once and reused. The base env compiles path-level

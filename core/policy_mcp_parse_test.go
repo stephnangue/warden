@@ -336,3 +336,36 @@ func TestPathNormalizationParity_RejectsSameBadWildcard(t *testing.T) {
 	require.Error(t, cbpErr)
 	require.Error(t, mcpErr)
 }
+
+// An MCP policy records its paths and conditions in the role form as a CBP
+// policy does. A condition that can't be read is not one: it narrows an allowed
+// list, never a denied one.
+func TestParseMCPPolicy_RoleForm(t *testing.T) {
+	stanza := func(path, cond string) string {
+		return fmt.Sprintf("path %q {\n  tools { allowed = [\"x\"] }\n  condition = %q\n}\n", path, cond)
+	}
+	for _, tc := range []struct {
+		rules      string
+		spelling   roleSpelling
+		paths      int
+		conditions int
+	}{
+		{stanza("mcp/gateway*", "agent.role == 'a'"), roleSpellingNever, 0, 0},
+		{stanza("mcp/*", "size(request.path) > 10"), roleSpellingWide, 0, 0},
+		{stanza("mcp/role/+/gateway*", "true"), roleSpellingAlways, 1, 0},
+		{stanza("mcp/*", "request.path.startsWith('mcp/role/a/')"), roleSpellingAlways, 0, 1},
+		{stanza("mcp/gateway*", "true") + stanza("mcp/role/a/gateway", "request.path == 'mcp/role/a/gateway'"), roleSpellingAlways, 1, 1},
+	} {
+		p := testParseMCPPolicy(t, tc.rules)
+		assert.Equal(t, tc.spelling, p.roleSpelling, tc.rules)
+		paths, conditions := 0, 0
+		for _, f := range p.roleForm {
+			if f.condition {
+				conditions++
+			} else {
+				paths++
+			}
+		}
+		assert.Equal(t, []int{tc.paths, tc.conditions}, []int{paths, conditions}, tc.rules)
+	}
+}

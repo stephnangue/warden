@@ -203,3 +203,35 @@ path "mcp/gateway/*" {
 	require.NoError(t, err)
 	assert.Empty(t, remainingCBP, "CBP policies are still swept, as before")
 }
+
+// What the parser found in the role form comes back from the store, for a
+// policy just written and for one read from storage.
+func TestPolicyStore_CarriesRoleForm(t *testing.T) {
+	core := createTestCore(t)
+	ps := core.policyStore
+	ctx := testContext()
+
+	for _, tc := range []struct {
+		policyType PolicyType
+		body       string
+		parse      func(*namespace.Namespace, string) (*Policy, error)
+	}{
+		{PolicyTypeCBP, `path "github/role/+/gateway*" { capabilities = ["read"] }`, ParseCBPPolicy},
+		{PolicyTypeMCP, testMCPBody("github/role/+/gateway*", "x"), ParseMCPPolicy},
+	} {
+		written, err := tc.parse(namespace.RootNamespace, tc.body)
+		require.NoError(t, err)
+		written.Name = "written-" + tc.policyType.String()
+		require.NoError(t, ps.SetPolicy(ctx, written, nil))
+		putRawPolicy(t, core, namespace.RootNamespace, "stored-"+tc.policyType.String(), tc.policyType, tc.body)
+
+		for _, name := range []string{"written-", "stored-"} {
+			got, err := ps.GetPolicy(ctx, name+tc.policyType.String(), tc.policyType)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, roleSpellingAlways, got.roleSpelling, got.Name)
+			require.Len(t, got.roleForm, 1, got.Name)
+			assert.Equal(t, "github/gateway*", got.roleForm[0].pattern.short, got.Name)
+		}
+	}
+}
