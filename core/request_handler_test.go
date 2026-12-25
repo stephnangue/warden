@@ -890,50 +890,53 @@ func (e *routedGatewayEnv) askWith(g *routedGateway, method, target string, head
 
 // A deny refuses a gateway request whatever names its role, in the form it was
 // written in and under a policy of either version; what it does not cover is
-// forwarded.
+// forwarded. The audit entry says when the role path decided.
 func TestHandleRequest_GatewayPolicy_DenyOnEveryRoleSource(t *testing.T) {
 	const all = `{ capabilities = ["create", "read", "update"] }`
 	const deny = `{ capabilities = ["deny"] }`
+	const byRole = audit.PolicyPathFormRole
 	for _, tc := range []struct {
 		name, rules string
 		written     bool
 		onRolePath  bool
+		// The audited policy_path_form of the refusal and of the allow.
+		denyForm, allowForm string
 	}{
 		{"stored, a deny on the role path", `
 path "+/gateway*" ` + all + `
 path "+/role/+/gateway*" ` + all + `
-path "+/role/+/gateway/repos/acme/secret/*" ` + deny, false, true},
+path "+/role/+/gateway/repos/acme/secret/*" ` + deny, false, true, byRole, ""},
 		{"stored, a deny on the short path", `
 path "+/gateway*" ` + all + `
 path "+/role/+/gateway*" ` + all + `
-path "+/gateway/repos/acme/secret/*" ` + deny, false, true},
+path "+/gateway/repos/acme/secret/*" ` + deny, false, true, "", ""},
 		{"stored, a deny that names the role", `
 path "+/gateway*" ` + all + `
-path "+/role/deploy/gateway/repos/acme/secret/*" ` + deny, false, true},
+path "+/role/deploy/gateway/repos/acme/secret/*" ` + deny, false, true, byRole, ""},
 		{"stored, a conditional deny under a grant on the role path", `
 path "+/role/+/gateway*" ` + all + `
 path "+/gateway/repos/acme/secret/*" {
   capabilities = ["deny"]
   condition    = "agent.role == 'deploy'"
-}`, false, true},
+}`, false, true, "", byRole},
 		{"stored, the short form", `
 path "+/gateway*" ` + all + `
-path "+/gateway/repos/acme/secret/*" ` + deny, false, false},
+path "+/gateway/repos/acme/secret/*" ` + deny, false, false, "", ""},
 		{"written, the short form", `
 path "+/gateway*" ` + all + `
-path "+/gateway/repos/acme/secret/*" ` + deny, true, false},
+path "+/gateway/repos/acme/secret/*" ` + deny, true, false, "", ""},
 		{"written, a condition on a wide deny", `
 path "gw*" ` + all + `
 path "gw*" {
   capabilities = ["deny"]
   condition    = "request.path.contains('/gateway/repos/acme/secret/')"
-}`, true, false},
+}`, true, false, "", ""},
 		{"written, a condition that names the role", `
 path "gw*" ` + all + `
 path "*" {
   capabilities = ["deny"]
   condition    = "request.path.contains('/deploy/gateway/repos/acme/secret/')"
-}`, true, true},
+}`, true, true, byRole, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRoutedGatewayEnv(t, "")
@@ -983,9 +986,12 @@ path "*" {
 						require.NotNil(t, entry.Auth, at)
 						require.NotNil(t, entry.Auth.PolicyResults, at)
 						assert.Equal(t, "deploy", entry.Auth.PolicyResults.DenyingPolicy, at)
+						assert.Equal(t, tc.denyForm, entry.Auth.PolicyResults.PolicyPathForm, at)
 
-						reached, _ = e.askWith(source.g, method, source.prefix+"repos/acme/widgets/x", source.headers)
+						reached, entry = e.askWith(source.g, method, source.prefix+"repos/acme/widgets/x", source.headers)
 						assert.True(t, reached, at)
+						assert.Equal(t, tc.allowForm, entry.Auth.PolicyResults.PolicyPathForm, at)
+						assert.Equal(t, []string{"deploy"}, entry.Auth.PolicyResults.GrantingPolicies, at)
 					}
 				}
 			}

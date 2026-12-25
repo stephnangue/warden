@@ -256,6 +256,9 @@ type ActorRef struct {
 	Issuer string `json:"issuer,omitempty"`
 }
 
+// PolicyPathFormRole is the one value of PolicyResults.PolicyPathForm.
+const PolicyPathFormRole = "role"
+
 // PolicyResults captures which policies granted access
 type PolicyResults struct {
 	Allowed          bool     `json:"allowed"`
@@ -266,6 +269,13 @@ type PolicyResults struct {
 	// Condition records that. With DenyingPolicy set, a Condition that denied
 	// without error means the deny rule's condition held.
 	DenyingPolicy string `json:"denying_policy,omitempty"`
+
+	// PolicyPathForm is PolicyPathFormRole when policy decided a gateway request
+	// on <mount>/role/<role>/gateway/<api>: it was allowed there and not on
+	// <mount>/gateway/<api>, or a deny stanza or an MCP denied list refused it
+	// there alone. Policy paths in that form are deprecated: the policies named
+	// beside it are those to write again. Empty for any other request.
+	PolicyPathForm string `json:"policy_path_form,omitempty"`
 
 	// MCPDecision carries the decision an MCP-shaped request reached,
 	// populated on both outcomes: a contract was consulted and allowed or

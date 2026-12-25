@@ -99,6 +99,7 @@ const (
 	fPolicyAllowed
 	fPolicyGrantingPolicies
 	fPolicyDenyingPolicy
+	fPolicyPathForm
 	fPolicyMCPDecision
 	fPolicyMCPClient
 	fPolicyCondition
@@ -217,6 +218,7 @@ var fieldNames = [numFields]string{
 	fPolicyAllowed:          "allowed",
 	fPolicyGrantingPolicies: "granting_policies",
 	fPolicyDenyingPolicy:    "denying_policy",
+	fPolicyPathForm:         "policy_path_form",
 	fPolicyMCPDecision:      "mcp_decision",
 	fPolicyMCPClient:        "mcp_client",
 	fPolicyCondition:        "condition",
@@ -272,6 +274,10 @@ func (g fieldGroup) named(name string) (field, bool) {
 
 // fieldSet is a set of fields.
 type fieldSet [2]uint64
+
+// Every field has a bit in a fieldSet: one past the last would panic on every
+// entry. When this stops compiling, make fieldSet longer.
+var _ [len(fieldSet{})*64 - int(numFields)]struct{}
 
 func (s *fieldSet) add(f field)      { s[f/64] |= 1 << (f % 64) }
 func (s *fieldSet) has(f field) bool { return s[f/64]&(1<<(f%64)) != 0 }

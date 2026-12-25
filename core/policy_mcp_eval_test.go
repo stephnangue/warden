@@ -839,7 +839,7 @@ func TestMCPEval_GatewayPaths(t *testing.T) {
 			shortFormPolicy(t, "mcp", PolicyTypeMCP, contract(short, `"*"`)),
 			finalizedPolicy(t, "guard", PolicyTypeMCP, denied(role)),
 		}, map[string]want{
-			"get": allow, "delete": {rule: mcpRuleTypeDeniedTools, policy: "guard"}, noBody: allow, notMCP: {rule: mcpRuleTypeMissingBody},
+			"get": allow, "delete": {roleForm: true, rule: mcpRuleTypeDeniedTools, policy: "guard"}, noBody: allow, notMCP: {rule: mcpRuleTypeMissingBody},
 		}, []string{"get"}},
 		{"a denied list on the short path, all else on the role one", []*Policy{
 			finalizedPolicy(t, "caps", PolicyTypeCBP, grant(role)),
@@ -904,6 +904,68 @@ func TestMCPEval_GatewayPaths(t *testing.T) {
 					}
 					assert.Equal(t, tc.listed, kept, url)
 				}
+			}
+		})
+	}
+}
+
+// TestMCPEval_DeniedListRoleForm: RoleForm tells, of the denied list that
+// refused a call, whether it matched the role path alone. "onRole" holds lists
+// for the role path, "onShort" for the short one, and onRole is asked first.
+func TestMCPEval_DeniedListRoleForm(t *testing.T) {
+	const call = `{"jsonrpc":"2.0","method":"tools/call","params":{"name":%q},"id":%d}`
+	calls := func(tools ...string) string {
+		out := make([]string, len(tools))
+		for i, tool := range tools {
+			out[i] = fmt.Sprintf(call, tool, i)
+		}
+		if len(out) == 1 {
+			return out[0]
+		}
+		return "[" + strings.Join(out, ",") + "]"
+	}
+	const (
+		get = `tools { denied = ["get"] }`
+		del = `tools { denied = ["delete_*"] }`
+	)
+	for _, tc := range []struct {
+		name, onRole, onShort string
+		body                  string
+		mismatch              bool // an Mcp-Method header that contradicts the body
+		rule, policy          string
+		roleForm              bool
+	}{
+		{"a tool", del, get, calls("Delete_Repo"), false, mcpRuleTypeDeniedTools, "onRole", true},
+		{"a tool on the short path", del, get, calls("get"), false, mcpRuleTypeDeniedTools, "onShort", false},
+		{"a tool on both, the role path's first", del, del, calls("delete_repo"), false, mcpRuleTypeDeniedTools, "onRole", true},
+		{"a method", `methods { denied = ["tools/call"] }`, get, calls("x"), false, mcpRuleTypeDeniedMethods, "onRole", true},
+		{"a prompt", `prompts { denied = ["bad"] }`, get, `{"jsonrpc":"2.0","method":"prompts/get","params":{"name":"bad"},"id":1}`, false, mcpRuleTypeDeniedPrompts, "onRole", true},
+		{"a subscribed URI", `resources { denied = ["secret://*"] }`, get, listenBody("repo://a", "secret://a"), false, mcpRuleTypeDeniedResources, "onRole", true},
+		{"a batch, refused at its second call", del, get, calls("x", "delete_repo", "get"), false, mcpRuleTypeDeniedTools, "onRole", true},
+		{"a batch, refused at its second call on the short path", del, get, calls("x", "get", "delete_repo"), false, mcpRuleTypeDeniedTools, "onShort", false},
+		{"refused before any list is asked", del, get, calls("delete_repo"), true, mcpRuleTypeHeaderMismatch, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cbp, err := NewCBP(testContext(), []*Policy{
+				shortFormPolicy(t, "caps", PolicyTypeCBP, "path \"gw/gateway*\" {\n  capabilities = [\"update\"]\n}\n"),
+				shortFormPolicy(t, "open", PolicyTypeMCP, "path \"gw/gateway*\" {\n  methods { allowed = [\"*\"] }\n  tools { allowed = [\"*\"] }\n  prompts { allowed = [\"*\"] }\n  resources { allowed = [\"*\"] }\n}\n"),
+				finalizedPolicy(t, "onRole", PolicyTypeMCP, "path \"gw/role/+/gateway*\" {\n  "+tc.onRole+"\n}\n"),
+				shortFormPolicy(t, "onShort", PolicyTypeMCP, "path \"gw/gateway*\" {\n  "+tc.onShort+"\n}\n"),
+			})
+			require.NoError(t, err)
+			for _, url := range []string{"gw/gateway/", "gw/role/reader/gateway/"} {
+				req := gatewayRequest(t, logical.UpdateOperation, url, "reader", true)
+				req.MCPDescriptor = synthesizeMCPDescriptorFromBody([]byte(tc.body))
+				if tc.mismatch {
+					req.HTTPRequest = httptest.NewRequest(http.MethodPost, "/v1/"+url, nil)
+					req.HTTPRequest.Header.Set(mcpMethodHeader, "tools/list")
+				}
+				res := cbp.AllowOperation(testContext(), req, &logical.TokenEntry{}, false)
+				assert.False(t, res.Allowed, url)
+				require.NotNil(t, res.MCPDecision, url)
+				assert.Equal(t, tc.rule, res.MCPDecision.RuleType, url)
+				assert.Equal(t, tc.policy, res.MCPDecision.PolicyName, url)
+				assert.Equal(t, tc.roleForm, res.RoleForm, url)
 			}
 		})
 	}
