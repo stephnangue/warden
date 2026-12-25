@@ -57,3 +57,37 @@ func TestProviders_DeclareTheirDataPlane(t *testing.T) {
 		})
 	}
 }
+
+// Every provider with a gateway tells the router which gateway paths it routes:
+// both with a role in them, or neither. The aws provider alone routes neither.
+// One that could not be asked would have its role paths read as no gateway
+// path.
+func TestProviders_GatewayRoleRoute(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{
+		Underlying:   io.Discard,
+		InitialState: logger.GateOpen,
+	})
+
+	var noRoleRoute []string
+	for typ, factory := range providers {
+		b, err := factory(context.Background(), &wardenlogical.BackendConfig{
+			StorageView: &sdklogical.InmemStorage{},
+			Logger:      log,
+		})
+		require.NoError(t, err, typ)
+		if paths := b.SpecialPaths(); paths == nil || len(paths.Stream) == 0 {
+			continue // streams nothing: an access backend
+		}
+		router, ok := b.(interface{ RoutesStreamingPath(string) bool })
+		require.True(t, ok, "%s streams, but can't say which paths it routes", typ)
+		for _, path := range []string{"gateway", "gateway/x"} {
+			assert.True(t, router.RoutesStreamingPath(path), "%s does not route %s", typ, path)
+		}
+		bare, api := router.RoutesStreamingPath("role/r/gateway"), router.RoutesStreamingPath("role/r/gateway/x")
+		assert.Equal(t, bare, api, "%s routes one gateway path with a role and not the other", typ)
+		if !bare {
+			noRoleRoute = append(noRoleRoute, typ)
+		}
+	}
+	assert.Equal(t, []string{"aws"}, noRoleRoute)
+}

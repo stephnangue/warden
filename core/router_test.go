@@ -509,6 +509,62 @@ func TestRouter_MatchingBackend(t *testing.T) {
 	})
 }
 
+// The router says of a mount whether its backend routes gateway paths with a
+// role, by the backend's own patterns, and whether a segment of the mount's path
+// or of its namespace's starts with "gateway".
+func TestRouter_MatchingGatewayBackend(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	streaming := func(patterns ...string) logical.Backend {
+		b := &framework.StreamingBackend{Backend: newFrameworkTestBackend(t, "gw")}
+		for _, p := range patterns {
+			b.StreamingPaths = append(b.StreamingPaths, &framework.StreamingPath{Pattern: p})
+		}
+		return b
+	}
+	short := []string{"gateway", "gateway/.*"}
+	all := append([]string{"role/[^/]+/gateway", "role/[^/]+/gateway/.*"}, short...)
+	team := &namespace.Namespace{ID: "team", Path: "team/"}
+	gatewayTeam := &namespace.Namespace{ID: "gwteam", Path: "team/gateway/"}
+
+	for name, tc := range map[string]struct {
+		ns                      *namespace.Namespace
+		mount                   string
+		backend                 logical.Backend
+		roleRoute, gatewayNamed bool
+	}{
+		"both role paths":                 {namespace.RootNamespace, "github/", streaming(all...), true, false},
+		"no role path":                    {namespace.RootNamespace, "aws/", streaming(short...), false, false},
+		"one role path of two":            {namespace.RootNamespace, "half/", streaming("role/[^/]+/gateway/.*", "gateway"), false, false},
+		"a role path that is no gateway":  {namespace.RootNamespace, "other/", streaming("role/[^/]+/proxy/.*"), false, false},
+		"a backend that streams nothing":  {namespace.RootNamespace, "plain/", newMockProvider(), false, false},
+		"no backend":                      {namespace.RootNamespace, "none/", nil, false, false},
+		"a mount starting with gateway":   {namespace.RootNamespace, "gateway-prod/", streaming(all...), true, true},
+		"its second segment does":         {team, "gl/gateways/", streaming(short...), false, true},
+		"its namespace's":                 {gatewayTeam, "github/", streaming(all...), true, true},
+		"gateway inside a segment is not": {team, "my-gateway/", streaming(all...), true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := NewRouter(log)
+			require.NoError(t, router.Mount(tc.mount, tc.backend, &MountEntry{
+				Path: tc.mount, Type: "gw", Class: mountClassProvider, UUID: "uuid", Accessor: "acc",
+				NamespaceID: tc.ns.ID, namespace: tc.ns,
+			}, &mockBarrierView{prefix: "provider/uuid/"}))
+
+			ctx := namespace.ContextWithNamespace(context.Background(), tc.ns)
+			backend, roleRoute, gatewayNamed := router.MatchingGatewayBackend(ctx, tc.mount+"gateway/x")
+			assert.Equal(t, tc.backend, backend)
+			assert.Equal(t, tc.roleRoute, roleRoute)
+			assert.Equal(t, tc.gatewayNamed, gatewayNamed)
+		})
+	}
+
+	t.Run("no mount", func(t *testing.T) {
+		backend, roleRoute, gatewayNamed := NewRouter(log).MatchingGatewayBackend(rootCtx(), "gateway/x")
+		assert.Nil(t, backend)
+		assert.False(t, roleRoute || gatewayNamed)
+	})
+}
+
 // TestRouter_MatchingMountByAccessor tests finding mount by accessor
 func TestRouter_MatchingMountByAccessor(t *testing.T) {
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})

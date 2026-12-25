@@ -56,6 +56,25 @@ func TestTicketRequest_GatewayDefaultRole(t *testing.T) {
 	assert.Equal(t, "group:humans", req.RoleGrant().GrantedBy)
 }
 
+// A ticket's gateway request has its path read as any other's: a bearer ticket
+// taking its role from the URL, and one bound to a key taking it from the
+// header its proof signs.
+func TestTicketRequest_GatewayPath(t *testing.T) {
+	e := newTicketRequestEnv(t)
+	mountGateway(t, e.c, "rgw/", newRoutedGateway(t, e.c, true))
+
+	_, req, _ := e.do("rgw/role/operator/gateway/thing", bearer(e.value))
+	assert.True(t, req.TicketAdmitted)
+	assert.True(t, req.RoleGrant().Granted())
+	assert.Equal(t, logical.GatewayPath{Shape: logical.GatewayShapeRole, RoleRoute: true, Head: "rgw/", Role: "operator", Tail: "gateway/thing"}, *req.GatewayPath())
+
+	_, req, _ = e.doProved("rgw/gateway/thing", map[string]string{"X-Warden-Role": "operator"})
+	assert.True(t, req.TicketAdmitted)
+	assert.True(t, req.ProofOfPossession)
+	assert.True(t, req.RoleGrant().Granted())
+	assert.Equal(t, logical.GatewayPath{Shape: logical.GatewayShapeShort, RoleRoute: true, Head: "rgw/", Tail: "gateway/thing"}, *req.GatewayPath())
+}
+
 // Only X-Warden-Token and the Authorization bearer carry a ticket.
 func TestTicketRequest_MisplacedTicketRefused(t *testing.T) {
 	e := newTicketRequestEnv(t)
