@@ -255,6 +255,49 @@ path "secret/*" {
 	assert.Contains(t, resp.Data["message"], "Successfully updated")
 }
 
+// A policy in the role form is written, and its create, update and read answers
+// say what to write instead. One in the short form gets no warnings.
+func TestSystemBackend_PolicyRoleFormWarnings(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+
+	for i, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+		schema := backend.pathPolicies()[2*i].Fields
+		path := "policies/" + policyType.String() + "/p"
+		body := func(gateway string) map[string]any {
+			doc := `path "` + gateway + `" { capabilities = ["read"] }`
+			if policyType == PolicyTypeMCP {
+				doc = testMCPBody(gateway, "x")
+			}
+			return map[string]any{"name": "p-" + policyType.String(), "policy": doc}
+		}
+		type handler func(PolicyType) framework.OperationFunc
+		call := func(h handler, op logical.Operation, raw map[string]any) *logical.Response {
+			resp, err := h(policyType)(ctx, createTestRequest(op, path, raw), createFieldData(schema, raw))
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Nil(t, resp.Err)
+			return resp
+		}
+		warned := func(resp *logical.Response, what string) {
+			t.Helper()
+			warnings, _ := resp.Data["warnings"].([]string)
+			require.Len(t, warnings, 2, what)
+			assert.Contains(t, warnings[0], "is deprecated and stops working in v0.25.0", what)
+			assert.Equal(t, `path "github/role/+/gateway*": write path "github/gateway*"`, warnings[1], what)
+		}
+
+		role, short := body("github/role/+/gateway*"), body("github/gateway*")
+		warned(call(backend.handlePolicyCreate, logical.CreateOperation, role), "create")
+		warned(call(backend.handlePolicyUpdate, logical.UpdateOperation, role), "update")
+		read := call(backend.handlePolicyRead, logical.ReadOperation, role)
+		warned(read, "read")
+		assert.Equal(t, role["policy"], read.Data["policy"])
+
+		assert.NotContains(t, call(backend.handlePolicyUpdate, logical.UpdateOperation, short).Data, "warnings")
+		assert.NotContains(t, call(backend.handlePolicyRead, logical.ReadOperation, short).Data, "warnings")
+	}
+}
+
 func TestSystemBackend_HandlePolicyDelete(t *testing.T) {
 	backend, ctx, _ := setupTestSystemBackend(t)
 

@@ -180,6 +180,7 @@ func (b *SystemBackend) handlePolicyCreate(policyType PolicyType) framework.Oper
 			"message": fmt.Sprintf("Successfully created policy %s", name),
 		}
 		appendWarnings(data, builtinPolicyWarnings(policy)...)
+		appendWarnings(data, roleFormWarnings(policy)...)
 		return b.respondCreated(data), nil
 	}
 }
@@ -202,12 +203,14 @@ func (b *SystemBackend) handlePolicyRead(policyType PolicyType) framework.Operat
 			return logical.ErrorResponse(logical.ErrNotFound("policy not found")), nil
 		}
 
-		return b.respondSuccess(map[string]any{
+		data := map[string]any{
 			"name":         policy.Name,
 			"policy":       policy.Raw,
 			"data_version": policy.DataVersion,
 			"cas_required": policy.CASRequired,
-		}), nil
+		}
+		appendWarnings(data, roleFormWarnings(policy)...)
+		return b.respondSuccess(data), nil
 	}
 }
 
@@ -258,6 +261,7 @@ func (b *SystemBackend) handlePolicyUpdate(policyType PolicyType) framework.Oper
 			"message": fmt.Sprintf("Successfully updated policy %s", name),
 		}
 		appendWarnings(data, builtinPolicyWarnings(policy)...)
+		appendWarnings(data, roleFormWarnings(policy)...)
 		return b.respondSuccess(data), nil
 	}
 }

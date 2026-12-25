@@ -1390,3 +1390,149 @@ func TestCBP_UserCondition_ConsentBinding(t *testing.T) {
 		assert.Equal(t, "no_such_key", res.Condition.ErrorKind)
 	})
 }
+
+// How a condition's use of request.path reads: whether a constant it is
+// compared with names a role segment, or may.
+func TestReadConditionPath(t *testing.T) {
+	env, err := baseCELEnv()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		form  pathForm
+		conds []string
+	}{
+		{pathFormShort, []string{
+			`agent.role == 'release-bot'`,
+			`request.operation == 'read'`,
+			`!request.path.endsWith('/gateway/hr/handbook')`,
+			`request.path.startsWith('aws/gateway/bucket-a/')`,
+			`request.path == 'github/gateway/repos/acme/secret'`,
+			`'github/gateway/repos/acme/secret' == request.path`,
+			`request.path in ["sys/providers", "sys/skills"] || request.path.startsWith("sys/cred/")`,
+			`request.path.startsWith('myrole/gateway/')`,
+			`request.path.startsWith('sys/roles/')`,
+			`request.path.contains('/gateway/repos/acme/secret/')`,
+			`request.path.contains('gateway/repos/')`,
+			`request.path.startsWith('github/gateway/repos/acme/secret/')`,
+			`request.path in ['github/gateway/a', 'gl/prod/gateway/b']`,
+			// "role" in the upstream's path.
+			`request.path.startsWith('vault/gateway/v1/auth/approle/role/web/')`,
+			`request.path == 'vault/gateway/v1/auth/approle/role/web/secret-id'`,
+			`request.path.contains('/gateway/v1/auth/approle/role/')`,
+			`request.path.contains('/auth/approle/role/')`,
+			`request.path.startsWith('auth/jwt/role/')`,
+		}},
+		{pathFormRole, []string{
+			`request.path.startsWith('github/role/release-bot/gateway/repos/acme/secret/')`,
+			`request.path != 'vault/role/reader/gateway/v1/secret/data/app'`,
+			`'vault/role/reader/gateway/v1' == request.path`,
+			`request.path.matches('^github/(role/[^/]+/)?gateway/repos/acme/secret')`,
+			`request.path.matches('^github/role/[^/]+/gateway/')`,
+			`request.path.matches('^github\\/role\\/')`,
+			`request.path.matches('^github[/]role[/]')`,
+			`request.path.contains('/role/intern/')`,
+			`request.path.contains('role/intern')`,
+			`request.path.contains('/role')`,
+			`request.path.endsWith('/role/intern/gateway')`,
+			`request.path in ['github/role/a/gateway/x', 'github/gateway/x']`,
+			`request.path in ['github/gateway/x', 'github/role/a/gateway/x']`,
+			// Found beside a use that can't be read.
+			`size(request.path) > 10 && request.path.contains('/role/intern/')`,
+			`!(agent.role == 'a' || request.path.startsWith('github/role/b/'))`,
+			`.request.path.startsWith('github/role/b/')`,
+		}},
+		{pathFormUnclear, []string{
+			`request.path.matches('^github/gateway/repos/[^/]+/secret')`,
+			`request.path.matches('^github/[^/]+/[^/]+/gateway/admin')`,
+			`request.path.matches('^vault/gateway/v1/auth/approle/role/')`,
+			`request.path.matches('^vault/gateway/v1/database/role/')`,
+			`request.path.matches('^auth/jwt/role/')`,
+			`request.path.matches('^sys\\/x\\/role\\/')`,
+			`request.path.matches('^myrole/')`,
+			`request.path.contains('/reader/gateway/admin/')`,
+			`request.path.endsWith('release-bot/gateway')`,
+			`request.path.contains('github/gateway/')`,
+			`request.path.contains('ole/intern')`,
+			`request.path.contains('ol')`,
+			`request.path.startsWith('github/r')`,
+			`request.path.startsWith('github/role/' + agent.role + '/gateway/')`,
+			`request.path.startsWith('aws/gateway/' + agent.metadata.team + '/')`,
+			`request.path.contains('/' + agent.role + '/')`,
+			`size(request.path) > 10`,
+			`request.path.startsWith(agent.metadata.prefix)`,
+			`request.path in [agent.metadata.path]`,
+			`['github/role/', 'x/'].exists(p, request.path.startsWith(p))`,
+			`'github/gateway/x'.startsWith(request.path)`,
+			`request["path"] == 'github/gateway/x'`,
+		}},
+	} {
+		for _, src := range tc.conds {
+			cond, err := compileCELCondition(env, src)
+			if !assert.NoError(t, err, src) {
+				continue
+			}
+			assert.Equal(t, tc.form, cond.Path.pattern.form, src)
+			assert.Equal(t, tc.form == pathFormRole, cond.Path.text != "", "%s: text %q", src, cond.Path.text)
+		}
+	}
+
+	// The constant found, and what to compare with instead.
+	for _, tc := range []struct{ src, text, short, role string }{
+		{`request.path in ['github/gateway/x', 'github/role/a/gateway/x']`, "github/role/a/gateway/x", "github/gateway/x", "a"},
+		{`request.path in ['github/role/a/gateway/x', 'github/role/b/gateway/y']`, "github/role/a/gateway/x", "github/gateway/x", "a"},
+		{`request.path.startsWith('github/role/a/gateway/x')`, "github/role/a/gateway/x", "github/gateway/x", "a"},
+		{`request.path.startsWith('github/role/')`, "github/role/", "github/gateway", ""},
+		{`request.path.contains('/role/a/gateway/x')`, "/role/a/gateway/x", "/gateway/x", "a"},
+		{`request.path.contains('role/a/')`, "role/a/", "gateway", "a"},
+		{`request.path.endsWith('role/a/gateway')`, "role/a/gateway", "gateway", "a"},
+		{`request.path.matches('/role/a/')`, "/role/a/", "", ""},
+		{`agent.role != 'x' && (user.present || request.path.startsWith('github/role/a/gateway/x'))`, "github/role/a/gateway/x", "github/gateway/x", "a"},
+		// One tied to the start of the path comes before one that is not.
+		{`request.path.contains('/role/a/') || request.path == 'github/role/b/gateway/y'`, "github/role/b/gateway/y", "github/gateway/y", "b"},
+		// Where the condition asks for the comparison not to hold, or may, no
+		// text stands for it.
+		{`request.path != 'github/role/a/gateway/x'`, "github/role/a/gateway/x", "", "a"},
+		{`!request.path.startsWith('github/role/a/gateway/x')`, "github/role/a/gateway/x", "", "a"},
+		{`!(agent.role == 'b' || request.path in ['github/role/a/gateway/x'])`, "github/role/a/gateway/x", "", "a"},
+		{`request.path.startsWith('github/role/a/gateway/x') == false`, "github/role/a/gateway/x", "", "a"},
+		{`request.path.startsWith('github/role/a/gateway/x') ? false : true`, "github/role/a/gateway/x", "", "a"},
+	} {
+		cond, err := compileCELCondition(env, tc.src)
+		require.NoError(t, err, tc.src)
+		got := cond.Path
+		assert.Equal(t, []string{tc.text, tc.short, tc.role}, []string{got.text, got.pattern.short, got.pattern.role}, tc.src)
+	}
+}
+
+// Every piece of a role path, as the constant of each comparison: one that
+// reads as short and holds on the role path holds on the same request's short
+// path too. The exception is a constant that holds part of the role's name and
+// not the gateway segment: it reads like a segment of the upstream's path.
+func TestReadPathText_ShortHoldsOnTheShortPath(t *testing.T) {
+	const front, name, back = "team-a/github/role/", "intern", "/gateway/repos/acme"
+	const rolePath, shortPath = front + name + back, "team-a/github" + back
+	holds := map[string]func(path, text string) bool{
+		"==":         func(path, text string) bool { return path == text },
+		"startsWith": strings.HasPrefix,
+		"endsWith":   strings.HasSuffix,
+		"contains":   strings.Contains,
+	}
+	short, excepted := 0, 0
+	for from := 0; from <= len(rolePath); from++ {
+		for to := from; to <= len(rolePath); to++ {
+			text := rolePath[from:to]
+			for op, hold := range holds {
+				if !hold(rolePath, text) || readPathText(op, text).form != pathFormShort {
+					continue
+				}
+				if from < len(front+name) && to > len(front) && !strings.Contains(text, "/gateway") {
+					excepted++
+					continue
+				}
+				short++
+				assert.True(t, hold(shortPath, text), "%s %q", op, text)
+			}
+		}
+	}
+	assert.NotZero(t, short)
+	assert.NotZero(t, excepted)
+}

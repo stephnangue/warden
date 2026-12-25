@@ -6,7 +6,9 @@ package core
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2203,4 +2205,290 @@ func TestCheckAllowedFromNonExactPaths_FastPathMatchesRanking(t *testing.T) {
 			}
 		}
 	}
+}
+
+// What a stanza's path reads as, and what to write instead.
+func TestReadGatewayPattern(t *testing.T) {
+	short := gatewayPattern{}
+	unclear := gatewayPattern{form: pathFormUnclear}
+	role := func(rewrite, name string) gatewayPattern {
+		return gatewayPattern{form: pathFormRole, short: rewrite, role: name}
+	}
+	prefix := func(rewrite, name string) gatewayPattern {
+		return gatewayPattern{form: pathFormRole, short: rewrite, role: name, rolePrefix: true}
+	}
+	for _, tc := range []struct {
+		pattern string
+		want    gatewayPattern
+	}{
+		// The short form, or wide enough to cover it.
+		{"github/gateway/*", short},
+		{"github/gateway*", short},
+		{"github/gateway", short},
+		{"github/*", short},
+		{"*", short},
+		{"", short},
+		{"+/gateway/*", short},
+		{"+/+/gateway/*", short},
+		{"audit/aws/gateway*", short},
+		{"sysops/github/gateway/repos/acme/secret/*", short},
+		{"team-a/gitlab/prod/gateway/api/v4/*", short},
+		{"github/gateway/repos/+/+/pulls*", short},
+		// "role" in the upstream's path.
+		{"vault/gateway/v1/auth/approle/role/+/secret-id", short},
+		{"vault/gateway/v1/auth/approle/role/x/gateway/y", short},
+		{"vault/gateway/v1/auth/approle/r*", short},
+		// Not a gateway path.
+		{"sys/policies/cbp/gateway", short},
+		{"sys/roles/+", short},
+		{"sys/identity/sponsor/+/accept", short},
+		{"sys/mcp", short},
+		{"auth/jwt/role/*", short},
+		{"auth/jwt/role/+", short},
+		{"team-a/auth/jwt/role/*", short},
+		{"myrole/a/gateway/*", short},
+		{"github/role/x", short},
+		{"github/role/x/config", short},
+		{"github/role/x/other*", short},
+		{"role/+/gateway/*", short},
+		{"secret/+/+/config", short},
+		// A role segment.
+		{"github/role/+/gateway*", role("github/gateway*", "")},
+		{"github/role/+/gateway/*", role("github/gateway/*", "")},
+		{"github/role/+/gateway", role("github/gateway", "")},
+		{"github/role/release-bot/gateway/repos/acme/widgets/releases*", role("github/gateway/repos/acme/widgets/releases*", "release-bot")},
+		{"github/role/+/gateway/repos/acme/secret/*", role("github/gateway/repos/acme/secret/*", "")},
+		{"+/role/+/gateway*", role("+/gateway*", "")},
+		{"/github/role/+/gateway*", role("github/gateway*", "")},
+		{"team-a/github/role/+/gateway/*", role("team-a/github/gateway/*", "")},
+		{"audit/aws/role/+/gateway*", role("audit/aws/gateway*", "")},
+		{"gitlab/prod/role/reader/gateway/api/v4/projects/+/merge_requests*", role("gitlab/prod/gateway/api/v4/projects/+/merge_requests*", "reader")},
+		{"github/role/gateway/gateway/x", role("github/gateway/x", "gateway")},
+		{"mcp/role/reader/gateway/*", role("mcp/gateway/*", "reader")},
+		{"github/role/+/+/repos/*", role("github/gateway/repos/*", "")},
+		// Cut short before the gateway segment.
+		{"github/role/*", role("github/gateway*", "")},
+		{"github/role*", role("github/gateway*", "")},
+		{"github/role/release-bot/*", role("github/gateway*", "release-bot")},
+		{"github/role/rel*", prefix("github/gateway*", "rel")},
+		{"github/role/+/gate*", role("github/gateway*", "")},
+		{"authz/github/role/*", role("authz/github/gateway*", "")},
+		// Can't be told.
+		{"github/+/+/gateway/*", unclear},
+		{"github/+/release-bot/gateway/*", unclear},
+		{"github/ro*", unclear},
+		{"github/r*", unclear},
+	} {
+		got := readGatewayPattern(tc.pattern)
+		assert.Equal(t, tc.want, got, tc.pattern)
+		if got.form == pathFormRole {
+			assert.Equal(t, pathFormShort, readGatewayPattern(got.short).form, "%s: what to write instead is in the short form", tc.pattern)
+		}
+	}
+}
+
+// rolePatternStanza is pattern parsed as the path of a stanza in the namespace
+// nsPath is.
+func rolePatternStanza(t testing.TB, nsPath, pattern string) *PathRules {
+	t.Helper()
+	path, isPrefix, wildcards, segs, err := normalizePathPattern(&namespace.Namespace{Path: nsPath}, pattern)
+	require.NoError(t, err, pattern)
+	return &PathRules{Path: path, IsPrefix: isPrefix, HasSegmentWildcards: wildcards, segments: segs}
+}
+
+func TestClassifyRoleSpelling(t *testing.T) {
+	for want, patterns := range map[roleSpelling][]string{
+		roleSpellingNever: {
+			"github/gateway*", "github/gateway/*", "github/gateway", "github/gateway/repos/acme/secret/*",
+			"github/gateway/repos/+/+/pulls*", "aws/gateway*", "+/gateway/*", "+/gateway*",
+			"team-a/github/gateway/*", "gl/prod/gateway/api/v4/*",
+			"vault/gateway/v1/auth/approle/role/+/secret-id", "vault/gateway/v1/role/x/gateway/y",
+			"github/gateway/role/+/gateway/*",
+			// Not gateway paths.
+			"sys/mcp", "sys/introspect/roles", "sys/identity/sponsor/+", "sys/identity/sponsor/+/suspend",
+			"sys/roles/+", "sys/policies/cbp/+", "secret/data/app/x", "rds/access/readonly",
+			"github/config", "github/role/x", "github/role/x/config", "myrole/a/gateway/*",
+		},
+		roleSpellingAlways: {
+			"github/role/+/gateway*", "github/role/+/gateway/*", "github/role/+/gateway",
+			"github/role/release-bot/gateway/repos/acme/*", "github/role/release-bot/gateway/x",
+			"+/role/+/gateway*", "team-a/github/role/+/gateway/*", "audit/aws/role/+/gateway*",
+			"gl/prod/role/+/gateway/*",
+			// Cut short inside the role form, or "+" where one of its words stands.
+			"github/role*", "github/role/*", "github/role/rel*", "github/role/release-bot/*",
+			"github/role/+/gate*", "github/r*", "github/ro*", "github/+/+/gateway/*", "github/+/+/gateway",
+			"github/+/release-bot/gateway/*", "github/role/+/+/repos/*", "github/+/*", "+/+/*",
+			"+/+/+/gateway",
+			"+/+/gateway/*", // a role named "gateway"
+		},
+		roleSpellingWide: {
+			"*", "github/*", "git*", "team-a/*", "+/*", "sys/*", "sys/policies/cbp/*", "rds/access/*",
+			"github/g*", // a mount "github/gx/"
+		},
+	} {
+		for _, pattern := range patterns {
+			// In a namespace a pattern reads as it does in the root: the
+			// namespace's own segments are never a mount or a role segment.
+			for _, nsPath := range []string{"", "team-a/", "team-a/role/"} {
+				pc := rolePatternStanza(t, nsPath, pattern)
+				assert.Equal(t, want, classifyRoleSpelling(pc, nsPath), "%q in %q", pattern, nsPath)
+			}
+		}
+	}
+
+	// A wildcard stanza without its parsed segments can't be read.
+	assert.Equal(t, roleSpellingAlways, classifyRoleSpelling(&PathRules{Path: "github/+/config", HasSegmentWildcards: true}, ""))
+}
+
+// The classifier against the matcher the denies use, on random patterns: one
+// that matches a role path is never "never", one that is "wide" matches the
+// same request's short path too, and a path the policy's author is warned about
+// is "always".
+func TestClassifyRoleSpelling_AgreesWithTheMatcher(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261225))
+	words := []string{"gw", "+", "role", "reader", "gateway", "a", "secret", "team-a", "r", "ro", "gate", "g", "x", ""}
+	var rolePaths, shortPaths []string
+	for _, head := range []string{"gw/", "team-a/gw/", "gl/prod/", "role/gw/", "x/", "a/b/c/"} {
+		for _, role := range []string{"reader", "gateway", "role", "x"} {
+			for _, tail := range []string{"gateway", "gateway/", "gateway/a", "gateway/a/b", "gateway/secret/x", "gateway/role/reader/gateway/a", "gateway/gateway/a"} {
+				rolePaths = append(rolePaths, head+"role/"+role+"/"+tail)
+				shortPaths = append(shortPaths, head+tail)
+			}
+		}
+	}
+	var seen [roleSpellingAlways + 1]int
+	warned := 0
+	for n := 0; n < 60000; n++ {
+		segs := make([]string, 1+rng.Intn(6))
+		for i := range segs {
+			segs[i] = words[rng.Intn(len(words))]
+		}
+		pattern := strings.Join(segs, "/")
+		if rng.Intn(2) == 0 {
+			pattern += "*"
+		}
+		if strings.Contains(pattern, "+*") || strings.HasPrefix(pattern, "/") || strings.Contains(pattern, "//") {
+			continue
+		}
+		for _, nsPath := range []string{"", "team-a/", "team-a/role/"} {
+			pc := rolePatternStanza(t, nsPath, pattern)
+			rule := denyRule{stanza: pc}
+			spelling := classifyRoleSpelling(pc, nsPath)
+			if readGatewayPattern(pattern).form != pathFormShort {
+				warned++
+				require.Equal(t, roleSpellingAlways, spelling, "%q is warned about", pattern)
+			}
+			for i, path := range rolePaths {
+				if !rule.matches(nsPath + path) {
+					continue
+				}
+				seen[spelling]++
+				require.NotEqual(t, roleSpellingNever, spelling, "%q in %q matches %q", pattern, nsPath, path)
+				if spelling == roleSpellingWide {
+					require.True(t, rule.matches(nsPath+shortPaths[i]), "%q in %q matches %q and not %q", pattern, nsPath, path, shortPaths[i])
+				}
+			}
+		}
+	}
+	assert.NotZero(t, seen[roleSpellingWide])
+	assert.NotZero(t, seen[roleSpellingAlways])
+	assert.NotZero(t, warned)
+}
+
+// What a parsed policy records of its stanzas, and what its author is told.
+func TestPolicy_RoleForm(t *testing.T) {
+	const deny = "deny"
+	stanza := func(p, capability string) string {
+		return fmt.Sprintf("path %q { capabilities = [%q] }", p, capability)
+	}
+	conditional := func(p, capability, cond string) string {
+		return fmt.Sprintf("path %q {\n  capabilities = [%q]\n  condition = %q\n}", p, capability, cond)
+	}
+	const notice = `policy "p": the policy path <mount>/role/<role>/gateway/... is deprecated and stops working in v0.25.0; ` +
+		`write <mount>/gateway/... instead. The URL /v1/<mount>/role/<role>/gateway/... is not deprecated`
+
+	for _, tc := range []struct {
+		name     string
+		rules    string
+		spelling roleSpelling
+		warnings []string // after the notice
+	}{
+		{"short", stanza("github/gateway/*", "read") + "\n" + stanza("github/gateway/x", deny), roleSpellingNever, nil},
+		{"wide", stanza("github/*", deny), roleSpellingWide, nil},
+		{"the most of any stanza, whatever the order", stanza("github/role/+/gateway*", "read") + "\n" + stanza("*", deny) + "\n" + stanza("sys/mcp", "read"), roleSpellingAlways,
+			[]string{`path "github/role/+/gateway*": write path "github/gateway*"`}},
+		{"a named role", stanza("/github/role/release-bot/gateway/x/*", "read"), roleSpellingAlways,
+			[]string{`path "/github/role/release-bot/gateway/x/*": write path "github/gateway/x/*" in a policy only role release-bot carries, or with condition = "agent.role == 'release-bot'"`}},
+		{"the start of a role's name", stanza("github/role/rel*", "read"), roleSpellingAlways,
+			[]string{`path "github/role/rel*": write path "github/gateway*" in the policies of the roles named rel*, or with condition = "agent.role.startsWith('rel')"`}},
+		{"unclear", stanza("github/+/+/gateway/*", deny), roleSpellingAlways,
+			[]string{`path "github/+/+/gateway/*" may stand for <mount>/role/<role>/gateway/...: if it does, write <mount>/gateway/... instead`}},
+		{"a gateway path that can match a role path", stanza("+/+/gateway*", "read"), roleSpellingAlways,
+			[]string{`path "+/+/gateway*" can also match <mount>/role/<role>/gateway/...: from v0.25.0 it applies to a gateway request only where it matches <mount>/gateway/...`}},
+		{"another path that can", stanza("auth/jwt/role/*", "read"), roleSpellingAlways, nil},
+
+		// On a path that matches no role path, "role" anywhere in the path is a
+		// part of the upstream's.
+		{"a role segment of the upstream's path",
+			conditional("vault/gateway/*", deny, "!request.path.contains('/identity/oidc/role/')") + "\n" +
+				conditional("vault/gateway/v1/auth/*", "read", "request.path.contains('/approle/role/')") + "\n" +
+				conditional("vault/gateway/v1/a*", "read", "request.path.endsWith('/role/web')") + "\n" +
+				conditional("vault/gateway/v1/b*", deny, "request.path.matches('/role/[^/]+/secret-id$')") + "\n" +
+				conditional("vault/gateway/v1/c*", deny, "request.path.matches('^.*/oidc/role/')"),
+			roleSpellingNever, nil},
+		{"the same, on a wide path", conditional("vault/*", "read", "request.path.contains('/approle/role/')"), roleSpellingAlways,
+			[]string{`path "vault/*": its condition compares request.path with "/approle/role/": compare it with "/approle/gateway"`}},
+		{"a role segment and the gateway's after it, on a short path", conditional("github/gateway/*", deny, "request.path.contains('/role/a/gateway/x')"), roleSpellingNever,
+			[]string{`path "github/gateway/*": its condition compares request.path with "/role/a/gateway/x": compare it with "/gateway/x", and add agent.role == 'a'`}},
+		{"a regular expression tied to the start, on a short path", conditional("github/gateway/*", deny, "request.path.matches('^github/role/')"), roleSpellingNever,
+			[]string{`path "github/gateway/*": its condition compares request.path with "^github/role/": write it for <mount>/gateway/..., and read the role from agent.role`}},
+		{"a role path beside a role segment of the upstream's", conditional("vault/gateway/*", deny, "request.path.contains('/approle/role/') || request.path.startsWith('vault/role/a/')"), roleSpellingNever,
+			[]string{`path "vault/gateway/*": its condition compares request.path with "vault/role/a/": compare it with "vault/gateway", and add agent.role == 'a'`}},
+
+		{"a condition naming a role path, on a short path", conditional("github/gateway/*", "read", "request.path.startsWith('github/role/a/gateway/x/')"), roleSpellingNever,
+			[]string{`path "github/gateway/*": its condition compares request.path with "github/role/a/gateway/x/": compare it with "github/gateway/x/", and add agent.role == 'a'`}},
+		{"a condition naming a role path, on a wide path", conditional("github/*", "read", "request.path.contains('/role/')"), roleSpellingAlways,
+			[]string{`path "github/*": its condition compares request.path with "/role/": compare it with "/gateway"`}},
+		{"a regular expression naming one", conditional("github/*", deny, "request.path.matches('^github/role/')"), roleSpellingAlways,
+			[]string{`path "github/*": its condition compares request.path with "^github/role/": write it for <mount>/gateway/..., and read the role from agent.role`}},
+		{"an unclear condition on a wide deny", conditional("github/*", deny, "size(request.path) > 10"), roleSpellingAlways,
+			[]string{`path "github/*": its condition may tell a role from request.path: write it for <mount>/gateway/..., and read the role from agent.role`}},
+		{"an unclear condition on a grant", conditional("github/*", "read", "size(request.path) > 10"), roleSpellingWide, nil},
+		{"an unclear condition on a short deny", conditional("github/gateway/*", deny, "size(request.path) > 10"), roleSpellingNever, nil},
+		{"a condition with no path", conditional("github/*", deny, "agent.role == 'a'"), roleSpellingWide, nil},
+		{"both the path and the condition", conditional("github/role/a/gateway/*", deny, "request.path == 'github/role/a/gateway/x'"), roleSpellingAlways,
+			[]string{
+				`path "github/role/a/gateway/*": write path "github/gateway/*" in a policy only role a carries, or with condition = "agent.role == 'a'"`,
+				`path "github/role/a/gateway/*": its condition compares request.path with "github/role/a/gateway/x": compare it with "github/gateway/x", and add agent.role == 'a'`,
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testParsePolicy(t, tc.rules)
+			p.Name = "p"
+			assert.Equal(t, tc.spelling, p.roleSpelling)
+			var want []string
+			if tc.warnings != nil {
+				want = append([]string{notice}, tc.warnings...)
+			}
+			assert.Equal(t, want, roleFormWarnings(p))
+
+			clone := p.ShallowClone()
+			assert.Equal(t, p.roleForm, clone.roleForm)
+			assert.Equal(t, p.roleSpelling, clone.roleSpelling)
+		})
+	}
+
+	// In a namespace the finding quotes the path as written, not the full one.
+	p, err := ParseCBPPolicy(&namespace.Namespace{ID: "a", Path: "team-a/"}, stanza("github/role/+/gateway*", "read"))
+	require.NoError(t, err)
+	assert.Equal(t, roleSpellingAlways, p.roleSpelling)
+	require.Len(t, p.roleForm, 1)
+	assert.Equal(t, "github/role/+/gateway*", p.roleForm[0].path)
+	assert.Equal(t, "github/gateway*", p.roleForm[0].pattern.short)
+
+	// Nor does the namespace's own segment stand for a mount.
+	p, err = ParseCBPPolicy(&namespace.Namespace{ID: "a", Path: "team-a/"}, stanza("+/gateway*", "read"))
+	require.NoError(t, err)
+	assert.Equal(t, roleSpellingNever, p.roleSpelling)
+	assert.Empty(t, p.roleForm)
 }

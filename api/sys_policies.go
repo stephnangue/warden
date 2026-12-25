@@ -25,6 +25,9 @@ type PolicyOutput struct {
 	// CASRequired is set when every write to the policy must carry a matching
 	// CAS.
 	CASRequired bool `json:"cas_required"`
+	// Warnings are non-fatal notices about the policy as stored, such as a
+	// deprecated path. Nil when there are none.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // PolicyInput is a policy write.
@@ -180,6 +183,7 @@ func (c *Sys) GetPolicyOfTypeWithContext(ctx context.Context, policyType, name s
 	if v, ok := resource.Data["cas_required"].(bool); ok {
 		output.CASRequired = v
 	}
+	output.Warnings = resource.Warnings
 
 	return output, nil
 }

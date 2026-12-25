@@ -87,4 +87,35 @@ func TestRead_JSONCarriesDataVersion(t *testing.T) {
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &out), stdout.String())
 	assert.Equal(t, float64(3), out["data_version"])
 	assert.Equal(t, true, out["cas_required"])
+	assert.NotContains(t, out, "warnings")
+}
+
+// A policy read prints the server's warnings on stderr, apart from the policy,
+// and the structured output keeps them.
+func TestRead_PrintsWarnings(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"name":"my-policy","policy":"doc","data_version":1,"warnings":["deprecated","write this"]}}`))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	helpers.SetTestClient(client)
+	helpers.SetOutputFormat("json")
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	helpers.SetErrorWriter(stderr)
+	t.Cleanup(func() {
+		helpers.SetTestClient(nil)
+		helpers.SetOutputFormat("")
+		helpers.ResetWriters()
+	})
+
+	require.NoError(t, runRead(ReadCmd, []string{"my-policy"}))
+	assert.Equal(t, "warning: deprecated\nwarning: write this\n", stderr.String())
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &out), stdout.String())
+	assert.Equal(t, []any{"deprecated", "write this"}, out["warnings"])
 }

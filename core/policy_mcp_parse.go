@@ -144,7 +144,7 @@ func ParseMCPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 			return nil, fmt.Errorf("path %q: %w", stanza.Path, err)
 		}
 
-		paths = append(paths, &PathRules{
+		pc := &PathRules{
 			Path:                normPath,
 			IsPrefix:            isPrefix,
 			HasSegmentWildcards: hasSegmentWildcards,
@@ -153,7 +153,10 @@ func ParseMCPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 			Permissions: &CBPPermissions{
 				MCP: []*CBPMCPRules{rules},
 			},
-		})
+		}
+		// Never a conditional deny: a denied list takes no condition.
+		p.noteRoleForm(stanza.Path, pc, rules.Condition, false)
+		paths = append(paths, pc)
 	}
 
 	p.Paths = paths

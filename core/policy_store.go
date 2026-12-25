@@ -434,29 +434,21 @@ func (ps *PolicyStore) switchedGetPolicy(ctx context.Context, name string, polic
 	policy.Expiration = policyEntry.Expiration
 	policy.Modified = policyEntry.Modified
 	policy.namespace = ns
+	var parsed *Policy
 	switch policyEntry.Type {
 	case PolicyTypeCBP:
-		// Parse normally
-		p, err := ParseCBPPolicy(ns, policyEntry.Raw)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse policy: %w", err)
-		}
-		policy.Paths = p.Paths
-
-		// Reset this in case they set the name in the policy itself
-		policy.Name = name
+		parsed, err = ParseCBPPolicy(ns, policyEntry.Raw)
 	case PolicyTypeMCP:
-		p, err := ParseMCPPolicy(ns, policyEntry.Raw)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse policy: %w", err)
-		}
-		policy.Paths = p.Paths
-
-		// Reset this in case they set the name in the policy itself
-		policy.Name = name
+		parsed, err = ParseMCPPolicy(ns, policyEntry.Raw)
 	default:
 		return nil, fmt.Errorf("unknown policy type %d", policyEntry.Type)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse policy: %w", err)
+	}
+	// What the parser found, and not the name: the body may set another.
+	policy.Paths = parsed.Paths
+	policy.roleForm, policy.roleSpelling = parsed.roleForm, parsed.roleSpelling
 
 	policy.finalize()
 	if cache != nil {
