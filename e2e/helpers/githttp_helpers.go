@@ -233,6 +233,9 @@ func seedBareRepo(t *testing.T, bareDir string) {
 	run(work, "add", "README.md")
 	run(work, "commit", "-q", "-m", "seed")
 	run(work, "clone", "-q", "--bare", work, bareDir)
+	// git-http-backend refuses a push unless the web server names the user,
+	// which this one doesn't, or the repository allows it.
+	run(bareDir, "config", "http.receivepack", "true")
 	// Without this git-http-backend refuses the fetch as a non-exported repo on
 	// hosts where GIT_HTTP_EXPORT_ALL is not honoured.
 	write(filepath.Join(bareDir, "git-daemon-export-ok"), "")

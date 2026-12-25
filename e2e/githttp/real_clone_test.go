@@ -63,6 +63,87 @@ func TestRealGitClone(t *testing.T) {
 	assert.Equal(t, "warden e2e fixture\n", string(body))
 }
 
+// TestRealGit_OneStanzaCoversEveryURL drives clone, push and fetch with the role
+// as git's user name and with the role in the remote's URL. One policy stanza on
+// <mount>/gateway grants both, and one deny on the push path refuses the push on
+// both while the fetch goes on.
+func TestRealGit_OneStanzaCoversEveryURL(t *testing.T) {
+	ensureEnv(t)
+	realUpstream := realGitUpstream(t)
+
+	defer restoreEnv(t)
+	h.SetGitAgentPath(t, leaderPort, realUpstream, "auth/jwt/", h.GitUserAuthMount, "")
+	agentJWT, userJWT := h.GetDefaultJWT(t), h.UserJWT(t)
+
+	git := func(dir string, args ...string) (string, error) {
+		cmd := exec.Command("git", append([]string{
+			"-c", "http.sslVerify=false",
+			"-c", "credential.helper=",
+			"-c", "http.extraHeader=X-Warden-Agent-Token: " + agentJWT,
+			"-c", "user.name=e2e", "-c", "user.email=e2e@example.com",
+		}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	mustGit := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := git(dir, args...)
+		require.NoError(t, err, "git %s:\n%s", args[0], out)
+		return strings.TrimSpace(out)
+	}
+	commit := func(dir, message string) string {
+		t.Helper()
+		mustGit(dir, "commit", "--quiet", "--allow-empty", "-m", message)
+		return mustGit(dir, "rev-parse", "HEAD")
+	}
+
+	// In the second URL the user name is no role, so only the path names one.
+	remote := func(user, path string) string {
+		return strings.Replace(h.NodeURL(leaderPort), "https://", fmt.Sprintf("https://%s:%s@", user, userJWT), 1) +
+			fmt.Sprintf("/v1/%s/%s/%s.git", h.GitMount, path, h.GitRepo)
+	}
+	clones := []struct{ name, url, dir string }{
+		{name: "role as the user name", url: remote(h.GitAgentJWTRole, "gateway")},
+		{name: "role in the URL", url: remote("git", "role/"+h.GitAgentJWTRole+"/gateway")},
+	}
+	for i := range clones {
+		clones[i].dir = filepath.Join(t.TempDir(), "clone")
+		mustGit(t.TempDir(), "clone", "--quiet", clones[i].url, clones[i].dir)
+	}
+
+	// Each pushes a commit that the other then fetches.
+	for i, c := range clones {
+		other := clones[1-i]
+		pushed := commit(c.dir, "pushed with the "+c.name)
+		mustGit(c.dir, "push", "--quiet", "origin", "main")
+		mustGit(other.dir, "pull", "--quiet", "--ff-only", "origin", "main")
+		assert.Equal(t, pushed, mustGit(other.dir, "rev-parse", "HEAD"), "%s: the push is fetched with the %s", c.name, other.name)
+	}
+
+	noPush := h.GitMount + "-no-push"
+	h.MustNS(t, leaderPort, "", "POST", "sys/policies/cbp/"+noPush, h.JSON(t, map[string]string{
+		"policy": fmt.Sprintf("path \"%s/gateway/%s.git/git-receive-pack\" {\n  capabilities = [\"deny\"]\n}\n", h.GitMount, h.GitRepo),
+	}))
+	access := h.Role{Policies: []string{h.GitMount + "-access"}, CredSpec: "git-e2e-pat"}
+	t.Cleanup(func() {
+		h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, access)
+		h.NSRequestBestEffort(leaderPort, "", "DELETE", "sys/policies/cbp/"+noPush)
+	})
+	guarded := access
+	guarded.Policies = append([]string{noPush}, access.Policies...)
+	h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, guarded)
+
+	for _, c := range clones {
+		commit(c.dir, "refused with the "+c.name)
+		out, err := git(c.dir, "push", "origin", "main")
+		require.Error(t, err, "%s: the push must be refused:\n%s", c.name, out)
+		assert.Contains(t, out, "403", c.name)
+		mustGit(c.dir, "fetch", "--quiet", "origin")
+	}
+}
+
 // realGitUpstream starts a bare repository served by git-http-backend and
 // returns its URL, after checking that git itself is installed.
 //

@@ -2,10 +2,10 @@
 
 // Package upgrade drives a cluster holding what an earlier release left in
 // storage: auth roles, a provider config naming user_auth_role, a service
-// token in the old value format. None of these can be written through today's
-// API, so the test writes them into storage the way the earlier release did
-// (helpers.ClusterStorage), restarts every node, and checks what this release
-// makes of them.
+// token in the old value format, policies whose paths name a role. None of
+// these can be written through today's API, so the test writes them into
+// storage the way the earlier release did (helpers.ClusterStorage), restarts
+// every node, and checks what this release makes of them.
 package upgrade
 
 import (
@@ -14,10 +14,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
+	"github.com/stephnangue/warden/core"
 	h "github.com/stephnangue/warden/e2e/helpers"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
@@ -106,6 +109,80 @@ func (r storedRoot) remove(t *testing.T, s *h.ClusterStorage) {
 	t.Helper()
 	s.Delete(t, "core/token/id/"+r.id)
 	s.Delete(t, "core/token/accessor/"+r.accessor)
+}
+
+// storedPolicy is a policy as the earlier release stored it, with paths on
+// <mount>/role/<role>/gateway, and the role of the same name that carries it. It
+// grants the provider's gateway and denies deniedPath.
+type storedPolicy struct {
+	name, body string
+	// onRolePath is whether an allowed request is allowed on the role path
+	// alone, which its audit entry then says.
+	onRolePath bool
+}
+
+const deniedPath = "v1/secret/data/e2e/database"
+
+func policyStanza(path, capability string) string {
+	return fmt.Sprintf("path %q {\n  capabilities = [%q]\n}\n", path, capability)
+}
+
+func storedPolicies() []storedPolicy {
+	grant := policyStanza(provider+"/role/+/gateway*", "read")
+	deny := policyStanza(provider+"/role/+/gateway/"+deniedPath, "deny")
+	return []storedPolicy{
+		{name: "e2e-upgrade-role-path", body: grant + deny, onRolePath: true},
+		{name: "e2e-upgrade-both-paths", body: grant + policyStanza(provider+"/gateway*", "read") + deny},
+	}
+}
+
+// seed puts the policy in storage, then grants its role through the API.
+func (p storedPolicy) seed(t *testing.T, s *h.ClusterStorage, port int) {
+	t.Helper()
+	s.PutJSON(t, "sys/policy/cbp/"+p.name, &core.PolicyEntry{Version: 2, DataVersion: 1, Raw: p.body, Type: core.PolicyTypeCBP})
+	h.GrantRole(t, port, agentMount, p.name, h.Role{Policies: []string{p.name}, CredSpec: "vault-token-reader"}, nil)
+	t.Cleanup(func() {
+		h.RevokeRoleBestEffort(port, agentMount, p.name)
+		h.NSRequestBestEffort(port, "", "DELETE", "sys/policies/cbp/"+p.name)
+	})
+}
+
+// checkTraffic sends an allowed and a denied request under p's role, with the
+// role in the URL and in X-Warden-Role, and checks which path each of the audit
+// entries says decided.
+func (p storedPolicy) checkTraffic(t *testing.T, port int, allowedForm, deniedForm string) {
+	t.Helper()
+	start := time.Now()
+	jwt := h.GetDefaultJWT(t)
+	for url, send := range map[string]struct {
+		prefix  string
+		headers map[string]string
+	}{
+		"role in the URL":       {"/role/" + p.name, map[string]string{"Authorization": "Bearer " + jwt}},
+		"role in X-Warden-Role": {"", map[string]string{"Authorization": "Bearer " + jwt, "X-Warden-Role": p.name}},
+	} {
+		for path, want := range map[string]int{secretPath: http.StatusOK, deniedPath: http.StatusForbidden} {
+			status, body := h.DoRequest(t, "GET", h.NodeURL(port)+"/v1/"+provider+send.prefix+"/gateway/"+path, send.headers, "")
+			if status != want {
+				t.Errorf("%s, %s, %s: status %d, want %d: %s", p.name, url, path, status, want, body)
+			}
+		}
+	}
+	// Two entries of each outcome p decided: one for each URL.
+	for allowed, want := range map[bool]string{true: allowedForm, false: deniedForm} {
+		entries := h.AwaitAuditEntries(t, h.NodeNumberForPort(port), p.name, 2, func(e audit.LogEntry) bool {
+			if e.Type != "response" || e.Timestamp.Before(start) || e.Auth == nil || e.Auth.PolicyResults == nil {
+				return false
+			}
+			r := e.Auth.PolicyResults
+			return r.Allowed == allowed && (r.DenyingPolicy == p.name || slices.Contains(r.GrantingPolicies, p.name))
+		})
+		for _, e := range entries {
+			if got := e.Auth.PolicyResults.PolicyPathForm; got != want {
+				t.Errorf("%s, %s: policy_path_form %q, want %q: %+v", p.name, e.Request.Path, got, want, e.Auth.PolicyResults)
+			}
+		}
+	}
 }
 
 // restartCluster stops every node and starts them again, as an upgrade does,
@@ -268,7 +345,11 @@ func gateway(t *testing.T, port int, p, role string, headers map[string]string) 
 //     before the restart, moved into the namespace's identity config at it
 //     when it names an auth mount, so the agent is admitted again and the
 //     record keeps only its other labels; one naming no mount is left, and
-//     the namespace's read says why.
+//     the namespace's read says why;
+//   - policies whose paths name a role: they grant and refuse on every URL, the
+//     log, the policy's read and warden policy check say what to write, writing
+//     them again as they are is refused, and written on <mount>/gateway they
+//     decide the same.
 func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	setupMounts(t, port)
@@ -321,6 +402,10 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 		h.StepDown(t, h.GetLeaderPort(t))
 		h.WaitForCluster(t, 30, 2*time.Second)
 	})
+
+	for _, p := range storedPolicies() {
+		p.seed(t, storage, port)
+	}
 
 	port, offset := restartCluster(t)
 	lines := h.NodeLogSince(t, h.NodeNumberForPort(port), offset)
@@ -454,4 +539,75 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 			t.Errorf("%s's read: status %d, want the warning %q with the reason: %s", leftNS, status, left, body)
 		}
 	})
+
+	t.Run("policies whose paths name a role", func(t *testing.T) {
+		const deprecated = "is deprecated and stops working in v0.25.0"
+		advice := fmt.Sprintf("path %q: write path %q", provider+"/role/+/gateway*", provider+"/gateway*")
+		for _, p := range storedPolicies() {
+			allowedForm := ""
+			if p.onRolePath {
+				allowedForm = audit.PolicyPathFormRole
+			}
+			p.checkTraffic(t, port, allowedForm, audit.PolicyPathFormRole)
+
+			status, body := h.APIRequest(t, "GET", "sys/policies/cbp/"+p.name, port, "")
+			if warnings := warningsOf(t, body); status != 200 || !containsWarning(warnings, deprecated) || !containsWarning(warnings, advice) {
+				t.Errorf("read of %s: status %d, want warnings %q and %q: %s", p.name, status, deprecated, advice, body)
+			}
+			logged := 0
+			for _, line := range h.NodeLogSince(t, h.NodeNumberForPort(port), offset) {
+				if logLine([]string{line}, "stored policy: ", deprecated, "policy="+p.name+" ") != "" {
+					logged++
+				}
+			}
+			if logged != 1 {
+				t.Errorf("%s: %d log lines say it is deprecated, want 1 for its one load", p.name, logged)
+			}
+
+			status, body = h.APIRequest(t, "POST", "sys/policies/cbp/"+p.name, port, h.JSON(t, map[string]string{"policy": p.body}))
+			if status != http.StatusBadRequest || !strings.Contains(h.ErrorText(body), advice) {
+				t.Errorf("writing %s again as it is: status %d, want 400 with %q: %s", p.name, status, advice, body)
+			}
+		}
+		if found := policyCheck(t, port); found["e2e-upgrade-role-path"] != 2 || found["e2e-upgrade-both-paths"] != 2 {
+			t.Errorf("warden policy check: %v paths to rewrite, want 2 in each stored policy", found)
+		}
+
+		for _, p := range storedPolicies() {
+			h.MustNS(t, port, "", "POST", "sys/policies/cbp/"+p.name, h.JSON(t, map[string]string{
+				"policy": policyStanza(provider+"/gateway*", "read") + policyStanza(provider+"/gateway/"+deniedPath, "deny"),
+			}))
+			p.checkTraffic(t, port, "", "")
+			if status, body := h.APIRequest(t, "GET", "sys/policies/cbp/"+p.name, port, ""); status != 200 || len(warningsOf(t, body)) != 0 {
+				t.Errorf("read of %s once rewritten: status %d, want no warning: %s", p.name, status, body)
+			}
+		}
+		if found := policyCheck(t, port); found["e2e-upgrade-role-path"] != 0 || found["e2e-upgrade-both-paths"] != 0 {
+			t.Errorf("warden policy check once rewritten: %v paths to rewrite, want none in either policy", found)
+		}
+	})
+}
+
+// policyCheck runs warden policy check against the node at port and returns, by
+// policy, the number of paths and conditions it says to rewrite.
+func policyCheck(t *testing.T, port int) map[string]int {
+	t.Helper()
+	stdout, stderr, err := h.WardenCLISplitWithPort(t, port, h.OperatorCLIEnv(), "policy", "check", "-o", "json")
+	var items []struct {
+		Policy     string `json:"policy"`
+		Deprecated bool   `json:"deprecated"`
+	}
+	if jsonErr := json.Unmarshal([]byte(stdout), &items); jsonErr != nil {
+		t.Fatalf("warden policy check: %v (%v): %s%s", jsonErr, err, stdout, stderr)
+	}
+	found := map[string]int{}
+	for _, item := range items {
+		if item.Deprecated {
+			found[item.Policy]++
+		}
+	}
+	if (err != nil) != (len(found) > 0) {
+		t.Errorf("warden policy check ended with %v having found %v", err, found)
+	}
+	return found
 }

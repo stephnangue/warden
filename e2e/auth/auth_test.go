@@ -526,12 +526,22 @@ func TestPolicyDeny_CarveOutInsideTheDeny(t *testing.T) {
 		"guard": stanza(vaultGateway+"*", `"deny"`, "request.path != '"+vaultGateway+"v1/"+denyProbe+"'"),
 	})
 
-	if status, body := h.VaultTransparentRequest(t, "GET", denyProbe, role, port, jwt); status != 200 {
-		t.Fatalf("carved-out path = %d, want 200: %s", status, body)
+	for url, get := range bothURLs {
+		if status, body := get(t, "GET", denyProbe, role, "", port, jwt); status != 200 {
+			t.Fatalf("carved-out path, %s = %d, want 200: %s", url, status, body)
+		}
+		if status, body := get(t, "GET", denyOther, role, "", port, jwt); status != 403 {
+			t.Fatalf("other path, %s = %d, want 403: %s", url, status, body)
+		}
 	}
-	if status, body := h.VaultTransparentRequest(t, "GET", denyOther, role, port, jwt); status != 403 {
-		t.Fatalf("other path = %d, want 403: %s", status, body)
-	}
+}
+
+// bothURLs sends a request to the vault gateway with its role in the URL and in
+// X-Warden-Role. A policy path or a condition on request.path is written once,
+// for both.
+var bothURLs = map[string]func(t *testing.T, method, vaultPath, role, namespace string, port int, jwt string) (int, []byte){
+	"role in the URL":       h.NSVaultTransparentRequest,
+	"role in X-Warden-Role": h.NSVaultTransparentHeaderRequest,
 }
 
 // A deny's condition is compiled, so a broken one is refused at write where it
@@ -556,13 +566,16 @@ func TestPolicyDeny_AppliesThroughAStandby(t *testing.T) {
 		"guard": stanza(vaultGateway+"v1/"+denyProbe, `"deny"`, ""),
 	})
 
-	if status, body := h.VaultTransparentRequest(t, "GET", denyProbe, role, standby, jwt); status != 403 {
-		t.Fatalf("denied path through the standby = %d, want 403: %s", status, body)
+	for url, get := range bothURLs {
+		if status, body := get(t, "GET", denyProbe, role, "", standby, jwt); status != 403 {
+			t.Fatalf("denied path through the standby, %s = %d, want 403: %s", url, status, body)
+		}
+		if status, body := get(t, "GET", denyOther, role, "", standby, jwt); status != 200 {
+			t.Fatalf("other path through the standby, %s = %d, want 200: %s", url, status, body)
+		}
 	}
-	if status, body := h.VaultTransparentRequest(t, "GET", denyOther, role, standby, jwt); status != 200 {
-		t.Fatalf("other path through the standby = %d, want 200: %s", status, body)
-	}
-	if results := awaitRefusal(t, leader, role); results.DenyingPolicy != names["guard"] {
-		t.Fatalf("denying_policy = %q, want %q", results.DenyingPolicy, names["guard"])
-	}
+	// One refusal for each URL, by the same policy.
+	h.AwaitAuditEntries(t, h.NodeNumberForPort(leader), names["guard"], len(bothURLs), func(e audit.LogEntry) bool {
+		return e.Type == "request" && e.Auth != nil && e.Auth.PolicyResults != nil && e.Auth.PolicyResults.DenyingPolicy == names["guard"]
+	})
 }
