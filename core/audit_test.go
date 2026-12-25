@@ -1742,6 +1742,10 @@ func TestBuildAuditAuth_DenyingPolicy(t *testing.T) {
 	result := buildAuditAuth(auth, nil)
 	require.NotNil(t, result)
 	assert.Equal(t, "guard", result.PolicyResults.DenyingPolicy)
+	assert.Empty(t, result.PolicyResults.PolicyPathForm)
+
+	auth.PolicyRoleForm = true
+	assert.Equal(t, "role", buildAuditAuth(auth, nil).PolicyResults.PolicyPathForm)
 }
 
 // The Auth overrides the principal; the role is the token entry's, the role

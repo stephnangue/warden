@@ -191,6 +191,7 @@ func (c *Core) CheckToken(ctx context.Context, req *logical.Request, unauth bool
 	}
 	if accessControlResults.CBPResults != nil {
 		auth.DenyingPolicy = accessControlResults.CBPResults.DenyingPolicy
+		auth.PolicyRoleForm = accessControlResults.CBPResults.RoleForm
 	}
 
 	if !accessControlResults.Allowed {

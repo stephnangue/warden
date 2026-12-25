@@ -223,9 +223,8 @@ type CBPResults struct {
 	RootPrivs bool
 	IsRoot    bool
 	// RoleForm is set when a gateway request's role path decided: it was
-	// allowed there and not on its <mount>/gateway path, or a deny stanza
-	// refused it there and not on that path. It is not set for an MCP denied
-	// list that matches the role path alone.
+	// allowed there and not on its <mount>/gateway path, or the deny stanza or
+	// MCP denied list that refused it did so there and not on that path.
 	RoleForm           bool
 	CapabilitiesBitmap uint32
 
@@ -550,6 +549,37 @@ func (a *CBP) mcpDeniesForPath(path, rolePath string) []*CBPMCPRules {
 		}
 	}
 	return sets
+}
+
+// deniedOnRolePathAlone reports whether d, a refusal of q, came from a denied
+// list that matches q's role path and not its path. It looks for that list again
+// in the order evaluateMCPCall asked them, so that only such a refusal pays for
+// the answer.
+func (a *CBP) deniedOnRolePathAlone(q *question, d *logical.MCPDecision) bool {
+	switch d.RuleType {
+	case mcpRuleTypeDeniedMethods, mcpRuleTypeDeniedTools, mcpRuleTypeDeniedResources, mcpRuleTypeDeniedPrompts:
+	default:
+		return false
+	}
+	// The call refused: the only one, or the one d names in a batch.
+	calls := q.req.MCPDescriptor.Calls
+	i := 0
+	if d.BatchIndex != nil {
+		i = slices.IndexFunc(calls, func(c logical.MCPCall) bool { return c.BatchIndex == *d.BatchIndex })
+	}
+	if i < 0 || i >= len(calls) {
+		return false
+	}
+	call := &calls[i]
+	method, name := strings.ToLower(call.Method), strings.ToLower(call.Name)
+	for j := range a.mcpDenyRules {
+		r := &a.mcpDenyRules[j]
+		onPath := r.matches(q.path)
+		if (onPath || r.matches(q.rolePath)) && mcpDeniedDecision(r.set, method, name, call) != nil {
+			return !onPath
+		}
+	}
+	return false
 }
 
 func (a *CBP) Capabilities(ctx context.Context, path string) (pathCapabilities []string) {
@@ -979,6 +1009,7 @@ func (a *CBP) judge(ret *CBPResults, q *question, onRolePath bool) (denied bool)
 	case len(mcpSets) > 0 || len(mcpDenies) > 0:
 		ret.MCPDecision = decideMCP(mcpSets, mcpDenies, req, requestPath, te, now, q.nsPath)
 		if ret.MCPDecision != nil && ret.MCPDecision.Decision == "deny" {
+			ret.RoleForm = q.rolePath != "" && a.deniedOnRolePathAlone(q, ret.MCPDecision)
 			return false
 		}
 		// The MCP call is allowed. Wire response-side list filtering: attach a
