@@ -471,9 +471,10 @@ func classifyRoleSpelling(pc *PathRules, nsPath string) roleSpelling {
 }
 
 // roleFormFinding is one stanza's path, or its condition, that reads in the role
-// form or may. path is the stanza's path as written; condition is set when the
+// form or may. path is the path of stanza as written; condition is set when the
 // finding is about its condition, and text is then the constant found.
 type roleFormFinding struct {
+	stanza    *PathRules
 	path      string
 	condition bool
 	pattern   gatewayPattern
@@ -497,12 +498,12 @@ func (p *Policy) noteRoleForm(path string, pc *PathRules, cond *compiledConditio
 		}
 	}
 	if pattern.form != pathFormShort {
-		p.roleForm = append(p.roleForm, roleFormFinding{path: path, pattern: pattern})
+		p.roleForm = append(p.roleForm, roleFormFinding{stanza: pc, path: path, pattern: pattern})
 	}
 	if cond != nil {
 		form, reaches := cond.Path.pattern.form, spelling != roleSpellingNever
 		if (form == pathFormRole && (reaches || !cond.Path.floating)) || (form == pathFormUnclear && deny && reaches) {
-			p.roleForm = append(p.roleForm, roleFormFinding{path: path, condition: true, pattern: cond.Path.pattern, text: cond.Path.text})
+			p.roleForm = append(p.roleForm, roleFormFinding{stanza: pc, path: path, condition: true, pattern: cond.Path.pattern, text: cond.Path.text})
 			if spelling == roleSpellingWide {
 				spelling = roleSpellingAlways
 			}
@@ -541,7 +542,7 @@ func (f *roleFormFinding) advice() string {
 	case f.condition:
 		s := fmt.Sprintf("path %q: its condition compares request.path with %q: compare it with %q", f.path, f.text, f.pattern.short)
 		if role != "" {
-			s += ", and add " + f.pattern.roleTest()
+			s += ", and test the role with " + f.pattern.roleTest()
 		}
 		return s
 	case f.pattern.form == pathFormReaches:

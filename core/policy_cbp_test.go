@@ -2439,14 +2439,14 @@ func TestPolicy_RoleForm(t *testing.T) {
 		{"the same, on a wide path", conditional("vault/*", "read", "request.path.contains('/approle/role/')"), roleSpellingAlways,
 			[]string{`path "vault/*": its condition compares request.path with "/approle/role/": compare it with "/approle/gateway"`}},
 		{"a role segment and the gateway's after it, on a short path", conditional("github/gateway/*", deny, "request.path.contains('/role/a/gateway/x')"), roleSpellingNever,
-			[]string{`path "github/gateway/*": its condition compares request.path with "/role/a/gateway/x": compare it with "/gateway/x", and add agent.role == 'a'`}},
+			[]string{`path "github/gateway/*": its condition compares request.path with "/role/a/gateway/x": compare it with "/gateway/x", and test the role with agent.role == 'a'`}},
 		{"a regular expression tied to the start, on a short path", conditional("github/gateway/*", deny, "request.path.matches('^github/role/')"), roleSpellingNever,
 			[]string{`path "github/gateway/*": its condition compares request.path with "^github/role/": write it for <mount>/gateway/..., and read the role from agent.role`}},
 		{"a role path beside a role segment of the upstream's", conditional("vault/gateway/*", deny, "request.path.contains('/approle/role/') || request.path.startsWith('vault/role/a/')"), roleSpellingNever,
-			[]string{`path "vault/gateway/*": its condition compares request.path with "vault/role/a/": compare it with "vault/gateway", and add agent.role == 'a'`}},
+			[]string{`path "vault/gateway/*": its condition compares request.path with "vault/role/a/": compare it with "vault/gateway", and test the role with agent.role == 'a'`}},
 
 		{"a condition naming a role path, on a short path", conditional("github/gateway/*", "read", "request.path.startsWith('github/role/a/gateway/x/')"), roleSpellingNever,
-			[]string{`path "github/gateway/*": its condition compares request.path with "github/role/a/gateway/x/": compare it with "github/gateway/x/", and add agent.role == 'a'`}},
+			[]string{`path "github/gateway/*": its condition compares request.path with "github/role/a/gateway/x/": compare it with "github/gateway/x/", and test the role with agent.role == 'a'`}},
 		{"a condition naming a role path, on a wide path", conditional("github/*", "read", "request.path.contains('/role/')"), roleSpellingAlways,
 			[]string{`path "github/*": its condition compares request.path with "/role/": compare it with "/gateway"`}},
 		{"a regular expression naming one", conditional("github/*", deny, "request.path.matches('^github/role/')"), roleSpellingAlways,
@@ -2459,7 +2459,7 @@ func TestPolicy_RoleForm(t *testing.T) {
 		{"both the path and the condition", conditional("github/role/a/gateway/*", deny, "request.path == 'github/role/a/gateway/x'"), roleSpellingAlways,
 			[]string{
 				`path "github/role/a/gateway/*": write path "github/gateway/*" in a policy only role a carries, or with condition = "agent.role == 'a'"`,
-				`path "github/role/a/gateway/*": its condition compares request.path with "github/role/a/gateway/x": compare it with "github/gateway/x", and add agent.role == 'a'`,
+				`path "github/role/a/gateway/*": its condition compares request.path with "github/role/a/gateway/x": compare it with "github/gateway/x", and test the role with agent.role == 'a'`,
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2491,4 +2491,155 @@ func TestPolicy_RoleForm(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, roleSpellingNever, p.roleSpelling)
 	assert.Empty(t, p.roleForm)
+}
+
+// What CheckPolicy finds, stanza by stanza. A note is written here as its kind,
+// its path, what to write instead and its role; the messages have their own
+// table.
+func TestCheckPolicy(t *testing.T) {
+	stanza := func(p, capability string) string {
+		return fmt.Sprintf("path %q { capabilities = [%q] }\n", p, capability)
+	}
+	conditional := func(p, capability, cond string) string {
+		return fmt.Sprintf("path %q {\n  capabilities = [%q]\n  condition = %q\n}\n", p, capability, cond)
+	}
+	mcp := func(p, cond string) string {
+		return fmt.Sprintf("path %q {\n  tools { allowed = [\"x\"] }\n  condition = %q\n}\n", p, cond)
+	}
+	for _, tc := range []struct {
+		name  string
+		typ   PolicyType
+		body  string
+		notes []string
+	}{
+		{"nothing", PolicyTypeCBP, stanza("github/gateway*", "read") + stanza("*", "read") + stanza("sys/mcp", "read"), nil},
+		{"empty", PolicyTypeCBP, "", nil},
+		{"role forms, in order", PolicyTypeCBP,
+			stanza("github/role/+/gateway*", "read") + stanza("sys/mcp", "read") + stanza("gl/role/a/gateway/x", "deny") + stanza("aws/role/rel*", "read"),
+			[]string{
+				"role_form github/role/+/gateway* > github/gateway* ",
+				"role_form gl/role/a/gateway/x > gl/gateway/x a",
+				"role_form aws/role/rel* > aws/gateway* rel*",
+			}},
+		{"unclear", PolicyTypeCBP, stanza("github/+/+/gateway/*", "read"), []string{"unclear github/+/+/gateway/* >  "}},
+		{"reaches role paths", PolicyTypeCBP, stanza("auth/jwt/role/*", "read") + stanza("github/+/*", "read"),
+			[]string{"reaches_role_form auth/jwt/role/* >  ", "reaches_role_form github/+/* >  "}},
+		{"a gateway path that reaches role paths", PolicyTypeCBP, stanza("+/+/gateway*", "read"), []string{"reaches_role_form +/+/gateway* >  "}},
+		{"conditions", PolicyTypeCBP,
+			conditional("github/role/a/gateway*", "read", "request.path == 'github/role/a/gateway/x'") +
+				conditional("gl/*", "deny", "size(request.path) > 10"),
+			[]string{
+				"role_form github/role/a/gateway* > github/gateway* a",
+				"role_form_condition github/role/a/gateway* > github/gateway/x a",
+				"unclear_condition gl/* >  ",
+			}},
+		{"deny conditions that read the path", PolicyTypeCBP,
+			conditional("github/*", "deny", "request.path.contains('/intern/')") + // reported
+				conditional("gl/*", "read", "request.path.contains('/intern/')") + // a grant
+				conditional("aws/gateway*", "deny", "request.path.contains('/intern/')") + // no role path
+				conditional("bank/*", "deny", "agent.role == 'intern'"), // no request.path
+			[]string{"deny_condition github/* >  "}},
+		{"the same, on a path to rewrite", PolicyTypeCBP,
+			conditional("github/role/+/gateway*", "deny", "request.path.contains('/intern/')") +
+				conditional("gl/+/+/gateway*", "deny", "request.path.contains('/intern/')"),
+			[]string{
+				"role_form github/role/+/gateway* > github/gateway* ",
+				"deny_condition github/role/+/gateway* >  ",
+				"unclear gl/+/+/gateway* >  ",
+				"deny_condition gl/+/+/gateway* >  ",
+			}},
+		{"mcp", PolicyTypeMCP, mcp("bank/role/atm/gateway*", "request.path.contains('/role/')") + mcp("mcp/*", "request.path.contains('/x/')"),
+			[]string{
+				"role_form bank/role/atm/gateway* > bank/gateway* atm",
+				"role_form_condition bank/role/atm/gateway* > /gateway ",
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notes, err := CheckPolicy(tc.typ, tc.body)
+			require.NoError(t, err)
+			var got []string
+			for _, n := range notes {
+				got = append(got, fmt.Sprintf("%s %s > %s %s", n.Kind, n.Path, n.Write, n.Role))
+				assert.Equal(t, strings.HasPrefix(string(n.Kind), "role_form"), n.Deprecated(), n.Kind)
+				assert.True(t, strings.HasPrefix(n.Message, fmt.Sprintf("path %q", n.Path)), n.Message)
+			}
+			assert.Equal(t, tc.notes, got)
+		})
+	}
+
+	_, err := CheckPolicy(PolicyTypeCBP, `path "x" { capabilities = ["fly"] }`)
+	assert.Error(t, err)
+	_, err = CheckPolicy(PolicyTypeMCP, stanza("x", "read"))
+	assert.Error(t, err, "a CBP text is not an MCP policy")
+	_, err = CheckPolicy(PolicyType(9), "")
+	assert.Error(t, err)
+}
+
+// The other paths of the policy a note names: those a rewritten path starts to
+// compete with, and those a wide path stops deciding for.
+func TestCheckPolicy_PathsThatMeet(t *testing.T) {
+	stanza := func(p, capability string) string {
+		return fmt.Sprintf("path %q { capabilities = [%q] }\n", p, capability)
+	}
+	meets := func(role, short, paths, advice string) string {
+		return fmt.Sprintf("path %q: write path %q; it meets %s of this policy: %s", role, short, paths, advice)
+	}
+	const wins, oneStanza = "check which one wins", "write one stanza for each path, and check which one wins"
+	covers := func(wide, paths string) string {
+		return fmt.Sprintf("path %q covers %s of this policy: once the policy is written on v0.24.0 or later, the narrower path decides its requests whatever URL they use", wide, paths)
+	}
+	const role, plain = "github/role/+/gateway*", `path "github/role/+/gateway*": write path "github/gateway*"`
+
+	for _, tc := range []struct {
+		name, body string
+		want       []string
+	}{
+		{"a narrower short path", stanza(role, "read") + stanza("github/gateway/x/*", "read"),
+			[]string{meets(role, "github/gateway*", `"github/gateway/x/*"`, wins)}},
+		{"the short path without its trailing star", stanza(role, "read") + stanza("github/gateway", "read"),
+			[]string{meets(role, "github/gateway*", `"github/gateway"`, wins)}},
+		{"a wider short path", stanza("github/role/+/gateway/x/*", "read") + stanza("github/gateway*", "read"),
+			[]string{meets("github/role/+/gateway/x/*", "github/gateway/x/*", `"github/gateway*"`, wins)}},
+		{"the same path, beside a narrower one", stanza(role, "read") + stanza("github/gateway*", "read") + stanza("github/gateway/x", "read"),
+			[]string{meets(role, "github/gateway*", `"github/gateway*", "github/gateway/x"`, oneStanza)}},
+		{"the same path for every role and for one", stanza(role, "read") + stanza("github/role/a/gateway*", "create"),
+			[]string{
+				meets(role, "github/gateway*", `"github/role/a/gateway*"`, oneStanza),
+				`path "github/role/a/gateway*": write path "github/gateway*" in a policy only role a carries, or with condition = "agent.role == 'a'"; it meets "github/role/+/gateway*" of this policy: ` + oneStanza,
+			}},
+		{"role paths that met already", stanza(role, "read") + stanza("github/role/+/gateway/x/*", "read"),
+			[]string{plain, `path "github/role/+/gateway/x/*": write path "github/gateway/x/*"`}},
+		{"another mount", stanza(role, "read") + stanza("gl/gateway/x/*", "read"), []string{plain}},
+		{"a deny beside it", stanza(role, "read") + stanza("github/gateway/x/*", "deny"), []string{plain}},
+		{"a deny itself", stanza(role, "deny") + stanza("github/gateway/x/*", "read"), []string{plain}},
+
+		{"a wide path over a narrower one that allows less", stanza("github/*", "create") + stanza("github/gateway/x/*", "read"),
+			[]string{covers("github/*", `"github/gateway/x/*"`)}},
+		{"over one that allows as much", stanza("github/*", "read") + `path "github/gateway/x/*" { capabilities = ["read", "create"] }`, nil},
+		{"over one that allows as much, on a condition", stanza("github/*", "read") + "path \"github/gateway/x/*\" {\n  capabilities = [\"read\"]\n  condition = \"agent.role == 'a'\"\n}",
+			[]string{covers("github/*", `"github/gateway/x/*"`)}},
+		{"over a role path", stanza("github/*", "create") + stanza("github/role/+/gateway/x/*", "read"),
+			[]string{covers("github/*", `"github/role/+/gateway/x/*"`), `path "github/role/+/gateway/x/*": write path "github/gateway/x/*"`}},
+		{"over a deny", stanza("github/*", "create") + stanza("github/gateway/x/*", "deny"), nil},
+		{"a wide deny", stanza("github/*", "deny") + stanza("github/gateway/x/*", "read"), nil},
+		{"over a path of Warden's own", stanza("*", "create") + stanza("sys/policies/cbp/gateway", "read") + stanza("gateway/x", "read") + stanza("secret/x", "read"), nil},
+		{"wide by a segment wildcard", stanza("+/*", "create") + stanza("github/gateway/x", "read") + stanza("+/gateway/y", "read"),
+			[]string{covers("+/*", `"github/gateway/x", "+/gateway/y"`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notes, err := CheckPolicy(PolicyTypeCBP, tc.body)
+			require.NoError(t, err)
+			var got []string
+			for _, n := range notes {
+				got = append(got, n.Message)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	// MCP lists are not compared.
+	notes, err := CheckPolicy(PolicyTypeMCP, testMCPBody("mcp/*", "x")+testMCPBody("mcp/gateway/y", "x"))
+	require.NoError(t, err)
+	require.Len(t, notes, 1)
+	assert.Equal(t, covers("mcp/*", `"mcp/gateway/y"`), notes[0].Message)
 }
