@@ -201,6 +201,7 @@ var Spec = &httpproxy.ProviderSpec{
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
 	RefuseRequest:            refuseRequest,
+	CheckForm:                checkForm,
 	PreserveEscapedPath:      preserveEscapedPath,
 	RewriteResponse:          rewriteRequested,
 	ModifyResponse:           rewriteLinks,
