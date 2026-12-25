@@ -222,11 +222,19 @@ export default defineConfig({
                 { slug: 'identity/groups' },
                 { slug: 'identity/entities' },
                 { slug: 'identity/sponsors' },
-                { slug: 'identity/roles' },
+                {
+                  // Sidebar only: built-in-roles keeps its URL under identity/.
+                  label: 'Roles',
+                  collapsed: true,
+                  items: [
+                    { slug: 'identity/roles' },
+                    { slug: 'identity/roles/design' },
+                    { slug: 'identity/built-in-roles' },
+                  ],
+                },
                 { slug: 'identity/policies' },
                 { slug: 'identity/cel-conditions' },
                 { slug: 'identity/human-operators' },
-                { slug: 'identity/built-in-roles' },
               ],
             },
             {
