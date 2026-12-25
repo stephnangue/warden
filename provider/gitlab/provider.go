@@ -127,6 +127,10 @@ var Spec = &httpproxy.ProviderSpec{
 			Type:        framework.TypeString,
 			Description: "The address GitLab writes in its Link headers, its external_url, when it differs from gitlab_address; links under either are rewritten (default: gitlab_address)",
 		},
+		stateBlockQuickActions: {
+			Type:        framework.TypeBool,
+			Description: "Refuse a REST write whose body, description or note has a line that starts with a GitLab quick action, such as /merge (default false). A project's packages and Terraform states are not checked. REST only: limit GraphQL with a policy on request.data.query; Git push options are not checked",
+		},
 	},
 	OnConfigRead: func(state map[string]any) map[string]any {
 		return map[string]any{
@@ -134,13 +138,14 @@ var Spec = &httpproxy.ProviderSpec{
 			statePreserveEscapedPath: preserveEscapedPath(state),
 			stateRewriteLinks:        rewriteLinksEnabled(state),
 			stateExternalURL:         externalURL(state),
+			stateBlockQuickActions:   blockQuickActions(state),
 		}
 	},
 	OnConfigWrite: func(d *framework.FieldData, state map[string]any) (map[string]any, error) {
 		if err := githttp.WriteMaxBodySize(d, state); err != nil {
 			return nil, err
 		}
-		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks} {
+		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks, stateBlockQuickActions} {
 			if v, ok := d.GetOk(key); ok {
 				if b, ok := v.(bool); ok {
 					state[key] = b
@@ -161,7 +166,7 @@ var Spec = &httpproxy.ProviderSpec{
 	},
 	OnInitialize: func(config map[string]any, state map[string]any) map[string]any {
 		githttp.InitializeMaxBodySize(config, state)
-		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks} {
+		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks, stateBlockQuickActions} {
 			if b, ok := httpproxy.ConfigBool(config[key]); ok {
 				state[key] = b
 			}
@@ -186,7 +191,7 @@ var Spec = &httpproxy.ProviderSpec{
 		if !ok || addr == "" {
 			return fmt.Errorf("gitlab_address is required")
 		}
-		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks} {
+		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks, stateBlockQuickActions} {
 			if v, set := conf[key]; set {
 				if _, ok := httpproxy.ConfigBool(v); !ok {
 					return fmt.Errorf("invalid %s %v: must be a boolean", key, v)
@@ -355,6 +360,11 @@ Configuration:
 - gitlab_external_url: The address GitLab writes in its Link headers,
     its external_url, when it differs from gitlab_address (default:
     gitlab_address)
+- block_quick_actions: Refuse a REST write whose body, description or
+    note has a line that starts with a GitLab quick action, such as
+    /merge or /approve (default: false). A project's packages and
+    Terraform states are not checked. REST only: limit GraphQL with a
+    policy on request.data.query; Git push options are not checked
 - git_max_body_size: Cap on Git request bodies in bytes
     (default: 2 GiB, range: 1 MiB to 10 GiB)
 - max_body_size: Cap on REST request bodies (default: 10MB, max: 100MB).

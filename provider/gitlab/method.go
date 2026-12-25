@@ -48,15 +48,25 @@ func refuseMethodField(req *logical.Request) (int, error) {
 }
 
 // checkForm refuses a multipart POST that carries a _method field, which GitLab
-// reads there as in any other form. A file part of that name is refused too: no
-// client sends one.
-func checkForm(req *logical.Request, form *httpproxy.Form, _ map[string]any) (int, error) {
-	if req.HTTPRequest.Method != http.MethodPost {
-		return 0, nil
+// reads there as in any other form, and, on a mount that blocks them, a form that
+// carries a quick action (checkQuickActionPart). A file part named _method is
+// refused too: no client sends one.
+func checkForm(req *logical.Request, form *httpproxy.Form, state map[string]any) (int, error) {
+	post := req.HTTPRequest.Method == http.MethodPost
+	quickActions := blockQuickActions(state)
+	if quickActions {
+		// A PyPI upload sends the package's description as a part.
+		api, _ := httpproxy.PathAfterGateway(req.HTTPRequest.URL.Path)
+		quickActions = !storesContent(forwardedPath(req, api, state))
 	}
 	for _, part := range form.Parts {
-		if isMethodFieldName(part.Name) {
+		if post && isMethodFieldName(part.Name) {
 			return http.StatusBadRequest, errMethodField
+		}
+		if quickActions {
+			if status, err := checkQuickActionPart(part); err != nil {
+				return status, err
+			}
 		}
 	}
 	return 0, nil

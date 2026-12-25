@@ -78,12 +78,7 @@ func managesOwnCredentials(req *logical.Request, api string, state map[string]an
 	// GitLab receives tell team%2Fproject/access_tokens/self from
 	// files/access_tokens%2Fself. So the segments are those of the path as it is
 	// forwarded, escaped when the gateway keeps the client's escaping.
-	path, escaped := api, false
-	if u := req.HTTPRequest.URL; u.RawPath != "" && preserveEscapedPath(state) {
-		if tail, ok := framework.EscapedTail(u, api); ok {
-			path, escaped = tail, true
-		}
-	}
+	path, escaped := forwardedPath(req, api, state)
 	var token string
 	switch pathSegment(path, 4, escaped) {
 	case "access_tokens", "impersonation_tokens":
@@ -123,6 +118,17 @@ func isOwnToken(req *logical.Request, segment string) bool {
 	}
 	own := req.Credential.Data["token_id"]
 	return own == "" || own == id
+}
+
+// forwardedPath returns api, the decoded path after the gateway segment, as
+// GitLab receives it: escaped when the gateway keeps the client's escaping.
+func forwardedPath(req *logical.Request, api string, state map[string]any) (path string, escaped bool) {
+	if u := req.HTTPRequest.URL; u.RawPath != "" && preserveEscapedPath(state) {
+		if tail, ok := framework.EscapedTail(u, api); ok {
+			return tail, true
+		}
+	}
+	return api, false
 }
 
 // pathSegment returns segment n, counted from 0, of a path that starts with a

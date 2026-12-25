@@ -38,8 +38,9 @@ var graphQLFields = map[string]struct{}{
 // refuseRequest refuses what the gateway does not forward: a POST to a Git path
 // that is not a Git request (githttp.CheckRequestType), a POST GitLab would not
 // read as policy did (refuseMethodField), a GraphQL request of another shape
-// than refuseGraphQL's, and a request that manages the credentials of the
-// injected token's user (managesOwnCredentials).
+// than refuseGraphQL's, a request that manages the credentials of the injected
+// token's user (managesOwnCredentials), and, on a mount that blocks them, a
+// write that carries a quick action (refuseQuickActions).
 func refuseRequest(req *logical.Request, _ string, state map[string]any) (int, error) {
 	if status, err := githttp.CheckRequestType(req.HTTPRequest); err != nil {
 		return status, err
@@ -57,7 +58,7 @@ func refuseRequest(req *logical.Request, _ string, state map[string]any) (int, e
 	if managesOwnCredentials(req, api, state) {
 		return http.StatusForbidden, errOwnCredentials
 	}
-	return 0, nil
+	return refuseQuickActions(req, api, state)
 }
 
 // refuseGraphQL gives requests to GitLab's GraphQL endpoint one shape: a POST
