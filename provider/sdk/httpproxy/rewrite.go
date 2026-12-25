@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 )
@@ -67,16 +68,12 @@ func (b *proxyBackend) rewritePrefix(ctx context.Context, req *logical.Request) 
 	if base == "" {
 		return ""
 	}
-	segs := strings.SplitN(strings.TrimPrefix(req.AuditPath, "/"), "/", 4)
-	var gateway string
-	switch {
-	case len(segs) >= 1 && segs[0] == "gateway":
-		gateway = "gateway"
-	case len(segs) >= 3 && segs[0] == "role" && segs[1] != "" && segs[2] == "gateway":
-		gateway = "role/" + segs[1] + "/gateway"
-	default:
+	_, tail, ok := framework.SplitGatewayPath(req.AuditPath)
+	if !ok {
 		return ""
 	}
+	// Through the gateway segment, as the client wrote it.
+	gateway := req.AuditPath[:len(req.AuditPath)-len(tail)+len("gateway")]
 	nsPath := ""
 	if ns, err := namespace.FromContext(ctx); err == nil && ns != nil {
 		nsPath = ns.Path

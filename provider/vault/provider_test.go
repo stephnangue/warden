@@ -158,57 +158,6 @@ func TestRewriteTransparentPath_ViaStreamingBackend(t *testing.T) {
 	}
 }
 
-func TestDefaultAuthRolePattern(t *testing.T) {
-	tests := []struct {
-		name         string
-		path         string
-		shouldMatch  bool
-		expectedRole string
-	}{
-		{
-			name:         "matches standard transparent path",
-			path:         "role/terraform/gateway/v1/secret",
-			shouldMatch:  true,
-			expectedRole: "terraform",
-		},
-		{
-			name:         "matches minimal transparent path",
-			path:         "role/app/gateway",
-			shouldMatch:  true,
-			expectedRole: "app",
-		},
-		{
-			name:        "does not match regular gateway",
-			path:        "gateway/v1/secret",
-			shouldMatch: false,
-		},
-		{
-			name:        "does not match config",
-			path:        "config",
-			shouldMatch: false,
-		},
-		{
-			name:        "does not match incomplete role path",
-			path:        "role/terraform/config",
-			shouldMatch: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			matches := framework.DefaultAuthRolePattern.FindStringSubmatch(tt.path)
-			if tt.shouldMatch {
-				assert.NotNil(t, matches, "expected path to match: %s", tt.path)
-				if len(matches) > 1 {
-					assert.Equal(t, tt.expectedRole, matches[1])
-				}
-			} else {
-				assert.Nil(t, matches, "expected path to not match: %s", tt.path)
-			}
-		})
-	}
-}
-
 func TestSetTransparentConfig(t *testing.T) {
 	sb := &framework.StreamingBackend{}
 

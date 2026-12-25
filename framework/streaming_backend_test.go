@@ -3,6 +3,7 @@ package framework
 import (
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -525,6 +526,112 @@ func TestAfterGatewaySegment(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(100, func() {
 		_, _ = AfterGatewaySegment("/v1/gateway-prod/role/r/gateway/v1/x")
 	}))
+}
+
+// gatewayRoutes is a backend with the four gateway patterns the providers
+// register.
+func gatewayRoutes() *StreamingBackend {
+	return &StreamingBackend{StreamingPaths: []*StreamingPath{
+		{Pattern: "gateway"},
+		{Pattern: "gateway/.*"},
+		{Pattern: "role/[^/]+/gateway"},
+		{Pattern: "role/[^/]+/gateway/.*"},
+	}}
+}
+
+// A mount-relative path is read by position, as the routes read it: a role
+// named "gateway" is a role, and a role/<role>/gateway in the API path is not
+// the request's.
+func TestSplitGatewayPath(t *testing.T) {
+	routes := gatewayRoutes()
+	backend := &StreamingBackend{}
+	backend.SetTransparentConfig(&TransparentConfig{})
+	for _, tc := range []struct {
+		path string
+		role string
+		tail string
+		ok   bool
+	}{
+		{"gateway", "", "gateway", true},
+		{"gateway/", "", "gateway/", true},
+		{"gateway/v1/x", "", "gateway/v1/x", true},
+		{"gateway//x", "", "gateway//x", true},
+		{"gateway/role/r/gateway/x", "", "gateway/role/r/gateway/x", true},
+		{"role/r/gateway", "r", "gateway", true},
+		{"role/r/gateway/", "r", "gateway/", true},
+		{"role/r/gateway/v1/x", "r", "gateway/v1/x", true},
+		{"role/gateway/gateway/v1/x", "gateway", "gateway/v1/x", true},
+		{"role/role/gateway/v1/x", "role", "gateway/v1/x", true},
+		{"role/gateway-prod/gateway", "gateway-prod", "gateway", true},
+		{"role/r/gateway/role/s/gateway/x", "r", "gateway/role/s/gateway/x", true},
+		{"", "", "", false},
+		{"config", "", "", false},
+		{"gateways", "", "", false},
+		{"gateway-prod/x", "", "", false},
+		{"/gateway/x", "", "", false},
+		{"role", "", "", false},
+		{"role/", "", "", false},
+		{"role/r", "", "", false},
+		{"role/r/", "", "", false},
+		{"role/r/config", "", "", false},
+		{"role/gateway/x", "", "", false},
+		{"role//gateway/x", "", "", false},
+		{"role/a/b/gateway/x", "", "", false},
+		{"role/r/gateway-prod/x", "", "", false},
+		{"role/r/gateways", "", "", false},
+		{"/role/r/gateway/x", "", "", false},
+		{"/v1/m/role/r/gateway/x", "", "", false},
+		{"myrole/r/gateway/x", "", "", false},
+	} {
+		role, tail, ok := SplitGatewayPath(tc.path)
+		assert.Equal(t, tc.ok, ok, tc.path)
+		assert.Equal(t, tc.role, role, tc.path)
+		assert.Equal(t, tc.tail, tail, tc.path)
+
+		routed, _ := routes.routeStreaming(tc.path)
+		assert.Equal(t, tc.ok, routed != nil, "the routes agree on %q", tc.path)
+
+		assert.Equal(t, tc.role, backend.GetAuthRole(tc.path, nil), tc.path)
+		want := tc.path
+		if tc.ok {
+			want = tc.tail
+		}
+		assert.Equal(t, want, backend.RewriteTransparentPath(tc.path), tc.path)
+	}
+
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		_ = backend.GetAuthRole("role/release-bot/gateway/v1/x", nil)
+		_ = backend.RewriteTransparentPath("role/release-bot/gateway/v1/x")
+	}))
+}
+
+// SplitGatewayPath accepts exactly the paths the gateway patterns route, and
+// what it returns puts the path back together.
+func FuzzSplitGatewayPath(f *testing.F) {
+	for _, seed := range []string{
+		"gateway", "gateway/x", "role/r/gateway", "role/r/gateway/x", "role/gateway/gateway/x",
+		"role//gateway", "role/r/gateway-prod/x", "role/a/b/gateway", "/gateway", "config", "",
+	} {
+		f.Add(seed)
+	}
+	routes := gatewayRoutes()
+	f.Fuzz(func(t *testing.T, path string) {
+		if strings.Contains(path, "\n") {
+			t.Skip("the patterns' .* stops at a newline, so such a path may not route")
+		}
+		role, tail, ok := SplitGatewayPath(path)
+		routed, _ := routes.routeStreaming(path)
+		require.Equal(t, routed != nil, ok, "%q", path)
+		switch {
+		case !ok:
+			require.Empty(t, role+tail, "%q", path)
+		case role == "":
+			require.Equal(t, path, tail)
+		default:
+			require.NotContains(t, role, "/")
+			require.Equal(t, path, "role/"+role+"/"+tail)
+		}
+	})
 }
 
 // The client's escaping of the tail is kept only when everything before the

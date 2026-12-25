@@ -308,14 +308,9 @@ func (b *gcpBackend) handleGatewayStreaming(ctx context.Context, req *logical.Re
 // The implicit auth has already been performed by the core request handler.
 // This method rewrites the path and delegates to the standard gateway handler.
 func (b *gcpBackend) handleTransparentGatewayStreaming(ctx context.Context, req *logical.Request, fd *framework.FieldData) error {
-	// Rewrite the path: /role/{role}/gateway/... -> /gateway/...
+	// Rewrite the path: role/{role}/gateway/... -> gateway/...
 	// The original path in req.Path is relative to the mount point
 	req.Path = b.StreamingBackend.RewriteTransparentPath(req.Path)
-
-	// Also update the HTTP request URL path for the proxy
-	if req.HTTPRequest != nil && req.HTTPRequest.URL != nil {
-		req.HTTPRequest.URL.Path = b.StreamingBackend.RewriteTransparentPath(req.HTTPRequest.URL.Path)
-	}
 
 	// Delegate to standard gateway handler
 	b.handleGateway(ctx, req)
