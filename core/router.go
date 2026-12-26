@@ -684,7 +684,9 @@ func (r *Router) Route(ctx context.Context, req *logical.Request) (*logical.Resp
 	return r.routeInternal(ctx, req)
 }
 
-// RouteExistenceCheck is used to route a given existence check request
+// RouteExistenceCheck is used to route a given existence check request. It
+// leaves the request's path and mount point as they came: policy is asked after
+// it, and reads both without the namespace.
 func (r *Router) RouteExistenceCheck(ctx context.Context, req *logical.Request) (*logical.Response, bool, bool, error) {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
@@ -719,7 +721,7 @@ func (r *Router) RouteExistenceCheck(ctx context.Context, req *logical.Request) 
 	}
 
 	// Adjust the path to exclude the routing prefix
-	origPath := req.Path
+	origPath, origMountPoint := req.Path, req.MountPoint
 	req.Path = strings.TrimPrefix(ns.Path+adjustedPath, mount)
 	req.MountPoint = mount
 	req.MountType = re.mountEntry.Type
@@ -729,8 +731,7 @@ func (r *Router) RouteExistenceCheck(ctx context.Context, req *logical.Request) 
 	// Perform the existence check
 	checkFound, exists, err := re.backend.HandleExistenceCheck(ctx, req)
 
-	// Restore the original path
-	req.Path = origPath
+	req.Path, req.MountPoint = origPath, origMountPoint
 
 	return nil, checkFound, exists, err
 }
