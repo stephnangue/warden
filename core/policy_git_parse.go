@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -297,7 +298,33 @@ func checkPushOptionPattern(pattern string) error {
 	case !githttp.IsPushOptionPattern(pattern):
 		return fmt.Errorf("no push option can match %q: write its name, or <name>=<value>, with no space around either", pattern)
 	}
+	for _, alias := range gitlabOptionAliases {
+		if rest, ok := strings.CutPrefix(pattern, alias.written); ok {
+			return fmt.Errorf("%q is another name of a GitLab push option, and options are matched by their main name: use %q", pattern, alias.main+rest)
+		}
+	}
+	prefix, glob := strings.CutSuffix(pattern, "*")
+	if !glob {
+		return nil
+	}
+	// Backward, for "mr*" to be answered with the namespace and not one option.
+	for _, alias := range slices.Backward(gitlabOptionAliases) {
+		if strings.HasPrefix(alias.written, prefix) && !strings.HasPrefix(alias.main, prefix) {
+			return fmt.Errorf("%q would not match what GitLab also reads as %q, and options are matched by their main name: use %q", pattern, alias.written+"*", alias.main+"*")
+		}
+	}
 	return nil
+}
+
+// gitlabOptionAliases are the starts of the option names that GitLab takes for
+// another one, its main name, with the longer of two that match first. Policy
+// sees an option under its main name, so a pattern on another would match
+// nothing, which in a denied list goes unnoticed.
+var gitlabOptionAliases = []struct{ written, main string }{
+	{"mr.merge_when_pipeline_succeeds", "merge_request.auto_merge"},
+	{"mr.", "merge_request."},
+	{"merge_request.merge_when_pipeline_succeeds", "merge_request.auto_merge"},
+	{"secret_detection.", "secret_push_protection."},
 }
 
 // gitPolicyNotEnforced tells whoever writes a git policy that it protects

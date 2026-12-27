@@ -538,6 +538,13 @@ func TestParseGitPolicy_Refused(t *testing.T) {
 		"option with a space":  {testGitStanza("push_options {\ndenied = [\"ci.skip \"]\n}"), at + `push_options: denied: no push option can match "ci.skip "`},
 		"option with no name":  {testGitStanza("push_options {\ndenied = [\"=x\"]\n}"), at + `push_options: denied: no push option can match "=x"`},
 		"second option of two": {testGitStanza("push_options {\ndenied = [\"ci.skip\", \".x\"]\n}"), at + `push_options: denied: no push option can match ".x"`},
+		"option by an alias":   {testGitStanza("push_options {\ndenied = [\"mr.auto_merge\"]\n}"), at + `push_options: denied: "mr.auto_merge" is another name of a GitLab push option, and options are matched by their main name: use "merge_request.auto_merge"`},
+		"alias of an alias":    {testGitStanza("push_options {\ndenied = [\"mr.merge_when_pipeline_succeeds=1\"]\n}"), `use "merge_request.auto_merge=1"`},
+		"second option name":   {testGitStanza("push_options {\nallowed = [\"merge_request.merge_when_pipeline_succeeds\"]\n}"), `use "merge_request.auto_merge"`},
+		"old namespace":        {testGitStanza("push_options {\ndenied = [\"secret_detection.*\"]\n}"), `use "secret_push_protection.*"`},
+		"start of an alias":    {testGitStanza("push_options {\ndenied = [\"merge_request.merge*\"]\n}"), `"merge_request.merge*" would not match what GitLab also reads as "merge_request.merge_when_pipeline_succeeds*", and options are matched by their main name: use "merge_request.auto_merge*"`},
+		"start of a namespace": {testGitStanza("push_options {\ndenied = [\"mr*\"]\n}"), `"mr*" would not match what GitLab also reads as "mr.*", and options are matched by their main name: use "merge_request.*"`},
+		"another namespace":    {testGitStanza("push_options {\ndenied = [\"mr.*\"]\n}"), `"mr.*" is another name of a GitLab push option, and options are matched by their main name: use "merge_request.*"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseGitPolicy(namespace.RootNamespace, tc.doc)
