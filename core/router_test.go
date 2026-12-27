@@ -946,6 +946,31 @@ func TestRouter_Route_NamespaceBeingCreatedOrDeleted(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// The existence check a create or an update goes through leaves the request's
+// path and mount point as they came, in a child namespace too, so a condition on
+// request.mount_point reads the same for a write as for a read.
+func TestRouter_RouteExistenceCheck_LeavesPathAndMountPoint(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	router := NewRouter(log)
+	teamA := &namespace.Namespace{ID: "ns-team-a", UUID: "uuid-a", Path: "team-a/"}
+	for _, ns := range []*namespace.Namespace{namespace.RootNamespace, teamA} {
+		entry := &MountEntry{
+			Path: "aws/", Type: "mock", Class: mountClassProvider,
+			UUID: ns.ID + "-aws-uuid", Accessor: "mock_aws_" + ns.ID,
+			NamespaceID: ns.ID, namespace: ns,
+		}
+		ctx := namespace.ContextWithNamespace(context.Background(), ns)
+		require.NoError(t, router.Mount("aws/", newFrameworkTestBackend(t, "aws"), entry, &mockBarrierView{prefix: "provider/" + entry.UUID + "/"}))
+
+		req := &logical.Request{Path: "aws/config", MountPoint: "aws/", Operation: logical.UpdateOperation}
+		_, _, _, err := router.RouteExistenceCheck(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, "aws/config", req.Path, "namespace %q", ns.Path)
+		assert.Equal(t, "aws/", req.MountPoint, "namespace %q", ns.Path)
+		assert.Equal(t, entry.Accessor, req.MountAccessor)
+	}
+}
+
 // TestRouter_LoginPath tests checking login paths
 func TestRouter_LoginPath(t *testing.T) {
 	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
