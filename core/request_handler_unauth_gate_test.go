@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -652,6 +653,96 @@ func TestGitPush_Enforced(t *testing.T) {
 			})
 		}
 	})
+}
+
+// The request entry and the response entry of a push both say what it asked for
+// and what the git policies answered.
+func TestGitPush_Audited(t *testing.T) {
+	const path = "gateway/team/notes.git/git-receive-pack"
+	const created = `"action":"create","old":"0000000000000000000000000000000000000000","new":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
+	const agentA = `{"ref":"refs/heads/agent/a",` + created + `,"decision":"allow","matched_rule":"branch \"agent/*\"","policy_name":"push"}`
+	const mainRefused = `{"ref":"refs/heads/main","action":"update","old":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+		`"new":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","decision":"deny"}`
+
+	for name, tc := range map[string]struct {
+		body, role string
+		responses  bool // no request entry: the request was answered before it
+		decision   string
+		push       string
+	}{
+		"allowed": {
+			body: gitPushBody("create refs/heads/agent/a"), role: "pusher",
+			decision: `{"decision":"allow","rule_type":"allowed_ref","policy_name":"push","matched_rule":"branch \"agent/*\"","ref":"refs/heads/agent/a","action":"create"}`,
+			push:     `{"updates":[` + agentA + `],"signed":false}`,
+		},
+		"one of two refused, and an option": {
+			body: gitPushBody("create refs/heads/agent/a", "update refs/heads/main", "-o ci.variable=TOKEN=s3cret"), role: "pusher",
+			decision: `{"decision":"deny","rule_type":"ref_not_allowed","policy_name":"push","ref":"refs/heads/main","action":"update"}`,
+			push:     `{"updates":[` + agentA + `,` + mainRefused + `],"push_options":["ci.variable"],"signed":false}`,
+		},
+		"no git policy in scope": {
+			body: gitPushBody("create refs/heads/agent/a"), role: "unruled",
+			push: `{"updates":[{"ref":"refs/heads/agent/a",` + created + `}],"signed":false}`,
+		},
+		"not one git sends": {
+			body: "s3cret", role: "pusher",
+			decision: `{"decision":"deny","rule_type":"malformed_push"}`,
+		},
+		"the push before a large one": {
+			body: "0000", role: "pusher",
+			decision: `{"decision":"allow","rule_type":"no_update"}`,
+		},
+		"no credential": {
+			body: gitPushBody("create refs/heads/agent/a"), responses: true,
+			push: `{"updates":[{"ref":"refs/heads/agent/a",` + created + `}],"signed":false}`,
+		},
+		"the push before a large one, with no credential": {
+			body: "0000", responses: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := gitPushEnv(t)
+			rec := &entryCapture{}
+			e.c.auditManager = rec
+			req := pushRequest(path, tc.body, tc.role)
+			if tc.role == "" {
+				req = pushRequest("role/pusher/"+path, tc.body, "")
+			}
+			_, _ = e.c.handleCancelableRequest(e.ctx, req)
+
+			seen := map[string]int{}
+			for _, line := range rec.written(t) {
+				assert.NotContains(t, line, "s3cret")
+				var entry struct {
+					Type    string
+					Request struct{ Path string }
+					Auth    struct {
+						PolicyResults *struct {
+							GitDecision json.RawMessage `json:"git_decision"`
+							GitPush     json.RawMessage `json:"git_push"`
+						} `json:"policy_results"`
+					}
+				}
+				require.NoError(t, json.Unmarshal([]byte(line), &entry))
+				if !strings.HasSuffix(entry.Request.Path, "git-receive-pack") {
+					continue // the agent's login
+				}
+				seen[entry.Type]++
+				if tc.decision == "" && tc.push == "" {
+					assert.Nil(t, entry.Auth.PolicyResults)
+					continue
+				}
+				require.NotNil(t, entry.Auth.PolicyResults, line)
+				assert.Equal(t, tc.decision, string(entry.Auth.PolicyResults.GitDecision))
+				assert.Equal(t, tc.push, string(entry.Auth.PolicyResults.GitPush))
+			}
+			want := map[string]int{"request": 1, "response": 1}
+			if tc.responses {
+				want = map[string]int{"response": 1}
+			}
+			assert.Equal(t, want, seen)
+		})
+	}
 }
 
 // A push with no credential is not passed to the host, unless it moves nothing.

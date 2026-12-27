@@ -1302,6 +1302,15 @@ func goldenFull() *LogEntry {
 	zero := 0
 	results.MCPDecision.BatchIndex = &zero
 	results.MCPDecision.Condition.Inputs = map[string]string{"agent.metadata.env": "prod", "b": "2", "a": "1"}
+	results.GitPush.Updates = []GitRefUpdate{
+		{
+			Ref: "refs/heads/agent/x", Action: "create", Old: "0000", New: "441b",
+			Decision: "allow", MatchedRule: `branch "agent/*"`, PolicyName: "agent-push",
+		},
+		{Ref: hostile, Action: "update", Old: "0a53", New: "441b", Decision: "deny"},
+		{},
+	}
+	results.GitPush.PushOptions = []string{"ci.skip", "", hostile}
 
 	e.Response.Warnings = []string{"first", hostile}
 	e.Response.Credential.Data = map[string]string{
@@ -1351,8 +1360,10 @@ func goldenEmptyParts() *LogEntry {
 					BatchIndex: new(int),
 					Condition:  &logical.ConditionResult{Inputs: map[string]string{}},
 				},
-				MCPClient: &MCPClientInfo{},
-				Condition: &logical.ConditionResult{Inputs: map[string]string{}},
+				MCPClient:   &MCPClientInfo{},
+				GitDecision: &logical.GitDecision{Condition: &logical.ConditionResult{Inputs: map[string]string{}}},
+				GitPush:     &GitPush{Updates: []GitRefUpdate{}, PushOptions: []string{}},
+				Condition:   &logical.ConditionResult{Inputs: map[string]string{}},
 			},
 			User:      &UserAttribution{Actors: []ActorRef{}},
 			Discovery: &DiscoveryAuth{AdmittedBy: []AdmittedMount{}},

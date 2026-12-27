@@ -51,6 +51,7 @@ func TestCheckFieldPath_Accepted(t *testing.T) {
 		"auth.alias_name", "auth.mount_accessor", "auth.entity_kind",
 		"auth.policy_results", "auth.policy_results.allowed", "auth.policy_results.granting_policies",
 		"auth.policy_results.mcp_decision", "auth.policy_results.mcp_client",
+		"auth.policy_results.git_decision", "auth.policy_results.git_push",
 		"auth.policy_results.policy_path_form", "auth.policy_results.condition", "auth.policy_results.condition.inputs",
 		"auth.policy_results.condition.inputs.agent.metadata.env",
 		"request.client_ip", "request.path",
@@ -87,6 +88,9 @@ func TestCheckFieldPath_Refused(t *testing.T) {
 		{true, "auth.policy_results.mcp_decision.condition.inputs", errUnknownFieldPath},
 		{true, "auth.policy_results.condition.expression", errUnknownFieldPath},
 		{true, "auth.policy_results.policy_path_form", errUnknownFieldPath},
+		{true, "auth.policy_results.git_decision", errUnknownFieldPath},
+		{true, "auth.policy_results.git_push", errUnknownFieldPath},
+		{false, "auth.policy_results.git_push.updates", errUnknownFieldPath},
 		{true, "auth.token_id.x", errUnknownFieldPath},
 		{true, "auth.token_type", errUnknownFieldPath},
 		{true, "error", errUnknownFieldPath},
@@ -151,6 +155,7 @@ var omittedWhole = map[reflect.Type]bool{
 	reflect.TypeOf(UserAttribution{}): true,
 	reflect.TypeOf(DiscoveryAuth{}):   true,
 	reflect.TypeOf(MCPClientInfo{}):   true,
+	reflect.TypeOf(GitPush{}):         true,
 	reflect.TypeOf(Signer{}):          true,
 }
 

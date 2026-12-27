@@ -2076,6 +2076,91 @@ func TestAuditEntries_CarryMCPClient(t *testing.T) {
 	})
 }
 
+// What a push asked for is recorded from the push itself, with the answer of the
+// entry's git decision to each update.
+func TestStampGitPush(t *testing.T) {
+	update := func(ref string) logical.GitRefUpdate {
+		return logical.GitRefUpdate{Ref: ref, Old: "0000", New: "441b", Action: logical.GitRefActionCreate}
+	}
+	stamped := func(push *logical.GitPushDescriptor, decision *logical.GitDecision) *audit.GitPush {
+		entry := &audit.LogEntry{}
+		if decision != nil {
+			entry.Auth = &audit.Auth{PolicyResults: &audit.PolicyResults{GitDecision: decision}}
+		}
+		stampGitPush(entry, &logical.Request{GitPush: push})
+		if entry.Auth == nil {
+			return nil
+		}
+		require.NotNil(t, entry.Auth.PolicyResults)
+		assert.False(t, entry.Auth.PolicyResults.Allowed)
+		return entry.Auth.PolicyResults.GitPush
+	}
+
+	t.Run("refused before policy was asked", func(t *testing.T) {
+		assert.Equal(t, &audit.GitPush{
+			Updates: []audit.GitRefUpdate{{Ref: "refs/heads/a", Action: "create", Old: "0000", New: "441b"}},
+			Signed:  true,
+		}, stamped(&logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{update("refs/heads/a")}, Signed: true}, nil))
+	})
+	t.Run("each update with the rule that decided it", func(t *testing.T) {
+		got := stamped(
+			&logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{update("refs/heads/a"), update("refs/heads/\nb"), update("refs/heads/c")}},
+			&logical.GitDecision{Decision: "deny", Updates: []logical.GitRefDecision{
+				{Decision: "allow", RuleType: "allowed_ref", PolicyName: "one", MatchedRule: `branch "a"`},
+				{Decision: "deny", RuleType: "denied_ref", PolicyName: "two", MatchedRule: "branch \"b\n\""},
+				{Decision: "deny", RuleType: "ref_not_allowed"},
+			}})
+		assert.Equal(t, []audit.GitRefUpdate{
+			{Ref: "refs/heads/a", Action: "create", Old: "0000", New: "441b", Decision: "allow", MatchedRule: `branch "a"`, PolicyName: "one"},
+			{Ref: "refs/heads/b", Action: "create", Old: "0000", New: "441b", Decision: "deny", MatchedRule: `branch "b"`, PolicyName: "two"},
+			{Ref: "refs/heads/c", Action: "create", Old: "0000", New: "441b", Decision: "deny"},
+		}, got.Updates)
+	})
+	t.Run("the names of the options, never a value", func(t *testing.T) {
+		got := stamped(&logical.GitPushDescriptor{
+			Updates: []logical.GitRefUpdate{update("refs/heads/a")},
+			Options: []logical.GitPushOption{{Name: "ci.variable", Value: "TOKEN=s3cret", Known: true}, {Name: "ci\x1b.skip"}},
+		}, nil)
+		assert.Equal(t, []string{"ci.variable", "ci.skip"}, got.PushOptions)
+	})
+	t.Run("the first hundred of each", func(t *testing.T) {
+		for _, n := range []int{100, 101} {
+			push := &logical.GitPushDescriptor{}
+			for i := range n {
+				push.Updates = append(push.Updates, update(fmt.Sprintf("refs/heads/%d", i)))
+				push.Options = append(push.Options, logical.GitPushOption{Name: fmt.Sprintf("o%d", i)})
+			}
+			got := stamped(push, &logical.GitDecision{Updates: make([]logical.GitRefDecision, n)})
+			require.Len(t, got.Updates, 100)
+			require.Len(t, got.PushOptions, 100)
+			assert.Equal(t, "refs/heads/99", got.Updates[99].Ref)
+			assert.Equal(t, "o99", got.PushOptions[99])
+			want := 0
+			if n > 100 {
+				want = n
+			}
+			assert.Equal(t, want, got.UpdatesTotal)
+			assert.Equal(t, want, got.PushOptionsTotal)
+		}
+	})
+	t.Run("a long name is cut", func(t *testing.T) {
+		long := strings.Repeat("a", 60<<10)
+		got := stamped(&logical.GitPushDescriptor{
+			Updates: []logical.GitRefUpdate{update("refs/heads/" + long)}, Options: []logical.GitPushOption{{Name: long}},
+		}, nil)
+		assert.Equal(t, "refs/heads/"+long[:8<<10-len("refs/heads/")]+"... (61451 bytes)", got.Updates[0].Ref)
+		assert.Equal(t, long[:8<<10]+"... (61440 bytes)", got.PushOptions[0])
+	})
+	t.Run("nothing to record", func(t *testing.T) {
+		assert.Nil(t, stamped(nil, nil), "no push")
+		assert.Nil(t, stamped(&logical.GitPushDescriptor{}, nil), "no update")
+		assert.Nil(t, stamped(&logical.GitPushDescriptor{
+			Updates: []logical.GitRefUpdate{update("refs/heads/a")}, ParseErr: &logical.GitPushParseError{Kind: "malformed_push"},
+		}, nil), "not read")
+		stampGitPush(nil, nil)
+	})
+}
+
 // assertionAudit is an audit manager that keeps the assertion entries it is
 // handed and answers each with ok and err. With entered and release set, it
 // says when an entry arrives and holds it until release is closed. It takes
