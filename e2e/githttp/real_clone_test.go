@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stephnangue/warden/audit"
 	h "github.com/stephnangue/warden/e2e/helpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -201,10 +203,37 @@ func TestRealGit_GitPolicy(t *testing.T) {
 				assert.Equal(t, before, refs(), "%s changed the repository", name)
 			}
 			// The refusals did not end the use of the remote.
-			mustGit(c.dir, "push", "--quiet", "-o", "ci.variable=A=1", "origin", "HEAD:refs/heads/"+branch)
+			mustGit(c.dir, "push", "--quiet", "-o", "ci.variable=A=not-to-be-recorded", "origin", "HEAD:refs/heads/"+branch)
 			assert.NotEqual(t, before, refs())
 		})
 	}
+
+	// The audit entries of those pushes name each ref with its answer, and the
+	// options without a value.
+	audited := func(of string) *audit.PolicyResults {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			for _, e := range h.ReadAuditEntries(t, h.NodeNumberForPort(leaderPort), of) {
+				if e.Type == "response" && e.Auth != nil && e.Auth.PolicyResults != nil && e.Auth.PolicyResults.GitPush != nil {
+					return e.Auth.PolicyResults
+				}
+			}
+		}
+		require.Fail(t, "no response entry", "holds %s", of)
+		return nil
+	}
+	refused := audited(`{"ref":"refs/heads/other",`)
+	assert.False(t, refused.Allowed)
+	assert.Equal(t, "ref_not_allowed", refused.GitDecision.RuleType)
+	assert.Equal(t, "refs/heads/other", refused.GitDecision.Ref)
+	assert.Equal(t, "deny", refused.GitPush.Updates[0].Decision)
+	taken := audited(`"push_options":["ci.variable"]`)
+	assert.True(t, taken.Allowed)
+	assert.Equal(t, "allow", taken.GitDecision.Decision)
+	require.Len(t, taken.GitPush.Updates, 1)
+	assert.Equal(t, agentsOnly, taken.GitPush.Updates[0].PolicyName)
+	assert.Equal(t, `branch "agent/*"`, taken.GitPush.Updates[0].MatchedRule)
+	assert.Empty(t, h.ReadAuditEntries(t, h.NodeNumberForPort(leaderPort), "not-to-be-recorded"))
 
 	// Git prints the status alone, so what a client reads is asked for by hand.
 	line := strings.Repeat("0", 40) + " " + strings.Repeat("1", 40) + " refs/heads/main\x00 report-status"
