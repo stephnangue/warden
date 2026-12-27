@@ -333,9 +333,12 @@ func storeTestPolicy(tb testing.TB, c *Core, name string, typ PolicyType, raw st
 	tb.Helper()
 	var p *Policy
 	var err error
-	if typ == PolicyTypeMCP {
+	switch typ {
+	case PolicyTypeMCP:
 		p, err = ParseMCPPolicy(namespace.RootNamespace, raw)
-	} else {
+	case PolicyTypeGit:
+		p, err = ParseGitPolicy(namespace.RootNamespace, raw)
+	default:
 		p, err = ParseCBPPolicy(namespace.RootNamespace, raw)
 	}
 	require.NoError(tb, err)
@@ -435,6 +438,18 @@ func TestCBP_AllocationBudget(t *testing.T) {
 	}
 	build()
 	assert.Equal(t, 17.0, testing.AllocsPerRun(200, build), "buildCBP with the built-ins")
+
+	// A git policy costs a request that is not a push the slice that holds it,
+	// however many stanzas it has.
+	var stanzas strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&stanzas, "path \"prov/gateway/+/r%d*\" {\nbranch \"main\" {\ndenied = [\"update\"]\n}\n}\n", i)
+	}
+	storeTestPolicy(t, c, "push", PolicyTypeGit, stanzas.String())
+	te.Policies = append(te.Policies, "push")
+	build()
+	assert.Equal(t, 18.0, testing.AllocsPerRun(200, build), "buildCBP with a git policy")
+	te.Policies = te.Policies[:1]
 
 	prefixOnly, err := ParseCBPPolicy(namespace.RootNamespace, `
 path "secret/x" { capabilities = ["read"] }

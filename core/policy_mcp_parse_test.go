@@ -321,11 +321,17 @@ func TestPathNormalizationParity(t *testing.T) {
 			cbp := testParsePolicy(t, fmt.Sprintf("path %q {\n  capabilities = [\"update\"]\n}\n", key))
 			mcp := testParseMCPPolicy(t, fmt.Sprintf("path %q {\n  methods { allowed = [\"tools/list\"] }\n}\n", key))
 
+			git, err := ParseGitPolicy(namespace.RootNamespace, fmt.Sprintf("path %q {}\n", key))
+			require.NoError(t, err)
+
 			require.Len(t, cbp.Paths, 1)
-			require.Len(t, mcp.Paths, 1)
-			assert.Equal(t, cbp.Paths[0].Path, mcp.Paths[0].Path)
-			assert.Equal(t, cbp.Paths[0].IsPrefix, mcp.Paths[0].IsPrefix)
-			assert.Equal(t, cbp.Paths[0].HasSegmentWildcards, mcp.Paths[0].HasSegmentWildcards)
+			for _, other := range []*Policy{mcp, git} {
+				require.Len(t, other.Paths, 1)
+				assert.Equal(t, cbp.Paths[0].Path, other.Paths[0].Path)
+				assert.Equal(t, cbp.Paths[0].IsPrefix, other.Paths[0].IsPrefix)
+				assert.Equal(t, cbp.Paths[0].HasSegmentWildcards, other.Paths[0].HasSegmentWildcards)
+				assert.Equal(t, cbp.Paths[0].segments, other.Paths[0].segments)
+			}
 		})
 	}
 }

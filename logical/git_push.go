@@ -85,3 +85,53 @@ const (
 	// GitPushParseKindTooLarge is a head over the size Warden reads.
 	GitPushParseKindTooLarge = "push_head_too_large"
 )
+
+// GitDecision is what git policies answered to a push. One refused update or
+// option refuses the whole push, and the decision then names the refusal that
+// says the most. On an allow it names the rule that allowed the first update.
+type GitDecision struct {
+	// Decision is "allow" or "deny".
+	Decision string `json:"decision"`
+
+	// RuleType says what decided: a GitPushParseKind*, or one of the git rule
+	// types of the policy engine.
+	RuleType string `json:"rule_type"`
+
+	// PolicyName is the policy that decided. For an update or an option that no
+	// rule allows it is the first of the policies that could have. Empty when
+	// none could, for a head that could not be read, and for a push that moves
+	// nothing.
+	PolicyName string `json:"policy_name,omitempty"`
+
+	// MatchedRule is the rule that decided, as the policy writes it:
+	// branch "agent/*", or the pattern of a push option. Empty when no rule
+	// matched.
+	MatchedRule string `json:"matched_rule,omitempty"`
+
+	// Ref and Action are the update that decided. Empty when a push option did,
+	// or the push has no update.
+	Ref    string       `json:"ref,omitempty"`
+	Action GitRefAction `json:"action,omitempty"`
+
+	// PushOption is the name of the option that decided, never its value.
+	PushOption string `json:"push_option,omitempty"`
+
+	// Condition is the outcome of the condition of the rule that decided, nil
+	// when it has none.
+	Condition *ConditionResult `json:"condition,omitempty"`
+
+	// Updates says what was decided for each update of the push, in its order.
+	// Nil for a head that could not be read. An update allowed here did not
+	// happen if the push was refused.
+	Updates []GitRefDecision `json:"-"`
+}
+
+// GitRefDecision is what git policies answered to one update of a push. Its
+// fields read as those of GitDecision, but PolicyName is empty when no rule
+// matched.
+type GitRefDecision struct {
+	Decision    string
+	RuleType    string
+	PolicyName  string
+	MatchedRule string
+}
