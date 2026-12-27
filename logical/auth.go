@@ -52,6 +52,11 @@ type Auth struct {
 	// audit.PolicyResults.DenyingPolicy.
 	DenyingPolicy string
 
+	// PolicyRoleForm is set when policy decided a gateway request on its path
+	// with the role. Flows through buildAuditAuth into
+	// audit.PolicyResults.PolicyPathForm.
+	PolicyRoleForm bool
+
 	// PrincipalID names the caller, as the auth mount's configuration reads it
 	// from the credential. A login carries no role and no credential spec:
 	// every login is an admission, and the role is granted per request.

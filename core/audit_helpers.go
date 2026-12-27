@@ -180,6 +180,9 @@ func buildAuditAuth(auth *logical.Auth, te *logical.TokenEntry) *audit.Auth {
 				auditAuth.PolicyResults.Condition = auth.Condition
 			}
 			auditAuth.PolicyResults.DenyingPolicy = auth.DenyingPolicy
+			if auth.PolicyRoleForm {
+				auditAuth.PolicyResults.PolicyPathForm = audit.PolicyPathFormRole
+			}
 		}
 	}
 

@@ -450,6 +450,7 @@ func (e *jsonEncoder) policyResults(p *PolicyResults) {
 	e.flagField(fPolicyAllowed, p.Allowed)
 	e.strsFieldOmit(fPolicyGrantingPolicies, p.GrantingPolicies)
 	e.strFieldOmit(fPolicyDenyingPolicy, p.DenyingPolicy)
+	e.strFieldOmit(fPolicyPathForm, p.PolicyPathForm)
 	if d := p.MCPDecision; d != nil && !e.omits(fPolicyMCPDecision) {
 		e.key(fieldNames[fPolicyMCPDecision])
 		e.mcpDecision(d)
