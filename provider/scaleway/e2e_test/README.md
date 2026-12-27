@@ -124,7 +124,7 @@ warden cred spec create scaleway-ops \
 
 # Create policy
 warden policy write scaleway-access - <<EOF
-path "scaleway/role/+/gateway*" {
+path "scaleway/gateway*" {
   capabilities = ["create", "read", "update", "delete", "patch"]
 }
 EOF

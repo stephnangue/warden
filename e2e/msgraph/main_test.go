@@ -256,7 +256,7 @@ func setup(t *testing.T, port int) {
 
 	var rules []string
 	for _, mount := range []string{stubMount, graphMount, shortStubMount, azureMount, localGraphMount} {
-		rules = append(rules, fmt.Sprintf(`path \"%s/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\"]\n}`, mount))
+		rules = append(rules, fmt.Sprintf(`path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\"]\n}`, mount))
 	}
 	mustAPI(t, port, "POST", "sys/policies/cbp/"+policyName,
 		fmt.Sprintf(`{"policy":"%s"}`, strings.Join(rules, `\n`)), "create the policy")

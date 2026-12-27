@@ -97,8 +97,8 @@ func SetupUserLegEnv(t *testing.T, port int) (caCertPEM string, caKey *ecdsa.Pri
 		"configure provider")
 
 	mustAPI(t, port, "POST", "sys/policies/cbp/"+UserLegMount+"-access",
-		fmt.Sprintf(`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\npath \"%s/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`,
-			UserLegMount, UserLegMount),
+		fmt.Sprintf(`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`,
+			UserLegMount),
 		"create policy")
 
 	// The agent's role, bound to a credential spec so a successful request

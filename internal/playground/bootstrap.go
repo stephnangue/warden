@@ -78,9 +78,8 @@ type Step struct {
 	Note string
 }
 
-// Policies the bootstrap writes. Every one covers only the role-in-path gateway
-// shape: every URL the tour gives carries the role. A client that named its role
-// in a header instead would reach the bare shape, which no policy here grants.
+// Policies the bootstrap writes, on <mount>/gateway paths. They cover a mount's
+// gateway however the client names its role; the tour's URLs carry it.
 var (
 	policyBankAccess = gatewayCBP(MountBank, "")
 
@@ -140,20 +139,20 @@ func atmToolRules(limit int) string {
 
 const gatewayCapabilities = `["read", "create", "update", "delete", "list"]`
 
-// gatewayPathPattern matches a mount's gateway reached through a role in the
-// path, /v1/<mount>/role/<role>/gateway/, the only shape the tour uses.
-func gatewayPathPattern(mount string) string { return mount + "/role/+/gateway" }
+// gatewayPolicyPath is the policy path of a mount's gateway. It covers the URL
+// that names a role too, /v1/<mount>/role/<role>/gateway/.
+func gatewayPolicyPath(mount string) string { return mount + "/gateway" }
 
 func gatewayCBP(mount, extra string) string {
 	body := "  capabilities = " + gatewayCapabilities + "\n"
 	if extra != "" {
 		body += extra + "\n"
 	}
-	return "path \"" + gatewayPathPattern(mount) + "*\" {\n" + body + "}\n"
+	return "path \"" + gatewayPolicyPath(mount) + "*\" {\n" + body + "}\n"
 }
 
 func gatewayMCP(mount, rules string) string {
-	return "path \"" + gatewayPathPattern(mount) + "*\" {\n" + rules + "\n}\n"
+	return "path \"" + gatewayPolicyPath(mount) + "*\" {\n" + rules + "\n}\n"
 }
 
 func restRouteCBP(route, capabilities, condition string) string {
@@ -161,7 +160,7 @@ func restRouteCBP(route, capabilities, condition string) string {
 	if condition != "" {
 		body += "  condition    = \"" + condition + "\"\n"
 	}
-	return "path \"" + gatewayPathPattern(MountBankAPI) + "/" + route + "\" {\n" + body + "}\n"
+	return "path \"" + gatewayPolicyPath(MountBankAPI) + "/" + route + "\" {\n" + body + "}\n"
 }
 
 // Bootstrap returns the writes that build the playground, in order. Order matters:

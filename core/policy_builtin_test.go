@@ -297,7 +297,7 @@ func BenchmarkBuildCBP_Builtins(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			c := createTestCore(b)
 			ctx := rootCtx()
-			p, err := ParseCBPPolicy(namespace.RootNamespace, `path "prov/role/+/gateway*" { capabilities = ["read", "create"] }`)
+			p, err := ParseCBPPolicy(namespace.RootNamespace, `path "prov/gateway*" { capabilities = ["read", "create"] }`)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -355,7 +355,7 @@ func BenchmarkBuildCBP(b *testing.B) {
 	storeTestPolicy(b, c, "agent-cbp", PolicyTypeCBP, `
 path "mcp/github/*" { capabilities = ["create", "read"] }
 path "mcp/jira" { capabilities = ["create"] }
-path "prov/role/+/gateway*" { capabilities = ["read"] }
+path "prov/gateway*" { capabilities = ["read"] }
 path "secret/team/data" {
   capabilities = ["read"]
   condition = "request.client_ip != ''"
@@ -420,12 +420,12 @@ path "mcp/jira" {
 // TestCBP_AllocationBudget holds the request path to its measured allocations,
 // so a regression fails a test instead of drifting a benchmark: one for a
 // capability check on an exact or a prefix path (the result itself), and
-// eleven for a compile with the built-ins of BenchmarkBuildCBP_Builtins's
+// seventeen for a compile with the built-ins of BenchmarkBuildCBP_Builtins's
 // token. Raise a budget only with the benchmark that justifies it.
 func TestCBP_AllocationBudget(t *testing.T) {
 	c := createTestCore(t)
 	ctx := rootCtx()
-	storeTestPolicy(t, c, "reader", PolicyTypeCBP, `path "prov/role/+/gateway*" { capabilities = ["read", "create"] }`)
+	storeTestPolicy(t, c, "reader", PolicyTypeCBP, `path "prov/gateway*" { capabilities = ["read", "create"] }`)
 	te := &logical.TokenEntry{NamespaceID: namespace.RootNamespaceID, Policies: []string{"reader"}}
 
 	build := func() {
@@ -434,7 +434,7 @@ func TestCBP_AllocationBudget(t *testing.T) {
 		}
 	}
 	build()
-	assert.Equal(t, 11.0, testing.AllocsPerRun(200, build), "buildCBP with the built-ins")
+	assert.Equal(t, 17.0, testing.AllocsPerRun(200, build), "buildCBP with the built-ins")
 
 	prefixOnly, err := ParseCBPPolicy(namespace.RootNamespace, `
 path "secret/x" { capabilities = ["read"] }
@@ -563,6 +563,47 @@ func TestBuiltins_NoRoleForm(t *testing.T) {
 		assert.NotEqual(t, roleSpellingAlways, p.roleSpelling, r.role.Name)
 		assert.True(t, p.shortForm, r.role.Name)
 		assert.False(t, p.needsRolePath(), r.role.Name)
+	}
+}
+
+// An edit of a built-in is refused in the role form like any other write, and
+// the built-in stays as it was. One edited that way by an earlier version is
+// read, and can be written again.
+func TestBuiltinPolicies_RoleFormEdit(t *testing.T) {
+	ctx := rootCtx()
+	for _, b := range builtinPolicies {
+		c := createTestCore(t)
+		edit := func(path string) error {
+			body := b.body + "\npath \"" + path + "\" { capabilities = [\"read\"] }\n"
+			if b.policyType == PolicyTypeMCP {
+				body = b.body + "\n" + testMCPBody(path, "x")
+			}
+			p, err := parsePolicyForType(namespace.RootNamespace, body, b.policyType)
+			require.NoError(t, err)
+			p.Name, p.Type = b.name, b.policyType
+			return c.policyStore.SetPolicy(ctx, p, nil)
+		}
+		require.ErrorContains(t, edit("github/role/+/gateway*"), `write path "github/gateway*"`, b.name)
+		got, err := c.policyStore.GetPolicy(ctx, b.name, b.policyType)
+		require.NoError(t, err)
+		assert.Equal(t, b.body, got.Raw, b.name)
+
+		stored := `path "github/role/+/gateway*" { capabilities = ["read"] }`
+		if b.policyType == PolicyTypeMCP {
+			stored = testMCPBody("github/role/+/gateway*", "x")
+		}
+		putRawPolicy(t, c, namespace.RootNamespace, b.name, b.policyType, stored)
+		c.policyStore.tokenPoliciesLRU.Purge()
+		require.NoError(t, c.seedNamespacePolicies(ctx))
+		got, err = c.policyStore.GetPolicy(ctx, b.name, b.policyType)
+		require.NoError(t, err)
+		assert.Equal(t, stored, got.Raw, "%s: seeding keeps the edit", b.name)
+		assert.True(t, got.needsRolePath(), b.name)
+
+		require.NoError(t, edit("github/gateway*"), b.name)
+		got, err = c.policyStore.GetPolicy(ctx, b.name, b.policyType)
+		require.NoError(t, err)
+		assert.False(t, got.needsRolePath(), b.name)
 	}
 }
 

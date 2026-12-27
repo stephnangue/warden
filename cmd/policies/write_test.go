@@ -64,6 +64,35 @@ func TestWrite_PrintsWarnings(t *testing.T) {
 	assert.Contains(t, stdout.String(), `"written": true`)
 }
 
+// A refused write shows the server's whole answer, one path to a line, and
+// reports nothing written.
+func TestWrite_ShowsRefusal(t *testing.T) {
+	const refusal = "policy \"my-policy\" was not written: write <mount>/gateway/... instead.\n  path \"a/role/+/gateway*\": write path \"a/gateway*\"\n  path \"b/role/+/gateway*\": write path \"b/gateway*\""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []string{refusal}})
+	}))
+	t.Cleanup(srv.Close)
+	cfg := api.DefaultConfig()
+	cfg.Address = srv.URL
+	client, err := api.NewClient(cfg)
+	require.NoError(t, err)
+	client.SetMaxRetries(0)
+	helpers.SetTestClient(client)
+	stdout := &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	t.Cleanup(func() {
+		helpers.SetTestClient(nil)
+		helpers.ResetWriters()
+	})
+
+	file := filepath.Join(t.TempDir(), "policy.hcl")
+	require.NoError(t, os.WriteFile(file, []byte(roleFormCBP), 0o600))
+	require.ErrorContains(t, runWrite(WriteCmd, []string{"my-policy", file}), refusal)
+	assert.Empty(t, stdout.String())
+}
+
 // A policy read's structured output carries the version a check-and-set write
 // names, and whether one is required.
 func TestRead_JSONCarriesDataVersion(t *testing.T) {

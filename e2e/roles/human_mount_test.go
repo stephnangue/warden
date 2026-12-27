@@ -90,11 +90,11 @@ func mcpProvider(t *testing.T, port int, mount, upstreamURL, authMount string) [
 
 	cbp, contract := mount+"-access", mount+"-mcp"
 	h.MustNS(t, port, "", "POST", "sys/policies/cbp/"+cbp, mustJSON(t, map[string]any{
-		"policy": fmt.Sprintf("path %q {\n  capabilities = [\"read\",\"create\",\"update\"]\n}\n", mount+"/role/+/gateway*"),
+		"policy": fmt.Sprintf("path %q {\n  capabilities = [\"read\",\"create\",\"update\"]\n}\n", mount+"/gateway*"),
 	}))
 	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/policies/cbp/"+cbp) })
 	h.MustNS(t, port, "", "POST", "sys/policies/mcp/"+contract, mustJSON(t, map[string]any{
-		"policy": fmt.Sprintf("path %q {\n%s\n}\n", mount+"/role/+/gateway*", h.MCPUnrestricted),
+		"policy": fmt.Sprintf("path %q {\n%s\n}\n", mount+"/gateway*", h.MCPUnrestricted),
 	}))
 	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/policies/mcp/"+contract) })
 	return []string{cbp, contract}

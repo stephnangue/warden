@@ -285,8 +285,8 @@ func SetupGitEnv(t *testing.T, port int, upstreamURL string) (caCertPEM string, 
 		"create git credential spec")
 
 	mustAPI(t, port, "POST", "sys/policies/cbp/"+GitMount+"-access",
-		fmt.Sprintf(`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}\npath \"%s/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`,
-			GitMount, GitMount),
+		fmt.Sprintf(`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`,
+			GitMount),
 		"create git policy")
 
 	gitRole := Role{Policies: []string{GitMount + "-access"}, CredSpec: "git-e2e-pat"}

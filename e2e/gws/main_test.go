@@ -296,8 +296,8 @@ func setup(t *testing.T, port int) {
 		"create the spec asking for a scope the Admin console did not authorize")
 
 	mustAPI(t, port, "POST", "sys/policies/cbp/"+policyName, fmt.Sprintf(`{"policy":"%s"}`, strings.Join([]string{
-		fmt.Sprintf(`path \"%s/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\"]\n}`, gwsMount),
-		fmt.Sprintf(`path \"%s/role/+/gateway*\" {\n  capabilities = [\"read\",\"create\"]\n}`, gcpMount),
+		fmt.Sprintf(`path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\"]\n}`, gwsMount),
+		fmt.Sprintf(`path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\"]\n}`, gcpMount),
 	}, `\n`)), "create the policy")
 	h.GrantRole(t, port, "auth/jwt/", agentRole, h.Role{Policies: []string{policyName}, CredSpec: specName}, nil)
 	h.GrantRole(t, port, "auth/jwt/", unauthRole, h.Role{Policies: []string{policyName}, CredSpec: unauthSpec}, nil)

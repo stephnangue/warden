@@ -207,13 +207,35 @@ func (e *env) cli(t *testing.T, stdin string, args ...string) string {
 // on the PATH, so heredocs and quoting are exercised as a reader runs them.
 func (e *env) sh(t *testing.T, line string) string {
 	t.Helper()
+	stdout, stderr, err := e.runShell(line)
+	require.NoError(t, err, "%s: %s", line, stderr)
+	return strings.TrimSpace(stdout)
+}
+
+// shRefused is sh for a command the server must refuse; it returns the error's
+// code and message, which the CLI prints as JSON when it has no terminal.
+func (e *env) shRefused(t *testing.T, line string) (code, message string) {
+	t.Helper()
+	stdout, stderr, err := e.runShell(line)
+	require.Error(t, err, "%s: %s", line, stdout)
+	var answer struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stderr), &answer), "%s: %s", line, stderr)
+	return answer.Error.Code, answer.Error.Message
+}
+
+func (e *env) runShell(line string) (stdout, stderr string, err error) {
 	cmd := exec.Command("sh", "-c", line)
 	cmd.Env = append(e.cliEnv(),
 		"PATH="+filepath.Dir(helpers.WardenBin())+string(os.PathListSeparator)+os.Getenv("PATH"))
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	require.NoError(t, cmd.Run(), "%s: %s", line, stderr.String())
-	return strings.TrimSpace(stdout.String())
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	err = cmd.Run()
+	return out.String(), errOut.String(), err
 }
 
 // rawCall POSTs one JSON-RPC message to an MCP gateway path, as a client that
@@ -496,14 +518,34 @@ func TestPlayground(t *testing.T) {
 			assert.Contains(t, body, `"code":-32090`, "amount %s", amount)
 		}
 
+		// The same policy with the role in its path is refused, with the path to
+		// write instead, and the limit stays.
+		raise := playground.Scenarios()[2].Then.Commands[0]
+		roleForm := strings.Replace(raise, `"bank/*"`, `"bank/role/+/gateway*"`, 1)
+		require.NotEqual(t, raise, roleForm)
+		code, message := e.shRefused(t, roleForm)
+		assert.Equal(t, "invalid_input", code)
+		assert.Contains(t, message, `path "bank/role/+/gateway*": write path "bank/gateway*"`)
+		assert.Contains(t, message, "The URL /v1/<mount>/role/<role>/gateway/... is not deprecated")
+		_, err = callTool(t, bank, "withdraw", map[string]any{"amount": 300})
+		requireRefused(t, err, "the refused write changed nothing")
+
 		// Raise the limit live, with the command the scenario prints, run by a
 		// shell as the reader would.
-		e.sh(t, playground.Scenarios()[2].Then.Commands[0])
+		e.sh(t, raise)
 		out, err = callTool(t, bank, "withdraw", map[string]any{"amount": 300})
 		require.NoError(t, err, "the next call, on the same session, follows the new limit")
 		assert.Equal(t, int64(300), out.Result.Withdrawn)
 		_, err = callTool(t, bank, "withdraw", map[string]any{"amount": 500})
 		requireRefused(t, err, "the limit was raised to 400, not lifted")
+
+		// The same policy covers a client that names its role in the header.
+		byHeader, err := e.attach(t, "/v1/bank/gateway/", map[string]string{"Authorization": "Bearer " + agent, "X-Warden-Role": "atm"})
+		require.NoError(t, err)
+		_, err = callTool(t, byHeader, "withdraw", map[string]any{"amount": 300})
+		require.NoError(t, err)
+		_, err = callTool(t, byHeader, "withdraw", map[string]any{"amount": 500})
+		requireRefused(t, err, "the limit holds on this URL too")
 	})
 
 	t.Run("4 the agent acts for a person", func(t *testing.T) {

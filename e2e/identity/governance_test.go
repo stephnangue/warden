@@ -396,7 +396,7 @@ func TestWardenEntity_EndToEnd(t *testing.T) {
 		}))
 		policy := mount + "-access"
 		h.MustNS(t, port, "", "POST", "sys/policies/cbp/"+policy, h.JSON(t, map[string]any{
-			"policy": fmt.Sprintf("path %q {\n  capabilities = [\"read\", \"create\", \"update\"]\n}\n", mount+"/role/+/gateway*"),
+			"policy": fmt.Sprintf("path %q {\n  capabilities = [\"read\", \"create\", \"update\"]\n}\n", mount+"/gateway*"),
 		}))
 		t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/policies/cbp/"+policy) })
 		ddPolicies = append(ddPolicies, policy)

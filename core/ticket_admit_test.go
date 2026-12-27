@@ -29,7 +29,7 @@ func TestTicketRequest_ChildGatewayResolvesSpecInRequestNamespace(t *testing.T) 
 	child := &namespace.Namespace{Path: "team-a/"}
 	require.NoError(t, e.c.namespaceStore.SetNamespace(rootCtx(), child))
 
-	p := testParsePolicy(t, `path "team-a/childgw/role/deployer/gateway/*" { capabilities = ["read"] }`)
+	p := testParsePolicy(t, `path "team-a/childgw/gateway/*" { capabilities = ["read"] }`)
 	p.Name, p.Type = "child-gw", PolicyTypeCBP
 	require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
 	_, err := e.c.roleStore.Create(e.ctx, &logical.Role{Name: "deployer", Policies: []string{"child-gw"}, CredSpecName: "deploy-spec"})
@@ -84,7 +84,7 @@ func newTicketRequestEnv(t *testing.T) *ticketRequestEnv {
 	p := testParsePolicy(t, `
 path "sys/providers" { capabilities = ["list"] }
 path "team-a/sys/providers" { capabilities = ["list"] }
-path "fakegw/role/operator/gateway/*" { capabilities = ["read"] }
+path "fakegw/gateway/*" { capabilities = ["read"] }
 `)
 	p.Name, p.Type = "ops", PolicyTypeCBP
 	require.NoError(t, e.c.policyStore.SetPolicy(e.ctx, p, nil))
@@ -367,6 +367,12 @@ type ticketGateway struct {
 
 func (g *ticketGateway) SpecialPaths() *logical.Paths {
 	return &logical.Paths{Stream: []string{"role/*", "gateway*"}}
+}
+
+// RoutesStreamingPath tells the router the gateway routes the URL that names a
+// role, as real providers do.
+func (g *ticketGateway) RoutesStreamingPath(path string) bool {
+	return strings.HasPrefix(path, "role/") || strings.HasPrefix(path, "gateway")
 }
 
 func (g *ticketGateway) ExtractTokens(r *http.Request, userLeg bool) (string, string) {

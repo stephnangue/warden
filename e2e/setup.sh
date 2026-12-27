@@ -736,7 +736,7 @@ warden_api POST "sys/cred/specs/vault-token-reader" \
 # 9e. Create Warden policy for Vault gateway access
 echo "  Creating Warden policy 'vault-gateway-access'..."
 warden_api POST "sys/policies/cbp/vault-gateway-access" \
-  '{"policy":"path \"vault/gateway*\" {\n  capabilities = [\"read\", \"create\", \"update\", \"delete\", \"list\"]\n}\npath \"vault/role/+/gateway*\" {\n  capabilities = [\"read\", \"create\", \"update\", \"delete\", \"list\"]\n}"}'
+  '{"policy":"path \"vault/gateway*\" {\n  capabilities = [\"read\", \"create\", \"update\", \"delete\", \"list\"]\n}"}'
 
 # 9f. Enable JWT auth method in Warden
 echo "  Enabling JWT auth method..."
