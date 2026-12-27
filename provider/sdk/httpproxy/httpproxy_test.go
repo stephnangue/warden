@@ -1458,6 +1458,8 @@ func TestHandleGateway_ResolveUpstream_DropSegments(t *testing.T) {
 			"role/gateway/gateway/drive.googleapis.com/drive/v3/files"},
 		{"a mount named gateway", "/v1/gateway/gateway/drive.googleapis.com/drive/v3/files",
 			"gateway/drive.googleapis.com/drive/v3/files"},
+		{"a path in no gateway shape", "/v1/ws/role/a/b/gateway/drive.googleapis.com/drive/v3/files",
+			"role/a/b/gateway/drive.googleapis.com/drive/v3/files"},
 	} {
 		assert.Equal(t, http.StatusInternalServerError, call(tc.target, tc.audit), tc.name)
 	}
@@ -2629,8 +2631,11 @@ func TestRewritePrefix(t *testing.T) {
 		{root, "gateway/v1.0/me", base + "/v1/msgraph/gateway"},
 		{root, "role/gateway/gateway/v1.0/me", base + "/v1/msgraph/role/gateway/gateway"},
 		{child, "gateway/v1.0/me", base + "/v1/team-a/msgraph/gateway"},
+		{root, "gateway", base + "/v1/msgraph/gateway"},
+		{root, "role/m365/gateway", base + "/v1/msgraph/role/m365/gateway"},
 		{root, "config", ""},
 		{root, "role//gateway/v1.0", ""},
+		{root, "role/m365/gateway-prod/v1.0", ""},
 	}
 	for _, tc := range cases {
 		got := pb.rewritePrefix(tc.ctx, &logical.Request{MountPoint: "msgraph/", AuditPath: tc.auditPath})

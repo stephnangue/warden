@@ -158,8 +158,8 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 	// host a provider built from them) would not be the request's; such a path
 	// is refused rather than guessed at.
 	if dispatch.DropSegments > 0 && req.AuditPath != "" {
-		routed, ok := gatewayAPIFromAuditPath(req.AuditPath)
-		if cut, _ := PathAfterGateway(req.HTTPRequest.URL.Path); !ok || cut != routed {
+		_, routed, ok := framework.SplitGatewayPath(req.AuditPath)
+		if cut, _ := PathAfterGateway(req.HTTPRequest.URL.Path); !ok || cut != routed[len("gateway"):] {
 			b.Logger.Error("Gateway path is ambiguous: a path segment before it is named gateway",
 				logger.String("audit_path", req.AuditPath))
 			b.writeInternalFailure(req)
@@ -346,25 +346,6 @@ func escapedTargetURL(providerURL string, u *url.URL) (*url.URL, bool) {
 // namespace or role named "gateway-prod" or "gateways" is not the gateway.
 func PathAfterGateway(path string) (string, bool) {
 	return framework.AfterGatewaySegment(path)
-}
-
-// gatewayAPIFromAuditPath returns the path after the gateway segment of a
-// mount-relative path, "gateway/..." or "role/<role>/gateway/...", the forms
-// core routes to a gateway. ok is false for any other shape.
-func gatewayAPIFromAuditPath(audit string) (string, bool) {
-	rest := audit
-	if r, ok := strings.CutPrefix(rest, "role/"); ok {
-		slash := strings.IndexByte(r, '/')
-		if slash <= 0 {
-			return "", false
-		}
-		rest = r[slash+1:]
-	}
-	// A slice of audit, "" or "/...": nothing is allocated on the request path.
-	if rest == "gateway" || strings.HasPrefix(rest, "gateway/") {
-		return rest[len("gateway"):], true
-	}
-	return "", false
 }
 
 // resolveAcceptDefault returns the Accept value to inject when the client did
