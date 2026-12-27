@@ -13,6 +13,7 @@ import (
 const (
 	PolicyTypeCBP = "cbp"
 	PolicyTypeMCP = "mcp"
+	PolicyTypeGit = "git"
 )
 
 // PolicyOutput represents policy information

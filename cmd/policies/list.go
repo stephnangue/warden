@@ -17,7 +17,7 @@ var ListCmd = &cobra.Command{
 Usage: warden policy list [flags]
 
   Lists policies in the current namespace. Use -type to select which kind:
-  "cbp" (default) or "mcp".
+  "cbp" (default), "mcp" or "git".
 
   Examples:
 

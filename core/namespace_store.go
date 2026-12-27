@@ -1141,7 +1141,7 @@ func (ns *NamespaceStore) clearNamespaceResources(nsCtx context.Context, namespa
 	// Clear policies of every type. Each type lives in its own storage view and
 	// the deletion job never clears the namespace prefix wholesale, so a type
 	// missing from this loop is orphaned in storage forever.
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		policiesToClear, err := ns.core.policyStore.ListPolicies(nsCtx, policyType, false)
 		if err != nil {
 			return fmt.Errorf("failed to retrieve namespace %s policies: %w", policyType, err)

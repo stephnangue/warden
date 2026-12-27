@@ -22,10 +22,12 @@ Usage: warden policy write <name> <policy_file> [flags]
   Writes a policy. The policy can be read from a file or from stdin by using
   "-" as the filename. Use -type to choose which kind of policy to write:
   "cbp" (default) grants capabilities on paths, "mcp" constrains the JSON-RPC
-  methods, tools, resources and prompts reachable on a path.
+  methods, tools, resources and prompts reachable on a path, "git" constrains
+  the branches, tags and push options of a git push. Git policies are checked and
+  stored, and not enforced yet.
 
-  Policy names are unique across types: a name already used by a policy of the
-  other type is rejected.
+  Policy names are unique across types: a name already used by a policy of
+  another type is rejected.
 
   Examples:
 
@@ -56,6 +58,21 @@ Usage: warden policy write <name> <policy_file> [flags]
         }
 
         condition = "call.args.?env.orValue('') != 'prod'"
+      }
+      EOF
+
+    Write a git policy from stdin. Each rule names the refs it is about, and
+    what a push may do to them: create, update or delete. A deny is final:
+
+      $ warden policy write -type git agent-push - <<EOF
+      path "github/gateway/acme/*" {
+        branch "agent/*" {
+          allowed = ["create", "update"]
+        }
+
+        tag "*" {
+          denied = ["update", "delete"]
+        }
       }
       EOF
 

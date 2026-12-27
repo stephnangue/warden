@@ -45,14 +45,20 @@ type PolicyType uint32
 
 // CBP is meant for Capability-Based Policy. MCP policies are purely
 // restrictive: they grant nothing on their own and are ANDed with the CBP
-// decision at request time.
+// decision at request time. Git policies, which say what a git push may do, are
+// restrictive too; no request is judged on them yet.
 //
 // These values are persisted verbatim in PolicyEntry.Type, so the ordering is
 // storage-stable: append new types at the end, never reorder or reuse a value.
 const (
 	PolicyTypeCBP PolicyType = iota
 	PolicyTypeMCP
+	PolicyTypeGit
 )
+
+// policyTypes is every policy type, in the order a name is looked for. Read
+// only.
+var policyTypes = [...]PolicyType{PolicyTypeCBP, PolicyTypeMCP, PolicyTypeGit}
 
 func (p PolicyType) String() string {
 	switch p {
@@ -60,6 +66,8 @@ func (p PolicyType) String() string {
 		return "cbp"
 	case PolicyTypeMCP:
 		return "mcp"
+	case PolicyTypeGit:
+		return "git"
 	}
 
 	return ""
@@ -192,6 +200,11 @@ type PathRules struct {
 	// dropped. Split once at parse, since a deny rule compares it on every
 	// request and NewCBP runs on every request.
 	segments []string
+
+	// git is what the stanza of a git policy says about a push, nil in any
+	// other type. Kept here and not in Permissions, which a compile copies for
+	// each stanza. Read only once published.
+	git *gitRules
 
 	ExpirationRaw string    `hcl:"expiration"`
 	Expiration    time.Time `hcl:"-"`
@@ -581,7 +594,7 @@ func parsePaths(result *Policy, list *ast.ObjectList) error {
 				"token_metadata → agent.metadata.<key>", key)
 		}
 	PathFinished:
-		result.noteRoleForm(key, &pc, pc.Permissions.Condition, pc.Permissions.CapabilitiesBitmap == DenyCapabilityInt)
+		result.noteRoleForm(key, &pc, pc.Permissions.CapabilitiesBitmap == DenyCapabilityInt, pc.Permissions.Condition)
 		paths = append(paths, &pc)
 	}
 

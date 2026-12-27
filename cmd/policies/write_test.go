@@ -331,3 +331,45 @@ Rewrite only once every node runs v0.24.0 or later: on an earlier version <mount
 	printChecked(out, []checkedPolicy{check("a", shortFormCBP), check("b", shortFormCBP)})
 	assert.Equal(t, "Nothing to rewrite in 2 policies\n", out.String())
 }
+
+// -type git reaches the git policies of the API, and the check reads a git file
+// as one. Another type is refused, and the answer names the three.
+func TestGitType(t *testing.T) {
+	const doc = "path \"github/gateway/acme/*\" {\n  branch \"agent/*\" {\n    allowed = [\"create\"]\n  }\n}\n"
+	requests := checkServer(t, map[string]map[string]string{"git": {"agent-push": doc}})
+	t.Cleanup(func() { policyType = api.PolicyTypeCBP; helpers.ResetWriters() })
+	stdout := &bytes.Buffer{}
+	helpers.SetOutputWriter(stdout)
+	helpers.SetErrorWriter(&bytes.Buffer{})
+
+	file := filepath.Join(t.TempDir(), "agent-push.hcl")
+	require.NoError(t, os.WriteFile(file, []byte(doc), 0o600))
+	policyType = "git"
+	require.NoError(t, runWrite(WriteCmd, []string{"agent-push", file}))
+	require.NoError(t, runRead(ReadCmd, []string{"agent-push"}))
+	assert.Contains(t, stdout.String(), "github/gateway/acme/*")
+	assert.Equal(t, 2, strings.Count(stdout.String(), `"type": "git"`), stdout.String())
+	assert.Equal(t, []string{"POST /v1/sys/policies/git/agent-push", "GET /v1/sys/policies/git/agent-push"}, *requests)
+
+	// Unless asked for, the check lists none: an earlier server has no such type.
+	*requests = nil
+	policyType = api.PolicyTypeCBP
+	_, err := runCheckJSON(t)
+	require.NoError(t, err)
+	for _, r := range *requests {
+		assert.NotContains(t, r, "/policies/git")
+	}
+	items, err := runCheckJSON(t, "--type", "git", file)
+	require.NoError(t, err)
+	assert.Empty(t, items)
+	require.NoError(t, os.WriteFile(file, []byte(strings.Replace(doc, "github/", "github/role/x/", 1)), 0o600))
+	items, err = runCheckJSON(t, "--type", "git", file)
+	require.ErrorIs(t, err, helpers.ErrInvalidInput)
+	require.Len(t, items, 1)
+	assert.Equal(t, "git", items[0]["type"])
+	assert.Equal(t, "github/gateway/acme/*", items[0]["write"])
+
+	policyType = "acl"
+	_, err = resolvePolicyType()
+	assert.EqualError(t, err, `invalid policy type "acl", want "cbp", "mcp" or "git": invalid input`)
+}

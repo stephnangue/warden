@@ -473,6 +473,21 @@ func isPlainOption(option string) bool {
 
 func isTrimmed(s string) bool { return strings.Trim(s, optionSpace) == s }
 
+// IsPushOptionPattern reports whether pattern is one a push option rule can use:
+// "*" alone, an option a push may carry, by its name ("ci.skip") or with its
+// value ("ci.variable=A=1"), or the start of one followed by "*".
+func IsPushOptionPattern(pattern string) bool {
+	prefix, glob := strings.CutSuffix(pattern, "*")
+	if strings.Contains(prefix, "*") || strings.HasPrefix(prefix, "=") {
+		return false
+	}
+	if glob {
+		// An option can start with prefix if it can go on with a letter.
+		return isPlainOption(prefix + "x")
+	}
+	return isPlainOption(pattern)
+}
+
 // isRefName reports whether git accepts a push to ref: check_refname_format on
 // what follows "refs/". oneLevel accepts a name right under refs/.
 func isRefName(ref string, oneLevel bool) bool {

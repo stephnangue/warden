@@ -488,13 +488,14 @@ type roleFormFinding struct {
 
 // noteRoleForm records what one parsed stanza of p says about role paths. path
 // is the stanza's path as written and pc the stanza as parsed; deny is whether
-// it denies when its condition, cond, holds. The parsers call it once per
+// it denies when its condition holds. conds are its conditions, nil ones
+// skipped: only a git stanza has more than one. The parsers call it once per
 // stanza.
 //
 // A condition that can't be read matters only on a deny that reaches role
 // paths: a grant whose condition doesn't hold refuses. On a stanza that reaches
 // none, a constant that may stand anywhere names a part of the upstream's path.
-func (p *Policy) noteRoleForm(path string, pc *PathRules, cond *compiledCondition, deny bool) {
+func (p *Policy) noteRoleForm(path string, pc *PathRules, deny bool, conds ...*compiledCondition) {
 	spelling := classifyRoleSpelling(pc, p.namespace.Path)
 	pattern := readGatewayPattern(path)
 	if pattern.form == pathFormShort && spelling == roleSpellingAlways {
@@ -505,7 +506,10 @@ func (p *Policy) noteRoleForm(path string, pc *PathRules, cond *compiledConditio
 	if pattern.form != pathFormShort {
 		p.roleForm = append(p.roleForm, roleFormFinding{stanza: pc, path: path, pattern: pattern})
 	}
-	if cond != nil {
+	for _, cond := range conds {
+		if cond == nil {
+			continue
+		}
 		form, reaches := cond.Path.pattern.form, spelling != roleSpellingNever
 		if (form == pathFormRole && (reaches || !cond.Path.floating)) || (form == pathFormUnclear && deny && reaches) {
 			p.roleForm = append(p.roleForm, roleFormFinding{stanza: pc, path: path, condition: true, pattern: cond.Path.pattern, text: cond.Path.text})

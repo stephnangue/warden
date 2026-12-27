@@ -30,6 +30,10 @@ const (
 	// nested under policySubPath, beside cbpSubPath.
 	mcpSubPath = "mcp/"
 
+	// gitSubPath is the sub-path used for the policy of type git. This is
+	// nested under policySubPath, beside cbpSubPath.
+	gitSubPath = "git/"
+
 	// policyCacheSize is the number of policies that are kept cached
 	policyCacheSize = 1024
 )
@@ -183,23 +187,16 @@ func (ps *PolicyStore) setPolicyLocked(ctx context.Context, p *Policy, casVersio
 	}
 
 	// Policy names are unique across types. Token attachment is a flat list of
-	// names with no type dimension, so a name resolving in both views would
-	// attach ambiguously. Read the other type's view directly: modifyLock is
-	// already held exclusively here, and switchedGetPolicy would take it again.
-	otherType := PolicyTypeMCP
-	if p.Type == PolicyTypeMCP {
-		otherType = PolicyTypeCBP
+	// names with no type dimension, so a name resolving in two views would
+	// attach ambiguously.
+	otherType, held, err := ps.nameHeldByOtherType(ctx, p.namespace, p.Name, p.Type)
+	if err != nil {
+		return err
 	}
-	if otherView := ps.getBarrierView(p.namespace, otherType); otherView != nil {
-		conflict, err := otherView.Get(ctx, p.Name)
-		if err != nil {
-			return fmt.Errorf("unable to check policy name against %s policies: %w", otherType, err)
-		}
-		if conflict != nil {
-			return logical.ErrBadRequest(fmt.Sprintf(
-				"policy name %q is already in use by a %s policy; policy names are unique across %s and %s types",
-				p.Name, otherType, PolicyTypeCBP, PolicyTypeMCP))
-		}
+	if held {
+		return logical.ErrBadRequest(fmt.Sprintf(
+			"policy name %q is already in use by a %s policy; policy names are unique across types",
+			p.Name, otherType))
 	}
 
 	p.Modified = time.Now()
@@ -254,7 +251,7 @@ func (ps *PolicyStore) setPolicyLocked(ctx context.Context, p *Policy, casVersio
 	index := ps.cacheKey(p.namespace, p.Name, p.Type)
 
 	switch p.Type {
-	case PolicyTypeCBP, PolicyTypeMCP:
+	case PolicyTypeCBP, PolicyTypeMCP, PolicyTypeGit:
 		if err := view.Put(ctx, entry); err != nil {
 			return fmt.Errorf("failed to persist policy: %w", err)
 		}
@@ -274,35 +271,43 @@ func (ps *PolicyStore) setPolicyLocked(ctx context.Context, p *Policy, casVersio
 	return nil
 }
 
-// getCBPView returns the CBP view for the given namespace
-func (ps *PolicyStore) getCBPView(ns *namespace.Namespace) BarrierView {
-	if ns.ID == namespace.RootNamespaceID {
-		return ps.core.systemBarrierView.SubView(policySubPath + cbpSubPath)
+// nameHeldByOtherType reports whether a policy of another type than policyType
+// has this name in ns, and which type. The caller holds modifyLock exclusively:
+// the views are read directly, since switchedGetPolicy would take it again.
+func (ps *PolicyStore) nameHeldByOtherType(ctx context.Context, ns *namespace.Namespace, name string, policyType PolicyType) (PolicyType, bool, error) {
+	for _, otherType := range policyTypes {
+		if otherType == policyType {
+			continue
+		}
+		held, err := ps.getBarrierView(ns, otherType).Get(ctx, name)
+		if err != nil {
+			return 0, false, fmt.Errorf("unable to check policy name against %s policies: %w", otherType, err)
+		}
+		if held != nil {
+			return otherType, true, nil
+		}
 	}
-
-	return ps.core.namespaceMountEntryView(ns, systemBarrierPrefix+policySubPath+cbpSubPath)
-}
-
-// getMCPView returns the MCP view for the given namespace
-func (ps *PolicyStore) getMCPView(ns *namespace.Namespace) BarrierView {
-	if ns.ID == namespace.RootNamespaceID {
-		return ps.core.systemBarrierView.SubView(policySubPath + mcpSubPath)
-	}
-
-	return ps.core.namespaceMountEntryView(ns, systemBarrierPrefix+policySubPath+mcpSubPath)
+	return 0, false, nil
 }
 
 // getBarrierView returns the appropriate barrier view for the given namespace
 // and policy type, or nil for a type that has no view.
 func (ps *PolicyStore) getBarrierView(ns *namespace.Namespace, policyType PolicyType) BarrierView {
+	var subPath string
 	switch policyType {
 	case PolicyTypeCBP:
-		return ps.getCBPView(ns)
+		subPath = policySubPath + cbpSubPath
 	case PolicyTypeMCP:
-		return ps.getMCPView(ns)
+		subPath = policySubPath + mcpSubPath
+	case PolicyTypeGit:
+		subPath = policySubPath + gitSubPath
+	default:
+		return nil
 	}
-
-	return nil
+	if ns.ID == namespace.RootNamespaceID {
+		return ps.core.systemBarrierView.SubView(subPath)
+	}
+	return ps.core.namespaceMountEntryView(ns, systemBarrierPrefix+subPath)
 }
 
 // GetPolicy is used to fetch the named policy
@@ -327,7 +332,7 @@ func (ps *PolicyStore) switchedGetPolicy(ctx context.Context, name string, polic
 	var cache *lru.TwoQueueCache[policyCacheKey, *Policy]
 
 	switch policyType {
-	case PolicyTypeCBP, PolicyTypeMCP:
+	case PolicyTypeCBP, PolicyTypeMCP, PolicyTypeGit:
 		cache = ps.tokenPoliciesLRU
 	default:
 		return nil, fmt.Errorf("unknown policy type %d", policyType)
@@ -452,6 +457,8 @@ func (ps *PolicyStore) switchedGetPolicy(ctx context.Context, name string, polic
 		parsed, err = ParseCBPPolicy(ns, policyEntry.Raw)
 	case PolicyTypeMCP:
 		parsed, err = ParseMCPPolicy(ns, policyEntry.Raw)
+	case PolicyTypeGit:
+		parsed, err = ParseGitPolicy(ns, policyEntry.Raw)
 	default:
 		return nil, fmt.Errorf("unknown policy type %d", policyEntry.Type)
 	}
@@ -507,7 +514,7 @@ func (ps *PolicyStore) ListPoliciesWithPrefix(ctx context.Context, policyType Po
 	// key names.
 	var keys []string
 	switch policyType {
-	case PolicyTypeCBP, PolicyTypeMCP:
+	case PolicyTypeCBP, PolicyTypeMCP, PolicyTypeGit:
 		keys, err = sdklogical.CollectKeysWithPrefix(ctx, view, prefix)
 	default:
 		return nil, fmt.Errorf("unknown policy type %d", policyType)
@@ -555,7 +562,7 @@ func (ps *PolicyStore) switchedDeletePolicy(ctx context.Context, name string, po
 	view := ps.getBarrierView(ns, policyType)
 
 	switch policyType {
-	case PolicyTypeCBP, PolicyTypeMCP:
+	case PolicyTypeCBP, PolicyTypeMCP, PolicyTypeGit:
 		if !force {
 			if slices.Contains(immutablePolicies, name) {
 				return fmt.Errorf("cannot delete %q policy", name)
@@ -591,7 +598,7 @@ func (ps *PolicyStore) switchedDeletePolicy(ctx context.Context, name string, po
 	return nil
 }
 
-// getPolicyAnyType resolves a token-attached policy name across both policy
+// getPolicyAnyType resolves a token-attached policy name across the policy
 // types. Token attachment is a flat list of names with no type dimension, so a
 // name has to be looked for in each view; names are unique across types, so at
 // most one view can answer.
@@ -602,10 +609,10 @@ func (ps *PolicyStore) switchedDeletePolicy(ctx context.Context, name string, po
 // every root token would end up with an empty CBP; and the locked branch
 // deletes an expired policy from the correct typed view.
 //
-// The cache is probed under both typed keys first so a warm MCP name costs one
-// extra map lookup instead of a miss against the CBP view on every request.
-// Only a name in neither view reaches storage twice, and such a name grants and
-// restricts nothing either way.
+// The cache is probed under every typed key first so a warm MCP name costs one
+// extra map lookup, and a git name two, instead of a miss against the CBP view
+// on every request. Only a name in no view reaches storage once for each type,
+// and such a name grants and restricts nothing either way.
 func (ps *PolicyStore) getPolicyAnyType(ctx context.Context, name string) (*Policy, error) {
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
@@ -614,12 +621,12 @@ func (ps *PolicyStore) getPolicyAnyType(ctx context.Context, name string) (*Poli
 
 	saneName, ok := logical.CanonicalPolicyName(name)
 	if !ok {
-		// Grants and restricts nothing, like a name in neither view.
+		// Grants and restricts nothing, like a name in no view.
 		return nil, nil
 	}
 
 	if ps.tokenPoliciesLRU != nil {
-		for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+		for _, policyType := range policyTypes {
 			raw, ok := ps.tokenPoliciesLRU.Get(ps.cacheKey(ns, saneName, policyType))
 			if !ok {
 				continue
@@ -633,7 +640,7 @@ func (ps *PolicyStore) getPolicyAnyType(ctx context.Context, name string) (*Poli
 		}
 	}
 
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		p, err := ps.GetPolicy(ctx, saneName, policyType)
 		if err != nil {
 			return nil, err
@@ -728,8 +735,8 @@ func (ps *PolicyStore) compile(ctx context.Context, allPolicies []*Policy, addit
 
 	for i, policy := range allPolicies {
 		// Reuse the parse already performed and cached by GetPolicy. Re-parse
-		// only when a prefetched policy arrived without parsed paths. Neither
-		// policy type carries per-request templating, so a cached parse is
+		// only when a prefetched policy arrived without parsed paths. No policy
+		// type carries per-request templating, so a cached parse is
 		// always reusable and never identity-dependent.
 		if policy.Paths != nil {
 			continue
@@ -742,6 +749,8 @@ func (ps *PolicyStore) compile(ctx context.Context, allPolicies []*Policy, addit
 			p, err = parseCBPPolicy(policy.namespace, policy.Raw)
 		case PolicyTypeMCP:
 			p, err = ParseMCPPolicy(policy.namespace, policy.Raw)
+		case PolicyTypeGit:
+			p, err = ParseGitPolicy(policy.namespace, policy.Raw)
 		default:
 			continue
 		}
@@ -769,9 +778,9 @@ func (ps *PolicyStore) compile(ctx context.Context, allPolicies []*Policy, addit
 
 // policyCacheKey is the LRU key for a policy. Its fields are compared one by
 // one, never joined into a string, so no name can be spelled to equal another
-// namespace's or another type's key. The type is part of the key because CBP
-// and MCP policies live in separate storage views and share one cache —
-// without it, a CBP and an MCP policy of the same name would collide.
+// namespace's or another type's key. The type is part of the key because each
+// type lives in a storage view of its own and all share one cache — without it,
+// a CBP and an MCP policy of the same name would collide.
 type policyCacheKey struct {
 	nsUUID     string
 	policyType PolicyType

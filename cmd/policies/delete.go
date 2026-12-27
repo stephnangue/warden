@@ -21,7 +21,8 @@ var (
 		Long: `
 Usage: warden policy delete <name> [flags]
 
-  Deletes a policy. Use -type to select which kind: "cbp" (default) or "mcp".
+  Deletes a policy. Use -type to select which kind: "cbp" (default), "mcp" or
+  "git".
 
   WARNING: This is a destructive operation and cannot be undone!
 

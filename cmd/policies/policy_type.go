@@ -15,7 +15,7 @@ var policyType string
 // addTypeFlag registers the shared -type flag on a policy subcommand.
 func addTypeFlag(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&policyType, "type", api.PolicyTypeCBP,
-		"Policy type: cbp (capability-based) or mcp (MCP tool contract)")
+		"Policy type: cbp (capability-based), mcp (MCP tool contract) or git (what a git push may do)")
 }
 
 // resolvePolicyType validates the -type flag and returns the path segment the
@@ -23,10 +23,10 @@ func addTypeFlag(cmd *cobra.Command) {
 // looking like a missing policy.
 func resolvePolicyType() (string, error) {
 	switch policyType {
-	case api.PolicyTypeCBP, api.PolicyTypeMCP:
+	case api.PolicyTypeCBP, api.PolicyTypeMCP, api.PolicyTypeGit:
 		return policyType, nil
 	default:
-		return "", fmt.Errorf("invalid policy type %q, want %q or %q: %w",
-			policyType, api.PolicyTypeCBP, api.PolicyTypeMCP, helpers.ErrInvalidInput)
+		return "", fmt.Errorf("invalid policy type %q, want %q, %q or %q: %w",
+			policyType, api.PolicyTypeCBP, api.PolicyTypeMCP, api.PolicyTypeGit, helpers.ErrInvalidInput)
 	}
 }

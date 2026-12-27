@@ -332,6 +332,12 @@ func NewCBP(ctx context.Context, policies []*Policy) (*CBP, error) {
 			continue
 		}
 
+		// Before the line below: a git policy decides nothing yet, so it must
+		// not change the paths the others are judged on.
+		if policy.Type == PolicyTypeGit {
+			continue
+		}
+
 		a.rolePaths = a.rolePaths || policy.needsRolePath()
 
 		switch policy.Type {
