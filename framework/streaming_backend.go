@@ -331,6 +331,14 @@ func (b *StreamingBackend) routeStreaming(path string) (*StreamingPath, map[stri
 	return nil, nil
 }
 
+// RoutesStreamingPath reports whether one of the backend's streaming patterns
+// routes path, a mount-relative path. The router asks once, when the backend is
+// mounted: it matches regular expressions, so it is not for the request path.
+func (b *StreamingBackend) RoutesStreamingPath(path string) bool {
+	p, _ := b.routeStreaming(path)
+	return p != nil
+}
+
 // HandleRequest routes to either streaming or standard handling based on req.Streamed.
 // If req.Streamed is true (set by core routing), it handles streaming directly.
 // Otherwise, it falls back to the embedded Backend's HandleRequest.

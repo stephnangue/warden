@@ -122,6 +122,11 @@ type Request struct {
 	roleGrant    RoleGrant
 	hasRoleGrant bool
 
+	// gatewayPath is how routing read the path of a streaming request. Held by
+	// value and set once, before any credential is looked at; read it through
+	// GatewayPath.
+	gatewayPath GatewayPath
+
 	// Discovery records how a request on an identity path was admitted
 	// without a service token: the mounts that admitted the credential, how
 	// many roles their groups grant it, or that it ran anonymously. For the
@@ -292,6 +297,53 @@ func (r *Request) SetRoleGrant(g RoleGrant) *RoleGrant {
 func (r *Request) ClearRoleGrant() {
 	r.roleGrant, r.hasRoleGrant = RoleGrant{}, false
 }
+
+// GatewayShape is how routing read a streaming request's path.
+type GatewayShape uint8
+
+const (
+	// GatewayShapeUnset is a path routing has not read: every request that is
+	// not a streaming one, and no streaming request policy is asked about.
+	GatewayShapeUnset GatewayShape = iota
+	// GatewayShapeOther is a streaming path that is no gateway path, or one
+	// with a role on a mount whose backend routes none.
+	GatewayShapeOther
+	// GatewayShapeShort is <mount>/gateway or <mount>/gateway/<api>.
+	GatewayShapeShort
+	// GatewayShapeRole is <mount>/role/<role>/gateway or
+	// <mount>/role/<role>/gateway/<api>.
+	GatewayShapeRole
+)
+
+// GatewayPath is how routing read a streaming request's path, and what the
+// mount serving it says about paths with a role. Head, Role and Tail are slices
+// of the request's Path as it was routed, and empty unless Shape is
+// GatewayShapeShort or GatewayShapeRole.
+type GatewayPath struct {
+	Shape GatewayShape
+
+	// RoleRoute is whether the mount's backend routes role/<role>/gateway and
+	// role/<role>/gateway/<api>.
+	RoleRoute bool
+
+	// GatewayNamed is whether a segment of the mount's path, or of its
+	// namespace's, starts with "gateway".
+	GatewayNamed bool
+
+	// Head is what precedes the role segments, or the gateway segment of a path
+	// with no role: the mount's path, with its slash. Role is the role segment
+	// as sent, which is not the role granted: that is RoleGrant's. Tail is the
+	// path from its gateway segment on.
+	Head, Role, Tail string
+}
+
+// GatewayPath returns how routing read the request's path. It lives inside r:
+// read only, on r's goroutine.
+func (r *Request) GatewayPath() *GatewayPath { return &r.gatewayPath }
+
+// SetGatewayPath records how routing read the request's path. Core calls it
+// from one place: where it routes a streaming request. It allocates nothing.
+func (r *Request) SetGatewayPath(p GatewayPath) { r.gatewayPath = p }
 
 // UserPrincipal is a request's secondary (user) principal: a first-class Warden
 // TokenEntry resolved from a second request header via the existing auth methods,

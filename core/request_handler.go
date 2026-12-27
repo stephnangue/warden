@@ -1054,6 +1054,59 @@ func (c *Core) doRouting(ctx context.Context, req *logical.Request) (*logical.Re
 	return c.router.Route(ctx, req)
 }
 
+// readGatewayPath reads the path of a streaming request the way the gateway
+// routes do and records it on req, with what the router said about the mount:
+// whether its backend routes paths with a role, and whether its path or its
+// namespace's has a segment that starts with "gateway". Nothing is allocated.
+//
+// The mount must be in the request's namespace. A URL names the namespace
+// first, so only X-Warden-Provider can name a mount below it; that is a 400. Any
+// other path that does not start with its mount is an internal error.
+//
+// A provider forwards what follows the first segment "gateway" of the URL, so
+// that segment must be the one routed. A URL with one before it, as its role or
+// in the name of a mount or a namespace, is a 400.
+func readGatewayPath(ctx context.Context, req *logical.Request, entry *MountEntry, roleRoute, gatewayNamed bool) error {
+	ns, err := namespace.FromContext(ctx)
+	if err != nil || entry == nil {
+		return ErrInternalError
+	}
+	if entry.NamespaceID != ns.ID {
+		return logical.ErrBadRequestf("the mount is in namespace %q: name the namespace in X-Warden-Namespace, and the mount alone in X-Warden-Provider",
+			entry.Namespace().Path)
+	}
+	rel, ok := strings.CutPrefix(req.Path, req.MountPoint)
+	if !ok {
+		return ErrInternalError
+	}
+
+	role, tail, ok := framework.SplitGatewayPath(rel)
+	if !ok || (role != "" && !roleRoute) {
+		req.SetGatewayPath(logical.GatewayPath{Shape: logical.GatewayShapeOther})
+		return nil
+	}
+	if req.HTTPRequest != nil {
+		// The URL keeps the trailing slash req.Path lost.
+		forwarded, _ := framework.AfterGatewaySegment(req.HTTPRequest.URL.Path)
+		if rest, same := strings.CutPrefix(forwarded, tail[len("gateway"):]); !same || (rest != "" && rest != "/") {
+			return logical.ErrBadRequest(`the URL has a segment "gateway" before its gateway segment: call /v1/<mount>/gateway/<api>, or /v1/<mount>/role/<role>/gateway/<api> with a role of another name`)
+		}
+	}
+	shape := logical.GatewayShapeShort
+	if role != "" {
+		shape = logical.GatewayShapeRole
+	}
+	req.SetGatewayPath(logical.GatewayPath{
+		Shape:        shape,
+		RoleRoute:    roleRoute,
+		GatewayNamed: gatewayNamed,
+		Head:         req.Path[:len(req.Path)-len(rel)],
+		Role:         role,
+		Tail:         tail,
+	})
+	return nil
+}
+
 func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) (retResp *logical.Response, retAuth *logical.Auth, retErr error) {
 	entry := c.router.MatchingMountEntry(ctx, req.Path)
 	if entry != nil {
@@ -1237,13 +1290,26 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 			req.AuditPath = req.Path
 		}
 
-		matchingBackend := c.router.MatchingBackend(ctx, req.Path)
+		matchingBackend, roleRoute, gatewayNamed := c.router.MatchingGatewayBackend(ctx, req.Path)
 		if matchingBackend == nil {
 			c.logger.Warn("no backend mounted at path",
 				logger.String("full_req_path", req.HTTPRequest.URL.Path),
 				logger.String("relative_req_path", req.Path),
 			)
 			return logical.ErrorResponse(logical.ErrNotFoundf("no handler for path %q", req.Path)), nil, logical.ErrNotFoundf("no handler for path %q", req.Path)
+		}
+
+		// How the path reads is recorded before any credential is looked at:
+		// policy is asked about no streaming request without it.
+		if err := readGatewayPath(ctx, req, entry, roleRoute, gatewayNamed); err != nil {
+			if errors.Is(err, ErrInternalError) {
+				c.logger.Error("streaming request does not match its mount",
+					logger.String("path", req.Path),
+					logger.String("mount_point", req.MountPoint),
+				)
+				return nil, nil, err
+			}
+			return logical.ErrorResponse(err), nil, nil
 		}
 
 		// A gateway removes the headers Connection names before it forwards a

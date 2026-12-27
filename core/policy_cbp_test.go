@@ -1118,6 +1118,63 @@ func TestPerformPolicyChecks_RootPrivsGranted(t *testing.T) {
 	assert.True(t, result.RootPrivs)
 }
 
+// A streaming request is judged only once routing has read its path, and a
+// gateway request only under a granted role: anything else is refused, as an
+// internal error, whatever the policies grant. The root token holds no role and
+// is not asked.
+func TestPolicyChecks_UnjudgeableGateway(t *testing.T) {
+	ctx := testContext()
+	core := createTestCore(t)
+	open := testParsePolicy(t, `path "gw/*" { capabilities = ["read"] }`)
+	open.Name = "open"
+	cbp, err := NewCBP(ctx, []*Policy{open})
+	require.NoError(t, err)
+	root, err := NewCBP(ctx, []*Policy{{Name: "root", Type: PolicyTypeCBP}})
+	require.NoError(t, err)
+
+	granted := &logical.RoleGrant{RoleName: "reader", Role: &logical.Role{Name: "reader"}, GrantedBy: "group:g"}
+	for _, tc := range []struct {
+		name     string
+		shape    logical.GatewayShape
+		streamed bool
+		grant    *logical.RoleGrant
+		judged   bool
+	}{
+		{"path not read", logical.GatewayShapeUnset, true, nil, false},
+		{"path not read, role granted", logical.GatewayShapeUnset, true, granted, false},
+		{"short, no grant", logical.GatewayShapeShort, true, nil, false},
+		{"short, granted", logical.GatewayShapeShort, true, granted, true},
+		{"role in the path, no grant", logical.GatewayShapeRole, true, nil, false},
+		{"role in the path, granted", logical.GatewayShapeRole, true, granted, true},
+		{"no gateway path, no grant", logical.GatewayShapeOther, true, nil, true},
+		{"not streaming", logical.GatewayShapeUnset, false, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &logical.Request{Operation: logical.ReadOperation, Path: "gw/role/reader/gateway/x", Streamed: tc.streamed}
+			// The URL's role is there to read, and stands in for no grant.
+			req.SetGatewayPath(logical.GatewayPath{Shape: tc.shape, RoleRoute: true, Head: "gw/", Role: "reader", Tail: "gateway/x"})
+			if tc.grant != nil {
+				req.SetRoleGrant(*tc.grant)
+			}
+			te := &logical.TokenEntry{}
+
+			assert.Equal(t, tc.judged, cbp.AllowOperation(ctx, req, te, false).Allowed)
+			res := core.performPolicyChecks(ctx, cbp, te, req, &PolicyCheckOpts{})
+			assert.Equal(t, tc.judged, res.Allowed)
+			noCBP := core.performPolicyChecks(ctx, nil, te, req, &PolicyCheckOpts{})
+			assert.Equal(t, tc.judged, noCBP.Allowed, "with no policies compiled")
+			if !tc.judged {
+				require.NotNil(t, res.Error)
+				require.NotNil(t, noCBP.Error)
+				require.ErrorIs(t, res.Error, ErrInternalError)
+				require.ErrorIs(t, noCBP.Error, ErrInternalError)
+			}
+
+			assert.True(t, core.performPolicyChecks(ctx, root, te, req, &PolicyCheckOpts{}).Allowed, "root")
+		})
+	}
+}
+
 // =============================================================================
 // CBP() re-parse reuse
 // =============================================================================

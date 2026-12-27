@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/go-multierror"
 	"github.com/hashicorp/go-secure-stdlib/parseutil"
 	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
@@ -617,6 +618,26 @@ func (p *CBPPermissions) sudoHeld(passed *compiledCondition, needSudo bool, req 
 	return ok, res
 }
 
+// unjudgeableGateway reports whether req is a streaming request policy can't be
+// asked about: routing did not read its path, or it is a gateway request under
+// no granted role. Neither happens on the request path, where routing reads
+// every streaming path and a caller granted no role is refused first; a change
+// that broke either is refused here. The root token, which holds no role, never
+// asks.
+func unjudgeableGateway(req *logical.Request) bool {
+	if !req.Streamed {
+		return false
+	}
+	switch req.GatewayPath().Shape {
+	case logical.GatewayShapeOther:
+		return false
+	case logical.GatewayShapeShort, logical.GatewayShapeRole:
+		return !req.RoleGrant().Granted()
+	default:
+		return true
+	}
+}
+
 // AllowOperation is used to check if the given operation is permitted. Its
 // RootPrivs is always resolved; the request path goes through allowOperation,
 // which knows whether the path needs it.
@@ -657,6 +678,9 @@ func (a *CBP) allowOperation(ctx context.Context, req *logical.Request, te *logi
 
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
+		return ret
+	}
+	if unjudgeableGateway(req) {
 		return ret
 	}
 	path := ns.Path + req.Path
@@ -1181,6 +1205,17 @@ func (c *Core) performPolicyChecks(ctx context.Context, cbp *CBP, te *logical.To
 	// refuse anyway: an ungranted admission token carries no policies.
 	if rg := req.RoleGrant(); !opts.Unauth && rg != nil && !rg.Granted() && !testHookSkipRoleVerdict {
 		ret.Error = multierror.Append(ret.Error, roleRefusal(rg, te))
+		return ret
+	}
+
+	// allowOperation refuses such a request too, without a reason. It is a fault
+	// of core's, not a denial, and is answered as one.
+	if !opts.Unauth && (cbp == nil || !cbp.root) && unjudgeableGateway(req) {
+		c.logger.Error("streaming request refused: routing did not read its path, or it runs under no granted role",
+			logger.String("path", req.Path),
+			logger.String("request_id", req.RequestID),
+		)
+		ret.Error = multierror.Append(ret.Error, ErrInternalError)
 		return ret
 	}
 
