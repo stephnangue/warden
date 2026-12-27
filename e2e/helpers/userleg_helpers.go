@@ -239,6 +239,7 @@ func DoRequestWithResponseHeaders(t *testing.T, method, rawURL string, headers m
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // self-signed e2e cert
 		},
 	}
+	defer client.CloseIdleConnections() // as doHTTP does
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
