@@ -189,13 +189,12 @@ func (e *ErrMCPHeaderMismatch) MCPHeaderMismatch() {}
 
 var _ logical.MCPHeaderRefusal = (*ErrMCPHeaderMismatch)(nil)
 
-// matchMCPGlob matches a request value against a single canonicalised
-// pattern. Patterns use trailing-`*` only (validated at parse time); a
-// bare `*` is the zero-prefix wildcard and matches every value. Both
-// inputs are expected lowercase — patterns are canonicalised at parse
-// time, request values are lowercased once per evaluation by the
-// caller.
-func matchMCPGlob(value, pattern string) bool {
+// matchGlob matches a request value against a single pattern. Patterns use
+// trailing-`*` only (validated at parse time); a bare `*` is the
+// zero-prefix wildcard and matches every value. It compares case: where
+// case doesn't count, as in MCP, patterns are lowercased at parse time and
+// request values once per evaluation by the caller.
+func matchGlob(value, pattern string) bool {
 	if pattern == "*" {
 		return true
 	}
@@ -210,7 +209,7 @@ func matchMCPGlob(value, pattern string) bool {
 // deny) and the allow-list check (no match = deny via not-in-allow).
 func matchMCPAny(value string, patterns []string) string {
 	for _, p := range patterns {
-		if matchMCPGlob(value, p) {
+		if matchGlob(value, p) {
 			return p
 		}
 	}

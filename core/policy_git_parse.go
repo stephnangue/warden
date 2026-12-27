@@ -85,20 +85,29 @@ const (
 	gitActionDelete
 )
 
+// gitActionSet is the set holding a alone, empty for an action that is none of
+// the three: no rule lists it.
+func gitActionSet(a logical.GitRefAction) gitActions {
+	switch a {
+	case logical.GitRefActionCreate:
+		return gitActionCreate
+	case logical.GitRefActionUpdate:
+		return gitActionUpdate
+	case logical.GitRefActionDelete:
+		return gitActionDelete
+	}
+	return 0
+}
+
 // parseGitActions reads an allowed or denied list.
 func parseGitActions(list string, names []string) (gitActions, error) {
 	var set gitActions
 	for _, name := range names {
-		switch logical.GitRefAction(name) {
-		case logical.GitRefActionCreate:
-			set |= gitActionCreate
-		case logical.GitRefActionUpdate:
-			set |= gitActionUpdate
-		case logical.GitRefActionDelete:
-			set |= gitActionDelete
-		default:
+		action := gitActionSet(logical.GitRefAction(name))
+		if action == 0 {
 			return 0, fmt.Errorf("%s: unknown action %q: use create, update or delete", list, name)
 		}
+		set |= action
 	}
 	return set, nil
 }

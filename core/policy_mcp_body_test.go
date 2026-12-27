@@ -203,7 +203,7 @@ func TestSanitizeMCPDecision_NilSafe(t *testing.T) {
 // when the source descriptor carries adversarial bytes. Pins the
 // boundary sanitiser as the single application point. The matcher
 // itself sees the raw bytes — the policy gate fires on the
-// CTL-prefixed name because matchMCPGlob's prefix match still
+// CTL-prefixed name because matchGlob's prefix match still
 // matches "delete_*" against "delete_repo\x01injected" — but the
 // decision returned by decideMCP has the CTL stripped before audit
 // sees it.
