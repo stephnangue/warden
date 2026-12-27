@@ -95,6 +95,13 @@ type Policy struct {
 	// to the cache, so the request path never allocates it. Shared and read
 	// only once published; nil on a policy that was never finalized.
 	info []sdklogical.PolicyInfo
+
+	// roleForm is what the policy writes in the deprecated role form, one per
+	// path or condition; roleSpelling is the most any of its stanzas can match
+	// of a gateway request's role path. The parsers set both (noteRoleForm).
+	// Shared and read only once published.
+	roleForm     []roleFormFinding
+	roleSpelling roleSpelling
 }
 
 // grantRef is one policy merged into a compiled path entry after the first,
@@ -144,14 +151,16 @@ func (p *Policy) finalize() {
 // if any of the reference-typed fields are going to be modified
 func (p *Policy) ShallowClone() *Policy {
 	return &Policy{
-		Name:        p.Name,
-		DataVersion: p.DataVersion,
-		CASRequired: p.CASRequired,
-		Paths:       p.Paths,
-		Raw:         p.Raw,
-		Type:        p.Type,
-		Templated:   p.Templated,
-		namespace:   p.namespace,
+		Name:         p.Name,
+		DataVersion:  p.DataVersion,
+		CASRequired:  p.CASRequired,
+		Paths:        p.Paths,
+		Raw:          p.Raw,
+		Type:         p.Type,
+		Templated:    p.Templated,
+		namespace:    p.namespace,
+		roleForm:     p.roleForm,
+		roleSpelling: p.roleSpelling,
 	}
 }
 
@@ -552,6 +561,7 @@ func parsePaths(result *Policy, list *ast.ObjectList) error {
 				"token_metadata → agent.metadata.<key>", key)
 		}
 	PathFinished:
+		result.noteRoleForm(key, &pc, pc.Permissions.Condition, pc.Permissions.CapabilitiesBitmap == DenyCapabilityInt)
 		paths = append(paths, &pc)
 	}
 
