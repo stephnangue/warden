@@ -508,7 +508,7 @@ func (c *Core) HandleRequest(ctx context.Context, req *logical.Request) (*logica
 				return logical.ErrorResponse(logical.ErrBadRequest("X-Warden-Provider is not honored on system backend paths")), nil
 			}
 			if isSigV4Authorization(req.HTTPRequest.Header.Get("Authorization")) {
-				return logical.ErrorResponse(logical.ErrBadRequest("X-Warden-Provider is not compatible with SigV4 authentication; use the path-routed /v1/<mount>/role/<role>/gateway/<api> form instead")), nil
+				return logical.ErrorResponse(logical.ErrBadRequest("X-Warden-Provider is not compatible with SigV4 authentication; use the mount's gateway URL /v1/<mount>/gateway/<api> instead")), nil
 			}
 			synthesized, err := synthesizeGatewayPath(provider, headerRole, req.Path)
 			if err != nil {
