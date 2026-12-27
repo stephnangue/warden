@@ -73,6 +73,11 @@ type PolicyStore struct {
 	logger *logger.GatedLogger
 }
 
+// policyVersionShortForm is the Version stored since a gateway request is judged
+// on its <mount>/gateway path. A policy stored under an earlier one may have
+// been written for role paths (see Policy.shortForm).
+const policyVersionShortForm = 3
+
 // PolicyEntry is used to store a policy by name
 type PolicyEntry struct {
 	Version     int
@@ -229,7 +234,7 @@ func (ps *PolicyStore) setPolicyLocked(ctx context.Context, p *Policy, casVersio
 	// Create the entry
 	p.DataVersion = existing.DataVersion + 1
 	entry, err := sdklogical.StorageEntryJSON(p.Name, &PolicyEntry{
-		Version:     2,
+		Version:     policyVersionShortForm,
 		DataVersion: p.DataVersion,
 		CASRequired: p.CASRequired,
 		Raw:         p.Raw,
@@ -251,6 +256,7 @@ func (ps *PolicyStore) setPolicyLocked(ctx context.Context, p *Policy, casVersio
 			return fmt.Errorf("failed to persist policy: %w", err)
 		}
 
+		p.markShortForm()
 		p.finalize()
 		if ps.tokenPoliciesLRU != nil {
 			ps.tokenPoliciesLRU.Add(index, p)
@@ -351,6 +357,9 @@ func (ps *PolicyStore) switchedGetPolicy(ctx context.Context, name string, polic
 			namespace: namespace.RootNamespace,
 			Type:      PolicyTypeCBP,
 			Paths:     []*PathRules{},
+
+			roleSpelling: roleSpellingNever,
+			shortForm:    true,
 		}
 		p.finalize()
 		if cache != nil {
@@ -449,6 +458,9 @@ func (ps *PolicyStore) switchedGetPolicy(ctx context.Context, name string, polic
 	// What the parser found, and not the name: the body may set another.
 	policy.Paths = parsed.Paths
 	policy.roleForm, policy.roleSpelling = parsed.roleForm, parsed.roleSpelling
+	if policyEntry.Version >= policyVersionShortForm {
+		policy.markShortForm()
+	}
 
 	policy.finalize()
 	if cache != nil {
@@ -725,6 +737,9 @@ func (ps *PolicyStore) compile(ctx context.Context, allPolicies []*Policy, addit
 			return nil, fmt.Errorf("error parsing policy %q: %w", policy.Name, err)
 		}
 		p.Name = policy.Name
+		if policy.shortForm {
+			p.markShortForm()
+		}
 		p.finalize()
 		allPolicies[i] = p
 	}

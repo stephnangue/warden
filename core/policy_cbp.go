@@ -66,6 +66,10 @@ type CBP struct {
 	// root is enabled if the "root" named policy is present.
 	root bool
 
+	// rolePaths is set when a policy of this compile asks for a gateway request
+	// to be judged on its role path too (Policy.needsRolePath).
+	rolePaths bool
+
 	// slab backs every capability entry of this compile: one copy per stanza,
 	// allocated together. Entries are addressed by pointer, so the slab is
 	// sized up front and never grows.
@@ -215,9 +219,14 @@ type AuthzResults struct {
 }
 
 type CBPResults struct {
-	Allowed            bool
-	RootPrivs          bool
-	IsRoot             bool
+	Allowed   bool
+	RootPrivs bool
+	IsRoot    bool
+	// RoleForm is set when a gateway request's role path decided: it was
+	// allowed there and not on its <mount>/gateway path, or a deny stanza
+	// refused it there and not on that path. It is not set for an MCP denied
+	// list that matches the role path alone.
+	RoleForm           bool
 	CapabilitiesBitmap uint32
 
 	// GrantingPolicies names the policies that granted the operation. It is
@@ -323,6 +332,8 @@ func NewCBP(ctx context.Context, policies []*Policy) (*CBP, error) {
 		if policy == nil {
 			continue
 		}
+
+		a.rolePaths = a.rolePaths || policy.needsRolePath()
 
 		switch policy.Type {
 		case PolicyTypeCBP:
@@ -431,9 +442,7 @@ func (a *CBP) insertMCPPolicy(policy *Policy) error {
 			if m.hasDenied() {
 				set := m
 				if set.SourcePolicy != policy.Name {
-					c := *set
-					c.SourcePolicy = policy.Name
-					set = &c
+					set = policy.stampedRules(set)
 				}
 				a.mcpDenyRules = append(a.mcpDenyRules, mcpDenyRule{denyRule: denyRule{stanza: pc, policy: policy}, set: set})
 			}
@@ -453,7 +462,7 @@ func (a *CBP) insertMCPPolicy(policy *Policy) error {
 			// policy is built (finalize); a set that is not gets copied.
 			e := pc.Permissions
 			if !mcpStamped(e.MCP, policy.Name) {
-				e = &CBPPermissions{MCP: stampedMCP(e.MCP, policy.Name)}
+				e = &CBPPermissions{MCP: stampedMCP(e.MCP, policy)}
 				a.ownedMCP = append(a.ownedMCP, e)
 			}
 			a.storeMCP(pc, e)
@@ -472,9 +481,7 @@ func (a *CBP) insertMCPPolicy(policy *Policy) error {
 		}
 		for _, m := range pc.Permissions.MCP {
 			if m.SourcePolicy != policy.Name {
-				c := *m
-				c.SourcePolicy = policy.Name
-				m = &c
+				m = policy.stampedRules(m)
 			}
 			existingPerms.MCP = append(existingPerms.MCP, m)
 		}
@@ -493,13 +500,11 @@ func mcpStamped(sets []*CBPMCPRules, name string) bool {
 	return true
 }
 
-// stampedMCP returns copies of sets naming policy name; sets are not written.
-func stampedMCP(sets []*CBPMCPRules, name string) []*CBPMCPRules {
+// stampedMCP returns copies of sets stamped with policy; sets are not written.
+func stampedMCP(sets []*CBPMCPRules, policy *Policy) []*CBPMCPRules {
 	out := make([]*CBPMCPRules, len(sets))
 	for i, m := range sets {
-		c := *m
-		c.SourcePolicy = name
-		out[i] = &c
+		out[i] = policy.stampedRules(m)
 	}
 	return out
 }
@@ -531,12 +536,13 @@ func (a *CBP) mcpRulesForPath(path string) []*CBPMCPRules {
 }
 
 // mcpDeniesForPath returns the rule-sets of every stanza whose denied lists
-// reach path, however specific. It allocates only when one does, and the
-// result is shared with any list filter the request attaches.
-func (a *CBP) mcpDeniesForPath(path string) []*CBPMCPRules {
+// reach path, or rolePath unless it is empty, however specific. It allocates
+// only when one does, and the result is shared with any list filter the request
+// attaches.
+func (a *CBP) mcpDeniesForPath(path, rolePath string) []*CBPMCPRules {
 	var sets []*CBPMCPRules
 	for i := range a.mcpDenyRules {
-		if r := &a.mcpDenyRules[i]; r.matches(path) {
+		if r := &a.mcpDenyRules[i]; r.matches(path) || (rolePath != "" && r.matches(rolePath)) {
 			if sets == nil {
 				sets = make([]*CBPMCPRules, 0, len(a.mcpDenyRules)-i)
 			}
@@ -599,8 +605,9 @@ func (a *CBP) Capabilities(ctx context.Context, path string) (pathCapabilities [
 // Sudo answers to the condition of the stanza bringing it, like any capability,
 // but is asked for apart from the operation: only a Root path needs it. So a
 // condition that gates nothing but sudo is evaluated only when needSudo is set,
-// and its result is returned for the audit only then.
-func (p *CBPPermissions) sudoHeld(passed *compiledCondition, needSudo bool, req *logical.Request, te *logical.TokenEntry, now time.Time, nsPath string) (bool, *logical.ConditionResult) {
+// and its result is returned for the audit only then. path is what request.path
+// reads.
+func (p *CBPPermissions) sudoHeld(passed *compiledCondition, needSudo bool, req *logical.Request, path string, te *logical.TokenEntry, now time.Time, nsPath string) (bool, *logical.ConditionResult) {
 	if p.unconditionalCaps&SudoCapabilityInt != 0 || p.carries(passed, SudoCapabilityInt) {
 		return true, nil
 	}
@@ -614,7 +621,7 @@ func (p *CBPPermissions) sudoHeld(passed *compiledCondition, needSudo bool, req 
 		// unconditional, so it must not reach the evaluator.
 		return false, nil
 	}
-	ok, res, _ := evaluatePathConditions(conds, req, te, now, nsPath)
+	ok, res, _ := evaluatePathConditions(conds, req, path, te, now, nsPath)
 	return ok, res
 }
 
@@ -625,17 +632,97 @@ func (p *CBPPermissions) sudoHeld(passed *compiledCondition, needSudo bool, req 
 // that broke either is refused here. The root token, which holds no role, never
 // asks.
 func unjudgeableGateway(req *logical.Request) bool {
-	if !req.Streamed {
-		return false
-	}
 	switch req.GatewayPath().Shape {
 	case logical.GatewayShapeOther:
 		return false
 	case logical.GatewayShapeShort, logical.GatewayShapeRole:
-		return !req.RoleGrant().Granted()
+		rg := req.RoleGrant()
+		return !rg.Granted() || rg.Role == nil
 	default:
-		return true
+		return req.Streamed
 	}
+}
+
+// policyPaths returns the paths policy is asked about for req, with the
+// request's namespace in front, as stanzas have it once parsed.
+//
+// path is <mount>/gateway/<api> for a gateway request, whether the URL carries a
+// role or not, and the request's own path for any other.
+//
+// rolePath is <mount>/role/<role>/gateway/<api>, with the role the request was
+// granted, whatever named it. It is empty unless the mount routes such paths and
+// a policy of this compile needs it asked about. On a mount with a segment that
+// starts with "gateway", what a policy needs can't be read from its text
+// (classifyRoleSpelling), so it is always given.
+func (a *CBP) policyPaths(nsPath string, req *logical.Request) (path, rolePath string) {
+	g := req.GatewayPath()
+	switch g.Shape {
+	case logical.GatewayShapeShort:
+		path = nsPath + req.Path
+	case logical.GatewayShapeRole:
+		path = nsPath + g.Head + g.Tail
+	default:
+		return nsPath + req.Path, ""
+	}
+	if !g.RoleRoute || !(a.rolePaths || g.GatewayNamed) {
+		return path, ""
+	}
+	// The role segment sent may not be the role granted: a header names another.
+	// unjudgeableGateway refused a request with no granted role.
+	role := req.RoleGrant().Role.Name
+	if g.Shape == logical.GatewayShapeRole && g.Role == role {
+		return path, nsPath + req.Path
+	}
+	return path, nsPath + g.Head + "role/" + role + "/" + g.Tail
+}
+
+// grantFor returns the compiled entry that decides path for op, or nil when no
+// stanza matches it.
+func (a *CBP) grantFor(path string, op logical.Operation) *CBPPermissions {
+	// Find an exact matching rule, look for prefix if no match
+	if e, ok := a.exactRules[path]; ok {
+		return e
+	}
+	if op == logical.ListOperation || op == logical.ScanOperation {
+		if e, ok := a.exactRules[strings.TrimSuffix(path, "/")]; ok {
+			return e
+		}
+	}
+
+	// List and Scan operations need to check without the trailing slash first,
+	// because there could be other rules with trailing wildcards that will
+	// match the path.
+	if op == logical.ListOperation && strings.HasSuffix(path, "/") {
+		if e := a.CheckAllowedFromNonExactPaths(strings.TrimSuffix(path, "/"), false); e != nil {
+			return e
+		}
+	}
+	return a.CheckAllowedFromNonExactPaths(path, false)
+}
+
+// capabilityFor is the capability op needs, 0 for an operation none grants.
+func capabilityFor(op logical.Operation) uint32 {
+	switch op {
+	case logical.ReadOperation:
+		return ReadCapabilityInt
+	case logical.ListOperation:
+		return ListCapabilityInt
+	case logical.UpdateOperation:
+		return UpdateCapabilityInt
+	case logical.DeleteOperation:
+		return DeleteCapabilityInt
+	case logical.CreateOperation:
+		return CreateCapabilityInt
+	case logical.PatchOperation:
+		return PatchCapabilityInt
+	case logical.ScanOperation:
+		return ScanCapabilityInt
+	// These three re-use UpdateCapabilityInt since that's the most appropriate
+	// capability/operation mapping
+	case logical.RevokeOperation, logical.RenewOperation, logical.RollbackOperation:
+		return UpdateCapabilityInt
+	}
+	return 0
 }
 
 // AllowOperation is used to check if the given operation is permitted. Its
@@ -674,8 +761,6 @@ func (a *CBP) allowOperation(ctx context.Context, req *logical.Request, te *logi
 		return ret
 	}
 
-	var permissions *CBPPermissions
-
 	ns, err := namespace.FromContext(ctx)
 	if err != nil {
 		return ret
@@ -683,118 +768,149 @@ func (a *CBP) allowOperation(ctx context.Context, req *logical.Request, te *logi
 	if unjudgeableGateway(req) {
 		return ret
 	}
-	path := ns.Path + req.Path
+	path, rolePath := a.policyPaths(ns.Path, req)
 
 	// The request path should take care of this already but this is useful for
 	// tests and as defense in depth
-	for {
-		if len(path) > 0 && path[0] == '/' {
-			path = path[1:]
-		} else {
-			break
-		}
+	for len(path) > 0 && path[0] == '/' {
+		path = path[1:]
 	}
 
 	// A plain deny needs no condition and no grant to look at: it refuses
 	// wherever it matches, and a capability check reports it.
 	for i := range a.plainDenies {
-		if r := &a.plainDenies[i]; r.appliesTo(path, op) {
+		r := &a.plainDenies[i]
+		onPath := r.appliesTo(path, op)
+		if onPath || (rolePath != "" && r.appliesTo(rolePath, op)) {
 			ret.DenyingPolicy = r.policy.Name
 			ret.CapabilitiesBitmap = DenyCapabilityInt
+			ret.RoleForm = !onPath
 			return ret
 		}
 	}
 
-	// Find an exact matching rule, look for prefix if no match
-	var capabilities uint32
-	if e, ok := a.exactRules[path]; ok {
-		permissions = e
-		capabilities = permissions.CapabilitiesBitmap
-		goto CHECK
+	q := question{req: req, te: te, nsPath: ns.Path, path: path, rolePath: rolePath, capCheckOnly: capCheckOnly, needSudo: needSudo}
+	if denied := a.judge(ret, &q, false); !denied && !ret.Allowed && rolePath != "" {
+		a.judgeRolePath(ret, &q)
 	}
-	if op == logical.ListOperation || op == logical.ScanOperation {
-		if e, ok := a.exactRules[strings.TrimSuffix(path, "/")]; ok {
-			permissions = e
-			capabilities = permissions.CapabilitiesBitmap
-			goto CHECK
-		}
-	}
-
-	// List and Scan operations need to check without the trailing slash first,
-	// because there could be other rules with trailing wildcards that will
-	// match the path.
-	if op == logical.ListOperation && strings.HasSuffix(path, "/") {
-		permissions = a.CheckAllowedFromNonExactPaths(strings.TrimSuffix(path, "/"), false)
-		if permissions != nil {
-			capabilities = permissions.CapabilitiesBitmap
-			goto CHECK
-		}
-	}
-	permissions = a.CheckAllowedFromNonExactPaths(path, false)
-	if permissions != nil {
-		capabilities = permissions.CapabilitiesBitmap
-		goto CHECK
-	}
-
-	// No exact, prefix, or segment wildcard paths found, return without
-	// setting allowed
 	return ret
+}
 
-CHECK:
+// judgeRolePath judges q on its role path, once its path did not allow it and no
+// deny stanza refused it: a policy written for role paths may allow it there.
+// ret holds the first refusal, and gets the decision.
+func (a *CBP) judgeRolePath(ret *CBPResults, q *question) {
+	first := *ret
+	*ret = CBPResults{}
+	denied := a.judge(ret, q, true)
+	switch {
+	case ret.Allowed:
+		ret.RoleForm = true
+	case !denied && first.progress() >= ret.progress():
+		// Refused on both: the refusal that came last in the checks says the
+		// most, the first path's when they stopped at the same one.
+		*ret = first
+	}
+}
+
+// question is one request put to policy, on the paths policyPaths gives, and what
+// its judgements share.
+type question struct {
+	req            *logical.Request
+	te             *logical.TokenEntry
+	nsPath         string
+	path, rolePath string
+
+	capCheckOnly bool
+	needSudo     bool
+
+	// deniesAsked is set once the conditional denies were asked, on both paths.
+	deniesAsked bool
+	// now is snapshotted once so every condition of the request evaluates
+	// against a single, consistent instant. Kept only for a second judgement.
+	now time.Time
+}
+
+// progress orders the refusals of judge by how far the checks went.
+func (r *CBPResults) progress() int {
+	switch {
+	case r.MCPDecision != nil:
+		return 2
+	case r.Condition != nil:
+		return 1
+	}
+	return 0
+}
+
+// judge decides q on its path, or on its role path, where only the stanzas of
+// policies not marked shortForm grant. It writes the decision to ret, which
+// comes zeroed, and reports whether a deny stanza made it. Deny stanzas and MCP
+// denied lists are asked on both paths, whichever is judged. Only an allowed
+// request is written to: a list filter, a clamped page size.
+func (a *CBP) judge(ret *CBPResults, q *question, onRolePath bool) (denied bool) {
+	req, te, op := q.req, q.te, q.req.Operation
+	path := q.path
+	if onRolePath {
+		path = q.rolePath
+	}
+	// What request.path reads: the path without the namespace.
+	requestPath := path[len(q.nsPath):]
+
+	permissions := a.grantFor(path, op)
+	if permissions != nil && onRolePath {
+		permissions = permissions.onRolePath()
+	}
+	if permissions == nil {
+		return false
+	}
+	capabilities := permissions.CapabilitiesBitmap
+
 	// Check if the minimum permissions are met
 	ret.RootPrivs = capabilities&SudoCapabilityInt > 0
 
 	// This is after the RootPrivs check so we can gate on it being from sudo
 	// rather than policy root
-	if capCheckOnly {
+	if q.capCheckOnly {
 		ret.CapabilitiesBitmap = capabilities
-		return ret
+		return false
 	}
 
-	var grantCap uint32
-	switch op {
-	case logical.ReadOperation:
-		grantCap = ReadCapabilityInt
-	case logical.ListOperation:
-		grantCap = ListCapabilityInt
-	case logical.UpdateOperation:
-		grantCap = UpdateCapabilityInt
-	case logical.DeleteOperation:
-		grantCap = DeleteCapabilityInt
-	case logical.CreateOperation:
-		grantCap = CreateCapabilityInt
-	case logical.PatchOperation:
-		grantCap = PatchCapabilityInt
-	case logical.ScanOperation:
-		grantCap = ScanCapabilityInt
-	// These three re-use UpdateCapabilityInt since that's the most appropriate
-	// capability/operation mapping
-	case logical.RevokeOperation, logical.RenewOperation, logical.RollbackOperation:
-		grantCap = UpdateCapabilityInt
-
-	default:
-		return ret
-	}
-
+	grantCap := capabilityFor(op)
 	if capabilities&grantCap == 0 {
-		return ret
+		return false
 	}
 
-	// now is snapshotted once so the path-level condition and any per-call MCP
-	// conditions evaluate against a single, consistent instant.
-	now := time.Now()
+	now := q.now
+	if now.IsZero() {
+		now = time.Now()
+		if q.rolePath != "" {
+			q.now = now
+		}
+	}
 
 	// A conditional deny beats every grant, so it runs before their conditions,
 	// and after the capability check, so no CEL runs for a request already
-	// refused. Every rule matching the path is asked, however specific.
-	for i := range a.conditionalDenies {
-		r := &a.conditionalDenies[i]
-		if !r.appliesTo(path, op) {
-			continue
-		}
-		if fired, res := evaluateDenyCondition(r.stanza.Permissions.Condition, req, te, now, ns.Path); fired {
-			ret.Condition, ret.DenyingPolicy, ret.RootPrivs = res, r.policy.Name, false
-			return ret
+	// refused. Every rule matching a path is asked, however specific, with that
+	// path as request.path; one matching both is asked twice only if it reads
+	// request.path.
+	if len(a.conditionalDenies) > 0 && !q.deniesAsked {
+		q.deniesAsked = true
+		for i := range a.conditionalDenies {
+			r := &a.conditionalDenies[i]
+			cond := r.stanza.Permissions.Condition
+			onPath := r.appliesTo(q.path, op)
+			if onPath {
+				if fired, res := evaluateDenyCondition(cond, req, q.path[len(q.nsPath):], te, now, q.nsPath); fired {
+					ret.Condition, ret.DenyingPolicy, ret.RootPrivs = res, r.policy.Name, false
+					return true
+				}
+			}
+			if q.rolePath != "" && r.appliesTo(q.rolePath, op) && (!onPath || cond.ReqFields.has("path")) {
+				if fired, res := evaluateDenyCondition(cond, req, q.rolePath[len(q.nsPath):], te, now, q.nsPath); fired {
+					ret.Condition, ret.DenyingPolicy, ret.RootPrivs, ret.RoleForm = res, r.policy.Name, false, true
+					return true
+				}
+			}
 		}
 	}
 
@@ -810,12 +926,12 @@ CHECK:
 		if len(conds) == 0 {
 			// Unreachable on an entry NewCBP built. An empty list reads as
 			// unconditional, so it must not reach the evaluator.
-			return ret
+			return false
 		}
 		var allowed bool
-		allowed, ret.Condition, passed = evaluatePathConditions(conds, req, te, now, ns.Path)
+		allowed, ret.Condition, passed = evaluatePathConditions(conds, req, requestPath, te, now, q.nsPath)
 		if !allowed {
-			return ret
+			return false
 		}
 	}
 
@@ -823,7 +939,7 @@ CHECK:
 	// is the decision that counts, so it replaces the operation's allow; a
 	// sudo condition that held is recorded when nothing else was.
 	if ret.RootPrivs {
-		held, res := permissions.sudoHeld(passed, needSudo, req, te, now, ns.Path)
+		held, res := permissions.sudoHeld(passed, q.needSudo, req, requestPath, te, now, q.nsPath)
 		ret.RootPrivs = held
 		if res != nil && (!held || ret.Condition == nil) {
 			ret.Condition = res
@@ -839,7 +955,8 @@ CHECK:
 	// The rule-sets come from the MCP index, a lookup independent of the one
 	// that chose `permissions` above: a request's capability grant and its tool
 	// contract live in separate documents whose stanzas need not be spelled the
-	// same way. The canonicalized `path` is the common key.
+	// same way. The canonicalized `path` is the common key. On a role path, the
+	// winning stanza's rule-sets of policies marked shortForm allow nothing.
 	//
 	// req.MCPDescriptor is populated by the core/request_handler_mcp
 	// extractor on streaming MCP backends that opt into
@@ -850,26 +967,39 @@ CHECK:
 	// A denied list answers on every path it matches, but only to an MCP call:
 	// on its own it is no contract, so anything else is left alone here.
 	mcpSets := a.mcpRulesForPath(path)
+	contracted := len(mcpSets) > 0
+	if onRolePath {
+		mcpSets = rulesOnRolePath(mcpSets)
+	}
 	var mcpDenies []*CBPMCPRules
 	if mcpDescriptorPopulated(req) {
-		mcpDenies = a.mcpDeniesForPath(path)
+		mcpDenies = a.mcpDeniesForPath(q.path, q.rolePath)
 	}
 	switch {
 	case len(mcpSets) > 0 || len(mcpDenies) > 0:
-		ret.MCPDecision = decideMCP(mcpSets, mcpDenies, req, te, now, ns.Path)
+		ret.MCPDecision = decideMCP(mcpSets, mcpDenies, req, requestPath, te, now, q.nsPath)
 		if ret.MCPDecision != nil && ret.MCPDecision.Decision == "deny" {
-			return ret
+			return false
 		}
-		// The MCP call is allowed. On the real enforcement pass, wire
-		// response-side list filtering: attach a keep-filter for a single
-		// list request, or fail closed on a batched list (unfilterable).
-		if !capCheckOnly && ret.MCPDecision != nil && ret.MCPDecision.Decision == "allow" {
+		// The MCP call is allowed. Wire response-side list filtering: attach a
+		// keep-filter for a single list request, or fail closed on a batched
+		// list (unfilterable).
+		if ret.MCPDecision != nil && ret.MCPDecision.Decision == "allow" {
 			if d := attachMCPListFilter(req, mcpSets, mcpDenies); d != nil {
 				sanitizeMCPDecision(d)
 				ret.MCPDecision = d
-				return ret
+				return false
 			}
 		}
+
+	case contracted && req.MCPDescriptor == nil:
+		// A contract is in scope, though it allows nothing on this path, and the
+		// request is no MCP one: refused as decideMCP refuses it.
+		ret.MCPDecision = &logical.MCPDecision{
+			Decision: "deny",
+			RuleType: mcpRuleTypeMissingBody,
+		}
+		return false
 
 	case mcpDescriptorPopulated(req):
 		// An MCP-shaped request with no contract in scope. The capability
@@ -883,7 +1013,7 @@ CHECK:
 			Decision: "deny",
 			RuleType: mcpRuleTypeNoMCPPolicy,
 		}
-		return ret
+		return false
 	}
 
 	ret.GrantingPolicies = permissions.grantingFor(grantCap, passed)
@@ -909,12 +1039,12 @@ CHECK:
 					// to the maximum allowed page size. Anything else is denied.
 					valStr, ok := valRaw.(string)
 					if !ok || valStr != "max" {
-						return ret
+						return false
 					}
 					req.Data[limitParameterName] = strconv.Itoa(permissions.PaginationLimit)
 				} else if val > permissions.PaginationLimit {
 					// Deny if we exceed our allotted page size.
-					return ret
+					return false
 				}
 			}
 		} else {
@@ -933,7 +1063,7 @@ CHECK:
 	}
 
 	ret.Allowed = true
-	return ret
+	return false
 }
 
 type wcPathDescr struct {

@@ -789,6 +789,126 @@ path "mcp/gateway/admin" {
 	})
 }
 
+// TestMCPEval_GatewayPaths: on each of a gateway request's two paths the winning
+// contract allows, a denied list reaches both, and a contract written for short
+// paths allows nothing on the role path. The two URLs decide alike.
+func TestMCPEval_GatewayPaths(t *testing.T) {
+	stanza := func(path, body string) string { return fmt.Sprintf("path %q {\n%s\n}\n", path, body) }
+	grant := func(path string) string { return stanza(path, `  capabilities = ["update"]`) }
+	contract := func(path, tools string) string {
+		return stanza(path, "  methods { allowed = [\"tools/call\", \"tools/list\"] }\n  tools { allowed = ["+tools+"] }")
+	}
+	denied := func(path string) string { return stanza(path, `  tools { denied = ["delete"] }`) }
+
+	const (
+		noBody   = "no body" // a verb the backend declares body-less
+		notMCP   = "not MCP" // a request the backend does not read as MCP
+		toolList = "list"    // tools/list
+		short    = "gw/gateway*"
+		role     = "gw/role/+/gateway*"
+		unclear  = "gw/+/+/gateway/*"
+	)
+	type want struct {
+		allowed  bool
+		roleForm bool
+		rule     string // the rule that refused
+		policy   string // the policy it is in
+	}
+	allow, allowOnRole := want{allowed: true}, want{allowed: true, roleForm: true}
+
+	for _, tc := range []struct {
+		name     string
+		policies []*Policy
+		want     map[string]want // by tool called, or by request
+		listed   []string        // what a tools/list answer keeps of get and delete
+	}{
+		{"a contract on each path, the grant on the role one", []*Policy{
+			finalizedPolicy(t, "caps", PolicyTypeCBP, grant(role)),
+			finalizedPolicy(t, "mcp", PolicyTypeMCP, contract(role, `"get"`)+contract(short, `"*"`)),
+		}, map[string]want{
+			"get": allowOnRole, "delete": {rule: mcpRuleTypeAllowedTools}, noBody: allowOnRole, notMCP: {rule: mcpRuleTypeMissingBody},
+		}, []string{"get"}},
+		{"a contract on each path, a grant on both", []*Policy{
+			finalizedPolicy(t, "caps", PolicyTypeCBP, grant("gw/*")),
+			finalizedPolicy(t, "mcp", PolicyTypeMCP, contract(role, `"get"`)+contract(short, `"delete"`)),
+		}, map[string]want{
+			"get": allowOnRole, "delete": allow, "other": {rule: mcpRuleTypeAllowedTools}, noBody: allow, notMCP: {rule: mcpRuleTypeMissingBody},
+		}, []string{"delete"}},
+		{"a denied list on the role path", []*Policy{
+			shortFormPolicy(t, "caps", PolicyTypeCBP, grant(short)),
+			shortFormPolicy(t, "mcp", PolicyTypeMCP, contract(short, `"*"`)),
+			finalizedPolicy(t, "guard", PolicyTypeMCP, denied(role)),
+		}, map[string]want{
+			"get": allow, "delete": {rule: mcpRuleTypeDeniedTools, policy: "guard"}, noBody: allow, notMCP: {rule: mcpRuleTypeMissingBody},
+		}, []string{"get"}},
+		{"a denied list on the short path, all else on the role one", []*Policy{
+			finalizedPolicy(t, "caps", PolicyTypeCBP, grant(role)),
+			finalizedPolicy(t, "mcp", PolicyTypeMCP, contract(role, `"*"`)),
+			shortFormPolicy(t, "guard", PolicyTypeMCP, denied(short)),
+		}, map[string]want{
+			"get": allowOnRole, "delete": {rule: mcpRuleTypeDeniedTools, policy: "guard"}, noBody: allowOnRole, notMCP: {rule: mcpRuleTypeMissingBody},
+		}, []string{"get"}},
+		{"a written contract, the grant on the role path", []*Policy{
+			finalizedPolicy(t, "caps", PolicyTypeCBP, grant(role)),
+			shortFormPolicy(t, "mcp", PolicyTypeMCP, contract("gw/*", `"*"`)),
+		}, map[string]want{
+			"get": {rule: mcpRuleTypeNoMCPPolicy}, toolList: {rule: mcpRuleTypeNoMCPPolicy}, noBody: allowOnRole, notMCP: {rule: mcpRuleTypeMissingBody},
+		}, nil},
+		{"a stored and a written contract in one entry", []*Policy{
+			finalizedPolicy(t, "caps", PolicyTypeCBP, grant(role)),
+			finalizedPolicy(t, "stored", PolicyTypeMCP, contract(unclear, `"get"`)),
+			shortFormPolicy(t, "written", PolicyTypeMCP, contract(unclear, `"delete"`)),
+		}, map[string]want{
+			"get": allowOnRole, "delete": {rule: mcpRuleTypeAllowedTools}, noBody: allowOnRole, notMCP: {rule: mcpRuleTypeMissingBody},
+		}, []string{"get"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cbp, err := NewCBP(testContext(), tc.policies)
+			require.NoError(t, err)
+			require.True(t, cbp.rolePaths)
+			for _, url := range []string{"gw/gateway/", "gw/role/reader/gateway/"} {
+				ask := func(what string) (*logical.Request, *CBPResults) {
+					req := gatewayRequest(t, logical.UpdateOperation, url, "reader", true)
+					switch what {
+					case noBody:
+						req.MCPDescriptor = &logical.MCPRequestDescriptor{}
+					case notMCP:
+					case toolList:
+						req.MCPDescriptor = synthesizeMCPDescriptorFromBody([]byte(`{"jsonrpc":"2.0","method":"tools/list","id":1}`))
+					default:
+						req.MCPDescriptor = synthesizeMCPDescriptorFromBody([]byte(mcpToolCall(what)))
+					}
+					return req, cbp.AllowOperation(testContext(), req, &logical.TokenEntry{}, false)
+				}
+				for what, w := range tc.want {
+					req, res := ask(what)
+					got := want{allowed: res.Allowed, roleForm: res.RoleForm}
+					if d := res.MCPDecision; d != nil && d.Decision == "deny" {
+						got.rule = d.RuleType
+						if w.policy != "" {
+							got.policy = d.PolicyName
+						}
+					}
+					assert.Equal(t, w, got, "%s on %s", what, url)
+					assert.Nil(t, req.MCPListFilter)
+				}
+				if tc.listed != nil {
+					req, res := ask(toolList)
+					assert.True(t, res.Allowed)
+					require.NotNil(t, req.MCPListFilter, url)
+					var kept []string
+					for _, tool := range []string{"get", "delete"} {
+						if req.MCPListFilter.Keep(tool) {
+							kept = append(kept, tool)
+						}
+					}
+					assert.Equal(t, tc.listed, kept, url)
+				}
+			}
+		})
+	}
+}
+
 // TestMCPEval_DenyOnlyStanzaIsNoContract: alone on a path it refuses what it
 // names, nothing allows the rest, and it says nothing about non-MCP requests.
 func TestMCPEval_DenyOnlyStanzaIsNoContract(t *testing.T) {

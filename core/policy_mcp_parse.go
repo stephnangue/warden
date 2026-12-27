@@ -103,10 +103,11 @@ func ParseMCPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 	}
 
 	p := &Policy{
-		Name:      doc.Name,
-		Raw:       rules,
-		Type:      PolicyTypeMCP,
-		namespace: ns,
+		Name:         doc.Name,
+		Raw:          rules,
+		Type:         PolicyTypeMCP,
+		namespace:    ns,
+		roleSpelling: roleSpellingNever,
 	}
 
 	paths := make([]*PathRules, 0, len(doc.Paths))

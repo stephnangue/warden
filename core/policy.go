@@ -102,6 +102,12 @@ type Policy struct {
 	// Shared and read only once published.
 	roleForm     []roleFormFinding
 	roleSpelling roleSpelling
+
+	// shortForm marks a policy written for <mount>/gateway paths (see
+	// markShortForm). False, the default, is one stored before a gateway request
+	// was judged on that path, or in the role form: its stanzas also grant on
+	// role paths. Read only once published.
+	shortForm bool
 }
 
 // grantRef is one policy merged into a compiled path entry after the first,
@@ -132,9 +138,9 @@ func (p *Policy) grantInfo() []sdklogical.PolicyInfo {
 
 // finalize prepares a freshly built policy for sharing, once, before it is
 // published to the policy cache: it builds the granting-policies slice and
-// stamps each MCP rule-set with the policy's name. NewCBP then indexes the
-// parsed objects as they are, without copying them; nothing writes them
-// afterwards.
+// stamps each MCP rule-set with what it takes from its policy. NewCBP then
+// indexes the parsed objects as they are, without copying them; nothing writes
+// them afterwards.
 func (p *Policy) finalize() {
 	p.info = []sdklogical.PolicyInfo{policyInfo(p)}
 	for _, pc := range p.Paths {
@@ -142,9 +148,17 @@ func (p *Policy) finalize() {
 			continue
 		}
 		for _, m := range pc.Permissions.MCP {
-			m.SourcePolicy = p.Name
+			m.SourcePolicy, m.shortForm = p.Name, p.shortForm
 		}
 	}
+}
+
+// stampedRules returns a copy of m stamped as finalize stamps the rule-sets of
+// p; m is not written.
+func (p *Policy) stampedRules(m *CBPMCPRules) *CBPMCPRules {
+	c := *m
+	c.SourcePolicy, c.shortForm = p.Name, p.shortForm
+	return &c
 }
 
 // ShallowClone returns a shallow clone of the policy. This should not be used
@@ -161,6 +175,7 @@ func (p *Policy) ShallowClone() *Policy {
 		namespace:    p.namespace,
 		roleForm:     p.roleForm,
 		roleSpelling: p.roleSpelling,
+		shortForm:    p.shortForm,
 	}
 }
 
@@ -275,6 +290,10 @@ type CBPMCPRules struct {
 	// "which policy denied this?" is not answerable from the matched rule
 	// alone. Set by the index at compile time, not by the parser.
 	SourcePolicy string
+
+	// shortForm is that policy's: such a rule-set allows nothing on a role
+	// path. Set with SourcePolicy.
+	shortForm bool
 }
 
 // grantingFor names the policies whose stanzas granted capability cap on this
@@ -374,9 +393,10 @@ func parseCBPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 
 	// Create the initial policy and store the raw text of the rules
 	p := Policy{
-		Raw:       rules,
-		Type:      PolicyTypeCBP,
-		namespace: ns,
+		Raw:          rules,
+		Type:         PolicyTypeCBP,
+		namespace:    ns,
+		roleSpelling: roleSpellingNever,
 	}
 	if err := hcl.DecodeObject(&p, list); err != nil {
 		return nil, fmt.Errorf("failed to parse policy: %w", err)

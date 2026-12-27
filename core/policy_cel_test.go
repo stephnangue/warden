@@ -489,7 +489,7 @@ func TestCEL_RequestDataPlane(t *testing.T) {
 		}
 	}
 
-	in := celRequestInputFromRequest(&logical.Request{DataPlane: true}, "")
+	in := celRequestInputFromRequest(&logical.Request{DataPlane: true}, "", "")
 	if !in.DataPlane {
 		t.Fatal("celRequestInputFromRequest dropped DataPlane")
 	}

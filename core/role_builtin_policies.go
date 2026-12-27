@@ -88,6 +88,7 @@ func compileBuiltinRole(ns *namespace.Namespace, role int) (*Policy, error) {
 		return nil, fmt.Errorf("built-in role %q: %w", r.role.Name, err)
 	}
 	p.Name = r.role.Name
+	p.markShortForm()
 	p.finalize()
 	return p, nil
 }
