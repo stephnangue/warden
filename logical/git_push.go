@@ -1,0 +1,87 @@
+// Copyright (c) 2024 Warden Project
+// SPDX-License-Identifier: MPL-2.0
+
+package logical
+
+// GitPushDescriptor is what the head of a git push says: the refs it moves and
+// the options it carries. The pack that follows the head is not part of it.
+//
+// ParseErr non-nil means the head could not be read, and every other field is
+// then unspecified. With ParseErr nil, Updates may be empty: git sends a push
+// with no update before a large one, to test its credentials.
+//
+// It is built and read by the goroutine of one request.
+type GitPushDescriptor struct {
+	// Updates are the ref updates, in the order the push lists them.
+	Updates []GitRefUpdate
+
+	// Options are the options of "git push -o", in order. A host that does not
+	// take push options ignores them, or refuses the push.
+	Options []GitPushOption
+
+	// Signed reports that the updates came in a push certificate. Nothing here
+	// checks its signature: that is the host's to do.
+	Signed bool
+
+	// ReportStatus reports that the client reads a status report, and SideBand
+	// that it reads one wrapped in the side-band-64k framing.
+	ReportStatus bool
+	SideBand     bool
+
+	ParseErr *GitPushParseError
+}
+
+// GitRefAction is what a ref update does to its ref.
+type GitRefAction string
+
+const (
+	GitRefActionCreate GitRefAction = "create"
+	GitRefActionUpdate GitRefAction = "update"
+	GitRefActionDelete GitRefAction = "delete"
+)
+
+// GitRefUpdate is one ref a push moves. Ref is the full name
+// ("refs/heads/main"), compared with its case as git does. Old and New are the
+// object ids, 40 or 64 lower-case hex digits: Old is all zeros for a create, New
+// for a delete.
+type GitRefUpdate struct {
+	Ref    string
+	Old    string
+	New    string
+	Action GitRefAction
+}
+
+// GitPushOption is one push option under the name its host reads it by, so that
+// two spellings the host takes for one option are one name here.
+//
+// Known is false for an option the host would not recognise. Name is then the
+// text before its "=", and Value is empty.
+//
+// Value can hold a secret (a CI variable): never log it, audit it, or return it
+// to the client.
+type GitPushOption struct {
+	Name  string
+	Value string
+	Known bool
+}
+
+// String is the option's name, so that printing one does not print its value.
+func (o GitPushOption) String() string { return o.Name }
+
+// GitPushParseError says why the head of a push could not be read. Kind is one
+// of the GitPushParseKind* constants. Msg is a fixed text: it never holds bytes
+// of the push.
+type GitPushParseError struct {
+	Kind string
+	Msg  string
+}
+
+func (e *GitPushParseError) Error() string { return e.Msg }
+
+const (
+	// GitPushParseKindMalformed is a head stock git does not send.
+	GitPushParseKindMalformed = "malformed_push"
+
+	// GitPushParseKindTooLarge is a head over the size Warden reads.
+	GitPushParseKindTooLarge = "push_head_too_large"
+)
