@@ -92,7 +92,7 @@ func (s *mcpPolicyPathHCL) flatten() *MCPRulesHCL {
 // restrictive: it grants nothing on its own, and its rules are ANDed with the
 // CBP decision at request time.
 func ParseMCPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
-	body, err := parseMCPBody([]byte(rules))
+	body, err := parsePolicyBody([]byte(rules))
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +156,7 @@ func ParseMCPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 			},
 		}
 		// Never a conditional deny: a denied list takes no condition.
-		p.noteRoleForm(stanza.Path, pc, rules.Condition, false)
+		p.noteRoleForm(stanza.Path, pc, false, rules.Condition)
 		paths = append(paths, pc)
 	}
 
@@ -164,10 +164,11 @@ func ParseMCPPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 	return p, nil
 }
 
-// parseMCPBody parses a policy document as either native HCL or JSON, matching
-// the "HCL or JSON format" contract the policy API advertises. The format is
-// sniffed the same way the CBP parser sniffs it: a leading '{' means JSON.
-func parseMCPBody(src []byte) (hcl.Body, error) {
+// parsePolicyBody parses an MCP or git policy document as either native HCL or
+// JSON, matching the "HCL or JSON format" contract the policy API advertises.
+// The format is sniffed the same way the CBP parser sniffs it: a leading '{'
+// means JSON.
+func parsePolicyBody(src []byte) (hcl.Body, error) {
 	if strings.HasPrefix(strings.TrimSpace(string(src)), "{") {
 		file, diags := hcljson.Parse(src, "policy.json")
 		if diags.HasErrors() {

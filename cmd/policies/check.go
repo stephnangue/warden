@@ -34,13 +34,13 @@ Usage: warden policy check [policy_file ...] [flags]
   Rewrite a policy only once every node runs v0.24.0 or later. On an earlier
   version the path <mount>/gateway/... does not cover the URL with a role.
 
-  With no file, it reads every policy of the namespace, of both types unless
-  -type names one. It needs read and list on sys/policies/. The policies are
-  examined by this command, not by the server, so it also works with a server
-  of an earlier version.
+  With no file, it reads every cbp and mcp policy of the namespace, or those of
+  the type -type names. A git policy is never stored in that form. It needs read
+  and list on sys/policies/. The policies are examined by this command, not by
+  the server, so it also works with a server of an earlier version.
 
   With files, it reads them and calls no server. "-" is stdin. -type says which
-  kind of policy they hold: "cbp" (default) or "mcp".
+  kind of policy they hold: "cbp" (default), "mcp" or "git".
 
   Nothing is changed. The command exits with status 3 when it finds the role
   form, or a policy that can't be parsed, and 0 otherwise. In JSON, a policy that
@@ -96,6 +96,8 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	if len(args) > 0 {
 		texts, err = readPolicyFiles(pType, args)
 	} else {
+		// Not git: a server refuses to store one in the role form, and an
+		// earlier one has no such type to list.
 		types := []string{api.PolicyTypeCBP, api.PolicyTypeMCP}
 		if cmd.Flags().Changed("type") {
 			types = []string{pType}
@@ -166,8 +168,11 @@ func fetchPolicies(types []string) ([]policyText, error) {
 
 func checkPolicy(text policyText) checkedPolicy {
 	coreType := core.PolicyTypeCBP
-	if text.policyType == api.PolicyTypeMCP {
+	switch text.policyType {
+	case api.PolicyTypeMCP:
 		coreType = core.PolicyTypeMCP
+	case api.PolicyTypeGit:
+		coreType = core.PolicyTypeGit
 	}
 	notes, err := core.CheckPolicy(coreType, text.body)
 	return checkedPolicy{policyText: text, notes: notes, err: err}

@@ -20,7 +20,7 @@ func TestSystemBackend_PathPolicies(t *testing.T) {
 
 	paths := backend.pathPolicies()
 	// One CRUD path and one list path per policy type.
-	require.Len(t, paths, 4)
+	require.Len(t, paths, 6)
 
 	// Check policies/cbp/{name} path
 	assert.Equal(t, "policies/cbp/"+framework.GenericNameRegex("name"), paths[0].Pattern)
@@ -41,6 +41,55 @@ func TestSystemBackend_PathPolicies(t *testing.T) {
 	// Check policies/mcp/ list path
 	assert.Equal(t, "policies/mcp/?$", paths[3].Pattern)
 	assert.Contains(t, paths[3].Fields, "prefix")
+
+	// Check policies/git/{name} path
+	assert.Equal(t, "policies/git/"+framework.GenericNameRegex("name"), paths[4].Pattern)
+	assert.Contains(t, paths[4].HelpDescription, "git push")
+
+	// Check policies/git/ list path
+	assert.Equal(t, "policies/git/?$", paths[5].Pattern)
+}
+
+// A git document goes through the real handlers to the git parser and the git
+// view, and every write says that it is not enforced. A document of another type
+// is refused there.
+func TestSystemBackend_HandleGitPolicy(t *testing.T) {
+	backend, ctx, _ := setupTestSystemBackend(t)
+	schema := backend.pathPolicies()[4].Fields
+	const document = `
+path "github/gateway/acme/*" {
+  expiration = "2999-01-31T00:00:00Z"
+  branch "main" {
+    denied = ["update"]
+  }
+}
+`
+	raw := map[string]any{"name": "push", "policy": document}
+	for op, h := range map[logical.Operation]framework.OperationFunc{
+		logical.CreateOperation: backend.handlePolicyCreate(PolicyTypeGit), logical.UpdateOperation: backend.handlePolicyUpdate(PolicyTypeGit),
+	} {
+		resp, err := h(ctx, createTestRequest(op, "policies/git/push", raw), createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.Nil(t, resp.Err, op)
+		warnings, _ := resp.Data["warnings"].([]string)
+		require.Len(t, warnings, 2, op)
+		assert.Equal(t, gitPolicyNotEnforced, warnings[0])
+		assert.Contains(t, warnings[1], "expires on 2999-01-31T00:00:00Z")
+
+		wrong := map[string]any{"name": "wrong", "policy": testGatewayBody(PolicyTypeMCP, "github/gateway/*")}
+		resp, err = h(ctx, createTestRequest(op, "policies/git/wrong", wrong), createFieldData(schema, wrong))
+		require.NoError(t, err)
+		require.NotNil(t, resp.Err, op)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, op)
+	}
+
+	read, err := backend.handlePolicyRead(PolicyTypeGit)(ctx, createTestRequest(logical.ReadOperation, "policies/git/push", raw), createFieldData(schema, raw))
+	require.NoError(t, err)
+	assert.Equal(t, document, read.Data["policy"])
+	assert.Equal(t, 2, read.Data["data_version"])
+	list, err := backend.handlePolicyList(PolicyTypeGit)(ctx, createTestRequest(logical.ListOperation, "policies/git", nil), createFieldData(backend.pathPolicies()[5].Fields, nil))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"push"}, list.Data["keys"])
 }
 
 func TestSystemBackend_HandlePolicyCreate(t *testing.T) {
@@ -262,7 +311,7 @@ path "secret/*" {
 func TestSystemBackend_PolicyRoleForm(t *testing.T) {
 	backend, ctx, core := setupTestSystemBackend(t)
 
-	for i, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for i, policyType := range policyTypes {
 		schema := backend.pathPolicies()[2*i].Fields
 		path := "policies/" + policyType.String() + "/p"
 		body := func(gateway string) map[string]any {
@@ -273,6 +322,12 @@ func TestSystemBackend_PolicyRoleForm(t *testing.T) {
 			resp, err := h(policyType)(ctx, createTestRequest(op, path, raw), createFieldData(schema, raw))
 			require.NoError(t, err)
 			require.NotNil(t, resp)
+			// What a write of a git policy always says is not what this is about.
+			if warnings, _ := resp.Data["warnings"].([]string); len(warnings) > 0 && warnings[0] == gitPolicyNotEnforced {
+				if resp.Data["warnings"] = warnings[1:]; len(warnings) == 1 {
+					delete(resp.Data, "warnings")
+				}
+			}
 			return resp
 		}
 		warned := func(resp *logical.Response, advice, what string) {

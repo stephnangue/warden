@@ -1,0 +1,325 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/go-secure-stdlib/parseutil"
+	"github.com/hashicorp/hcl/v2/gohcl"
+
+	"github.com/stephnangue/warden/internal/namespace"
+	"github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/provider/sdk/githttp"
+)
+
+// A git policy says which refs a git push may create, update or delete, and
+// which push options it may carry. It is parsed as strictly as an MCP policy,
+// for the same reason: a deny that is misspelled, or that names a ref no push
+// can carry, must be refused when it is written, not found out when it doesn't
+// apply.
+
+// gitPolicyDoc is the decode shape of a whole git policy document.
+type gitPolicyDoc struct {
+	Name  string             `hcl:"name,optional"`
+	Paths []gitPolicyPathHCL `hcl:"path,block"`
+}
+
+// gitPolicyPathHCL is one `path "..." { }` stanza of a git policy. Like an MCP
+// policy it has no capabilities: it grants nothing.
+type gitPolicyPathHCL struct {
+	Path string `hcl:"path,label"`
+
+	Comment    string `hcl:"comment,optional"`
+	Expiration string `hcl:"expiration,optional"`
+
+	Branches    []gitRefRuleHCL    `hcl:"branch,block"`
+	Tags        []gitRefRuleHCL    `hcl:"tag,block"`
+	Refs        []gitRefRuleHCL    `hcl:"ref,block"`
+	PushOptions *gitPushOptionsHCL `hcl:"push_options,block"`
+}
+
+// gitRefRuleHCL is one `branch`, `tag` or `ref` rule, keyed by its pattern.
+type gitRefRuleHCL struct {
+	Pattern string `hcl:"pattern,label"`
+
+	Allowed []string `hcl:"allowed,optional"`
+	Denied  []string `hcl:"denied,optional"`
+	// Condition is a pointer so that an empty one, which would allow more than
+	// its author meant, is told from none.
+	Condition *string `hcl:"condition,optional"`
+}
+
+type gitPushOptionsHCL struct {
+	Allowed []string `hcl:"allowed,optional"`
+	Denied  []string `hcl:"denied,optional"`
+}
+
+// gitRules is what one stanza of a git policy says about a push. Read only once
+// its policy is published.
+type gitRules struct {
+	refs []gitRefRule
+	// Push option patterns, as githttp.IsPushOptionPattern describes them.
+	allowedOptions, deniedOptions []string
+}
+
+// gitRefRule is one rule on refs.
+type gitRefRule struct {
+	// written is the rule as the policy has it: branch "agent/*".
+	written string
+	// pattern is what it matches, a full ref name or the start of one followed
+	// by "*": refs/heads/agent/*. Case matters.
+	pattern         string
+	allowed, denied gitActions
+	// condition gates allowed. nil on a rule that denies.
+	condition *compiledCondition
+}
+
+// gitActions is a set of the actions of a push on a ref.
+type gitActions uint8
+
+const (
+	gitActionCreate gitActions = 1 << iota
+	gitActionUpdate
+	gitActionDelete
+)
+
+// parseGitActions reads an allowed or denied list.
+func parseGitActions(list string, names []string) (gitActions, error) {
+	var set gitActions
+	for _, name := range names {
+		switch logical.GitRefAction(name) {
+		case logical.GitRefActionCreate:
+			set |= gitActionCreate
+		case logical.GitRefActionUpdate:
+			set |= gitActionUpdate
+		case logical.GitRefActionDelete:
+			set |= gitActionDelete
+		default:
+			return 0, fmt.Errorf("%s: unknown action %q: use create, update or delete", list, name)
+		}
+	}
+	return set, nil
+}
+
+// ParseGitPolicy parses a git policy document into an intermediary Policy.
+//
+// It is keyed by request path as the other types are, in the <mount>/gateway
+// form only. It grants nothing: a push must also be allowed by a capability
+// policy.
+func ParseGitPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
+	body, err := parsePolicyBody([]byte(rules))
+	if err != nil {
+		return nil, err
+	}
+
+	var doc gitPolicyDoc
+	if diags := gohcl.DecodeBody(body, nil, &doc); diags.HasErrors() {
+		return nil, fmt.Errorf("failed to parse policy: %s", diags.Error())
+	}
+
+	p := &Policy{
+		Name:         doc.Name,
+		Raw:          rules,
+		Type:         PolicyTypeGit,
+		namespace:    ns,
+		roleSpelling: roleSpellingNever,
+	}
+
+	paths := make([]*PathRules, 0, len(doc.Paths))
+	for i := range doc.Paths {
+		stanza := &doc.Paths[i]
+
+		var expiration time.Time
+		if stanza.Expiration != "" {
+			expiration, err = parseutil.ParseAbsoluteTime(stanza.Expiration)
+			if err != nil {
+				return nil, fmt.Errorf("path %q: invalid expiration time: %w", stanza.Path, err)
+			}
+			// Dropped with everything in it, its denies too: a write warns
+			// about a stanza with both (gitPolicyWarnings).
+			if time.Now().After(expiration) {
+				continue
+			}
+		}
+
+		normPath, isPrefix, hasSegmentWildcards, segments, err := normalizePathPattern(ns, stanza.Path)
+		if err != nil {
+			return nil, err
+		}
+
+		rules, err := stanza.rules()
+		if err != nil {
+			return nil, fmt.Errorf("path %q: %w", stanza.Path, err)
+		}
+
+		pc := &PathRules{
+			Path:                normPath,
+			IsPrefix:            isPrefix,
+			HasSegmentWildcards: hasSegmentWildcards,
+			segments:            segments,
+			Expiration:          expiration,
+			Permissions:         &CBPPermissions{},
+			git:                 rules,
+		}
+		var conds []*compiledCondition
+		for i := range rules.refs {
+			conds = append(conds, rules.refs[i].condition)
+		}
+		// Never a conditional deny: a deny takes no condition.
+		p.noteRoleForm(stanza.Path, pc, false, conds...)
+		paths = append(paths, pc)
+	}
+
+	p.Paths = paths
+	return p, nil
+}
+
+// rules checks and compiles the rules of a stanza.
+func (s *gitPolicyPathHCL) rules() (*gitRules, error) {
+	r := &gitRules{refs: make([]gitRefRule, 0, len(s.Branches)+len(s.Tags)+len(s.Refs))}
+	for _, kind := range []struct {
+		name  string
+		rules []gitRefRuleHCL
+	}{{"branch", s.Branches}, {"tag", s.Tags}, {"ref", s.Refs}} {
+		for i := range kind.rules {
+			rule, err := kind.rules[i].compile(kind.name)
+			if err != nil {
+				return nil, fmt.Errorf("%s %q: %w", kind.name, kind.rules[i].Pattern, err)
+			}
+			r.refs = append(r.refs, rule)
+		}
+	}
+
+	// Compared as full patterns, once decoded: a JSON document can hold one key
+	// several times, and branch "main" is ref "refs/heads/main".
+	seen := make(map[string]string, len(r.refs))
+	for _, rule := range r.refs {
+		first, ok := seen[rule.pattern]
+		switch {
+		case ok && first == rule.written:
+			return nil, fmt.Errorf("%s is written twice: write one rule for each pattern", first)
+		case ok:
+			return nil, fmt.Errorf("%s and %s are the same refs: write one rule for each pattern", first, rule.written)
+		}
+		seen[rule.pattern] = rule.written
+	}
+
+	if o := s.PushOptions; o != nil {
+		if len(o.Allowed) == 0 && len(o.Denied) == 0 {
+			return nil, errors.New("push_options: allows and denies nothing: give it an allowed or a denied list")
+		}
+		for _, list := range []struct {
+			name     string
+			patterns []string
+		}{{"allowed", o.Allowed}, {"denied", o.Denied}} {
+			for _, pattern := range list.patterns {
+				if err := checkPushOptionPattern(pattern); err != nil {
+					return nil, fmt.Errorf("push_options: %s: %w", list.name, err)
+				}
+			}
+		}
+		r.allowedOptions, r.deniedOptions = o.Allowed, o.Denied
+	}
+	return r, nil
+}
+
+// compile checks a rule of the given kind and returns it ready to match.
+func (h *gitRefRuleHCL) compile(kind string) (gitRefRule, error) {
+	rule := gitRefRule{written: fmt.Sprintf("%s %q", kind, h.Pattern)}
+	var err error
+	if rule.pattern, err = fullRefPattern(kind, h.Pattern); err != nil {
+		return gitRefRule{}, err
+	}
+	if rule.allowed, err = parseGitActions("allowed", h.Allowed); err != nil {
+		return gitRefRule{}, err
+	}
+	if rule.denied, err = parseGitActions("denied", h.Denied); err != nil {
+		return gitRefRule{}, err
+	}
+	if h.Condition != nil {
+		if rule.allowed == 0 || rule.denied != 0 {
+			return gitRefRule{}, errors.New("a condition gates the allowed list, so it takes a rule with an allowed list and no denied one: " +
+				"a git deny is unconditional, so put it in a rule of its own")
+		}
+		if rule.condition, err = compileGitCondition(*h.Condition); err != nil {
+			return gitRefRule{}, fmt.Errorf("condition: %w", err)
+		}
+	}
+	if rule.allowed == 0 && rule.denied == 0 {
+		return gitRefRule{}, errors.New("allows and denies nothing: give it an allowed or a denied list")
+	}
+	return rule, nil
+}
+
+// fullRefPattern returns the pattern on full ref names of a rule of the given
+// kind. It refuses one that no ref of a push can match, where a deny would do
+// nothing.
+func fullRefPattern(kind, pattern string) (string, error) {
+	prefix := map[string]string{"branch": "refs/heads/", "tag": "refs/tags/"}[kind]
+	switch {
+	case pattern == "":
+		return "", fmt.Errorf("the pattern is empty: use %s \"*\" for every %s", kind, kind)
+	case strings.Contains(strings.TrimSuffix(pattern, "*"), "*"):
+		return "", errors.New(`"*" is allowed only at the end of a pattern`)
+	case strings.HasSuffix(pattern, "/"):
+		return "", fmt.Errorf("no %s can match a name ending in \"/\": use %q", kind, pattern+"*")
+	case prefix != "" && strings.HasPrefix(pattern, "refs/"):
+		return "", fmt.Errorf("%s takes a %s name, not a full ref name: use ref %q", kind, kind, pattern)
+	case prefix == "" && pattern != "*" && !strings.HasPrefix(pattern, "refs/"):
+		return "", errors.New(`ref takes a full name, starting with "refs/", or "*": use branch or tag for a short name`)
+	}
+	full := prefix + pattern
+	if !githttp.IsRefPattern(full) {
+		if prefix == "" && strings.Count(pattern, "/") == 1 {
+			return "", fmt.Errorf("a push can't create or update a ref of this name: use %q for the refs under it", pattern+"/*")
+		}
+		return "", fmt.Errorf("git allows no %s of this name", kind)
+	}
+	return full, nil
+}
+
+// checkPushOptionPattern refuses a pattern that no push option can match.
+func checkPushOptionPattern(pattern string) error {
+	switch {
+	case strings.Contains(strings.TrimSuffix(pattern, "*"), "*"):
+		return fmt.Errorf(`%q: "*" is allowed only at the end of a pattern`, pattern)
+	case !githttp.IsPushOptionPattern(pattern):
+		return fmt.Errorf("no push option can match %q: write its name, or <name>=<value>, with no space around either", pattern)
+	}
+	return nil
+}
+
+// gitPolicyNotEnforced tells whoever writes a git policy that it protects
+// nothing yet. It goes once pushes are judged on git policies.
+const gitPolicyNotEnforced = "this version of Warden checks and stores git policies but does not enforce them: a git push is not judged on this policy"
+
+// gitPolicyWarnings returns the write-time warnings for p, none for a policy of
+// another type: that it is not enforced, and the stanzas whose denies lapse with
+// them.
+func gitPolicyWarnings(p *Policy) []string {
+	if p.Type != PolicyTypeGit {
+		return nil
+	}
+	warnings := []string{gitPolicyNotEnforced}
+	for _, pc := range p.Paths {
+		if pc.Expiration.IsZero() || !pc.git.denies() {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"path %q expires on %s, and what it denies is no longer denied then: put a deny that must stay in a stanza with no expiration",
+			policyPathDisplay(p, pc), pc.Expiration.UTC().Format(time.RFC3339)))
+	}
+	return warnings
+}
+
+// denies reports whether r denies anything.
+func (r *gitRules) denies() bool {
+	for i := range r.refs {
+		if r.refs[i].denied != 0 {
+			return true
+		}
+	}
+	return len(r.deniedOptions) > 0
+}

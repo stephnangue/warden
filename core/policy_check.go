@@ -68,6 +68,8 @@ func CheckPolicy(policyType PolicyType, body string) ([]PolicyNote, error) {
 		p, err = ParseCBPPolicy(namespace.RootNamespace, body)
 	case PolicyTypeMCP:
 		p, err = ParseMCPPolicy(namespace.RootNamespace, body)
+	case PolicyTypeGit:
+		p, err = ParseGitPolicy(namespace.RootNamespace, body)
 	default:
 		return nil, fmt.Errorf("unknown policy type %d", policyType)
 	}
@@ -77,11 +79,12 @@ func CheckPolicy(policyType PolicyType, body string) ([]PolicyNote, error) {
 
 	var notes []PolicyNote
 	for _, pc := range p.Paths {
-		path, condition := p.stanzaFindings(pc)
-		for _, f := range []*roleFormFinding{path, condition} {
-			if f != nil {
-				notes = append(notes, p.findingNote(f))
-			}
+		path, conditions := p.stanzaFindings(pc)
+		if path != nil {
+			notes = append(notes, p.findingNote(path))
+		}
+		for _, f := range conditions {
+			notes = append(notes, p.findingNote(f))
 		}
 
 		written := writtenPath(pc)
@@ -95,7 +98,7 @@ func CheckPolicy(policyType PolicyType, body string) ([]PolicyNote, error) {
 					Message: fmt.Sprintf("path %q covers %s of this policy: once the policy is written on v0.24.0 or later, the narrower path decides its requests whatever URL they use", written, strings.Join(covered, ", "))})
 			}
 		}
-		if cond := pc.Permissions.Condition; condition == nil && spelling != roleSpellingNever &&
+		if cond := pc.Permissions.Condition; len(conditions) == 0 && spelling != roleSpellingNever &&
 			isDenyStanza(pc) && cond != nil && cond.ReqFields.has("path") {
 			notes = append(notes, PolicyNote{Kind: PolicyNoteDenyCondition, Path: written,
 				Message: fmt.Sprintf("path %q: its condition denies by request.path: if it looks for a role's name there, read agent.role instead", written)})
@@ -105,18 +108,18 @@ func CheckPolicy(policyType PolicyType, body string) ([]PolicyNote, error) {
 }
 
 // stanzaFindings returns what the parser found in the path of pc and in its
-// condition, nil for nothing.
-func (p *Policy) stanzaFindings(pc *PathRules) (path, condition *roleFormFinding) {
+// conditions, nil for nothing.
+func (p *Policy) stanzaFindings(pc *PathRules) (path *roleFormFinding, conditions []*roleFormFinding) {
 	for i := range p.roleForm {
 		switch f := &p.roleForm[i]; {
 		case f.stanza != pc:
 		case f.condition:
-			condition = f
+			conditions = append(conditions, f)
 		default:
 			path = f
 		}
 	}
-	return path, condition
+	return path, conditions
 }
 
 // findingNote is f as a note, with the paths of p that what to write instead

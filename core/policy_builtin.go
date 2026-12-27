@@ -190,22 +190,16 @@ func (ps *PolicyStore) seedBuiltinPolicy(ctx context.Context, ns *namespace.Name
 		return nil
 	}
 
-	otherType := PolicyTypeMCP
-	if b.policyType == PolicyTypeMCP {
-		otherType = PolicyTypeCBP
+	otherType, held, err := ps.nameHeldByOtherType(ctx, ns, b.name, b.policyType)
+	if err != nil {
+		return err
 	}
-	if otherView := ps.getBarrierView(ns, otherType); otherView != nil {
-		conflict, err := otherView.Get(ctx, b.name)
-		if err != nil {
-			return err
-		}
-		if conflict != nil {
-			ps.logger.Error("built-in policy not seeded: its name is held by a policy of the other type; rename that policy",
-				logger.String("namespace", ns.Path),
-				logger.String("policy", b.name),
-				logger.String("held_by_type", otherType.String()))
-			return nil
-		}
+	if held {
+		ps.logger.Error("built-in policy not seeded: its name is held by a policy of another type; rename that policy",
+			logger.String("namespace", ns.Path),
+			logger.String("policy", b.name),
+			logger.String("held_by_type", otherType.String()))
+		return nil
 	}
 
 	p, err := parsePolicyForType(ns, b.body, b.policyType)
@@ -222,7 +216,7 @@ func (ps *PolicyStore) seedBuiltinPolicy(ctx context.Context, ns *namespace.Name
 // request is given them.
 func (ps *PolicyStore) warnLegacyReservedPolicies(ctx context.Context, ns *namespace.Namespace) {
 	var legacy []string
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		names, err := ps.ListPolicies(ctx, policyType, false)
 		if err != nil {
 			ps.logger.Warn("could not list policies to check reserved names",

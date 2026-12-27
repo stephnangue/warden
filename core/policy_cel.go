@@ -250,7 +250,8 @@ type celCostEstimator struct {
 func (e celCostEstimator) EstimateSize(node cost.AstNode) *cost.SizeEstimate {
 	if path := node.Path(); len(path) > 0 {
 		switch path[0] {
-		case "request", "agent", "user", "call":
+		case "request", "agent", "user", "call",
+			"ref.name", "ref.short", "ref.type", "ref.action", "ref.old", "ref.new", "push.refs", "push.option_names":
 			return &cost.SizeEstimate{Min: 0, Max: e.maxSize}
 		}
 	}
@@ -932,11 +933,62 @@ var (
 	mcpEnvOnce sync.Once
 	mcpEnv     *cel.Env
 	mcpEnvErr  error
+
+	gitEnvOnce sync.Once
+	gitEnv     *cel.Env
+	gitEnvErr  error
 )
 
 func baseCELEnv() (*cel.Env, error) {
 	baseEnvOnce.Do(func() { baseEnv, baseEnvErr = buildCELEnv(false) })
 	return baseEnv, baseEnvErr
+}
+
+// gitCELEnv is the env of a git policy's conditions: the base env, the ref being
+// judged and the push it is in. Each variable is declared under its whole dotted
+// name, so one that doesn't exist, or used as the wrong type, is refused when
+// the policy is written.
+func gitCELEnv() (*cel.Env, error) {
+	gitEnvOnce.Do(func() {
+		base, err := baseCELEnv()
+		if err != nil {
+			gitEnvErr = err
+			return
+		}
+		gitEnv, gitEnvErr = base.Extend(
+			cel.Variable("ref.name", cel.StringType),   // refs/heads/agent/x
+			cel.Variable("ref.short", cel.StringType),  // agent/x
+			cel.Variable("ref.type", cel.StringType),   // branch, tag or other
+			cel.Variable("ref.action", cel.StringType), // create, update or delete
+			cel.Variable("ref.old", cel.StringType),
+			cel.Variable("ref.new", cel.StringType),
+			cel.Variable("push.refs", cel.ListType(cel.StringType)), // the full names
+			// The names alone: a value may be a secret, and what a condition
+			// reads is audited.
+			cel.Variable("push.option_names", cel.ListType(cel.StringType)),
+			cel.Variable("push.signed", cel.BoolType),
+		)
+	})
+	return gitEnv, gitEnvErr
+}
+
+// compileGitCondition compiles the condition of a rule of a git policy.
+func compileGitCondition(src string) (*compiledCondition, error) {
+	env, err := gitCELEnv()
+	if err != nil {
+		return nil, fmt.Errorf("git cel env: %w", err)
+	}
+	cond, err := compileCELCondition(env, src)
+	if err != nil {
+		for _, root := range []string{"'ref'", "'ref.", "'push'", "'push."} {
+			if strings.Contains(err.Error(), "undeclared reference to "+root) {
+				return nil, fmt.Errorf("%w (a git policy's condition reads ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, "+
+					"push.refs, push.option_names and push.signed)", err)
+			}
+		}
+		return nil, err
+	}
+	return cond, nil
 }
 
 func mcpCELEnv() (*cel.Env, error) {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -95,6 +96,124 @@ path "mcp/gateway/*" {
 	assert.Contains(t, err.Error(), "already in use by a mcp policy")
 }
 
+// A name is used by one policy, whatever its type: a write of any other type
+// under it is refused, and names the type that holds it.
+func TestPolicyStore_NameHeldByAnyOtherType(t *testing.T) {
+	core := createTestCore(t)
+	ps := core.policyStore
+	for _, holder := range policyTypes {
+		name := "held-" + holder.String()
+		require.NoError(t, setRawPolicy(t, ps, name, holder, testGatewayBody(holder, "github/gateway/*")))
+		for _, other := range policyTypes {
+			err := setRawPolicy(t, ps, name, other, testGatewayBody(other, "github/gateway/x/*"))
+			if other == holder {
+				require.NoError(t, err)
+				continue
+			}
+			var coded *logical.CodedError
+			require.ErrorAs(t, err, &coded, "%s over %s", other, holder)
+			assert.Equal(t, http.StatusBadRequest, coded.Status)
+			assert.EqualError(t, err, `policy name "`+name+`" is already in use by a `+holder.String()+` policy; policy names are unique across types`)
+
+			got, err := ps.GetPolicy(testContext(), name, other)
+			require.NoError(t, err)
+			assert.Nil(t, got, "nothing was written")
+		}
+	}
+}
+
+// A git policy is written, read back from the cache and from storage, listed and
+// deleted, in a view of its own.
+func TestPolicyStore_GitRoundTrip(t *testing.T) {
+	core := createTestCore(t)
+	ps := core.policyStore
+	ctx := testContext()
+	const body = `
+path "github/gateway/acme/*" {
+  branch "agent/*" {
+    allowed   = ["create", "update"]
+    condition = "ref.short.startsWith('agent/' + agent.principal + '/')"
+  }
+  tag "*" {
+    denied = ["delete"]
+  }
+}
+`
+	require.NoError(t, setRawPolicy(t, ps, "agent-push", PolicyTypeGit, body))
+
+	// The type is stored as a number: another one would be read as another type.
+	entry, err := core.systemBarrierView.SubView("policy/git/").Get(ctx, "agent-push")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	var stored PolicyEntry
+	require.NoError(t, entry.DecodeJSON(&stored))
+	assert.Equal(t, uint32(2), uint32(stored.Type))
+	assert.Equal(t, body, stored.Raw)
+
+	for _, from := range []string{"cache", "storage"} {
+		if from == "storage" {
+			ps.tokenPoliciesLRU.Purge()
+		}
+		// By its name alone, as a role names it. First, so that the lookup is
+		// what loads it from storage.
+		byName, err := ps.getPolicyAnyType(ctx, "agent-push")
+		require.NoError(t, err)
+		require.NotNil(t, byName, from)
+
+		got, err := ps.GetPolicy(ctx, "agent-push", PolicyTypeGit)
+		require.NoError(t, err)
+		assert.Same(t, byName, got)
+		assert.Equal(t, PolicyTypeGit, got.Type)
+		require.Len(t, got.Paths, 1)
+		require.NotNil(t, got.Paths[0].git, from)
+		require.Len(t, got.Paths[0].git.refs, 2)
+		assert.Equal(t, "refs/heads/agent/*", got.Paths[0].git.refs[0].pattern)
+		assert.NotNil(t, got.Paths[0].git.refs[0].condition)
+	}
+
+	for _, policyType := range policyTypes {
+		names, err := ps.ListPolicies(ctx, policyType, false)
+		require.NoError(t, err)
+		assert.Equal(t, policyType == PolicyTypeGit, slices.Contains(names, "agent-push"), policyType)
+	}
+
+	require.NoError(t, ps.DeletePolicy(ctx, "agent-push", PolicyTypeGit))
+	gone, err := ps.GetPolicy(ctx, "agent-push", PolicyTypeGit)
+	require.NoError(t, err)
+	assert.Nil(t, gone)
+}
+
+// A git policy attached beside others changes nothing they decide: the CBP
+// compiles, answers as it does without it, and asks about no other path. That
+// holds for one loaded from the store and for one handed over unparsed.
+func TestPolicyStore_GitPolicyDecidesNothing(t *testing.T) {
+	core := createTestCore(t)
+	ps := core.policyStore
+	ctx := testContext()
+	require.NoError(t, setRawPolicy(t, ps, "access", PolicyTypeCBP, `path "secret/a" { capabilities = ["read"] }`))
+	require.NoError(t, setRawPolicy(t, ps, "push", PolicyTypeGit, testGatewayBody(PolicyTypeGit, "+/+/+/gateway/*")+testGatewayBody(PolicyTypeGit, "secret/*")))
+	unparsed := &Policy{Name: "late", Type: PolicyTypeGit, namespace: namespace.RootNamespace, Raw: testGatewayBody(PolicyTypeGit, "secret/*")}
+
+	for name, additional := range map[string][]*Policy{"stored": nil, "unparsed": {unparsed}} {
+		cbp, err := ps.CBP(ctx, map[string][]string{namespace.RootNamespaceID: {"access", "push"}}, additional...)
+		require.NoError(t, err, name)
+		assert.False(t, cbp.rolePaths, "%s: the git policy's path can match a role path", name)
+		for path, want := range map[string]bool{"secret/a": true, "secret/b": false} {
+			got := cbp.AllowOperation(ctx, &logical.Request{Operation: logical.ReadOperation, Path: path}, nil, false)
+			assert.Equal(t, want, got.Allowed, "%s: %s", name, path)
+		}
+	}
+
+	// One that can't be parsed is an error, not a policy left out.
+	_, err := ps.CBP(ctx, nil, &Policy{Name: "late", Type: PolicyTypeGit, namespace: namespace.RootNamespace, Raw: "path {"})
+	require.ErrorContains(t, err, `error parsing policy "late"`)
+
+	// Beside root too, which stands alone among the policies that grant.
+	cbp, err := ps.CBP(ctx, map[string][]string{namespace.RootNamespaceID: {"root", "push"}})
+	require.NoError(t, err)
+	assert.True(t, cbp.root)
+}
+
 // TestPolicyStore_UpdateOwnTypeStillWorks proves the uniqueness guard checks
 // the *other* view only — overwriting a policy with itself must not trip it.
 func TestPolicyStore_UpdateOwnTypeStillWorks(t *testing.T) {
@@ -159,18 +278,20 @@ func TestPolicyStore_CacheKeySeparatesTypes(t *testing.T) {
 	core := createTestCore(t)
 	ps := core.policyStore
 
-	cbpKey := ps.cacheKey(namespace.RootNamespace, "same", PolicyTypeCBP)
-	mcpKey := ps.cacheKey(namespace.RootNamespace, "same", PolicyTypeMCP)
-	assert.NotEqual(t, cbpKey, mcpKey)
-	assert.Equal(t, namespace.RootNamespace.UUID, cbpKey.nsUUID)
-	assert.Equal(t, namespace.RootNamespace.UUID, mcpKey.nsUUID)
+	keys := map[policyCacheKey]bool{}
+	for _, policyType := range policyTypes {
+		key := ps.cacheKey(namespace.RootNamespace, "same", policyType)
+		assert.Equal(t, namespace.RootNamespace.UUID, key.nsUUID)
+		keys[key] = true
+	}
+	assert.Len(t, keys, len(policyTypes))
 }
 
-// TestClearNamespaceResources_ClearsBothPolicyTypes guards against MCP policies
-// being orphaned in storage. The deletion job clears resources type by type and
+// TestClearNamespaceResources_ClearsEveryPolicyType guards against MCP and git
+// policies being orphaned in storage. The deletion job clears resources type by type and
 // never wipes the namespace barrier prefix wholesale, so a policy type missing
 // from that sweep survives its namespace forever.
-func TestClearNamespaceResources_ClearsBothPolicyTypes(t *testing.T) {
+func TestClearNamespaceResources_ClearsEveryPolicyType(t *testing.T) {
 	core := createTestCore(t)
 	ps := core.policyStore
 	ctx := testContext()
@@ -179,40 +300,34 @@ func TestClearNamespaceResources_ClearsBothPolicyTypes(t *testing.T) {
 	require.NoError(t, core.namespaceStore.SetNamespace(ctx, target))
 	nsCtx := namespace.ContextWithNamespace(context.Background(), target)
 
-	cbp, err := ParseCBPPolicy(target, `path "mcp/gateway/*" { capabilities = ["update"] }`)
-	require.NoError(t, err)
-	cbp.Name = "ns-gw-access"
-	require.NoError(t, ps.SetPolicy(nsCtx, cbp, nil))
+	for _, policyType := range policyTypes {
+		p, err := parsePolicyForType(target, testGatewayBody(policyType, "mcp/gateway/*"), policyType)
+		require.NoError(t, err)
+		p.Name = "ns-" + policyType.String()
+		require.NoError(t, ps.SetPolicy(nsCtx, p, nil))
 
-	mcp, err := ParseMCPPolicy(target, `
-path "mcp/gateway/*" {
-  methods { allowed = ["tools/list"] }
-}
-`)
-	require.NoError(t, err)
-	mcp.Name = "ns-gw-tools"
-	require.NoError(t, ps.SetPolicy(nsCtx, mcp, nil))
-
-	mcpNames, err := ps.ListPolicies(nsCtx, PolicyTypeMCP, false)
-	require.NoError(t, err)
-	require.Contains(t, mcpNames, "ns-gw-tools")
+		names, err := ps.ListPolicies(nsCtx, policyType, false)
+		require.NoError(t, err)
+		require.Contains(t, names, p.Name)
+	}
 
 	// Drive the production sweep, not a local reimplementation of it.
 	require.NoError(t, core.namespaceStore.clearNamespaceResources(nsCtx, target))
 
-	remainingMCP, err := ps.ListPolicies(nsCtx, PolicyTypeMCP, false)
-	require.NoError(t, err)
-	assert.Empty(t, remainingMCP, "MCP policies must not outlive their namespace")
-
-	remainingCBP, err := ps.ListPolicies(nsCtx, PolicyTypeCBP, false)
-	require.NoError(t, err)
-	assert.Empty(t, remainingCBP, "CBP policies are still swept, as before")
+	for _, policyType := range policyTypes {
+		remaining, err := ps.ListPolicies(nsCtx, policyType, false)
+		require.NoError(t, err)
+		assert.Empty(t, remaining, "%s policies must not outlive their namespace", policyType)
+	}
 }
 
 // testGatewayBody is a policy of the given type with one stanza on path.
 func testGatewayBody(policyType PolicyType, path string) string {
-	if policyType == PolicyTypeMCP {
+	switch policyType {
+	case PolicyTypeMCP:
 		return testMCPBody(path, "x")
+	case PolicyTypeGit:
+		return "path \"" + path + "\" {\n  branch \"agent/*\" {\n    allowed = [\"create\"]\n  }\n}\n"
 	}
 	return `path "` + path + `" { capabilities = ["read"] }` + "\n"
 }
@@ -232,7 +347,7 @@ func TestPolicyStore_CarriesRoleForm(t *testing.T) {
 	core := createTestCore(t)
 	ps := core.policyStore
 
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		written, stored := "written-"+policyType.String(), "stored-"+policyType.String()
 		require.NoError(t, setRawPolicy(t, ps, written, policyType, testGatewayBody(policyType, "github/+/+/gateway*")))
 		putRawPolicy(t, core, namespace.RootNamespace, stored, policyType, testGatewayBody(policyType, "github/role/+/gateway*"))
@@ -255,7 +370,7 @@ func TestPolicyStore_CarriesRoleForm(t *testing.T) {
 }
 
 // A write that holds the role form is refused as invalid input, whatever its
-// shape and in either type. The answer names every path and condition to
+// shape and in every type. The answer names every path and condition to
 // rewrite, and says that the URL is not deprecated. Nothing is written: a policy
 // stored under the name stays, and keeps working.
 func TestPolicyStore_RefusesRoleForm(t *testing.T) {
@@ -264,6 +379,9 @@ func TestPolicyStore_RefusesRoleForm(t *testing.T) {
 	const refusal = `policy "p" was not written: since v0.24.0 a policy can't hold the path <mount>/role/<role>/gateway/...; ` +
 		"write <mount>/gateway/... instead. The URL /v1/<mount>/role/<role>/gateway/... is not deprecated."
 	withCondition := func(policyType PolicyType, path, cond string) string {
+		if policyType == PolicyTypeGit {
+			return strings.Replace(testGatewayBody(policyType, path), "allow", "condition = \""+cond+"\"\n    allow", 1)
+		}
 		return strings.Replace(testGatewayBody(policyType, path), "{", "{\n  condition = \""+cond+"\"\n ", 1)
 	}
 	refused := func(t *testing.T, policyType PolicyType, body string, advice ...string) {
@@ -275,7 +393,7 @@ func TestPolicyStore_RefusesRoleForm(t *testing.T) {
 		assert.Equal(t, strings.Join(append([]string{refusal}, advice...), "\n  "), err.Error())
 	}
 
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		t.Run(policyType.String(), func(t *testing.T) {
 			for path, write := range map[string]string{
 				"github/role/+/gateway*":                `"github/gateway*"`,
@@ -391,7 +509,7 @@ func TestPolicyStore_LogsStoredRoleForm(t *testing.T) {
 // by an earlier version is not, until it is written again.
 func TestPolicyStore_MarksShortForm(t *testing.T) {
 	ctx := testContext()
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		t.Run(policyType.String(), func(t *testing.T) {
 			core := createTestCore(t)
 			ps := core.policyStore
