@@ -183,10 +183,11 @@ path "github/gateway/acme/*" {
 	assert.Nil(t, gone)
 }
 
-// A git policy attached beside others changes nothing they decide: the CBP
-// compiles, answers as it does without it, and asks about no other path. That
-// holds for one loaded from the store and for one handed over unparsed.
-func TestPolicyStore_GitPolicyDecidesNothing(t *testing.T) {
+// A git policy attached beside others changes nothing they decide for a request
+// that is no push: the CBP compiles, answers as it does without it, and asks
+// about no other path. A push it judges, loaded from the store or handed over
+// unparsed.
+func TestPolicyStore_GitPolicyJudgesPushesOnly(t *testing.T) {
 	core := createTestCore(t)
 	ps := core.policyStore
 	ctx := testContext()
@@ -201,6 +202,11 @@ func TestPolicyStore_GitPolicyDecidesNothing(t *testing.T) {
 		for path, want := range map[string]bool{"secret/a": true, "secret/b": false} {
 			got := cbp.AllowOperation(ctx, &logical.Request{Operation: logical.ReadOperation, Path: path}, nil, false)
 			assert.Equal(t, want, got.Allowed, "%s: %s", name, path)
+		}
+		push := gitPush("delete refs/heads/main")
+		assert.False(t, cbp.AllowOperation(ctx, &logical.Request{Operation: logical.ReadOperation, Path: "secret/a", GitPush: push}, nil, false).Allowed, name)
+		if assert.NotNil(t, push.Decision, name) {
+			assert.Equal(t, "deny", push.Decision.Decision, name)
 		}
 	}
 

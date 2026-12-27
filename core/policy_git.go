@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -27,6 +29,52 @@ const (
 	// before a large one.
 	gitRuleTypeNoUpdate = "no_update"
 )
+
+// ErrGitPolicyDenied is a push that git policies refused, or that could not be
+// read. It unwraps to sdklogical.ErrPermissionDenied and reads the same, so
+// whatever handles a permission denial handles it.
+type ErrGitPolicyDenied struct {
+	Decision *logical.GitDecision
+}
+
+func (e *ErrGitPolicyDenied) Error() string { return sdklogical.ErrPermissionDenied.Error() }
+
+func (e *ErrGitPolicyDenied) Unwrap() error { return sdklogical.ErrPermissionDenied }
+
+// GitDenyDescription is what the client is told of a refused push: the ref and
+// the action, or the option, that was refused, and nothing of the policy.
+func (e *ErrGitPolicyDenied) GitDenyDescription() string {
+	d := e.Decision
+	ref := func() string {
+		kind, short := splitRef(d.Ref)
+		if kind == "other" {
+			kind = "ref"
+		}
+		action := map[logical.GitRefAction]string{
+			logical.GitRefActionCreate: "creation", logical.GitRefActionUpdate: "update", logical.GitRefActionDelete: "deletion",
+		}[d.Action]
+		return action + " of " + kind + " " + short
+	}
+	switch d.RuleType {
+	case gitRuleTypeDeniedRef, gitRuleTypeRefNotAllowed:
+		return ref() + " is not allowed"
+	case gitRuleTypeCondition:
+		return ref() + " is not allowed: a condition on it does not hold"
+	case gitRuleTypeConditionError:
+		return ref() + " is not allowed: a condition on it could not be evaluated"
+	case gitRuleTypeDeniedPushOption, gitRuleTypePushOptionNotAllowed:
+		return "push option " + d.PushOption + " is not allowed"
+	case gitRuleTypePushOptionUnknown:
+		return "push option " + d.PushOption + " is not one this host is known to take"
+	case logical.GitPushParseKindMalformed:
+		return "the push is not one that git sends"
+	case logical.GitPushParseKindTooLarge:
+		return "the push has too many refs: push fewer at once"
+	case logical.GitPushParseKindEncoded:
+		return "a push can't have a Content-Encoding"
+	}
+	return "the push is not allowed"
+}
 
 // gitStanza is what one stanza says about a push, and the policy it is in.
 type gitStanza struct {

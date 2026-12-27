@@ -2797,3 +2797,19 @@ func TestPathAfterGateway_NameStartingWithGateway(t *testing.T) {
 	_, ok := PathAfterGateway("/v1/gateway-prod/config")
 	assert.False(t, ok, "no segment is the gateway")
 }
+
+// A provider that carries no git says so of every request, and one that does is
+// asked.
+func TestProxyBackend_GitPush(t *testing.T) {
+	r := httptest.NewRequest("POST", "/v1/x/gateway/o/r.git/git-receive-pack", nil)
+	_, push := (&proxyBackend{spec: &ProviderSpec{}}).GitPush(r)
+	assert.False(t, push)
+
+	canonical, push := (&proxyBackend{spec: &ProviderSpec{
+		GitPush: func(got *http.Request) (func(string) (string, string, bool), bool) {
+			return func(option string) (string, string, bool) { return option, "", true }, got == r
+		},
+	}}).GitPush(r)
+	assert.True(t, push)
+	assert.NotNil(t, canonical)
+}

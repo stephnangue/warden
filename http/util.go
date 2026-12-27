@@ -142,3 +142,10 @@ func respondMCPDeny(w http.ResponseWriter, status int, d *logical.MCPDecision) {
 	}
 	json.NewEncoder(w).Encode(resp)
 }
+
+// respondGitDeny answers a refused git push. The body says which ref or push
+// option was refused, for a person or a tool that reads it: git prints the
+// status alone.
+func respondGitDeny(w http.ResponseWriter, status int, denied *core.ErrGitPolicyDenied) {
+	respondError(w, status, "Warden git policy: "+denied.GitDenyDescription())
+}

@@ -7,13 +7,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stephnangue/warden/logical"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeBackend is the minimal logical.Backend stub used to drive
@@ -631,5 +636,165 @@ func TestExtractMCPDescriptor_BatchRefusalStillCarriesClientInfo(t *testing.T) {
 	}
 	if desc.ClientInfoName != "claude-code" {
 		t.Errorf("ClientInfoName = %q, want claude-code — a refused request still names its client", desc.ClientInfoName)
+	}
+}
+
+// pushingBackend takes every POST for a git push.
+type pushingBackend struct {
+	logical.Backend
+	canonical func(string) (string, string, bool)
+}
+
+func (b *pushingBackend) GitPush(r *http.Request) (func(string) (string, string, bool), bool) {
+	return b.canonical, r.Method == http.MethodPost
+}
+
+// gitPushBody is a push as git sends it, without its pack: an update given as
+// "<action> <ref>", an option as "-o <option>". No item is the push git sends
+// before a large one.
+func gitPushBody(items ...string) string {
+	pkt := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+	zero, id := strings.Repeat("0", 40), strings.Repeat("a", 40)
+	ids := map[string]string{"create": zero + " " + id, "update": id + " " + id, "delete": id + " " + zero}
+	var updates, options strings.Builder
+	caps := "\x00 report-status side-band-64k push-options agent=git/2.50.1"
+	for _, item := range items {
+		verb, rest, _ := strings.Cut(item, " ")
+		if verb == "-o" {
+			options.WriteString(pkt(rest))
+			continue
+		}
+		updates.WriteString(pkt(ids[verb] + " " + rest + caps))
+		caps = ""
+	}
+	if updates.Len() == 0 {
+		return "0000"
+	}
+	return updates.String() + "0000" + options.String() + "0000"
+}
+
+func TestExtractGitPush(t *testing.T) {
+	const pack = "PACK\x00\x00\x00\x02 and the rest"
+	request := func(method string, body io.Reader) *logical.Request {
+		r, err := http.NewRequest(method, "/v1/github/gateway/acme/app.git/git-receive-pack", body)
+		require.NoError(t, err)
+		return &logical.Request{HTTPRequest: r}
+	}
+
+	t.Run("a push: its head is read, and its body is whole again", func(t *testing.T) {
+		// One byte at a time, both ways: the head and the pack meet anywhere.
+		body := gitPushBody("create refs/heads/a", "delete refs/tags/v1", "-o ci.variable=A=1") + pack
+		req := request(http.MethodPost, iotest.OneByteReader(strings.NewReader(body)))
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		require.Nil(t, req.GitPush.ParseErr)
+		require.Len(t, req.GitPush.Updates, 2)
+		assert.Equal(t, logical.GitRefActionDelete, req.GitPush.Updates[1].Action)
+		assert.Equal(t, []logical.GitPushOption{{Name: "ci.variable", Value: "A=1", Known: true}}, req.GitPush.Options)
+		assert.True(t, gitPushMovesRefs(req))
+
+		got, err := io.ReadAll(iotest.OneByteReader(req.HTTPRequest.Body))
+		require.NoError(t, err)
+		assert.Equal(t, body, string(got))
+	})
+	t.Run("the backend names the options", func(t *testing.T) {
+		req := request(http.MethodPost, strings.NewReader(gitPushBody("create refs/heads/a", "-o x=1")))
+		require.NoError(t, extractGitPush(req, &pushingBackend{canonical: func(string) (string, string, bool) { return "main-name", "v", true }}))
+		assert.Equal(t, []logical.GitPushOption{{Name: "main-name", Value: "v", Known: true}}, req.GitPush.Options)
+	})
+	t.Run("the push before a large one moves nothing", func(t *testing.T) {
+		req := request(http.MethodPost, strings.NewReader("0000"))
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		require.NotNil(t, req.GitPush)
+		assert.False(t, gitPushMovesRefs(req))
+	})
+	t.Run("refused as it stands", func(t *testing.T) {
+		encoded := request(http.MethodPost, strings.NewReader(gitPushBody("create refs/heads/a")))
+		encoded.HTTPRequest.Header["Content-Encoding"] = []string{""}
+		bodyless := request(http.MethodPost, nil)
+		bodyless.HTTPRequest.Body = nil
+		big := request(http.MethodPost, strings.NewReader(strings.Repeat("ffffx", 1<<19)))
+		for want, req := range map[string]*logical.Request{
+			"encoded_body":   encoded,
+			"malformed_push": bodyless,
+		} {
+			require.NoError(t, extractGitPush(req, &pushingBackend{}))
+			require.NotNil(t, req.GitPush.ParseErr, want)
+			assert.Equal(t, want, req.GitPush.ParseErr.Kind)
+			assert.True(t, gitPushMovesRefs(req), want)
+		}
+		require.NoError(t, extractGitPush(big, &pushingBackend{}))
+		assert.NotNil(t, big.GitPush.ParseErr)
+	})
+	t.Run("a head over the limit", func(t *testing.T) {
+		items := make([]string, 12_000)
+		for i := range items {
+			items[i] = fmt.Sprintf("create refs/heads/%06d", i)
+		}
+		req := request(http.MethodPost, strings.NewReader(gitPushBody(items...)))
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		assert.Equal(t, "push_head_too_large", req.GitPush.ParseErr.Kind)
+	})
+	t.Run("a client that goes away is no push to judge", func(t *testing.T) {
+		req := request(http.MethodPost, iotest.ErrReader(errors.New("i/o timeout")))
+		err := extractGitPush(req, &pushingBackend{})
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(err))
+		assert.Nil(t, req.GitPush)
+	})
+	t.Run("not a push", func(t *testing.T) {
+		req := request(http.MethodGet, strings.NewReader("0000"))
+		body := req.HTTPRequest.Body
+		for name, backend := range map[string]logical.Backend{"another request": &pushingBackend{}, "another backend": &fakeBackend{}} {
+			require.NoError(t, extractGitPush(req, backend), name)
+			assert.Nil(t, req.GitPush, name)
+			assert.Equal(t, body, req.HTTPRequest.Body, name)
+			assert.False(t, gitPushMovesRefs(req), name)
+			assert.Zero(t, testing.AllocsPerRun(100, func() { _ = extractGitPush(req, backend) }), name)
+		}
+		assert.NoError(t, extractGitPush(&logical.Request{}, &pushingBackend{}))
+	})
+}
+
+type closeCounter struct {
+	io.Reader
+	closed int
+}
+
+func (c *closeCounter) Close() error { c.closed++; return nil }
+
+func TestPushBody(t *testing.T) {
+	rest := &closeCounter{Reader: strings.NewReader("pack")}
+	body := &pushBody{head: []byte("head"), rest: rest}
+	buf := make([]byte, 3)
+	for _, want := range []string{"hea", "d", "pac", "k"} {
+		n, err := body.Read(buf)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(buf[:n]))
+	}
+	assert.Nil(t, body.head, "the head is let go once it is read")
+	_, err := body.Read(buf)
+	assert.ErrorIs(t, err, io.EOF)
+	require.NoError(t, body.Close())
+	assert.Equal(t, 1, rest.closed)
+}
+
+func BenchmarkExtractGitPush(b *testing.B) {
+	for _, bc := range []struct{ name, method, body string }{
+		{"not a push", http.MethodGet, ""},
+		{"one update", http.MethodPost, gitPushBody("create refs/heads/agent/fix")},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			reader := strings.NewReader("")
+			r := httptest.NewRequest(bc.method, "/v1/github/gateway/acme/app.git/git-receive-pack", nil)
+			body := io.NopCloser(reader)
+			req, backend := &logical.Request{HTTPRequest: r}, &pushingBackend{}
+			b.ReportAllocs()
+			for b.Loop() {
+				reader.Reset(bc.body)
+				r.Body = body
+				if err := extractGitPush(req, backend); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

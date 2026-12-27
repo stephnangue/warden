@@ -4,14 +4,15 @@
 // body-size constants, Basic Auth credential formatting, role extraction
 // from the Basic Auth username, and the unauthenticated-probe gate — and
 // exposes them through a single BuildHooks(Options) constructor that
-// returns the three httpproxy.ProviderSpec hooks a git-aware provider must
-// wire (ResolveUpstream, GetAuthRoleFromRequest, IsUnauthenticatedRequest).
+// returns the four httpproxy.ProviderSpec hooks a git-aware provider must
+// wire (ResolveUpstream, GetAuthRoleFromRequest, IsUnauthenticatedRequest,
+// GitPush). The provider's RefuseRequest also calls CheckPushPath.
 //
 // Each consumer supplies host-specific knobs via Options: the Basic Auth
 // username (GitHub uses "x-access-token", GitLab uses "oauth2"), the
-// credential types it takes with the field each keeps its token in, and a
-// closure that derives the git host URL from the configured REST URL.
-// Everything else is provided by the SDK.
+// credential types it takes with the field each keeps its token in, a
+// closure that derives the git host URL from the configured REST URL, and
+// how the host reads push options. Everything else is provided by the SDK.
 package githttp
 
 import (
@@ -117,6 +118,51 @@ func CheckRequestType(r *http.Request) (int, error) {
 	return 0, nil
 }
 
+// receivePackSuffix ends the path of a push.
+const receivePackSuffix = ".git/git-receive-pack"
+
+// isPush reports whether r is a push: a POST to <repo>.git/git-receive-pack.
+func isPush(r *http.Request) bool {
+	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, receivePackSuffix) {
+		return false
+	}
+	return IsSmartHTTPPath(pathAfterGateway(r.URL.Path))
+}
+
+var (
+	errPushMethod = errors.New("git-receive-pack takes a POST only")
+	errPushPath   = errors.New("a git push is served at <repo>.git/git-receive-pack only")
+)
+
+// CheckPushPath refuses a request that isPush does not take for a push but a host
+// might: another method on a push's path, and a POST to another spelling of that
+// path (no ".git", other letter case, a slash at the end). So a push is judged by
+// policy or not forwarded, however the host reads paths. Allocates nothing.
+func CheckPushPath(r *http.Request) (int, error) {
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	name := path[strings.LastIndexByte(path, '/')+1:]
+	if !strings.EqualFold(name, "git-receive-pack") {
+		return 0, nil
+	}
+	apiPath := pathAfterGateway(r.URL.Path)
+	switch {
+	case strings.HasSuffix(apiPath, receivePackSuffix) && IsSmartHTTPPath(apiPath):
+		if r.Method != http.MethodPost {
+			return http.StatusMethodNotAllowed, errPushMethod
+		}
+	case r.Method == http.MethodPost && !isRESTFilePath(apiPath):
+		return http.StatusBadRequest, errPushPath
+	}
+	return 0, nil
+}
+
+// isRESTFilePath reports whether apiPath is under a resource of the REST API,
+// where the last segment can be a file's name. /api/v3/<name> is not: it could be
+// the repository "v3" of an owner named "api".
+func isRESTFilePath(apiPath string) bool {
+	return isRESTPath(apiPath) && strings.Count(strings.TrimSuffix(apiPath, "/"), "/") > 3
+}
+
 // UserCredential returns the user principal's credential from a git
 // smart-HTTP request whose agent already arrived out of band (a trusted client
 // certificate or X-Warden-Agent-Token). Both of the slots git can carry a
@@ -171,7 +217,7 @@ func pathAfterGateway(path string) string {
 }
 
 // Options configures the host-specific knobs BuildHooks needs to assemble
-// the three ProviderSpec hooks.
+// the four ProviderSpec hooks.
 type Options struct {
 	// BasicAuthUsername is the username placed in HTTP Basic Auth for git
 	// smart-HTTP requests. Examples: "x-access-token" (GitHub),
@@ -188,17 +234,22 @@ type Options struct {
 	// uses the same host root for both protocols. When nil, BuildHooks
 	// substitutes identity (the REST URL is also the git URL).
 	DeriveGitURL func(restURL string) string
+
+	// CanonicalPushOption maps a push option to the name and value the host
+	// reads. When nil, an option's name is the text before its "=".
+	CanonicalPushOption CanonicalPushOption
 }
 
-// Hooks bundles the three ProviderSpec hooks a git-aware provider must
-// wire. Returned by BuildHooks.
+// Hooks bundles the four ProviderSpec hooks a git-aware provider must
+// wire, beside CheckPushPath in its RefuseRequest. Returned by BuildHooks.
 type Hooks struct {
 	ResolveUpstream          func(r *http.Request, providerURL string, state map[string]any) (httpproxy.Dispatch, bool)
 	GetAuthRoleFromRequest   func(r *http.Request) string
 	IsUnauthenticatedRequest func(r *http.Request, path string) bool
+	GitPush                  func(r *http.Request) (canonical func(option string) (name, value string, ok bool), push bool)
 }
 
-// BuildHooks returns the three ProviderSpec hooks parameterised by opts.
+// BuildHooks returns the four ProviderSpec hooks parameterised by opts.
 // If opts.DeriveGitURL is nil, identity is substituted — the REST URL is
 // used unchanged as the git host URL.
 func BuildHooks(opts Options) Hooks {
@@ -293,5 +344,11 @@ func BuildHooks(opts Options) Hooks {
 		ResolveUpstream:          resolveUpstream,
 		GetAuthRoleFromRequest:   roleFromBasicAuthUser,
 		IsUnauthenticatedRequest: isUnauthenticatedGitProbe,
+		GitPush: func(r *http.Request) (func(option string) (name, value string, ok bool), bool) {
+			if r == nil || !isPush(r) {
+				return nil, false
+			}
+			return opts.CanonicalPushOption, true
+		},
 	}
 }

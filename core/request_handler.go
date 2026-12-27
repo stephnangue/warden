@@ -185,6 +185,9 @@ func (c *Core) CheckToken(ctx context.Context, req *logical.Request, unauth bool
 	if accessControlResults.CBPResults != nil && accessControlResults.CBPResults.MCPDecision != nil {
 		auth.MCPDecision = accessControlResults.CBPResults.MCPDecision
 	}
+	if req.GitPush != nil {
+		auth.GitDecision = req.GitPush.Decision
+	}
 	// Carry the path-level CEL condition decision through to buildAuditAuth.
 	if accessControlResults.CBPResults != nil && accessControlResults.CBPResults.Condition != nil {
 		auth.Condition = accessControlResults.CBPResults.Condition
@@ -217,6 +220,8 @@ func (c *Core) CheckToken(ctx context.Context, req *logical.Request, unauth bool
 				} else {
 					retErr = multierror.Append(retErr, &ErrMCPPolicyDenied{Decision: auth.MCPDecision})
 				}
+			} else if auth.GitDecision != nil && auth.GitDecision.Decision == "deny" {
+				retErr = multierror.Append(retErr, &ErrGitPolicyDenied{Decision: auth.GitDecision})
 			} else {
 				retErr = multierror.Append(retErr, sdklogical.ErrPermissionDenied)
 			}
@@ -1269,8 +1274,8 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 
 		// The read deadline gets a window rather than a clear, because the
 		// body buffering below runs BEFORE the caller is authenticated: the
-		// stream-body parser and the MCP extractor both read the body, and
-		// the mount timeout that would otherwise bound them is not armed
+		// stream-body parser, the MCP extractor and the reader of a push's head
+		// read it, and the mount timeout that would otherwise bound them is not armed
 		// until the backend handler runs. Clearing it here would let an
 		// unauthenticated client dribble a body forever, holding a goroutine
 		// and a buffer with nothing to push back. The window is generous
@@ -1338,6 +1343,12 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 		// downstream proxy reads it unchanged. Non-MCP backends fail
 		// the type assertion and skip the extractor entirely.
 		c.extractMCPDescriptor(ctx, req, matchingBackend)
+
+		// The head of a git push is read here for the same reason, under the same
+		// window. The pack behind it streams.
+		if err := extractGitPush(req, matchingBackend); err != nil {
+			return logical.ErrorResponse(err), nil, nil
+		}
 
 		// The body is in hand, so the window closes: from here the response
 		// may stream for as long as the mount allows, and an armed read
@@ -1480,6 +1491,16 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 			logger.String("path", req.Path))
 		return logical.ErrorResponse(logical.ErrForbidden(
 			"MCP requests cannot use unauthenticated streaming paths")), nil, nil
+	}
+
+	// A push that moves refs must answer to policy too, so one with no credential
+	// is challenged here rather than passed to the host for the host's challenge.
+	// git retries with a credential either way. The push with no update that git
+	// sends before a large one still passes.
+	if req.StreamUnauthenticated && gitPushMovesRefs(req) {
+		resp := logical.ErrorResponse(logical.ErrUnauthorized("a git push needs a credential"))
+		attachGitBasicChallenge(req, resp)
+		return resp, nil, nil
 	}
 
 	// The role-less leg: an identity path without a service token is admitted
@@ -1769,11 +1790,11 @@ func (c *Core) PopulateTokenEntry(ctx context.Context, req *logical.Request) err
 }
 
 // streamBodyBufferTimeout bounds the pre-authentication body buffering on a
-// streaming path — the stream-body parser and the MCP extractor. It is the
-// only thing standing between an unauthenticated client and a goroutine plus
-// a max_body_size buffer held open indefinitely, since the mount timeout is
-// not armed until the backend handler runs. Generous enough that a capped
-// body on a slow link finishes comfortably.
+// streaming path — the stream-body parser, the MCP extractor and the head of a
+// git push. It is the only thing standing between an unauthenticated client and
+// a goroutine plus a max_body_size buffer held open indefinitely, since the
+// mount timeout is not armed until the backend handler runs. Generous enough
+// that a capped body on a slow link finishes comfortably.
 const streamBodyBufferTimeout = 60 * time.Second
 
 // setStreamReadWindow moves the connection read deadline for a streaming

@@ -7,8 +7,10 @@ import (
 	"testing"
 
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/core"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
+	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/provider/sdk/githttp"
@@ -578,5 +580,68 @@ func TestRefuseRequest_GitRequestType(t *testing.T) {
 			assert.Equal(t, tc.status, status)
 			assert.Equal(t, tc.status != 0, err != nil)
 		})
+	}
+}
+
+func TestSpec_GitPush(t *testing.T) {
+	r := httptest.NewRequest("POST", "/v1/gitlab/gateway/group/repo.git/git-receive-pack", nil)
+	r.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	canonical, push := Spec.GitPush(r)
+	assert.True(t, push)
+	status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, "https://gitlab.com", nil)
+	assert.NoError(t, err)
+	assert.Zero(t, status)
+
+	r = httptest.NewRequest("POST", "/v1/gitlab/gateway/group/repo/git-receive-pack", nil)
+	status, err = Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, "https://gitlab.com", nil)
+	assert.Error(t, err)
+	assert.Equal(t, 400, status)
+
+	// Each option by the name GitLab's code acts on, whatever name was sent.
+	for option, want := range map[string][2]string{
+		"ci.skip":                                      {"ci.skip", ""},
+		"ci.variable=A=1":                              {"ci.variable", "A=1"},
+		"merge_request.auto_merge":                     {"merge_request.auto_merge", ""},
+		"merge_request.auto_merge=1":                   {"merge_request.auto_merge", "1"},
+		"mr.auto_merge":                                {"merge_request.auto_merge", ""},
+		"mr.target=release/1.0":                        {"merge_request.target", "release/1.0"},
+		"mr.merge_when_pipeline_succeeds":              {"merge_request.auto_merge", ""},
+		"merge_request.merge_when_pipeline_succeeds=1": {"merge_request.auto_merge", "1"},
+		"secret_detection.skip_all":                    {"secret_push_protection.skip_all", ""},
+		"secret_push_protection.skip_all":              {"secret_push_protection.skip_all", ""},
+	} {
+		name, value, ok := canonical(option)
+		assert.True(t, ok, option)
+		assert.Equal(t, want, [2]string{name, value}, option)
+	}
+	for _, option := range []string{"", "ci", "ci.", "CI.skip", "ci.Skip", "merge_request", "merge_request.merge", "mr.", "mr", "mr.mr.create", "topic=a", "x=ci.skip", "ci.skip.x"} {
+		_, _, ok := canonical(option)
+		assert.False(t, ok, "%q", option)
+	}
+}
+
+// A policy names an option by the name this provider gives policy, and no other:
+// a rule on another name would match nothing.
+func TestPushOptions_PolicyTakesMainNamesOnly(t *testing.T) {
+	written := map[string]string{} // each name GitLab reads -> its main name
+	for option, main := range pushOptions {
+		written[option] = main
+		if key, ok := strings.CutPrefix(option, "merge_request."); ok {
+			written["mr."+key] = main
+		}
+	}
+	for option, main := range written {
+		name, _, ok := canonicalPushOption(option)
+		assert.True(t, ok && name == main, option)
+
+		for _, pattern := range []string{option, option + "=1", option + "=*"} {
+			_, err := core.ParseGitPolicy(namespace.RootNamespace,
+				"path \"gitlab/gateway/*\" {\n  push_options {\n    denied = [\""+pattern+"\"]\n  }\n}")
+			if option == main {
+				assert.NoError(t, err, pattern)
+			} else {
+				assert.ErrorContains(t, err, `use "`+main, pattern)
+			}
+		}
 	}
 }

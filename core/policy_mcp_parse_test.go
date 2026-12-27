@@ -639,10 +639,10 @@ func TestParseGitPolicy_Expiration(t *testing.T) {
 		body string
 		want []string
 	}{
-		{expires + deny, []string{gitPolicyNotEnforced, warning}},
-		{expires + "push_options {\nallowed = [\"*\"]\ndenied = [\"ci.skip\"]\n}", []string{gitPolicyNotEnforced, warning}},
-		{expires + "branch \"x\" {\nallowed = [\"create\"]\n}\npush_options {\nallowed = [\"*\"]\n}", []string{gitPolicyNotEnforced}},
-		{deny, []string{gitPolicyNotEnforced}},
+		{expires + deny, []string{warning}},
+		{expires + "push_options {\nallowed = [\"*\"]\ndenied = [\"ci.skip\"]\n}", []string{warning}},
+		{expires + "branch \"x\" {\nallowed = [\"create\"]\n}\npush_options {\nallowed = [\"*\"]\n}", nil},
+		{deny, nil},
 	} {
 		p, err := ParseGitPolicy(&namespace.Namespace{Path: "team-a/"}, testGitStanza(tc.body))
 		require.NoError(t, err, tc.body)

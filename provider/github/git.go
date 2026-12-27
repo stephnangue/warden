@@ -36,11 +36,11 @@ func deriveGitURL(apiURL string) string {
 	return apiURL
 }
 
-// gitHooks bundles the three ProviderSpec hooks the mount wires for git
+// gitHooks bundles the four ProviderSpec hooks the mount wires for git
 // smart-HTTP. The shared githttp SDK provides the dispatch, credential
 // formatting (Basic x-access-token:<PAT>), role extraction from the Basic
-// Auth username, and the unauthenticated-probe gate; this provider supplies
-// only the host-specific URL derivation and credential type.
+// Auth username, the unauthenticated-probe gate, and what is a push; this
+// provider supplies only the host-specific URL derivation and credential type.
 var gitHooks = githttp.BuildHooks(githttp.Options{
 	BasicAuthUsername: "x-access-token",
 	Tokens:            map[string]string{credential.TypeGitHubToken: "token"},

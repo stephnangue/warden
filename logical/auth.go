@@ -41,6 +41,10 @@ type Auth struct {
 	// OAuth-shaped 403 body.
 	MCPDecision *MCPDecision
 
+	// GitDecision is the Decision of the request's GitPush. nil when the request
+	// is no push.
+	GitDecision *GitDecision
+
 	// Condition carries the path-level CEL condition decision when a
 	// path-level condition was evaluated during CBP evaluation. nil when the
 	// operation answered to no path-level condition. Flows through
