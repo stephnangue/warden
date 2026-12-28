@@ -90,6 +90,19 @@ type MCPHeaderRefusal interface {
 	MCPHeaderMismatch()
 }
 
+// GitPushRefusal is implemented by the error core raises when git policies refuse
+// a push, or when its head could not be read. A renderer finds it with errors.As
+// on GatewayFailure.Err. Its texts are for the client: they name what was refused
+// and nothing of the policy that refused it.
+type GitPushRefusal interface {
+	error
+	// GitDenyDescription is why the push was refused.
+	GitDenyDescription() string
+	// GitRefDenyDescription is why update, the push's i-th, was refused by itself.
+	// "" when it was not: another update, or a push option, refused the push.
+	GitRefDenyDescription(i int, update *GitRefUpdate) string
+}
+
 // ClassifyGatewayFailure classifies a gateway failure from the HTTP status Warden
 // derived for it and its error.
 //

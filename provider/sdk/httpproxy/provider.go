@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -338,12 +339,14 @@ type ProviderSpec struct {
 	// f.Status: the status is Warden's decision about retryability, and the
 	// renderer only changes how it is worded. The one exception is a failure
 	// whose protocol prescribes its own status, as MCP does a header
-	// mismatch's 400; core only ever raises those itself, never the gateway.
+	// mismatch's 400, and git the 200 of a push it reports as refused; core
+	// only ever raises those itself, never the gateway.
 	//
 	// It takes the HTTP request rather than the logical one so the gateway's
 	// own failures, which have only the HTTP request, can be rendered by the
 	// same hook. On an MCP mount that request carries the id of the call
-	// being answered; see WithMCPCallID.
+	// being answered; see WithMCPCallID. When core refuses a git push it
+	// carries what the push asked for; see GitPushOf.
 	RenderGatewayError func(r *http.Request, f *logical.GatewayFailure) *logical.Response
 }
 
@@ -732,7 +735,70 @@ func (b *proxyBackend) RenderGatewayError(req *logical.Request, f *logical.Gatew
 	if b.spec.RenderGatewayError == nil {
 		return nil
 	}
-	return b.spec.RenderGatewayError(WithMCPCallID(req), f)
+	if req.GitPush == nil {
+		return b.spec.RenderGatewayError(WithMCPCallID(req), f)
+	}
+	resp := b.spec.RenderGatewayError(WithGitPush(req), f)
+	if resp != nil && !b.drainPush(req) {
+		return nil
+	}
+	return resp
+}
+
+type gitPushCtxKey struct{}
+
+// WithGitPush returns the HTTP request of req, a git push, carrying what the push
+// asked for, for a spec's RenderGatewayError to read with GitPushOf.
+func WithGitPush(req *logical.Request) *http.Request {
+	r := req.HTTPRequest
+	return r.WithContext(context.WithValue(r.Context(), gitPushCtxKey{}, req.GitPush))
+}
+
+// GitPushOf returns what WithGitPush put on r, and nil when it was not called.
+func GitPushOf(r *http.Request) *logical.GitPushDescriptor {
+	push, _ := r.Context().Value(gitPushCtxKey{}).(*logical.GitPushDescriptor)
+	return push
+}
+
+// drainPush reads what is left of a refused push and throws it away, and reports
+// whether it got to the end. git goes on sending after a 200, and never reads the
+// answer of a server that stops reading.
+//
+// Nothing of it is held in memory. It is bounded as a push that is forwarded: by
+// the largest body the mount takes, and by the mount's timeout. A push that is
+// refused by a 401 is not drained, so only a caller Warden knows gets here.
+func (b *proxyBackend) drainPush(req *logical.Request) bool {
+	limit, timeout := b.MaxBodySize(), b.Timeout()
+	b.mu.RLock()
+	providerURL, state := b.providerURL, b.extraState
+	b.mu.RUnlock()
+	if b.spec.ResolveUpstream != nil {
+		if d, ok := b.spec.ResolveUpstream(req.HTTPRequest, providerURL, state); ok && d.MaxBodySize > 0 {
+			limit = d.MaxBodySize
+		}
+	}
+	if limit <= 0 {
+		limit = framework.DefaultMaxBodySize
+	}
+	if timeout <= 0 {
+		timeout = framework.DefaultTimeout
+	}
+
+	r := req.HTTPRequest
+	if r.ContentLength > limit {
+		return false
+	}
+	if err := logical.SetStreamReadDeadline(req.ResponseWriter, time.Now().Add(timeout)); err != nil {
+		return false
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(r.Body, limit+1))
+	if err != nil || n > limit {
+		// The deadline stays: it bounds what net/http still reads of the body once
+		// the request is answered.
+		return false
+	}
+	_ = logical.SetStreamReadDeadline(req.ResponseWriter, time.Time{})
+	return true
 }
 
 // GetAuthRoleFromRequest delegates to the optional spec hook. See

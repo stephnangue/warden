@@ -1469,6 +1469,18 @@ func TestProviders_GitPushesAreJudged(t *testing.T) {
 		answer := misplaced.ResponseWriter.(*httptest.ResponseRecorder)
 		assert.Equal(t, http.StatusBadRequest, answer.Code, "%s: %s", typ, answer.Body)
 		assert.Contains(t, answer.Body.String(), "git-receive-pack only", typ)
+
+		// A refused push is answered in a form git shows.
+		renderer, ok := b.(wardenlogical.GatewayErrorRenderer)
+		require.True(t, ok, typ)
+		refused := request("POST", "gateway/o/r.git/git-receive-pack")
+		refused.GitPush = &wardenlogical.GitPushDescriptor{}
+		resp := renderer.RenderGatewayError(refused, &wardenlogical.GatewayFailure{
+			Class: wardenlogical.GatewayFailureDenied, Status: http.StatusForbidden, Err: sdklogical.ErrPermissionDenied,
+		})
+		if assert.NotNil(t, resp, "%s: a refused push is not answered as git reads it", typ) {
+			assert.Equal(t, http.StatusOK, resp.StatusCode, typ)
+		}
 	}
 	slices.Sort(carryGit)
 	assert.Equal(t, []string{"github", "gitlab"}, carryGit)

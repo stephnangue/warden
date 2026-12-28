@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/hashicorp/go-multierror"
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logical"
@@ -1342,4 +1344,151 @@ func TestCheckPushPath(t *testing.T) {
 	}
 	_, isPush := hooks.GitPush(nil)
 	assert.False(t, isPush)
+}
+
+// policyRefusal is a push refused by git policies: refs holds why each update was,
+// "" for one they allow, and push why the push was.
+type policyRefusal struct {
+	push string
+	refs []string
+}
+
+func (e *policyRefusal) Error() string              { return "permission denied" }
+func (e *policyRefusal) GitDenyDescription() string { return e.push }
+func (e *policyRefusal) GitRefDenyDescription(i int, _ *logical.GitRefUpdate) string {
+	return e.refs[i]
+}
+
+func TestRenderGatewayError(t *testing.T) {
+	const refs, receive = "/v1/github/gateway/acme/app.git/info/refs", "/v1/github/gateway/acme/app.git/git-receive-pack"
+	request := func(method, target string, push *logical.GitPushDescriptor) *http.Request {
+		r := httptest.NewRequest(method, target, nil)
+		if push == nil {
+			return r
+		}
+		return httpproxy.WithGitPush(&logical.Request{HTTPRequest: r, GitPush: push})
+	}
+	refused := func(err error) *logical.GatewayFailure {
+		return &logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: err}
+	}
+	push := func(refs ...string) *logical.GitPushDescriptor {
+		d := &logical.GitPushDescriptor{ReportStatus: true, SideBand: true}
+		for _, ref := range refs {
+			d.Updates = append(d.Updates, logical.GitRefUpdate{Ref: ref, Action: logical.GitRefActionUpdate})
+		}
+		return d
+	}
+	// report is the lines of the status report in resp.
+	report := func(t *testing.T, resp *logical.Response) []string {
+		t.Helper()
+		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "application/x-git-receive-pack-result", resp.Headers.Get("Content-Type"))
+		bands, rest := readPkts(t, string(resp.Body))
+		assert.Empty(t, rest)
+		var inner strings.Builder
+		for _, band := range bands {
+			require.Equal(t, byte(1), band[0])
+			inner.WriteString(band[1:])
+		}
+		lines, rest := readPkts(t, inner.String())
+		assert.Empty(t, rest)
+		require.Equal(t, "unpack ok\n", lines[0])
+		return lines[1:]
+	}
+	denied := multierror.Append(nil, sdklogical.ErrPermissionDenied)
+
+	t.Run("git policies, two of three refs refused", func(t *testing.T) {
+		err := multierror.Append(nil, &policyRefusal{push: "update of branch main is not allowed",
+			refs: []string{"", "update of branch main is not allowed", "update of branch b is not allowed"}})
+		assert.Equal(t, []string{
+			"ng refs/heads/a Warden git policy: not applied: another ref in this push was refused\n",
+			"ng refs/heads/main Warden git policy: update of branch main is not allowed\n",
+			"ng refs/heads/b Warden git policy: update of branch b is not allowed\n",
+		}, report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a", "refs/heads/main", "refs/heads/b")), refused(err))))
+	})
+	t.Run("git policies, a push option refused", func(t *testing.T) {
+		err := &policyRefusal{push: "push option ci.skip is not allowed", refs: []string{"", ""}}
+		assert.Equal(t, []string{
+			"ng refs/heads/a Warden git policy: push option ci.skip is not allowed\n",
+			"ng refs/heads/b Warden git policy: push option ci.skip is not allowed\n",
+		}, report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a", "refs/heads/b")), refused(err))))
+	})
+	t.Run("refused by anything else", func(t *testing.T) {
+		for want, err := range map[string]error{
+			"Warden: permission denied: this role's policies don't allow this push": denied,
+			`Warden: role "x" not found`: logical.ErrForbidden(`role "x" not found`),
+			"Warden: permission denied: this role's policies don't allow this push; again": multierror.Append(nil, sdklogical.ErrPermissionDenied, errors.New("again")),
+			"Warden: two  lines \ufffd [2J": errors.New("two\r\nlines \xff\x1b[2J"),
+		} {
+			assert.Equal(t, []string{"ng refs/heads/a " + want + "\n", "ng refs/tags/v1 " + want + "\n"},
+				report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a", "refs/tags/v1")), refused(err))))
+		}
+	})
+	t.Run("a long reason is cut between two characters", func(t *testing.T) {
+		for _, s := range []string{strings.Repeat("é", 2000), "x" + strings.Repeat("é", 2000)} {
+			lines := report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a")), refused(errors.New(s))))
+			reason := strings.TrimSuffix(strings.TrimPrefix(lines[0], "ng refs/heads/a "), "\n")
+			assert.LessOrEqual(t, len(reason), 1000)
+			assert.Greater(t, len(reason), 995)
+			assert.True(t, strings.HasSuffix(reason, "é..."), reason[len(reason)-10:])
+		}
+		exact := strings.Repeat("a", 1000-len("Warden: "))
+		assert.Equal(t, []string{"ng refs/heads/a Warden: " + exact + "\n"},
+			report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a")), refused(errors.New(exact)))))
+	})
+	t.Run("a client that reads no side band", func(t *testing.T) {
+		d := push("refs/heads/a")
+		d.SideBand = false
+		resp := RenderGatewayError(request("POST", receive, d), refused(errors.New("no")))
+		require.NotNil(t, resp)
+		assert.Equal(t, "000eunpack ok\n001fng refs/heads/a Warden: no\n0000", string(resp.Body))
+	})
+	t.Run("the push before a large one", func(t *testing.T) {
+		resp := RenderGatewayError(request("POST", receive, &logical.GitPushDescriptor{}), refused(denied))
+		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.NotNil(t, resp.Body, "nil would send Warden's error in its place")
+		assert.Empty(t, resp.Body)
+	})
+	t.Run("info/refs", func(t *testing.T) {
+		for status, class := range map[int]logical.GatewayFailureClass{401: logical.GatewayFailureAuth, 403: logical.GatewayFailureDenied} {
+			resp := RenderGatewayError(request("GET", refs+"?service=git-receive-pack", nil),
+				&logical.GatewayFailure{Class: class, Status: status, Err: errors.New("the agent is suspended")})
+			require.NotNil(t, resp)
+			assert.Equal(t, status, resp.StatusCode)
+			assert.Equal(t, "text/plain; charset=utf-8", resp.Headers.Get("Content-Type"))
+			assert.Equal(t, "Warden: the agent is suspended\n", string(resp.Body))
+		}
+	})
+	t.Run("Warden's own answer is kept", func(t *testing.T) {
+		noReport := push("refs/heads/a")
+		noReport.ReportStatus = false
+		unread := push("refs/heads/a")
+		unread.ParseErr = &logical.GitPushParseError{Kind: logical.GitPushParseKindMalformed}
+		failure := func(class logical.GatewayFailureClass, status int) *logical.GatewayFailure {
+			return &logical.GatewayFailure{Class: class, Status: status, Err: errors.New("no")}
+		}
+		for name, tc := range map[string]struct {
+			r *http.Request
+			f *logical.GatewayFailure
+		}{
+			"a push with no report":           {request("POST", receive, noReport), refused(denied)},
+			"a push that was not read":        {request("POST", receive, unread), refused(denied)},
+			"a ref too long for a report":     {request("POST", receive, push("refs/heads/"+strings.Repeat("a", 65500))), refused(denied)},
+			"a push that needs a credential":  {request("POST", receive, push("refs/heads/a")), failure(logical.GatewayFailureAuth, 401)},
+			"a push, no credential minted":    {request("POST", receive, push("refs/heads/a")), failure(logical.GatewayFailureMint, 403)},
+			"a push, Warden unavailable":      {request("POST", receive, push("refs/heads/a")), failure(logical.GatewayFailureUnavailable, 503)},
+			"the first push, a fault":         {request("POST", receive, push()), failure(logical.GatewayFailureInternal, 500)},
+			"info/refs, no credential minted": {request("GET", refs+"?service=git-receive-pack", nil), failure(logical.GatewayFailureMint, 403)},
+			"info/refs of a fetch":            {request("GET", refs+"?service=git-upload-pack", nil), refused(denied)},
+			"info/refs of neither":            {request("GET", refs, nil), refused(denied)},
+			"info/refs, another method":       {request("POST", refs+"?service=git-receive-pack", nil), refused(denied)},
+			"a REST request":                  {request("GET", "/v1/github/gateway/user?service=git-receive-pack", nil), refused(denied)},
+			"a REST file of that name": {request("GET", "/v1/gitlab/gateway/api/v4/projects/1/repository/files/x.git/info/refs?service=git-receive-pack", nil),
+				refused(denied)},
+		} {
+			assert.Nil(t, RenderGatewayError(tc.r, tc.f), name)
+		}
+	})
 }
