@@ -393,11 +393,18 @@ Preflight enforces that exactly one branch is reachable.
 {{- end -}}
 
 {{- define "warden.apiAddrTemplate" -}}
-https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8400
+{{ include "warden.listenerScheme" . }}://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8400
 {{- end -}}
 
 {{- define "warden.clusterAddrTemplate" -}}
-https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8401
+{{ include "warden.listenerScheme" . }}://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8401
+{{- end -}}
+
+{{/*
+warden.listenerScheme is https while the listener runs TLS, http when tls.disable.
+*/}}
+{{- define "warden.listenerScheme" -}}
+{{- if .Values.tls.disable -}}http{{- else -}}https{{- end -}}
 {{- end -}}
 
 {{/*

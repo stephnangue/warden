@@ -18,7 +18,7 @@ spec:
         - -c
         - |
           set -eu
-          URL="https://{{ include "warden.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"
+          URL="{{ include "warden.listenerScheme" . }}://{{ include "warden.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"
           echo "GET $URL"
           # The sealedcode and uninitcode overrides force a 200 for those
           # states so that even unhealthy-but-running pods pass the smoke
