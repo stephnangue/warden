@@ -334,6 +334,10 @@ func TestSystemBackend_PolicyRoleForm(t *testing.T) {
 			t.Helper()
 			require.Nil(t, resp.Err, what)
 			warnings, _ := resp.Data["warnings"].([]string)
+			if policyType == PolicyTypeGit { // it never applied to a role path, so nothing is deprecated
+				assert.Equal(t, []string{advice}, warnings, what)
+				return
+			}
 			require.Len(t, warnings, 2, what)
 			assert.Contains(t, warnings[0], "is deprecated and stops working in v0.25.0", what)
 			assert.Contains(t, warnings[0], "The URL /v1/<mount>/role/<role>/gateway/... is not deprecated", what)
@@ -358,7 +362,11 @@ func TestSystemBackend_PolicyRoleForm(t *testing.T) {
 		warned(read, advice, "read")
 		assert.Equal(t, role["policy"], read.Data["policy"])
 
-		const mayBe = `path "github/+/+/gateway*" may stand for <mount>/role/<role>/gateway/...: if it does, write <mount>/gateway/... instead`
+		mayBe := `path "github/+/+/gateway*" may stand for <mount>/role/<role>/gateway/...: if it does, write <mount>/gateway/... instead`
+		if policyType == PolicyTypeGit {
+			mayBe = `path "github/+/+/gateway*" does not match the role in the URL of a push: a push is judged as <mount>/gateway/..., whatever its URL. ` +
+				`If the path is meant for role URLs, write <mount>/gateway/... instead`
+		}
 		warned(call(backend.handlePolicyCreate, logical.CreateOperation, unclear), mayBe, "create")
 		warned(call(backend.handlePolicyUpdate, logical.UpdateOperation, unclear), mayBe, "update")
 		warned(call(backend.handlePolicyRead, logical.ReadOperation, unclear), mayBe, "read")

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-secure-stdlib/parseutil"
+	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
 
 	"github.com/stephnangue/warden/internal/namespace"
@@ -45,16 +46,17 @@ type gitPolicyPathHCL struct {
 type gitRefRuleHCL struct {
 	Pattern string `hcl:"pattern,label"`
 
-	Allowed []string `hcl:"allowed,optional"`
-	Denied  []string `hcl:"denied,optional"`
-	// Condition is a pointer so that an empty one, which would allow more than
-	// its author meant, is told from none.
-	Condition *string `hcl:"condition,optional"`
+	// Attributes, so that a null is told from one that is left out
+	// (decodeGitAttribute): a null condition would allow more than its author
+	// meant, and a null denied list would deny nothing.
+	Allowed   *hcl.Attribute `hcl:"allowed,optional"`
+	Denied    *hcl.Attribute `hcl:"denied,optional"`
+	Condition *hcl.Attribute `hcl:"condition,optional"`
 }
 
 type gitPushOptionsHCL struct {
-	Allowed []string `hcl:"allowed,optional"`
-	Denied  []string `hcl:"denied,optional"`
+	Allowed *hcl.Attribute `hcl:"allowed,optional"`
+	Denied  *hcl.Attribute `hcl:"denied,optional"`
 }
 
 // gitRules is what one stanza of a git policy says about a push. Read only once
@@ -100,8 +102,27 @@ func gitActionSet(a logical.GitRefAction) gitActions {
 	return 0
 }
 
+// decodeGitAttribute reads a into out, and leaves out as it is when a is not
+// written. It refuses a null, which would read as not written.
+func decodeGitAttribute(a *hcl.Attribute, out any) error {
+	if a == nil {
+		return nil
+	}
+	if v, diags := a.Expr.Value(nil); !diags.HasErrors() && v.IsNull() {
+		return fmt.Errorf("%s is null: give it a value, or leave it out", a.Name)
+	}
+	if diags := gohcl.DecodeExpression(a.Expr, nil, out); diags.HasErrors() {
+		return fmt.Errorf("failed to parse policy: %s", diags.Error())
+	}
+	return nil
+}
+
 // parseGitActions reads an allowed or denied list.
-func parseGitActions(list string, names []string) (gitActions, error) {
+func parseGitActions(list string, a *hcl.Attribute) (gitActions, error) {
+	var names []string
+	if err := decodeGitAttribute(a, &names); err != nil {
+		return 0, err
+	}
 	var set gitActions
 	for _, name := range names {
 		action := gitActionSet(logical.GitRefAction(name))
@@ -158,6 +179,11 @@ func ParseGitPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 		if err != nil {
 			return nil, err
 		}
+		// One in the role form is refused when it is written, with what to write.
+		if !canMatchPush(stanza.Path) && readGatewayPattern(stanza.Path).form != pathFormRole {
+			return nil, fmt.Errorf("path %q: no push can match this path: a push is at <mount>/gateway/<repository>.git/git-receive-pack, "+
+				"so write <mount>/gateway/<repository>.git/* to cover a repository", stanza.Path)
+		}
 
 		rules, err := stanza.rules()
 		if err != nil {
@@ -184,6 +210,22 @@ func ParseGitPolicy(ns *namespace.Namespace, rules string) (*Policy, error) {
 
 	p.Paths = paths
 	return p, nil
+}
+
+// canMatchPush reports whether a push can be at a path that the pattern written
+// matches. Only a pattern with no "*" at its end is told: a mount can have several
+// segments, so github/acme/* can be a mount or a mistake.
+func canMatchPush(written string) bool {
+	if strings.HasSuffix(written, "*") {
+		return true
+	}
+	segs := strings.Split(strings.TrimPrefix(written, "/"), "/")
+	last := len(segs) - 1
+	return last >= 3 &&
+		(segs[last] == "+" || segs[last] == "git-receive-pack") &&
+		(segs[last-1] == "+" || strings.HasSuffix(segs[last-1], ".git")) &&
+		// After a mount, and before the repository.
+		slices.ContainsFunc(segs[1:last-1], func(s string) bool { return s == "+" || s == "gateway" })
 }
 
 // rules checks and compiles the rules of a stanza.
@@ -217,20 +259,23 @@ func (s *gitPolicyPathHCL) rules() (*gitRules, error) {
 	}
 
 	if o := s.PushOptions; o != nil {
-		if len(o.Allowed) == 0 && len(o.Denied) == 0 {
-			return nil, errors.New("push_options: allows and denies nothing: give it an allowed or a denied list")
-		}
 		for _, list := range []struct {
 			name     string
-			patterns []string
-		}{{"allowed", o.Allowed}, {"denied", o.Denied}} {
-			for _, pattern := range list.patterns {
+			written  *hcl.Attribute
+			patterns *[]string
+		}{{"allowed", o.Allowed, &r.allowedOptions}, {"denied", o.Denied, &r.deniedOptions}} {
+			if err := decodeGitAttribute(list.written, list.patterns); err != nil {
+				return nil, fmt.Errorf("push_options: %w", err)
+			}
+			for _, pattern := range *list.patterns {
 				if err := checkPushOptionPattern(pattern); err != nil {
 					return nil, fmt.Errorf("push_options: %s: %w", list.name, err)
 				}
 			}
 		}
-		r.allowedOptions, r.deniedOptions = o.Allowed, o.Denied
+		if len(r.allowedOptions) == 0 && len(r.deniedOptions) == 0 {
+			return nil, errors.New("push_options: allows and denies nothing: give it an allowed or a denied list")
+		}
 	}
 	return r, nil
 }
@@ -253,7 +298,11 @@ func (h *gitRefRuleHCL) compile(kind string) (gitRefRule, error) {
 			return gitRefRule{}, errors.New("a condition gates the allowed list, so it takes a rule with an allowed list and no denied one: " +
 				"a git deny is unconditional, so put it in a rule of its own")
 		}
-		if rule.condition, err = compileGitCondition(*h.Condition); err != nil {
+		var condition string
+		if err = decodeGitAttribute(h.Condition, &condition); err != nil {
+			return gitRefRule{}, err
+		}
+		if rule.condition, err = compileGitCondition(condition); err != nil {
 			return gitRefRule{}, fmt.Errorf("condition: %w", err)
 		}
 	}

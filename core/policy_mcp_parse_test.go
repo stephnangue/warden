@@ -313,9 +313,10 @@ func TestPathNormalizationParity(t *testing.T) {
 	for _, key := range []string{
 		"mcp/gateway/*",
 		"/mcp/gateway/*",
-		"mcp/gateway",
 		"mcp/role/+/gateway*",
-		"+/gateway",
+		// Exact paths that a git policy takes too.
+		"mcp/gateway/a.git/git-receive-pack",
+		"+/gateway/a.git/git-receive-pack",
 	} {
 		t.Run(key, func(t *testing.T) {
 			cbp := testParsePolicy(t, fmt.Sprintf("path %q {\n  capabilities = [\"update\"]\n}\n", key))
@@ -406,7 +407,7 @@ path "github/gateway/acme/*" {
     denied  = ["merge_request.auto_merge"]
   }
 }
-path "gitlab/+/gateway" {}
+path "gitlab/+/gateway/*" {}
 `
 	const jsonDoc = `{
   "name": "agent-push",
@@ -422,7 +423,7 @@ path "gitlab/+/gateway" {}
       "ref": {"refs/notes/*": {"allowed": ["update"]}, "*": {"denied": ["delete"]}},
       "push_options": {"allowed": ["ci.skip", "merge_request.*", "ci.variable=A=*"], "denied": ["merge_request.auto_merge"]}
     },
-    "gitlab/+/gateway": {}
+    "gitlab/+/gateway/*": {}
   }
 }`
 	const all = gitActionCreate | gitActionUpdate | gitActionDelete
@@ -504,9 +505,18 @@ func TestParseGitPolicy_Refused(t *testing.T) {
 		"condition alone":              {rule(`branch "main"`, `condition = "true"`), at + `branch "main": ` + condition},
 		"condition on a deny":          {rule(`branch "main"`, "denied = [\"update\"]\ncondition = \"true\""), at + `branch "main": ` + condition},
 		"condition beside a deny":      {rule(`branch "main"`, allow+"\ndenied = [\"delete\"]\ncondition = \"true\""), at + `branch "main": ` + condition},
+		"null condition":               {rule(`branch "main"`, allow+"\ncondition = null"), at + `branch "main": condition is null: give it a value, or leave it out`},
+		"null condition, JSON":         {jsonRule(`{"branch": {"main": {"allowed": ["create"], "condition": null}}}`), at + `branch "main": condition is null`},
+		"null denied":                  {rule(`branch "main"`, allow+"\ndenied = null"), at + `branch "main": denied is null`},
+		"null allowed":                 {rule(`branch "main"`, "allowed = null\ndenied = [\"update\"]"), at + `branch "main": allowed is null`},
+		"null option list":             {testGitStanza("push_options {\nallowed = [\"ci.*\"]\ndenied = null\n}"), at + `push_options: denied is null`},
+		"null in a list":               {rule(`branch "main"`, `denied = ["update", null]`), "failed to parse policy"},
+		"null expiration":              {testGitStanza(`expiration = null`), "failed to parse policy"},
+		"list that is a string":        {rule(`branch "main"`, `denied = "update"`), "failed to parse policy"},
 		"empty condition":              {rule(`branch "main"`, allow+"\ncondition = \"\""), at + `branch "main": condition: `},
 		"condition on another request": {rule(`branch "main"`, allow+"\ncondition = \"call.args.x == 1\""), "undeclared reference to 'call'"},
-		"no such variable":             {rule(`branch "main"`, allow+"\ncondition = \"ref.oid == 'x'\""), "reads ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, push.refs, push.option_names and push.signed"},
+		"no such variable":             {rule(`branch "main"`, allow+"\ncondition = \"ref.oid == 'x'\""), "reads ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, push.refs and push.option_names"},
+		"whether a push is signed":     {rule(`branch "main"`, allow+"\ncondition = \"push.signed\""), "undeclared reference to 'push'"},
 		"variable read by key":         {rule(`branch "main"`, allow+"\ncondition = \"push['options'] == 'x'\""), "reads ref.name, "},
 		"variable of another type":     {rule(`branch "main"`, allow+"\ncondition = \"ref.short\""), "condition must evaluate to bool"},
 
@@ -554,13 +564,50 @@ func TestParseGitPolicy_Refused(t *testing.T) {
 	}
 }
 
+// A path with no "*" at its end is refused unless a push can be at it.
+func TestParseGitPolicy_ExactPath(t *testing.T) {
+	for path, matches := range map[string]bool{
+		"github/gateway/acme/app.git/git-receive-pack":  true,
+		"/github/gateway/acme/app.git/git-receive-pack": true,
+		"a/b/gateway/app.git/git-receive-pack":          true,
+		"github/gateway/+/+/git-receive-pack":           true,
+		"+/gateway/acme/app.git/+":                      true,
+		"+/+/+/+":                                       true,
+		"github/gateway/acme/*":                         true,
+		"github/acme/*":                                 true, // github/acme can be a mount
+		"*":                                             true,
+		"github/gateway/acme/app.git":                   false,
+		"github/gateway/acme/app":                       false,
+		"github/gateway/acme/app/git-receive-pack":      false,
+		"github/gateway/acme/app.git/git-receive-pack/": false,
+		"github/gateway/acme/app.git/info/refs":         false,
+		"github/acme/app.git/git-receive-pack":          false,
+		"gateway/acme/app.git/git-receive-pack":         false,
+		"github/gateway/git-receive-pack":               false,
+		"github/gateway.git/git-receive-pack":           false,
+		"+/+/+":                                         false,
+		"github":                                        false,
+		"":                                              false,
+		"github/gateway/acme/app.git/git-upload-pack":   false,
+		"github/acme/+/git-receive-pack":                false,
+		"/gateway/acme/app.git/git-receive-pack":        false,
+	} {
+		_, err := ParseGitPolicy(namespace.RootNamespace, fmt.Sprintf("path %q {}\n", path))
+		if matches {
+			assert.NoError(t, err, path)
+			continue
+		}
+		assert.EqualError(t, err, fmt.Sprintf("path %q: no push can match this path: a push is at <mount>/gateway/<repository>.git/git-receive-pack, "+
+			"so write <mount>/gateway/<repository>.git/* to cover a repository", path))
+	}
+}
+
 // What a condition reads: the ref and the push, beside what every condition
 // does. A name of its own hides none of it.
 func TestParseGitPolicy_Condition(t *testing.T) {
 	for _, cond := range []string{
 		"ref.name.startsWith('refs/heads/') && ref.type == 'branch' && ref.action in ['create', 'update']",
 		"ref.old != ref.new && ref.short.matches('^agent/[a-z]+$')",
-		"push.signed",
 		"push.refs.all(ref, ref.startsWith('refs/heads/')) && size(push.refs) < 10",
 		"!push.option_names.exists(o, o.startsWith('ci.'))",
 		"agent.role == 'pusher' && user.present && request.client_ip != '' && now > timestamp('2020-01-01T00:00:00Z')",
@@ -572,7 +619,7 @@ func TestParseGitPolicy_Condition(t *testing.T) {
 	// None of it exists in the conditions of the other types.
 	_, err := ParseMCPPolicy(namespace.RootNamespace, `path "mcp/gateway*" { condition = "ref.short == 'x'" }`)
 	assert.ErrorContains(t, err, "undeclared reference")
-	_, err = ParseCBPPolicy(namespace.RootNamespace, "path \"github/gateway*\" {\n capabilities = [\"read\"]\n condition = \"push.signed\"\n}")
+	_, err = ParseCBPPolicy(namespace.RootNamespace, "path \"github/gateway*\" {\n capabilities = [\"read\"]\n condition = \"size(push.refs) == 1\"\n}")
 	assert.ErrorContains(t, err, "undeclared reference")
 }
 
@@ -637,4 +684,27 @@ path "github/role/+/gateway/*" {
 	require.Len(t, notes, 3)
 	assert.Equal(t, []PolicyNoteKind{PolicyNoteRoleForm, PolicyNoteRoleFormCondition, PolicyNoteRoleFormCondition},
 		[]PolicyNoteKind{notes[0].Kind, notes[1].Kind, notes[2].Kind})
+
+	// An exact one too, though no push can be at it.
+	p, err = ParseGitPolicy(namespace.RootNamespace, `path "github/role/x/gateway/acme" {}`)
+	require.NoError(t, err)
+	assert.ErrorContains(t, refuseRoleForm(p), `write path "github/gateway/acme"`)
+
+	// A path that may be meant for role URLs is told that it does not match them,
+	// and nothing else is said of role paths.
+	notes, err = CheckPolicy(PolicyTypeGit, `
+path "github/+/+/gateway/*" {}
+path "+/+/gateway*" {}
+path "github/r*" {}
+path "+/+/+/*" {}
+path "github/*" {}
+path "github/gateway/*" {}
+`)
+	require.NoError(t, err)
+	require.Len(t, notes, 3)
+	for i, path := range []string{"github/+/+/gateway/*", "+/+/gateway*", "github/r*"} {
+		assert.Equal(t, path, notes[i].Path)
+		assert.Equal(t, fmt.Sprintf("path %q does not match the role in the URL of a push: a push is judged as <mount>/gateway/..., whatever its URL. "+
+			"If the path is meant for role URLs, write <mount>/gateway/... instead", path), notes[i].Message)
+	}
 }
