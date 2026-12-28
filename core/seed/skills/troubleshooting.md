@@ -56,6 +56,8 @@ prints, not its last line:
 |---|---|---|
 | `[remote rejected] … (Warden git policy: …)` | the role doesn't allow that branch, tag or push option | only with a change: a branch name the role allows, or without the option. *"no git policy covers this path"* means the role can't push there at all: ask the operator |
 | `[remote rejected] … (Warden: …)` or `remote: Warden: …` | the role can't push, you don't hold it, or your JWT expired | see the **401** and **403** rows above |
+| `[remote rejected] … run it with -c http.proactiveAuth=basic)` | the push needs a signed-in user, and git can't ask for one on a push this large | yes, with `git -c http.proactiveAuth=basic push …`, so that git asks first |
+| `HTTP 400` or `HTTP 405`, or *"a git push is served at &lt;repo&gt;.git/git-receive-pack only"* | the remote's URL has no `.git` at its end, or has it in another letter case | yes, with the remote's URL ending in `.git` |
 | `HTTP 403` and no reason | the push was refused and the reason couldn't be sent: it is larger or slower than the mount allows, or has thousands of refs | once, with fewer commits or refs; then ask the operator |
 
 **Policy-filtered `tools/list`:** an MCP gateway lists only the tools the

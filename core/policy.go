@@ -45,8 +45,8 @@ type PolicyType uint32
 
 // CBP is meant for Capability-Based Policy. MCP policies are purely
 // restrictive: they grant nothing on their own and are ANDed with the CBP
-// decision at request time. Git policies, which say what a git push may do, are
-// restrictive too; no request is judged on them yet.
+// decision at request time. Git policies are restrictive too: they say what a git
+// push may do, and a push that none covers is refused.
 //
 // These values are persisted verbatim in PolicyEntry.Type, so the ordering is
 // storage-stable: append new types at the end, never reorder or reuse a value.
