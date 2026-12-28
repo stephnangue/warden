@@ -2310,9 +2310,23 @@ func TestGitEval_Push(t *testing.T) {
 		})
 	}
 
-	// With no git policy in scope there is nothing to say, unless the push could
-	// not be read: then it is refused whatever the policies.
-	assert.Nil(t, judgeGitPush(t, gitPush("create refs/heads/x"), "path \"gitlab/gateway/*\" {\nbranch \"*\" {\nallowed = [\"create\"]\n}\n}"))
+	// A push that no git policy covers is refused, the one with no update too. The
+	// answer names no policy and no ref, since none decided, and is the same for
+	// each update.
+	const elsewhere = "path \"gitlab/gateway/*\" {\nref \"*\" {\nallowed = [\"create\"]\n}\npush_options {\nallowed = [\"*\"]\n}\n}"
+	for _, documents := range [][]string{nil, {elsewhere}} {
+		for updates, push := range []*logical.GitPushDescriptor{gitPush(), gitPush("create refs/heads/x", "-o ci.skip"), gitPush("create refs/heads/x", "create refs/tags/v1")} {
+			d := judgeGitPush(t, push, documents...)
+			require.Len(t, d.Updates, updates)
+			for _, u := range d.Updates {
+				assert.Equal(t, logical.GitRefDecision{Decision: "deny", RuleType: "no_git_policy"}, u)
+			}
+			d.Updates = nil
+			assert.Equal(t, &logical.GitDecision{Decision: "deny", RuleType: "no_git_policy"}, d)
+		}
+	}
+
+	// One that could not be read is refused whatever the policies.
 	unread := &logical.GitPushDescriptor{ParseErr: &logical.GitPushParseError{Kind: logical.GitPushParseKindMalformed, Msg: "x"}}
 	for _, documents := range [][]string{nil, {anything}} {
 		assert.Equal(t, &logical.GitDecision{Decision: "deny", RuleType: "malformed_push"}, judgeGitPush(t, unread, documents...))
@@ -2410,6 +2424,7 @@ func TestGitDenyDescription(t *testing.T) {
 		"push option ci.skip is not allowed":                                             {RuleType: "denied_push_option", PushOption: "ci.skip"},
 		"push option ci.input is not allowed":                                            {RuleType: "push_option_not_allowed", PushOption: "ci.input"},
 		"push option x is not one this host is known to take":                            {RuleType: "push_option_unknown", PushOption: "x"},
+		"no git policy covers this path":                                                 {RuleType: "no_git_policy"},
 		"the push is not one that git sends":                                             {RuleType: logical.GitPushParseKindMalformed},
 		"the push has too many refs: push fewer at once":                                 {RuleType: logical.GitPushParseKindTooLarge},
 		"a push can't have a Content-Encoding other than gzip":                           {RuleType: logical.GitPushParseKindEncoded},
@@ -2443,6 +2458,9 @@ func TestGitRefDenyDescription(t *testing.T) {
 		assert.Equal(t, want, err.GitRefDenyDescription(0, main))
 		assert.Equal(t, "deletion of branch main is not allowed", err.GitRefDenyDescription(1, main))
 	}
+	uncovered := &ErrGitPolicyDenied{Decision: &logical.GitDecision{Decision: "deny", RuleType: "no_git_policy",
+		Updates: []logical.GitRefDecision{{Decision: "deny", RuleType: "no_git_policy"}}}}
+	assert.Equal(t, "no git policy covers this path", uncovered.GitRefDenyDescription(0, main))
 }
 
 // What the capability policies decide comes first, and the git policies are asked
@@ -2492,8 +2510,11 @@ func TestAllowOperation_GitPush(t *testing.T) {
 	res = ask(t, policies(t, agents), testGitPath, nil, false)
 	assert.True(t, res.Allowed, "not a push")
 	res = ask(t, policies(t, agents), "github/gateway/other/app.git/git-receive-pack", gitPush("create refs/heads/x"), false)
-	assert.True(t, res.Allowed, "no git policy in scope")
-	assert.Nil(t, res.GitDecision)
+	assert.False(t, res.Allowed, "no git policy covers it")
+	assert.Empty(t, res.GrantingPolicies)
+	assert.Equal(t, "no_git_policy", res.GitDecision.RuleType)
+	res = ask(t, policies(t), testGitPath, nil, false)
+	assert.True(t, res.Allowed, "not a push, with no git policy at all")
 	res = ask(t, policies(t, agents), "gitlab/gateway/acme/app.git/git-receive-pack", gitPush("create refs/heads/x"), false)
 	assert.False(t, res.Allowed, "no grant")
 	assert.Nil(t, res.GitDecision)
@@ -2506,9 +2527,10 @@ func TestAllowOperation_GitPush(t *testing.T) {
 	res = ask(t, policies(t), testGitPath, unread, false)
 	assert.False(t, res.Allowed)
 	assert.Equal(t, "malformed_push", res.GitDecision.RuleType)
-	res = ask(t, []*Policy{{Name: "root"}}, testGitPath, unread, false)
-	assert.True(t, res.Allowed)
-	assert.Nil(t, res.GitDecision)
+	for _, push := range []*logical.GitPushDescriptor{unread, gitPush("create refs/heads/x")} {
+		res = ask(t, []*Policy{{Name: "root"}}, testGitPath, push, false)
+		assert.True(t, res.Allowed)
+	}
 
 	// Conditions in a namespace read the path without it, and the time.
 	ns := &namespace.Namespace{ID: "team", Path: "team-a/"}

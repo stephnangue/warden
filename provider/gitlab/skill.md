@@ -201,6 +201,29 @@ git -c http.extraheader="X-Warden-Provider: <mount>" \
 `http.extraheader` persists into `.git/config` at clone time, so both
 headers carry through to follow-up operations automatically.
 
+### Push
+
+Your role decides which branches and tags you may create, update or delete,
+and which push options you may send. One ref or option that it doesn't allow
+refuses the whole push, and nothing changes. Git prints the reason for each
+ref:
+
+```console
+ ! [remote rejected] main -> main (Warden git policy: update of branch main is not allowed)
+```
+
+- *"creation / update / deletion of … is not allowed"*: push to a branch name
+  your role allows, then open a merge request. The role's `description` may
+  give the names; if not, ask the operator. Forcing doesn't help.
+- *"not applied: another ref in this push was refused"*: this ref is allowed.
+  Push it alone.
+- *"push option … is not allowed"*: push again without that `-o`. The message
+  has the option's main name: `-o mr.create` reads as `merge_request.create`.
+- *"push option … is not one this host is known to take"*: check its
+  spelling, or push without it.
+- *"no git policy covers this path"*: your role can't push to this repository.
+  No other branch will work: ask the operator.
+
 ### Quirks
 
 - **Basic Auth username is `oauth2`** on the upstream call — Warden

@@ -304,8 +304,12 @@ func SetupGitEnv(t *testing.T, port int, upstreamURL string) (caCertPEM string, 
 		fmt.Sprintf(`{"policy":"path \"%s/gateway*\" {\n  capabilities = [\"read\",\"create\",\"update\",\"delete\",\"list\"]\n}"}`,
 			GitMount),
 		"create git policy")
+	mustAPI(t, port, "POST", "sys/policies/git/"+GitMount+"-any-push",
+		fmt.Sprintf(`{"policy":"path \"%s/gateway/*\" {\n  ref \"*\" {\n    allowed = [\"create\",\"update\",\"delete\"]\n  }\n  push_options {\n    allowed = [\"*\"]\n  }\n}"}`,
+			GitMount),
+		"create git push policy")
 
-	gitRole := Role{Policies: []string{GitMount + "-access"}, CredSpec: "git-e2e-pat"}
+	gitRole := GitRole()
 	GrantRole(t, port, "auth/cert/", GitAgentCertRole, gitRole, Rule{"cn": {"agent-*"}})
 
 	// The JWT counterpart, for the header-agent shapes: every agent auth/jwt/
@@ -313,6 +317,12 @@ func SetupGitEnv(t *testing.T, port int, upstreamURL string) (caCertPEM string, 
 	GrantRole(t, port, "auth/jwt/", GitAgentJWTRole, gitRole, nil)
 
 	return caCertPEM, caKey
+}
+
+// GitRole is the role the git agents hold: it may call the whole mount, and push
+// anything. Policies[0] is the capability policy, and Policies[1] the git policy.
+func GitRole() Role {
+	return Role{Policies: []string{GitMount + "-access", GitMount + "-any-push"}, CredSpec: "git-e2e-pat"}
 }
 
 // SetGitAgentPath repoints the mount's AGENT leg while leaving the user leg
@@ -345,6 +355,7 @@ func TeardownGitEnvBestEffort(port int) {
 	RevokeRoleBestEffort(port, "auth/cert/", GitAgentCertRole)
 	RevokeRoleBestEffort(port, "auth/jwt/", GitAgentJWTRole)
 	del("sys/policies/cbp/" + GitMount + "-access")
+	del("sys/policies/git/" + GitMount + "-any-push")
 	del("sys/cred/specs/git-e2e-pat")
 	del("sys/cred/sources/git-e2e")
 	del("sys/providers/" + GitMount)
