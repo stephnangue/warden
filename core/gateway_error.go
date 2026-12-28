@@ -59,10 +59,11 @@ func (c *Core) renderGatewayFailure(ctx context.Context, req *logical.Request, r
 		return resp, err
 	}
 	out := renderer.RenderGatewayError(req, &logical.GatewayFailure{
-		Class:     logical.ClassifyGatewayFailure(status, cause),
-		Status:    status,
-		Err:       cause,
-		RequestID: req.RequestID,
+		Class:         logical.ClassifyGatewayFailure(status, cause),
+		Status:        status,
+		Err:           cause,
+		Authenticated: req.TokenEntry() != nil,
+		RequestID:     req.RequestID,
 	})
 	if out == nil {
 		return resp, err

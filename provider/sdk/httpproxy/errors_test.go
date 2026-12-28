@@ -224,7 +224,8 @@ func TestProxyBackend_RenderGatewayError_DrainsAPush(t *testing.T) {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Body = &countedBody{ReadCloser: r.Body, n: drained}
 			resp := pb.RenderGatewayError(&logical.Request{HTTPRequest: r, ResponseWriter: w, GitPush: push},
-				&logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: errors.New("no")})
+				&logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: errors.New("no"),
+					Authenticated: r.Header.Get("Authorization") != "none"})
 			if resp == nil {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -289,6 +290,17 @@ func TestProxyBackend_RenderGatewayError_DrainsAPush(t *testing.T) {
 	t.Run("not when the spec keeps Warden's answer", func(t *testing.T) {
 		addr, drained := serve(t, true, time.Minute)
 		assert.Equal(t, http.StatusForbidden, post(t, addr, zeros(1000)))
+		assert.Zero(t, drained.Load())
+	})
+	t.Run("not for a caller Warden has not authenticated", func(t *testing.T) {
+		addr, drained := serve(t, false, time.Minute)
+		req, err := http.NewRequest(http.MethodPost, addr+"/gateway/a.git/git-receive-pack", zeros(1000))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "none")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 		assert.Zero(t, drained.Load())
 	})
 }

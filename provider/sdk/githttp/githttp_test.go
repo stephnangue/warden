@@ -1369,7 +1369,7 @@ func TestRenderGatewayError(t *testing.T) {
 		return httpproxy.WithGitPush(&logical.Request{HTTPRequest: r, GitPush: push})
 	}
 	refused := func(err error) *logical.GatewayFailure {
-		return &logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: err}
+		return &logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: err, Authenticated: true}
 	}
 	push := func(refs ...string) *logical.GitPushDescriptor {
 		d := &logical.GitPushDescriptor{ReportStatus: true, SideBand: true}
@@ -1460,6 +1460,35 @@ func TestRenderGatewayError(t *testing.T) {
 			assert.Equal(t, "text/plain; charset=utf-8", resp.Headers.Get("Content-Type"))
 			assert.Equal(t, "Warden: the agent is suspended\n", string(resp.Body))
 		}
+		for authenticated, want := range map[bool]string{
+			true:  "Warden: permission denied: this role's policies don't allow this push\n",
+			false: "Warden: permission denied: Warden did not accept this credential\n",
+		} {
+			f := refused(denied)
+			f.Authenticated = authenticated
+			resp := RenderGatewayError(request("GET", refs+"?service=git-receive-pack", nil), f)
+			require.NotNil(t, resp)
+			assert.Equal(t, want, string(resp.Body))
+		}
+	})
+	t.Run("a push that needs a credential git can't be asked for", func(t *testing.T) {
+		unsigned := &logical.GatewayFailure{Class: logical.GatewayFailureAuth, Status: http.StatusUnauthorized,
+			Err: errors.New("a user is needed"), Authenticated: true}
+		r := request("POST", receive, push("refs/heads/a"))
+		r.ContentLength = -1
+		assert.Equal(t, []string{"ng refs/heads/a Warden: a user is needed: git can't ask for a credential on a push this large, " +
+			"so run it with -c http.proactiveAuth=basic\n"}, report(t, RenderGatewayError(r, unsigned)))
+
+		// git asks for one on the push before a large one.
+		r = request("POST", receive, push())
+		r.ContentLength = -1
+		assert.Nil(t, RenderGatewayError(r, unsigned))
+		// It is the caller's own credential that is missing.
+		unknown := *unsigned
+		unknown.Authenticated = false
+		r = request("POST", receive, push("refs/heads/a"))
+		r.ContentLength = -1
+		assert.Nil(t, RenderGatewayError(r, &unknown))
 	})
 	t.Run("Warden's own answer is kept", func(t *testing.T) {
 		noReport := push("refs/heads/a")
@@ -1467,7 +1496,7 @@ func TestRenderGatewayError(t *testing.T) {
 		unread := push("refs/heads/a")
 		unread.ParseErr = &logical.GitPushParseError{Kind: logical.GitPushParseKindMalformed}
 		failure := func(class logical.GatewayFailureClass, status int) *logical.GatewayFailure {
-			return &logical.GatewayFailure{Class: class, Status: status, Err: errors.New("no")}
+			return &logical.GatewayFailure{Class: class, Status: status, Err: errors.New("no"), Authenticated: true}
 		}
 		for name, tc := range map[string]struct {
 			r *http.Request

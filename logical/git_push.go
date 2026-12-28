@@ -147,6 +147,18 @@ type GitDecision struct {
 	// Nil for a head that could not be read. An update allowed here did not
 	// happen if the push was refused.
 	Updates []GitRefDecision `json:"-"`
+
+	// RefusedOption is the push option that was refused, the one PushOption names
+	// when an option decided. It is set when an update decided too: every update
+	// would be refused again with that option.
+	RefusedOption GitOptionRefusal `json:"-"`
+}
+
+// GitOptionRefusal names a push option that git policies refused, and says why
+// as GitDecision does. Zero for none.
+type GitOptionRefusal struct {
+	Name     string
+	RuleType string
 }
 
 // GitRefDecision is what git policies answered to one update of a push. Its

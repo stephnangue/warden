@@ -738,6 +738,9 @@ func (b *proxyBackend) RenderGatewayError(req *logical.Request, f *logical.Gatew
 	if req.GitPush == nil {
 		return b.spec.RenderGatewayError(WithMCPCallID(req), f)
 	}
+	if !f.Authenticated {
+		return nil // nothing is read for a caller Warden does not know
+	}
 	resp := b.spec.RenderGatewayError(WithGitPush(req), f)
 	if resp != nil && !b.drainPush(req) {
 		return nil
@@ -765,8 +768,8 @@ func GitPushOf(r *http.Request) *logical.GitPushDescriptor {
 // answer of a server that stops reading.
 //
 // Nothing of it is held in memory. It is bounded as a push that is forwarded: by
-// the largest body the mount takes, and by the mount's timeout. A push that is
-// refused by a 401 is not drained, so only a caller Warden knows gets here.
+// the largest body the mount takes, and by the mount's timeout. Only a push whose
+// caller Warden has authenticated gets here (RenderGatewayError).
 func (b *proxyBackend) drainPush(req *logical.Request) bool {
 	limit, timeout := b.MaxBodySize(), b.Timeout()
 	b.mu.RLock()

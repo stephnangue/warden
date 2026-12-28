@@ -22,6 +22,10 @@ const (
 	// notApplied is the reason of an update the policies allow, in a push they
 	// refuse for another.
 	notApplied = "not applied: another ref in this push was refused"
+
+	// askFirst ends the reason of a push that needs a credential and that git
+	// can't send again with one (needsCredential).
+	askFirst = ": git can't ask for a credential on a push this large, so run it with -c http.proactiveAuth=basic"
 )
 
 // RenderGatewayError answers a push that Warden refuses in the form git shows to
@@ -37,10 +41,10 @@ const (
 //     reason.
 //
 // nil keeps Warden's own answer. That is for a request that is no push, for a
-// failure that is not a refusal, for a 401 to a push, whose challenge is what
-// makes git ask for a credential, and for a push that can't be answered by a
-// report: its head could not be read, its client reads no report, or a ref is
-// too long for one.
+// failure that is not a refusal, for a 401 to a push that git can send again,
+// since its challenge is what makes git ask for a credential, and for a push that
+// can't be answered by a report: its head could not be read, its client reads no
+// report, or a ref is too long for one.
 func RenderGatewayError(r *http.Request, f *logical.GatewayFailure) *logical.Response {
 	push := httpproxy.GitPushOf(r)
 	if push == nil {
@@ -50,17 +54,17 @@ func RenderGatewayError(r *http.Request, f *logical.GatewayFailure) *logical.Res
 		return &logical.Response{
 			StatusCode: f.Status,
 			Headers:    http.Header{"Content-Type": {"text/plain; charset=utf-8"}},
-			Body:       []byte(refusalReason(f.Err) + "\n"),
+			Body:       []byte(refusalReason(f, "") + "\n"),
 		}
 	}
 
-	if f.Class != logical.GatewayFailureDenied || push.ParseErr != nil {
+	if (f.Class != logical.GatewayFailureDenied && !needsCredential(r, push, f)) || push.ParseErr != nil {
 		return nil
 	}
 	body := []byte{}
 	if len(push.Updates) > 0 {
 		var ok bool
-		if body, ok = PushStatusReport(push, refusalReasons(push, f.Err)); !ok {
+		if body, ok = PushStatusReport(push, refusalReasons(push, f)); !ok {
 			return nil
 		}
 	}
@@ -74,6 +78,15 @@ func RenderGatewayError(r *http.Request, f *logical.GatewayFailure) *logical.Res
 	}
 }
 
+// needsCredential reports whether f is a 401 that git can do nothing about: the
+// caller is known and a credential is still missing, a user's, for a push git
+// sent without its length. git reads such a push as it sends it, so it can't send
+// it again. It asks for a credential on the push with no update it sent before,
+// which names no ref a policy could ask one for.
+func needsCredential(r *http.Request, push *logical.GitPushDescriptor, f *logical.GatewayFailure) bool {
+	return f.Class == logical.GatewayFailureAuth && f.Authenticated && r.ContentLength < 0 && len(push.Updates) > 0
+}
+
 // isPushDiscovery reports whether r is the request a push begins with, which asks
 // for the refs of the repository.
 func isPushDiscovery(r *http.Request) bool {
@@ -83,12 +96,16 @@ func isPushDiscovery(r *http.Request) bool {
 		r.URL.Query().Get("service") == "git-receive-pack"
 }
 
-// refusalReasons is the reason of each update of push, which err refuses whole.
-func refusalReasons(push *logical.GitPushDescriptor, err error) []string {
+// refusalReasons is the reason of each update of push, which f refuses whole.
+func refusalReasons(push *logical.GitPushDescriptor, f *logical.GatewayFailure) []string {
 	reasons := make([]string, len(push.Updates))
 	var refusal logical.GitPushRefusal
-	if !errors.As(err, &refusal) {
-		reason := refusalReason(err)
+	if !errors.As(f.Err, &refusal) {
+		advice := ""
+		if f.Class == logical.GatewayFailureAuth {
+			advice = askFirst
+		}
+		reason := refusalReason(f, advice)
 		for i := range reasons {
 			reasons[i] = reason
 		}
@@ -115,15 +132,20 @@ func refusalReasons(push *logical.GitPushDescriptor, err error) []string {
 	return reasons
 }
 
-// refusalReason is the text of Warden's own answer for err, on one line.
-func refusalReason(err error) string {
-	messages := logical.ErrorMessages(err)
+// refusalReason is the text of Warden's own answer for f, on one line, with what
+// it leaves out, then advice.
+func refusalReason(f *logical.GatewayFailure, advice string) string {
+	denied := ": this role's policies don't allow this push"
+	if !f.Authenticated {
+		denied = ": Warden did not accept this credential"
+	}
+	messages := logical.ErrorMessages(f.Err)
 	for i, m := range messages {
 		if m == sdklogical.ErrPermissionDenied.Error() {
-			messages[i] += ": this role's policies don't allow this push"
+			messages[i] += denied
 		}
 	}
-	return reasonLine(reasonPrefix + strings.Join(messages, "; "))
+	return reasonLine(reasonPrefix + strings.Join(messages, "; ") + advice)
 }
 
 // reasonLine is s as one line that a terminal can print, cut to maxReasonSize.
