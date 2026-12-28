@@ -339,6 +339,19 @@ func TestWriteLogicalResponse_EmptyBody(t *testing.T) {
 	assert.Empty(t, w.Body.String())
 }
 
+// An answer that is empty on purpose stays empty: its error is for the audit. With
+// no body at all, the error is the answer.
+func TestWriteLogicalResponse_ErrorAndBody(t *testing.T) {
+	for want, body := range map[string][]byte{"": {}, `{"errors":["refused"]}`: nil, "text": []byte("text")} {
+		w := httptest.NewRecorder()
+		writeLogicalResponse(w, &logical.Response{
+			StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": {"text/plain"}}, Body: body, Err: errors.New("refused"),
+		})
+		assert.Equal(t, want, w.Body.String())
+		assert.Equal(t, body == nil, w.Header().Get("Content-Type") == "application/json")
+	}
+}
+
 func TestWriteLogicalResponse_NilBody(t *testing.T) {
 	w := httptest.NewRecorder()
 	resp := &logical.Response{

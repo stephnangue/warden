@@ -107,13 +107,55 @@ func TestRealGit_OneStanzaCoversEveryURL(t *testing.T) {
 	guarded.Policies = append([]string{noPush}, access.Policies...)
 	h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, guarded)
 
+	// The reason reaches the user of git, on the active node and through a standby,
+	// for a push in one request and for one that git probes for and sends in chunks.
+	standby := h.NodeURL(h.GetStandbyPort(t))
 	for _, c := range clones {
 		commit(c.dir, "refused with the "+c.name)
-		out, err := git(c.dir, "push", "origin", "main")
-		require.Error(t, err, "%s: the push must be refused:\n%s", c.name, out)
-		assert.Contains(t, out, "403", c.name)
+		before := mustGit(c.dir, "ls-remote", "origin")
+		remote := mustGit(c.dir, "remote", "get-url", "origin")
+		throughStandby := strings.Replace(remote, hostOf(h.NodeURL(leaderPort)), hostOf(standby), 1)
+		require.NotEqual(t, remote, throughStandby)
+		refused := func(args ...string) {
+			t.Helper()
+			out, err := git(c.dir, args...)
+			require.Error(t, err, "%s: the push must be refused:\n%s", c.name, out)
+			assert.Contains(t, out, "[remote rejected] main -> main (Warden: permission denied: this role's policies don't allow this push)", c.name)
+			assert.NotContains(t, out, "Everything up-to-date", c.name)
+		}
+		refused("push", "origin", "main")
+		refused("-c", "protocol.version=2", "push", "origin", "main")
+		refused("push", throughStandby, "main")
+		commitRandom(t, mustGit, c.dir, 4<<20)
+		refused("-c", "http.postBuffer=65536", "push", "origin", "main")
+		refused("-c", "http.postBuffer=65536", "push", throughStandby, "main")
+		assert.Equal(t, before, mustGit(c.dir, "ls-remote", "origin"), "%s: a refused push changed the repository", c.name)
 		mustGit(c.dir, "fetch", "--quiet", "origin")
+
+		// A role that is not granted is refused on the first request of a push. That
+		// of a clone or a fetch keeps the answer it had, whose body git drops.
+		noRole := strings.Replace(remote, h.GitAgentJWTRole, "no-such-role", 1)
+		require.NotEqual(t, remote, noRole)
+		out, err := git(c.dir, "push", noRole, "main")
+		require.Error(t, err, "%s:\n%s", c.name, out)
+		assert.Contains(t, out, `remote: Warden: role "no-such-role" not found`, c.name)
+		out, err = git(c.dir, "ls-remote", noRole)
+		require.Error(t, err, "%s:\n%s", c.name, out)
+		assert.Contains(t, out, "403", c.name)
+		assert.NotContains(t, out, "remote:", c.name)
 	}
+}
+
+func hostOf(nodeURL string) string { return strings.TrimPrefix(nodeURL, "https://") }
+
+// commitRandom commits a file of size random bytes, so that the pack is as large.
+func commitRandom(t *testing.T, mustGit func(dir string, args ...string) string, dir string, size int) {
+	t.Helper()
+	content := make([]byte, size)
+	_, _ = rand.Read(content)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), content, 0o600))
+	mustGit(dir, "add", "file")
+	mustGit(dir, "commit", "--quiet", "-m", "a commit")
 }
 
 // TestRealGit_GitPolicy pushes with a git policy attached: what it allows lands,
@@ -163,12 +205,7 @@ func TestRealGit_GitPolicy(t *testing.T) {
 			}
 			commit := func(size int) {
 				t.Helper()
-				// Random, so that the pack is as large.
-				content := make([]byte, size)
-				_, _ = rand.Read(content)
-				require.NoError(t, os.WriteFile(filepath.Join(c.dir, "file"), content, 0o600))
-				mustGit(c.dir, "add", "file")
-				mustGit(c.dir, "commit", "--quiet", "-m", "a commit")
+				commitRandom(t, mustGit, c.dir, size)
 			}
 
 			branch := fmt.Sprintf("agent/%d", i)
@@ -183,23 +220,39 @@ func TestRealGit_GitPolicy(t *testing.T) {
 
 			commit(10)
 			before := refs()
-			for name, args := range map[string][]string{
-				"another branch":                 {"push", "origin", "HEAD:refs/heads/main"},
-				"a new branch":                   {"push", "origin", "HEAD:refs/heads/other"},
-				"one of two":                     {"push", "origin", "HEAD:refs/heads/" + branch, "HEAD:refs/heads/main"},
-				"a deletion":                     {"push", "origin", "--delete", branch},
-				"a tag":                          {"push", "origin", "HEAD:refs/tags/v1"},
-				"a branch's name on another ref": {"push", "origin", "HEAD:refs/agent/x"},
-				"a denied option":                {"push", "-o", "ci.skip", "origin", "HEAD:refs/heads/" + branch},
-				"an option no rule allows":       {"push", "-o", "another", "origin", "HEAD:refs/heads/" + branch},
-				"a large push":                   {"-c", "http.postBuffer=65536", "push", "origin", "HEAD:refs/heads/big"},
+			for name, tc := range map[string]struct {
+				args []string
+				want []string // what git prints of the refusal
+			}{
+				"another branch": {[]string{"push", "origin", "HEAD:refs/heads/main"},
+					[]string{"HEAD -> main (Warden git policy: update of branch main is not allowed)"}},
+				"a new branch": {[]string{"push", "origin", "HEAD:refs/heads/other"},
+					[]string{"HEAD -> other (Warden git policy: creation of branch other is not allowed)"}},
+				"one of two": {[]string{"push", "origin", "HEAD:refs/heads/" + branch, "HEAD:refs/heads/main"}, []string{
+					"HEAD -> " + branch + " (Warden git policy: not applied: another ref in this push was refused)",
+					"HEAD -> main (Warden git policy: update of branch main is not allowed)"}},
+				"a deletion": {[]string{"push", "origin", "--delete", branch},
+					[]string{branch + " (Warden git policy: deletion of branch " + branch + " is not allowed)"}},
+				"a tag": {[]string{"push", "origin", "HEAD:refs/tags/v1"},
+					[]string{"HEAD -> v1 (Warden git policy: creation of tag v1 is not allowed)"}},
+				"a branch's name on another ref": {[]string{"push", "origin", "HEAD:refs/agent/x"},
+					[]string{"HEAD -> refs/agent/x (Warden git policy: creation of ref refs/agent/x is not allowed)"}},
+				"a denied option": {[]string{"push", "-o", "ci.skip", "origin", "HEAD:refs/heads/" + branch},
+					[]string{"HEAD -> " + branch + " (Warden git policy: push option ci.skip is not allowed)"}},
+				"an option no rule allows": {[]string{"push", "-o", "another", "origin", "HEAD:refs/heads/" + branch},
+					[]string{"HEAD -> " + branch + " (Warden git policy: push option another is not allowed)"}},
+				"a large push": {[]string{"-c", "http.postBuffer=65536", "push", "origin", "HEAD:refs/heads/big"},
+					[]string{"HEAD -> big (Warden git policy: creation of branch big is not allowed)"}},
 			} {
 				if name == "a large push" {
 					commit(4 << 20)
 				}
-				out, err := git(c.dir, args...)
+				out, err := git(c.dir, tc.args...)
 				require.Error(t, err, "%s must be refused:\n%s", name, out)
-				assert.Contains(t, out, "403", name)
+				assert.Equal(t, len(tc.want), strings.Count(out, "[remote rejected]"), "%s:\n%s", name, out)
+				for _, want := range tc.want {
+					assert.Contains(t, out, want, name)
+				}
 				assert.Equal(t, before, refs(), "%s changed the repository", name)
 			}
 			// The refusals did not end the use of the remote.
@@ -235,10 +288,11 @@ func TestRealGit_GitPolicy(t *testing.T) {
 	assert.Equal(t, `branch "agent/*"`, taken.GitPush.Updates[0].MatchedRule)
 	assert.Empty(t, h.ReadAuditEntries(t, h.NodeNumberForPort(leaderPort), "not-to-be-recorded"))
 
-	// Git prints the status alone, so what a client reads is asked for by hand.
-	line := strings.Repeat("0", 40) + " " + strings.Repeat("1", 40) + " refs/heads/main\x00 report-status"
-	body := fmt.Sprintf("%04x%s0000", len(line)+4, line)
-	push := func(port int, path string, headers map[string]string) (int, string, http.Header) {
+	// The answers themselves, asked for by hand: a client that reads no report gets
+	// the status, with the reason in the body.
+	push := func(port int, path, capabilities string, headers map[string]string) (int, string, http.Header) {
+		line := strings.Repeat("0", 40) + " " + strings.Repeat("1", 40) + " refs/heads/main\x00" + capabilities
+		body := fmt.Sprintf("%04x%s0000", len(line)+4, line)
 		headers["Content-Type"] = "application/x-git-receive-pack-request"
 		status, answer, respHeaders := h.DoRequestWithResponseHeaders(t, "POST",
 			fmt.Sprintf("%s/v1/%s/gateway/%s", h.NodeURL(port), h.GitMount, path), headers, body)
@@ -251,14 +305,19 @@ func TestRealGit_GitPolicy(t *testing.T) {
 		}
 	}
 	for _, port := range []int{leaderPort, h.GetStandbyPort(t)} {
-		status, answer, _ := push(port, h.GitRepo+".git/git-receive-pack", agent())
+		status, answer, headers := push(port, h.GitRepo+".git/git-receive-pack", " report-status", agent())
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "application/x-git-receive-pack-result", headers.Get("Content-Type"))
+		assert.Contains(t, answer, "ng refs/heads/main Warden git policy: creation of branch main is not allowed\n")
+
+		status, answer, _ = push(port, h.GitRepo+".git/git-receive-pack", "", agent())
 		assert.Equal(t, http.StatusForbidden, status)
 		assert.JSONEq(t, `{"errors": ["Warden git policy: creation of branch main is not allowed"]}`, answer)
 
-		status, answer, _ = push(port, h.GitRepo+"/git-receive-pack", agent())
+		status, answer, _ = push(port, h.GitRepo+"/git-receive-pack", "", agent())
 		assert.Equal(t, http.StatusBadRequest, status, answer)
 
-		status, answer, headers := push(port, h.GitRepo+".git/git-receive-pack", map[string]string{})
+		status, answer, headers = push(port, h.GitRepo+".git/git-receive-pack", " report-status", map[string]string{})
 		assert.Equal(t, http.StatusUnauthorized, status, answer)
 		assert.Equal(t, `Basic realm="warden"`, headers.Get("WWW-Authenticate"))
 	}

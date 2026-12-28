@@ -2418,6 +2418,20 @@ func TestGitDenyDescription(t *testing.T) {
 	}
 }
 
+// Each update has the reason it was refused for by itself, and none when it was not.
+func TestGitRefDenyDescription(t *testing.T) {
+	err := &ErrGitPolicyDenied{Decision: &logical.GitDecision{Decision: "deny", Updates: []logical.GitRefDecision{
+		{Decision: "allow", RuleType: "allowed_ref"}, {Decision: "deny", RuleType: "denied_ref"}, {Decision: "deny", RuleType: "condition"},
+	}}}
+	main := &logical.GitRefUpdate{Ref: "refs/heads/main", Action: logical.GitRefActionDelete}
+	for i, want := range []string{
+		"", "deletion of branch main is not allowed", "deletion of branch main is not allowed: a condition on it does not hold",
+		"", // not judged
+	} {
+		assert.Equal(t, want, err.GitRefDenyDescription(i, main))
+	}
+}
+
 // What the capability policies decide comes first, and the git policies are asked
 // about a push it allows alone.
 func TestAllowOperation_GitPush(t *testing.T) {

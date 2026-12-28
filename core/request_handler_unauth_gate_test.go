@@ -17,7 +17,9 @@ import (
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/listener"
+	"github.com/stephnangue/warden/logger"
 	"github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/provider/github"
 	"github.com/stephnangue/warden/provider/sdk/githttp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -425,6 +427,7 @@ type gitPushBackend struct {
 	forwarded int
 	body      string
 	started   chan struct{} // closed once the first byte of the body is read, when set
+	native    logical.GatewayErrorRenderer
 }
 
 func (b *gitPushBackend) GitPush(r *http.Request) (func(string) (string, string, bool), bool) {
@@ -802,4 +805,22 @@ func TestGitPush_PackStreams(t *testing.T) {
 	_, _, err := e.c.handleNonLoginRequest(e.ctx, req)
 	require.NoError(t, err)
 	assert.True(t, head[1:]+pack == b.body, "the push is forwarded byte for byte")
+}
+
+// RenderGatewayError answers as the provider in native does, when set.
+func (b *gitPushBackend) RenderGatewayError(req *logical.Request, f *logical.GatewayFailure) *logical.Response {
+	if b.native == nil {
+		return nil
+	}
+	return b.native.RenderGatewayError(req, f)
+}
+
+// nativeGitRefusals is the real github provider, for the answers it gives to
+// failures.
+func nativeGitRefusals(t *testing.T) logical.GatewayErrorRenderer {
+	t.Helper()
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	b, err := github.Factory(context.Background(), &logical.BackendConfig{Logger: log, StorageView: &sdklogical.InmemStorage{}})
+	require.NoError(t, err)
+	return b.(logical.GatewayErrorRenderer)
 }

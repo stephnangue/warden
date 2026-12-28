@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -327,5 +328,139 @@ func TestRenderGatewayFailure_NoOps(t *testing.T) {
 		assert.Same(t, failure, out)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, declining.calls, "consulted, and its nil respected")
+	})
+}
+
+// Every push Warden refuses reaches git with its reason, whatever refused it, on
+// each of the three requests a push is made of. Nothing goes to the host, no
+// credential is minted, and the audit keeps the error.
+func TestRenderGatewayFailure_RefusedPush(t *testing.T) {
+	const receive, refs = "gateway/team/notes.git/git-receive-pack", "gateway/team/notes.git/info/refs"
+	const noGrant = "permission denied: this role's policies don't allow this push"
+	const noRole = `role "stranger" not found`
+	type want struct {
+		status      int
+		body        string // what the answer holds; "" is an empty one
+		contentType string
+		drained     bool
+	}
+	report := func(lines ...string) want {
+		body := "000eunpack ok\n"
+		for _, l := range lines {
+			body += fmt.Sprintf("%04xng %s\n", len("ng "+l+"\n")+4, l)
+		}
+		body += "0000"
+		return want{200, fmt.Sprintf("%04x\x01%s0000", len(body)+5, body), "application/x-git-receive-pack-result", true}
+	}
+	empty := want{status: 200, contentType: "application/x-git-receive-pack-result", drained: true}
+	text := func(status int, reason string) want {
+		return want{status, "Warden: " + reason + "\n", "text/plain; charset=utf-8", false}
+	}
+	const pack = "PACK and what follows"
+	const created = "create refs/heads/agent/a"
+
+	for _, tc := range []struct {
+		name, role, body string // body "" is info/refs
+		want             want
+		audited          string
+	}{
+		{"a git policy", "pusher", gitPushBody(created, "update refs/heads/main") + pack, report(
+			"refs/heads/agent/a Warden git policy: not applied: another ref in this push was refused",
+			"refs/heads/main Warden git policy: update of branch main is not allowed"), "permission denied"},
+		{"a git policy, an option", "pusher", gitPushBody(created, "-o ci.variable=TOKEN=s3cret") + pack, report(
+			"refs/heads/agent/a Warden git policy: push option ci.variable is not allowed"), "permission denied"},
+		{"no grant", "cloner", gitPushBody(created) + pack, report("refs/heads/agent/a Warden: " + noGrant), "permission denied"},
+		{"no grant, the push before a large one", "cloner", "0000", empty, "permission denied"},
+		{"no grant on info/refs", "nothing", "", text(403, noGrant), "permission denied"},
+		{"a role that is not granted", "stranger", gitPushBody(created) + pack, report("refs/heads/agent/a Warden: " + noRole), noRole},
+		{"a role that is not granted, the push before a large one", "stranger", "0000", empty, noRole},
+		{"a role that is not granted, on info/refs", "stranger", "", text(403, noRole), noRole},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, b := gitPushEnv(t)
+			b.native = nativeGitRefusals(t)
+			require.NoError(t, setRawPolicy(t, e.c.policyStore, "clone-only", PolicyTypeCBP, `path "gl/gateway/*" { capabilities = ["read"] }`))
+			require.NoError(t, setRawPolicy(t, e.c.policyStore, "elsewhere", PolicyTypeCBP, `path "other/*" { capabilities = ["read"] }`))
+			grantRole(t, e.c, e.ctx, testGrant{Role: "cloner", Policies: []string{"clone-only"}, Spec: "push-token", Mount: "auth/jwt/"})
+			grantRole(t, e.c, e.ctx, testGrant{Role: "nothing", Policies: []string{"elsewhere"}, Spec: "push-token", Mount: "auth/jwt/"})
+			rec := &recordingAuditManager{}
+			e.c.auditManager = rec
+
+			var req *logical.Request
+			if tc.body == "" {
+				req = gitRequest(http.MethodGet, refs+"?service=git-receive-pack", "", nil)
+				req.Path = "gl/" + refs
+				req.HTTPRequest.SetBasicAuth(tc.role, "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+			} else {
+				req = pushRequest(receive, tc.body, tc.role)
+			}
+			body := req.HTTPRequest.Body
+			resp, err := e.c.handleCancelableRequest(e.ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, tc.want.status, resp.StatusCode)
+			assert.Equal(t, tc.want.body, string(resp.Body))
+			assert.NotNil(t, resp.Body)
+			assert.Equal(t, tc.want.contentType, resp.Headers.Get("Content-Type"))
+			if tc.want.drained {
+				left, err := io.ReadAll(body)
+				require.NoError(t, err)
+				assert.Empty(t, left, "git reads no answer before it has sent the push")
+			}
+
+			assert.Zero(t, b.forwarded)
+			assert.Nil(t, req.Credential, "no credential is minted")
+			require.Len(t, rec.responses, 1)
+			assert.Equal(t, tc.want.status, rec.responses[0].Response.StatusCode)
+			assert.Equal(t, tc.audited, rec.responses[0].Error)
+		})
+	}
+
+	t.Run("info/refs with no role keeps its 401 and its challenge", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		b.native = nativeGitRefusals(t)
+		req := gitRequest(http.MethodGet, refs+"?service=git-receive-pack", "", nil)
+		req.Path = "gl/" + refs
+		req.HTTPRequest.SetBasicAuth("", "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+		resp, err := e.c.handleCancelableRequest(e.ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		assert.Equal(t, `Basic realm="warden"`, resp.Headers.Get("WWW-Authenticate"))
+		assert.Equal(t, "text/plain; charset=utf-8", resp.Headers.Get("Content-Type"))
+		assert.Contains(t, string(resp.Body), "Warden: ")
+		assert.Zero(t, b.forwarded)
+	})
+	t.Run("an agent whose identity holds no role reads why", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		b.native = nativeGitRefusals(t)
+		require.NoError(t, e.c.identityStore.SetIdentityConfig(e.ctx, &identityConfig{UnknownAliases: unknownAliasesDeny}))
+		req := pushRequest(receive, gitPushBody(created)+pack, "pusher")
+		resp, err := e.c.handleCancelableRequest(e.ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Contains(t, string(resp.Body),
+			"ng refs/heads/agent/a Warden: the credential presents no native identity through auth/jwt/; unknown_aliases=deny")
+		assert.Zero(t, b.forwarded)
+	})
+	t.Run("a push with no credential keeps its 401 and is not drained", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		b.native = nativeGitRefusals(t)
+		req := pushRequest("role/pusher/"+receive, gitPushBody(created)+pack, "")
+		body := req.HTTPRequest.Body
+		resp, err := e.c.handleCancelableRequest(e.ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		assert.Equal(t, `Basic realm="warden"`, resp.Headers.Get("WWW-Authenticate"))
+		assert.Nil(t, resp.Body)
+		left, err := io.ReadAll(body)
+		require.NoError(t, err)
+		assert.Equal(t, pack, string(left))
+	})
+	t.Run("a push that can't be read keeps its 403", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		b.native = nativeGitRefusals(t)
+		_, err := e.c.handleCancelableRequest(e.ctx, pushRequest(receive, "not a push", "pusher"))
+		var gitErr *ErrGitPolicyDenied
+		require.ErrorAs(t, err, &gitErr)
 	})
 }
