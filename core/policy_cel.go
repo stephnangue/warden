@@ -60,7 +60,7 @@ import (
 //	now (timestamp)
 //	call.method, call.tool, call.args.<k>, call.batch_index   (MCP policy only)
 //	ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, push.refs,
-//	  push.option_names, push.signed   (git policy only, see gitCELEnv)
+//	  push.option_names   (git policy only, see gitCELEnv)
 //
 // `agent` is the request's authenticating principal and the sole authorizer.
 // `user` is the optional second principal it acts for, resolved before the
@@ -1001,7 +1001,8 @@ func gitCELEnv() (*cel.Env, error) {
 			// The names alone: a value may be a secret, and what a condition
 			// reads is audited.
 			cel.Variable("push.option_names", cel.ListType(cel.StringType)),
-			cel.Variable("push.signed", cel.BoolType),
+			// Not whether the push has a certificate: Warden does not check its
+			// signature, and a condition on it would read as if it did.
 		)
 	})
 	return gitEnv, gitEnvErr
@@ -1056,8 +1057,6 @@ func (a *gitActivation) ResolveName(name string) (any, bool) {
 			a.optionNames = types.NewStringList(types.DefaultTypeAdapter, names)
 		}
 		return a.optionNames, true
-	case "push.signed":
-		return a.push.Signed, true
 	}
 	return a.celActivation.ResolveName(name)
 }
@@ -1150,7 +1149,7 @@ func compileGitCondition(src string) (*compiledCondition, error) {
 		for _, root := range []string{"'ref'", "'ref.", "'push'", "'push."} {
 			if strings.Contains(err.Error(), "undeclared reference to "+root) {
 				return nil, fmt.Errorf("%w (a git policy's condition reads ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, "+
-					"push.refs, push.option_names and push.signed)", err)
+					"push.refs and push.option_names)", err)
 			}
 		}
 		return nil, err

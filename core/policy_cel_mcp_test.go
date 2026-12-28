@@ -392,7 +392,6 @@ func TestGitCond_Variables(t *testing.T) {
 			{Ref: "refs/heads/agent/0b", Old: zero, New: id, Action: logical.GitRefActionCreate},
 		},
 		Options: []logical.GitPushOption{{Name: "ci.variable", Value: "TOKEN=s3cret", Known: true}},
-		Signed:  true,
 	}
 	req := &logical.Request{ClientIP: "10.0.0.1", User: &logical.UserPrincipal{TokenEntry: &logical.TokenEntry{PrincipalID: "alice"}}}
 	te := &logical.TokenEntry{PrincipalID: "bot", RoleName: "pusher"}
@@ -407,7 +406,6 @@ func TestGitCond_Variables(t *testing.T) {
 		"push.refs[1].endsWith('b')":                                 {"push.refs": "[refs/heads/agent/0 refs/heads/agent/0b]"},
 		// The value of an option is nowhere: it can be a secret.
 		"push.option_names == ['ci.variable']":                           {"push.option_names": "[ci.variable]"},
-		"push.signed":                                                    {"push.signed": "true"},
 		"agent.principal == 'bot' && agent.role == 'pusher'":             {"agent.principal": "bot", "agent.role": "pusher"},
 		"user.present && user.principal == 'alice'":                      {"user.present": "true", "user.principal": "alice"},
 		"request.path == 'gateway/x' && request.client_ip == '10.0.0.1'": {"request.path": "gateway/x", "request.client_ip": "10.0.0.1"},
@@ -565,17 +563,17 @@ func TestGitCond_FieldsOfEveryRule(t *testing.T) {
 func TestGitCond_EachUpdate(t *testing.T) {
 	const good, bad = "create refs/heads/agent/0a", "create refs/heads/agent/0b"
 	for condition, inputs := range map[string][]string{
-		"ref.name.endsWith('a')":                             {"ref.name"},
-		".ref.name.endsWith('a')":                            {"ref.name"},
-		"ref . short == 'agent/0a'":                          {"ref.short"},
-		"ref.`short` == 'agent/0a'":                          {"ref.short"},
-		"[ref.short][0] == 'agent/0a'":                       {"ref.short"},
-		"{'k': ref.short}['k'] == 'agent/0a'":                {"ref.short"},
-		"optional.of(ref.short).value() == 'agent/0a'":       {"ref.short"},
-		"!has(agent.x) && ref.short == 'agent/0a'":           {"ref.short"},
-		"['agent/0a'].exists(r, r == ref.short)":             {"ref.short"},
-		"push.refs[0] != '' && ref.short == 'agent/0a'":      {"push.refs", "ref.short"},
-		"(push.signed || ref.short == 'agent/0a') && !false": {"push.signed", "ref.short"},
+		"ref.name.endsWith('a')":                                         {"ref.name"},
+		".ref.name.endsWith('a')":                                        {"ref.name"},
+		"ref . short == 'agent/0a'":                                      {"ref.short"},
+		"ref.`short` == 'agent/0a'":                                      {"ref.short"},
+		"[ref.short][0] == 'agent/0a'":                                   {"ref.short"},
+		"{'k': ref.short}['k'] == 'agent/0a'":                            {"ref.short"},
+		"optional.of(ref.short).value() == 'agent/0a'":                   {"ref.short"},
+		"!has(agent.x) && ref.short == 'agent/0a'":                       {"ref.short"},
+		"['agent/0a'].exists(r, r == ref.short)":                         {"ref.short"},
+		"push.refs[0] != '' && ref.short == 'agent/0a'":                  {"push.refs", "ref.short"},
+		"(push.option_names != [] || ref.short == 'agent/0a') && !false": {"push.option_names", "ref.short"},
 		// A variable the condition names ref hides the other, which is then .ref.
 		"['agent/0a'].exists(ref, ref == .ref.short)":                                           {"ref.short"},
 		"push.refs.all(ref, .ref.short == 'agent/0a')":                                          {"push.refs", "ref.short"},
@@ -623,7 +621,7 @@ func TestGitCond_LargePush(t *testing.T) {
 	assert.Equal(t, "allow", d.Decision)
 	// Once, but for each rule: the outcome of one is not the outcome of another.
 	mixed := append([]string{"create refs/heads/agent/1"}, items[:3]...)
-	d = judgeGitPush(t, gitPush(mixed...), gitCondRules("push.signed", "!push.signed"))
+	d = judgeGitPush(t, gitPush(mixed...), gitCondRules("push.option_names != []", "push.option_names == []"))
 	assert.Equal(t, []string{"allowed_ref", "condition", "condition", "condition"},
 		[]string{d.Updates[0].RuleType, d.Updates[1].RuleType, d.Updates[2].RuleType, d.Updates[3].RuleType})
 
@@ -692,7 +690,7 @@ func TestGitCond_LargePush(t *testing.T) {
 
 // Nothing one push judges with is shared with another: run with -race.
 func TestGitCond_Concurrent(t *testing.T) {
-	cbp := mustGitCBP(t, gitCondRules("push.refs.size() == 2 && !push.signed", "ref.short == 'agent/1' + agent.principal"))
+	cbp := mustGitCBP(t, gitCondRules("push.refs.size() == 2 && push.option_names == []", "ref.short == 'agent/1' + agent.principal"))
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Go(func() {

@@ -415,7 +415,7 @@ func TestPolicyStore_RefusesRoleForm(t *testing.T) {
 				`path "github/*": its condition compares request.path with "github/role/intern/gateway/admin/": compare it with "github/gateway/admin/", and test the role with agent.role == 'intern'`)
 
 			// Every one is named; what can't be read either way is not refused.
-			refused(t, policyType, testGatewayBody(policyType, "github/role/+/gateway*")+testGatewayBody(policyType, "github/gateway/x")+
+			refused(t, policyType, testGatewayBody(policyType, "github/role/+/gateway*")+testGatewayBody(policyType, "github/gateway/x/*")+
 				testGatewayBody(policyType, "github/+/+/gateway/*")+testGatewayBody(policyType, "slack/role/a/gateway*"),
 				`path "github/role/+/gateway*": write path "github/gateway*"`,
 				`path "slack/role/a/gateway*": write path "slack/gateway*" in a policy only role a carries, or with condition = "agent.role == 'a'"`)
@@ -445,7 +445,7 @@ func TestPolicyStore_RefusesRoleForm(t *testing.T) {
 			// Not in the role form, and what each is judged on once written.
 			for path, onRolePath := range map[string]bool{
 				"github/gateway*": false, "github/gateway/role/x/*": false, "github/*": false, "*": false,
-				"github/role/x/config": false, "auth/jwt/role/*": true, "github/+/+/gateway/*": true, "github/r*": true,
+				"github/role/x/config*": false, "auth/jwt/role/*": true, "github/+/+/gateway/*": true, "github/r*": true,
 			} {
 				require.NoError(t, setRawPolicy(t, ps, "accepted", policyType, testGatewayBody(policyType, path)), path)
 				for _, from := range []string{"cache", "storage"} {

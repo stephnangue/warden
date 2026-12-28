@@ -638,10 +638,14 @@ func refuseRoleForm(p *Policy) error {
 }
 
 // roleFormWarnings lists what p writes in the role form, or may, each with what
-// to write instead, after one line that says what is deprecated.
+// to write instead, after one line that says what is deprecated. That line is not
+// for a git policy, which never applied to a role path.
 func roleFormWarnings(p *Policy) []string {
 	if len(p.roleForm) == 0 {
 		return nil
+	}
+	if p.Type == PolicyTypeGit {
+		return p.roleFormAdvice()
 	}
 	return append([]string{fmt.Sprintf("policy %q: %s", p.Name, roleFormNotice)}, p.roleFormAdvice()...)
 }
@@ -669,6 +673,9 @@ func (f *roleFormFinding) advice() string {
 			s += ", and test the role with " + f.pattern.roleTest()
 		}
 		return s
+	case f.pattern.form != pathFormRole && f.stanza.git != nil:
+		return fmt.Sprintf("path %q does not match the role in the URL of a push: a push is judged as <mount>/gateway/..., whatever its URL. "+
+			"If the path is meant for role URLs, write <mount>/gateway/... instead", f.path)
 	case f.pattern.form == pathFormReaches:
 		return reachesRoleForm(f.path)
 	case f.pattern.form == pathFormUnclear:

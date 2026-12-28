@@ -823,12 +823,10 @@ func TestGitScope_RanksAsTheIndexDoes(t *testing.T) {
 		switch {
 		case patterns && rnd.IntN(2) == 0 && parts[len(parts)-1] != "+":
 			return path + "*"
-		case rnd.IntN(3) == 0:
-			if path += "/"; patterns && rnd.IntN(2) == 0 {
-				path += "*"
-			}
+		case patterns && rnd.IntN(4) == 0:
+			return path + "/*"
 		}
-		return path
+		return path + "/gateway/r.git/git-receive-pack" // a git policy takes no other exact path
 	}
 
 	matched, several := 0, 0
