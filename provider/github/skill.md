@@ -110,8 +110,11 @@ gh api --paginate "$WARDEN_ADDR/v1/github/role/repo-reader/gateway/user/repos" \
   or a full body with `--input file.json`.
 - **Scope**: only `gh api` routes through Warden — it reaches any `api.github.com`
   REST endpoint, matching curl's reach. High-level subcommands (`gh repo`,
-  `gh issue`, `gh pr`) do not work through Warden, and GraphQL (`gh api graphql`)
-  is not proxied.
+  `gh issue`, `gh pr`) do not work through Warden, and neither does the
+  `gh api graphql` shorthand, which calls GitHub directly.
+- **GraphQL**: on a github.com mount, `POST` the query to
+  `$WARDEN_ADDR<gateway-url>graphql` with the same header, if your role allows
+  that path.
 
 ### SDK (Octokit JS / PyGithub)
 
