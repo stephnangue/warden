@@ -71,6 +71,12 @@ podDisruptionBudget:
 # enabled=true to have cert-manager issue and rotate the Secret for
 # you. Exactly one path must be active.
 tls:
+  # Set true when a TLS-terminating proxy (e.g. Traefik) sits in front of
+  # Warden and the listener must serve plaintext HTTP. Renders
+  # tls_disable = true, omits the cert/key/CA files, does not mount the TLS
+  # Secret, and probes over HTTP. Mutually exclusive with existingSecret and
+  # certManager. Default false keeps the TLS listener unchanged.
+  disable: false
   existingSecret: ""
   # Field names within the Secret. Defaults match a kubernetes.io/tls
   # Secret plus the conventional ca.crt for the CA bundle.
@@ -177,6 +183,13 @@ caBundles: []
 #  - name: vault
 #    configMap: vault-ca
 #    key: ca.crt                 # the default
+
+# Listener options that apply to the API listener.
+listener:
+  # CIDR ranges of the proxies allowed to forward client certificates
+  # (e.g. the Traefik pod CIDR when tls.disable=true). Rendered as
+  # trusted_proxies in the listener block. Empty: none rendered.
+  trustedProxies: []
 
 # Storage backend (PostgreSQL is the only supported backend for HA).
 # For postgres, provide storage.badge with a storage.connectionUrl that holds

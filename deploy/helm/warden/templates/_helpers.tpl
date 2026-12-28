@@ -199,6 +199,11 @@ producing manifests that crash-loop at pod startup.
 */}}
 {{- define "warden.preflight" -}}
 {{- $cmEnabled := .Values.tls.certManager.enabled -}}
+{{- if .Values.tls.disable -}}
+{{- if or $cmEnabled .Values.tls.existingSecret -}}
+{{- fail "tls.disable=true renders no TLS listener: unset tls.existingSecret and tls.certManager.enabled" -}}
+{{- end -}}
+{{- else -}}
 {{- if and $cmEnabled .Values.tls.existingSecret -}}
 {{- fail "tls.existingSecret and tls.certManager.enabled are mutually exclusive — pick one" -}}
 {{- end -}}
@@ -209,6 +214,7 @@ producing manifests that crash-loop at pod startup.
 {{- else -}}
 {{- if not .Values.tls.existingSecret -}}
 {{- fail "tls.existingSecret is required (or set tls.certManager.enabled=true): create a kubernetes.io/tls Secret and pass --set tls.existingSecret=<name>" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $storageType := include "warden.storageType" . -}}
@@ -392,4 +398,11 @@ https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Rel
 
 {{- define "warden.clusterAddrTemplate" -}}
 https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8401
+{{- end -}}
+
+{{/*
+warden.probeScheme is HTTPS while the listener runs TLS, HTTP when tls.disable.
+*/}}
+{{- define "warden.probeScheme" -}}
+{{- if .Values.tls.disable -}}HTTP{{- else -}}HTTPS{{- end -}}
 {{- end -}}

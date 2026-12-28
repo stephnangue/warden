@@ -111,14 +111,14 @@ spec:
             httpGet:
               path: /v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200
               port: api
-              scheme: HTTPS
+              scheme: {{ include "warden.probeScheme" . }}
             failureThreshold: {{ .Values.probes.startup.failureThreshold }}
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
           livenessProbe:
             httpGet:
               path: /v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200
               port: api
-              scheme: HTTPS
+              scheme: {{ include "warden.probeScheme" . }}
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
@@ -126,7 +126,7 @@ spec:
             httpGet:
               path: /v1/sys/health?standbyok=true
               port: api
-              scheme: HTTPS
+              scheme: {{ include "warden.probeScheme" . }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
@@ -136,9 +136,11 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            {{- if not .Values.tls.disable }}
             - name: certs
               mountPath: /certs
               readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             {{- if eq (include "warden.storageType" .) "pebbledb" }}
@@ -201,9 +203,11 @@ spec:
         - name: config
           configMap:
             name: {{ include "warden.fullname" . }}-config
+        {{- if not .Values.tls.disable }}
         - name: certs
           secret:
             secretName: {{ include "warden.tlsSecretName" . }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
         # Only the key the config reads is projected, not the whole Secret.
