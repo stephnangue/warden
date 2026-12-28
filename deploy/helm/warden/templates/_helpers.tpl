@@ -396,8 +396,13 @@ Preflight enforces that exactly one branch is reachable.
 {{ include "warden.listenerScheme" . }}://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8400
 {{- end -}}
 
+{{/*
+The cluster port is always mTLS (listener/cluster/listener.go), whatever the
+API listener does with tls.disable, and the server rejects any other scheme
+for cluster_addr (config/config.go). Its scheme is https unconditionally.
+*/}}
 {{- define "warden.clusterAddrTemplate" -}}
-{{ include "warden.listenerScheme" . }}://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8401
+https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8401
 {{- end -}}
 
 {{/*
