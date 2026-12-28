@@ -102,7 +102,7 @@ func TestRealGit_OneStanzaCoversEveryURL(t *testing.T) {
 	h.MustNS(t, leaderPort, "", "POST", "sys/policies/cbp/"+noPush, h.JSON(t, map[string]string{
 		"policy": fmt.Sprintf("path \"%s/gateway/%s.git/git-receive-pack\" {\n  capabilities = [\"deny\"]\n}\n", h.GitMount, h.GitRepo),
 	}))
-	access := h.Role{Policies: []string{h.GitMount + "-access"}, CredSpec: "git-e2e-pat"}
+	access := h.GitRole()
 	t.Cleanup(func() {
 		h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, access)
 		h.NSRequestBestEffort(leaderPort, "", "DELETE", "sys/policies/cbp/"+noPush)
@@ -187,7 +187,9 @@ func TestRealGit_GitPolicy(t *testing.T) {
 }
 `, h.GitMount, h.GitRepo),
 	}))
-	access := h.Role{Policies: []string{h.GitMount + "-access"}, CredSpec: "git-e2e-pat"}
+	// The role keeps the policy that allows any push of the mount: the stanza on the
+	// repository answers alone.
+	access := h.GitRole()
 	t.Cleanup(func() {
 		h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, access)
 		h.NSRequestBestEffort(leaderPort, "", "DELETE", "sys/policies/git/"+agentsOnly)
@@ -358,6 +360,38 @@ func TestRealGit_GitPolicy(t *testing.T) {
 	}
 }
 
+// TestRealGit_NoGitPolicy clones and pushes under a role that may call the whole
+// mount and has no git policy: it clones and fetches, and every push is refused.
+func TestRealGit_NoGitPolicy(t *testing.T) {
+	ensureEnv(t)
+	realUpstream := realGitUpstream(t)
+
+	defer restoreEnv(t)
+	h.SetGitAgentPath(t, leaderPort, realUpstream, "auth/jwt/", h.GitUserAuthMount, "")
+	uncovered := h.GitRole()
+	uncovered.Policies = uncovered.Policies[:1]
+	t.Cleanup(func() { h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, h.GitRole()) })
+	h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, uncovered)
+
+	git, mustGit := gitClient(t)
+	for i, c := range cloneBothWays(t, mustGit) {
+		before := mustGit(c.dir, "ls-remote", "origin")
+		for _, size := range []int{10, 4 << 20} {
+			commitRandom(t, mustGit, c.dir, size)
+			branch := fmt.Sprintf("uncovered/%d-%d", i, size)
+			out, err := git(c.dir, "-c", "http.postBuffer=65536", "push", "origin", "HEAD:refs/heads/"+branch)
+			require.Error(t, err, "%s:\n%s", c.name, out)
+			assert.Contains(t, out, "[remote rejected] HEAD -> "+branch+" (Warden git policy: no git policy covers this path)", c.name)
+			h.AwaitAuditEntries(t, h.NodeNumberForPort(leaderPort), "refs/heads/"+branch, 1, func(e audit.LogEntry) bool {
+				return e.Type == "response" && e.Auth != nil && e.Auth.PolicyResults != nil &&
+					e.Auth.PolicyResults.GitDecision != nil && e.Auth.PolicyResults.GitDecision.RuleType == "no_git_policy"
+			})
+		}
+		mustGit(c.dir, "fetch", "--quiet", "origin")
+		assert.Equal(t, before, mustGit(c.dir, "ls-remote", "origin"), "%s: a refused push changed the repository", c.name)
+	}
+}
+
 // TestRealGit_GitPolicyNeedsAUser pushes under a rule that holds for a signed-in
 // user alone, from a git that sends the user's credential only when it is asked
 // for it. Git can be asked on a small push. On a large one it can't, so it prints
@@ -378,13 +412,12 @@ func TestRealGit_GitPolicyNeedsAUser(t *testing.T) {
 }
 `, h.GitMount, h.GitRepo),
 	}))
-	access := h.Role{Policies: []string{h.GitMount + "-access"}, CredSpec: "git-e2e-pat"}
 	t.Cleanup(func() {
-		h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, access)
+		h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, h.GitRole())
 		h.NSRequestBestEffort(leaderPort, "", "DELETE", "sys/policies/git/"+policy)
 	})
-	guarded := access
-	guarded.Policies = append([]string{policy}, access.Policies...)
+	guarded := h.GitRole()
+	guarded.Policies = append([]string{policy}, guarded.Policies...)
 	h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, guarded)
 
 	git, mustGit := gitClient(t)

@@ -1,7 +1,9 @@
 package core
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -329,6 +331,233 @@ func TestGWSCookbook(t *testing.T) {
 				User:      tc.user,
 			}, &logical.TokenEntry{PrincipalID: "assistant"}, false)
 			assert.Equal(t, tc.allow, res.Allowed)
+		})
+	}
+}
+
+// gitCookbook is the policies the Git guide publishes for a role that pushes. A
+// git policy answers for git push alone, so the capability policy beside it is
+// what keeps the role from moving a ref through the host's API: it grants the API
+// for reading, and a write only where the request names the branch.
+const (
+	gitCookbookGitHub = `
+path "github/gateway/acme/widgets.git/info/refs"        { capabilities = ["read"] }
+path "github/gateway/acme/widgets.git/git-upload-pack"  { capabilities = ["create"] }
+path "github/gateway/acme/widgets.git/git-receive-pack" { capabilities = ["create"] }
+path "github/gateway/repos/acme/widgets/*"              { capabilities = ["read", "list"] }
+`
+	gitCookbookGitLab = `
+path "gitlab/gateway/team/app.git/info/refs"        { capabilities = ["read"] }
+path "gitlab/gateway/team/app.git/git-upload-pack"  { capabilities = ["create"] }
+path "gitlab/gateway/team/app.git/git-receive-pack" { capabilities = ["create"] }
+path "gitlab/gateway/api/v4/projects/42/*"          { capabilities = ["read", "list"] }
+`
+	gitCookbookGitHubWrites = `
+path "github/gateway/repos/acme/widgets/git/refs" {
+  capabilities = ["create"]
+  condition    = "request.data.ref.startsWith('refs/heads/agent/')"
+}
+
+path "github/gateway/repos/acme/widgets/git/refs/heads/agent/*" {
+  capabilities = ["patch", "delete"]
+}
+
+path "github/gateway/repos/acme/widgets/contents/*" {
+  capabilities = ["read", "update", "delete"]
+  condition    = "request.operation == 'read' || request.data.branch.startsWith('agent/')"
+}
+`
+	gitCookbookGitLabWrites = `
+path "gitlab/gateway/api/v4/projects/42/repository/branches" {
+  capabilities = ["read", "create"]
+  condition    = "request.operation == 'read' || request.data.branch.startsWith('agent/')"
+}
+
+path "gitlab/gateway/api/v4/projects/42/repository/commits" {
+  capabilities = ["read", "create"]
+  condition    = "request.operation == 'read' || request.data.branch.startsWith('agent/')"
+}
+
+path "gitlab/gateway/api/v4/projects/42/repository/files/*" {
+  capabilities = ["read", "create", "update", "delete"]
+  condition    = "request.operation == 'read' || request.data.branch.startsWith('agent/')"
+}
+`
+)
+
+// apiRefWrites are the requests that move a ref through each host's API.
+var apiRefWrites = map[string][]string{
+	gitCookbookGitHub: {
+		"create github/gateway/repos/acme/widgets/git/refs",
+		"patch github/gateway/repos/acme/widgets/git/refs/heads/main",
+		"delete github/gateway/repos/acme/widgets/git/refs/heads/main",
+		"update github/gateway/repos/acme/widgets/contents/README.md",
+		"delete github/gateway/repos/acme/widgets/contents/README.md",
+		"create github/gateway/repos/acme/widgets/merges",
+		"update github/gateway/repos/acme/widgets/pulls/7/merge",
+		"update github/gateway/repos/acme/widgets/pulls/7/update-branch",
+		"create github/gateway/repos/acme/widgets/merge-upstream",
+		"create github/gateway/repos/acme/widgets/releases",
+		"patch github/gateway/repos/acme/widgets/releases/1",
+		"create github/gateway/repos/acme/widgets/branches/main/rename",
+		"create github/gateway/repos/acme/widgets/actions/workflows/1/dispatches",
+		"create github/gateway/graphql",
+	},
+	gitCookbookGitLab: {
+		"create gitlab/gateway/api/v4/projects/42/repository/branches",
+		"delete gitlab/gateway/api/v4/projects/42/repository/branches/main",
+		"delete gitlab/gateway/api/v4/projects/42/repository/merged_branches",
+		"create gitlab/gateway/api/v4/projects/42/repository/tags",
+		"delete gitlab/gateway/api/v4/projects/42/repository/tags/v1",
+		"create gitlab/gateway/api/v4/projects/42/repository/commits",
+		"create gitlab/gateway/api/v4/projects/42/repository/commits/abc/cherry_pick",
+		"create gitlab/gateway/api/v4/projects/42/repository/commits/abc/revert",
+		"create gitlab/gateway/api/v4/projects/42/repository/files/README.md",
+		"update gitlab/gateway/api/v4/projects/42/repository/files/README.md",
+		"delete gitlab/gateway/api/v4/projects/42/repository/files/README.md",
+		"update gitlab/gateway/api/v4/projects/42/repository/submodules/lib",
+		"update gitlab/gateway/api/v4/projects/42/merge_requests/7/merge",
+		"update gitlab/gateway/api/v4/projects/42/merge_requests/7/rebase",
+		"create gitlab/gateway/api/v4/projects/42/releases",
+		"create gitlab/gateway/api/graphql",
+	},
+}
+
+func TestGitCookbook_API(t *testing.T) {
+	ctx := testContext()
+	allows := func(t *testing.T, rules, request string, data map[string]any) bool {
+		t.Helper()
+		cbp, err := NewCBP(ctx, []*Policy{testParsePolicy(t, rules)})
+		require.NoError(t, err)
+		op, path, _ := strings.Cut(request, " ")
+		return cbp.AllowOperation(ctx, &logical.Request{Operation: logical.Operation(op), Path: path, Data: data}, nil, false).Allowed
+	}
+
+	// The role reads the API and uses git, and no API request moves a ref.
+	for rules, writes := range apiRefWrites {
+		for _, request := range writes {
+			assert.False(t, allows(t, rules, request, map[string]any{"branch": "agent/x"}), request)
+		}
+	}
+	for request, rules := range map[string]string{
+		"read github/gateway/acme/widgets.git/info/refs":            gitCookbookGitHub,
+		"create github/gateway/acme/widgets.git/git-upload-pack":    gitCookbookGitHub,
+		"read github/gateway/repos/acme/widgets/pulls/7":            gitCookbookGitHub,
+		"read gitlab/gateway/team/app.git/info/refs":                gitCookbookGitLab,
+		"create gitlab/gateway/team/app.git/git-upload-pack":        gitCookbookGitLab,
+		"read gitlab/gateway/api/v4/projects/42/merge_requests/7":   gitCookbookGitLab,
+		"read github/gateway/repos/acme/widgets/contents/README":    gitCookbookGitHub + gitCookbookGitHubWrites,
+		"read gitlab/gateway/api/v4/projects/42/repository/files/a": gitCookbookGitLab + gitCookbookGitLabWrites,
+	} {
+		assert.True(t, allows(t, rules, request, nil), request)
+	}
+
+	// With the stanzas for writes, a request that names a branch under agent/ is
+	// allowed. One that names another, or none, is not: the host would take the
+	// default branch.
+	for _, tc := range []struct{ rules, request, field, prefix string }{
+		{gitCookbookGitHub + gitCookbookGitHubWrites, "create github/gateway/repos/acme/widgets/git/refs", "ref", "refs/heads/"},
+		{gitCookbookGitHub + gitCookbookGitHubWrites, "update github/gateway/repos/acme/widgets/contents/README.md", "branch", ""},
+		{gitCookbookGitHub + gitCookbookGitHubWrites, "delete github/gateway/repos/acme/widgets/contents/README.md", "branch", ""},
+		{gitCookbookGitLab + gitCookbookGitLabWrites, "create gitlab/gateway/api/v4/projects/42/repository/branches", "branch", ""},
+		{gitCookbookGitLab + gitCookbookGitLabWrites, "create gitlab/gateway/api/v4/projects/42/repository/commits", "branch", ""},
+		{gitCookbookGitLab + gitCookbookGitLabWrites, "create gitlab/gateway/api/v4/projects/42/repository/files/a", "branch", ""},
+		{gitCookbookGitLab + gitCookbookGitLabWrites, "update gitlab/gateway/api/v4/projects/42/repository/files/a", "branch", ""},
+		{gitCookbookGitLab + gitCookbookGitLabWrites, "delete gitlab/gateway/api/v4/projects/42/repository/files/a", "branch", ""},
+	} {
+		assert.True(t, allows(t, tc.rules, tc.request, map[string]any{tc.field: tc.prefix + "agent/x"}), tc.request)
+		for _, value := range []any{"main", tc.prefix + "main", "", 1, []any{"agent/x"}} {
+			assert.False(t, allows(t, tc.rules, tc.request, map[string]any{tc.field: value}), "%s: %v", tc.request, value)
+		}
+		assert.False(t, allows(t, tc.rules, tc.request, nil), tc.request)
+	}
+	for request, want := range map[string]bool{
+		"patch github/gateway/repos/acme/widgets/git/refs/heads/agent/x":  true,
+		"delete github/gateway/repos/acme/widgets/git/refs/heads/agent/x": true,
+		"patch github/gateway/repos/acme/widgets/git/refs/heads/main":     false,
+		"delete github/gateway/repos/acme/widgets/git/refs/tags/v1":       false,
+		"update github/gateway/repos/acme/widgets/pulls/7/merge":          false,
+	} {
+		assert.Equal(t, want, allows(t, gitCookbookGitHub+gitCookbookGitHubWrites, request, nil), request)
+	}
+}
+
+// The git policies the guide publishes, each with pushes it takes and refuses.
+func TestGitCookbook_Push(t *testing.T) {
+	const github, gitlab = "github/gateway/acme/widgets.git/git-receive-pack", "gitlab/gateway/team/app.git/git-receive-pack"
+	const agents = `
+path "github/gateway/acme/*" {
+  branch "agent/*" {
+    allowed = ["create", "update"]
+  }
+}
+`
+	const floor = `
+path "github/gateway/*" {
+  branch "*"         { denied = ["delete"] }
+  branch "main"      { denied = ["update"] }
+  branch "release/*" { denied = ["create", "update"] }
+  tag    "*"         { denied = ["update", "delete"] }
+}
+`
+	const everything = `
+path "github/gateway/*" {
+  ref "*" { allowed = ["create", "update", "delete"] }
+  push_options { allowed = ["*"] }
+}
+`
+	const ownPrefix = `
+path "gitlab/gateway/team/*" {
+  branch "agent/*" {
+    allowed   = ["create", "update", "delete"]
+    condition = "ref.short.startsWith('agent/' + agent.principal + '/')"
+  }
+  push_options {
+    allowed = ["merge_request.create", "merge_request.title", "merge_request.draft"]
+  }
+}
+`
+	const releases = `
+path "github/gateway/acme/widgets.git/*" {
+  tag "v*" {
+    allowed = ["create"]
+  }
+}
+`
+	for name, tc := range map[string]struct {
+		path          string
+		policies      []string
+		takes, others []string // a push of one update or option each
+	}{
+		"agents push their branches": {github, []string{agents},
+			[]string{"create refs/heads/agent/x", "update refs/heads/agent/x"},
+			[]string{"delete refs/heads/agent/x", "update refs/heads/main", "create refs/tags/v1", "-o ci.skip"}},
+		"a floor under every other policy": {github, []string{floor, everything},
+			[]string{"create refs/heads/x", "update refs/heads/x", "create refs/tags/v1", "-o ci.skip"},
+			[]string{"delete refs/heads/x", "update refs/heads/main", "create refs/heads/release/1", "update refs/tags/v1", "delete refs/tags/v1"}},
+		"the floor alone allows nothing": {github, []string{floor}, nil, []string{"create refs/heads/x"}},
+		"releases": {github, []string{releases},
+			[]string{"create refs/tags/v1"},
+			[]string{"update refs/tags/v1", "delete refs/tags/v1", "create refs/tags/x", "create refs/heads/v1"}},
+		"each agent its own prefix": {gitlab, []string{ownPrefix},
+			[]string{"create refs/heads/agent/bot/x", "delete refs/heads/agent/bot/x", "-o merge_request.create"},
+			[]string{"create refs/heads/agent/other/x", "create refs/heads/agent/bot", "-o merge_request.merge_when_pipeline_succeeds", "-o ci.skip"}},
+		"everything": {github, []string{everything},
+			[]string{"create refs/heads/x", "delete refs/heads/main", "update refs/tags/v1", "create refs/notes/x", "-o anything=1"},
+			[]string{"-o ?unknown"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cbp, now := mustGitCBP(t, tc.policies...), time.Now()
+			decision := func(item string) string {
+				scope := cbp.gitScopeFor(tc.path, now)
+				return decideGit(&scope, gitPush(item), &logical.Request{}, tc.path, &logical.TokenEntry{PrincipalID: "bot"}, now, "").Decision
+			}
+			for _, item := range tc.takes {
+				assert.Equal(t, "allow", decision(item), item)
+			}
+			for _, item := range tc.others {
+				assert.Equal(t, "deny", decision(item), item)
+			}
 		})
 	}
 }

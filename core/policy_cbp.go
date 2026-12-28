@@ -851,15 +851,15 @@ func (a *CBP) allowOperation(ctx context.Context, req *logical.Request, te *logi
 }
 
 // judgeGitPush asks the git policies about q, a push that the rest of policy
-// allows, and turns ret into a refusal when they refuse it. They are asked once,
-// on the path without the role: a git policy can't be written for the other. The
-// answer is left on the push, so that a request that is not one pays nothing for
-// it.
+// allows, and turns ret into a refusal when they refuse it, or when none covers
+// its path. They are asked once, on the path without the role: a git policy can't
+// be written for the other. The answer is left on the push, so that a request that
+// is not one pays nothing for it.
 func (a *CBP) judgeGitPush(ret *CBPResults, q *question) {
 	push := q.req.GitPush
 	scope := a.gitScopeFor(q.path, q.now)
 	push.Decision = decideGit(&scope, push, q.req, q.path[len(q.nsPath):], q.te, q.now, q.nsPath)
-	if push.Decision == nil || push.Decision.Decision == "allow" {
+	if push.Decision.Decision == "allow" {
 		return
 	}
 	ret.Allowed, ret.RoleForm, ret.GrantingPolicies = false, false, nil

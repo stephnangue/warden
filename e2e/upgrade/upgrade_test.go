@@ -329,6 +329,57 @@ func gateway(t *testing.T, port int, p, role string, headers map[string]string) 
 	return h.DoRequest(t, "GET", fmt.Sprintf("%s/v1/%s/role/%s/gateway/%s", h.NodeURL(port), p, role, secretPath), headers, "")
 }
 
+const (
+	gitProvider  = "e2e-upgrade-git"
+	gitPusher    = "e2e-upgrade-git-pusher"
+	gitUncovered = "e2e-upgrade-git-uncovered"
+)
+
+// seedGitPolicy puts in storage a git policy as the release that first stored them
+// did, and builds the rest through the API: a github mount before the returned
+// host, and two roles that may call all of it. Only gitPusher has the git policy.
+func seedGitPolicy(t *testing.T, s *h.ClusterStorage, port int) *h.GitUpstream {
+	t.Helper()
+	host := h.StartGitUpstream(t)
+	t.Cleanup(host.Close)
+
+	const access, pushes, source = "e2e-upgrade-git-access", "e2e-upgrade-git-pushes", "e2e-upgrade-git"
+	for _, r := range []struct{ path, body string }{
+		{"sys/providers/" + gitProvider, `{"type":"github"}`},
+		{gitProvider + "/config", h.JSON(t, map[string]any{"github_url": host.URL, "tls_skip_verify": true, "auto_auth_path": agentMount})},
+		{"sys/cred/sources/" + source, h.JSON(t, map[string]any{"type": "github", "config": map[string]string{"github_url": host.URL, "tls_skip_verify": "true"}})},
+		{"sys/cred/specs/" + source, h.JSON(t, map[string]any{"type": "github_token", "source": source,
+			"config": map[string]string{"mint_method": "pat", "token": h.GitPAT}})},
+		{"sys/policies/cbp/" + access, h.JSON(t, map[string]string{"policy": policyStanza(gitProvider+"/gateway/*", "create")})},
+	} {
+		if strings.HasPrefix(r.path, "sys/") {
+			h.NSRequestBestEffort(port, "", "DELETE", r.path)
+			t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", r.path) })
+		}
+		h.MustNS(t, port, "", "POST", r.path, r.body)
+	}
+
+	s.PutJSON(t, "sys/policy/git/"+pushes, &core.PolicyEntry{Version: 2, DataVersion: 1, Type: core.PolicyTypeGit, Raw: fmt.Sprintf(
+		"path %q {\n  branch \"agent/*\" {\n    allowed = [\"create\"]\n  }\n  push_options {\n    allowed = [\"ci.*\"]\n    denied = [\"ci.skip\"]\n  }\n}\n",
+		gitProvider+"/gateway/*")})
+	t.Cleanup(func() { h.NSRequestBestEffort(port, "", "DELETE", "sys/policies/git/"+pushes) })
+	for role, policies := range map[string][]string{gitPusher: {access, pushes}, gitUncovered: {access}} {
+		h.GrantRole(t, port, agentMount, role, h.Role{Policies: policies, CredSpec: source}, nil)
+		t.Cleanup(func() { h.RevokeRoleBestEffort(port, agentMount, role) })
+	}
+	return host
+}
+
+// push creates branch under role, as git asks for it, with a push option.
+func push(t *testing.T, port int, role, branch string) (int, []byte) {
+	t.Helper()
+	pkt := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+	body := pkt(strings.Repeat("0", 40)+" "+strings.Repeat("1", 40)+" refs/heads/"+branch+"\x00 report-status push-options") +
+		"0000" + pkt("ci.variable=A=1") + "0000"
+	return h.DoRequest(t, "POST", fmt.Sprintf("%s/v1/%s/role/%s/gateway/%s.git/git-receive-pack", h.NodeURL(port), gitProvider, role, h.GitRepo),
+		map[string]string{"Authorization": "Bearer " + h.GetDefaultJWT(t), "Content-Type": "application/x-git-receive-pack-request"}, body)
+}
+
 // TestUpgrade_StoredStateAfterRestart seeds what an earlier release left
 // behind, restarts the whole cluster, and checks each piece:
 //
@@ -349,7 +400,9 @@ func gateway(t *testing.T, port int, p, role string, headers map[string]string) 
 //   - policies whose paths name a role: they grant and refuse on every URL, the
 //     log, the policy's read and warden policy check say what to write, writing
 //     them again as they are is refused, and written on <mount>/gateway they
-//     decide the same.
+//     decide the same;
+//   - a git policy: the pushes of the role that has it answer to it, and those
+//     of a role with none are refused.
 func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 	port := h.GetLeaderPort(t)
 	setupMounts(t, port)
@@ -407,8 +460,34 @@ func TestUpgrade_StoredStateAfterRestart(t *testing.T) {
 		p.seed(t, storage, port)
 	}
 
+	gitHost := seedGitPolicy(t, storage, port)
+
 	port, offset := restartCluster(t)
 	lines := h.NodeLogSince(t, h.NodeNumberForPort(port), offset)
+
+	t.Run("git policy written before pushes answered to one", func(t *testing.T) {
+		for _, tc := range []struct{ role, branch, refused string }{
+			{gitPusher, "agent/a", ""},
+			{gitPusher, "main", "Warden git policy: creation of branch main is not allowed"},
+			{gitUncovered, "agent/a", "Warden git policy: no git policy covers this path"},
+		} {
+			gitHost.Reset()
+			status, body := push(t, port, tc.role, tc.branch)
+			if status != 200 {
+				t.Errorf("%s pushes %s: status %d: %s", tc.role, tc.branch, status, body)
+			}
+			forwarded := len(gitHost.Requests())
+			if tc.refused == "" {
+				if forwarded != 1 {
+					t.Errorf("%s pushes %s: the host got %d requests, want 1: %s", tc.role, tc.branch, forwarded, body)
+				}
+				continue
+			}
+			if forwarded != 0 || !strings.Contains(string(body), "ng refs/heads/"+tc.branch+" "+tc.refused+"\n") {
+				t.Errorf("%s pushes %s: the host got %d requests, want none and a report with %q: %s", tc.role, tc.branch, forwarded, tc.refused, body)
+			}
+		}
+	})
 
 	t.Run("auth roles left in storage", func(t *testing.T) {
 		const warning = "auth/e2e-upgrade-jwt/: 2 auth roles are no longer used; recreate them as roles and groups"

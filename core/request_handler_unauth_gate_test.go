@@ -558,11 +558,23 @@ func TestGitPush_Enforced(t *testing.T) {
 		assert.Equal(t, "no_update", auth.GitDecision.RuleType)
 	})
 	t.Run("no git policy in scope", func(t *testing.T) {
+		for _, body := range []string{allowed, "0000"} {
+			e, b := gitPushEnv(t)
+			_, auth, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, body, "unruled"))
+			denied(t, b, auth, err, "no_git_policy", "no git policy covers this path")
+		}
+		// The rest of git goes on without one.
 		e, b := gitPushEnv(t)
-		_, auth, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, refused, "unruled"))
-		require.NoError(t, err)
-		assert.Equal(t, refused, b.body)
-		assert.Nil(t, auth.GitDecision)
+		for _, req := range []*logical.Request{
+			pushRequest("gateway/team/notes.git/git-upload-pack", "0032want", "unruled"),
+			gitRequest(http.MethodGet, "gateway/team/notes.git/info/refs?service=git-receive-pack", "", nil),
+		} {
+			req.Path, _, _ = strings.Cut(req.Path, "?")
+			req.HTTPRequest.SetBasicAuth("unruled", "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+			_, _, err := e.c.handleNonLoginRequest(e.ctx, req)
+			require.NoError(t, err, req.Path)
+		}
+		assert.Equal(t, 2, b.forwarded)
 	})
 	t.Run("a push that can't be read, with no git policy either", func(t *testing.T) {
 		for kind, body := range map[string]string{"malformed_push": "", "encoded_body": refused} {
@@ -685,7 +697,8 @@ func TestGitPush_Audited(t *testing.T) {
 		},
 		"no git policy in scope": {
 			body: gitPushBody("create refs/heads/agent/a"), role: "unruled",
-			push: `{"updates":[{"ref":"refs/heads/agent/a",` + created + `}],"signed":false}`,
+			decision: `{"decision":"deny","rule_type":"no_git_policy"}`,
+			push:     `{"updates":[{"ref":"refs/heads/agent/a",` + created + `,"decision":"deny"}],"signed":false}`,
 		},
 		"not one git sends": {
 			body: "s3cret", role: "pusher",

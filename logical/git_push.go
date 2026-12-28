@@ -57,8 +57,7 @@ type GitPushDescriptor struct {
 	ParseErr *GitPushParseError
 
 	// Decision is what the git policies answered, set each time policy judges the
-	// push. Nil for root, when the rest of policy refused the push, and when no git
-	// policy is in scope; but a push that could not be read is denied without one.
+	// push. Nil for root, and when the rest of policy refused the push.
 	Decision *GitDecision
 }
 
@@ -135,8 +134,8 @@ type GitDecision struct {
 
 	// PolicyName is the policy that decided. For an update or an option that no
 	// rule allows it is the first of the policies that could have. Empty when
-	// none could, for a head that could not be read, and for a push that moves
-	// nothing.
+	// none could, for a head that could not be read, for a push that moves
+	// nothing, and for a path that no git policy covers.
 	PolicyName string `json:"policy_name,omitempty"`
 
 	// MatchedRule is the rule that decided, as the policy writes it:
@@ -144,8 +143,8 @@ type GitDecision struct {
 	// matched.
 	MatchedRule string `json:"matched_rule,omitempty"`
 
-	// Ref and Action are the update that decided. Empty when a push option did,
-	// or the push has no update.
+	// Ref and Action are the update that decided. Empty when none did: a push
+	// option did, no git policy covers the path, or the push has no update.
 	Ref    string       `json:"ref,omitempty"`
 	Action GitRefAction `json:"action,omitempty"`
 
