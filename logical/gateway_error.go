@@ -47,6 +47,10 @@ type GatewayFailure struct {
 	Status int
 	// Err is the underlying error. Its text is what Warden would have sent.
 	Err error
+	// Authenticated is whether Warden had accepted the caller's credential when
+	// the request failed. It says nothing of what the caller may do: the failure
+	// can be that no role is granted to it.
+	Authenticated bool
 	// RequestID is Warden's id for the request, for the client to report.
 	RequestID string
 }
@@ -98,8 +102,9 @@ type GitPushRefusal interface {
 	error
 	// GitDenyDescription is why the push was refused.
 	GitDenyDescription() string
-	// GitRefDenyDescription is why update, the push's i-th, was refused by itself.
-	// "" when it was not: another update, or a push option, refused the push.
+	// GitRefDenyDescription is why update, the push's i-th, would be refused if it
+	// were pushed alone: for itself, or for a push option. "" when it would not
+	// be: another update refused the push.
 	GitRefDenyDescription(i int, update *GitRefUpdate) string
 }
 

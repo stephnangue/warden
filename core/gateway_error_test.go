@@ -369,6 +369,9 @@ func TestRenderGatewayFailure_RefusedPush(t *testing.T) {
 			"refs/heads/main Warden git policy: update of branch main is not allowed"), "permission denied"},
 		{"a git policy, an option", "pusher", gitPushBody(created, "-o ci.variable=TOKEN=s3cret") + pack, report(
 			"refs/heads/agent/a Warden git policy: push option ci.variable is not allowed"), "permission denied"},
+		{"a git policy, a ref and an option", "pusher", gitPushBody(created, "update refs/heads/main", "-o ci.skip") + pack, report(
+			"refs/heads/agent/a Warden git policy: push option ci.skip is not allowed",
+			"refs/heads/main Warden git policy: update of branch main is not allowed"), "permission denied"},
 		{"no grant", "cloner", gitPushBody(created) + pack, report("refs/heads/agent/a Warden: " + noGrant), "permission denied"},
 		{"no grant, the push before a large one", "cloner", "0000", empty, "permission denied"},
 		{"no grant on info/refs", "nothing", "", text(403, noGrant), "permission denied"},
@@ -455,6 +458,51 @@ func TestRenderGatewayFailure_RefusedPush(t *testing.T) {
 		left, err := io.ReadAll(body)
 		require.NoError(t, err)
 		assert.Equal(t, pack, string(left))
+	})
+	t.Run("a push with a token Warden doesn't know is not drained", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		b.native = nativeGitRefusals(t)
+		req := pushRequest(receive, gitPushBody(created)+pack, "")
+		req.HTTPRequest.Header.Set("X-Warden-Token", "unknown")
+		req.ClientToken = "unknown"
+		body := req.HTTPRequest.Body
+		resp, err := e.c.handleCancelableRequest(e.ctx, req)
+		assert.True(t, resp == nil || resp.StatusCode != http.StatusOK, "it reads as a push that was judged")
+		if err == nil {
+			require.NotNil(t, resp)
+			err = resp.Err
+		}
+		require.Error(t, err)
+		left, err := io.ReadAll(body)
+		require.NoError(t, err)
+		assert.Equal(t, pack, string(left))
+		assert.Zero(t, b.forwarded)
+	})
+	// git asks for a credential on the 401 of a push it can send again, one with a
+	// length, and could do nothing about the 401 of another.
+	t.Run("a push that needs a user", func(t *testing.T) {
+		for _, chunked := range []bool{false, true} {
+			e, b := gitPushEnv(t, func(b *gitPushBackend) { b.userAuthPath = "auth/user-jwt/" })
+			b.native = nativeGitRefusals(t)
+			req := pushRequest(receive, gitPushBody("create refs/heads/mine/ana")+pack, "")
+			req.HTTPRequest.Header.Set("X-Warden-Agent-Token", "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+			req.HTTPRequest.Header.Set("X-Warden-Role", "pusher")
+			if chunked {
+				req.HTTPRequest.ContentLength = -1
+			}
+			resp, err := e.c.handleCancelableRequest(e.ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Zero(t, b.forwarded)
+			if !chunked {
+				assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+				assert.Contains(t, resp.Headers.Get("WWW-Authenticate"), `Basic realm="warden"`)
+				continue
+			}
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Contains(t, string(resp.Body), "ng refs/heads/mine/ana Warden: ")
+			assert.Contains(t, string(resp.Body), "run it with -c http.proactiveAuth=basic\n")
+		}
 	})
 	t.Run("a push that can't be read keeps its 403", func(t *testing.T) {
 		e, b := gitPushEnv(t)

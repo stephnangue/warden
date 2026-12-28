@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -321,6 +322,61 @@ func TestRealGit_GitPolicy(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, status, answer)
 		assert.Equal(t, `Basic realm="warden"`, headers.Get("WWW-Authenticate"))
 	}
+}
+
+// TestRealGit_GitPolicyNeedsAUser pushes under a rule that holds for a signed-in
+// user alone, from a git that sends the user's credential only when it is asked
+// for it. Git can be asked on a small push. On a large one it can't, so it prints
+// how to push again.
+func TestRealGit_GitPolicyNeedsAUser(t *testing.T) {
+	ensureEnv(t)
+	realUpstream := realGitUpstream(t)
+
+	defer restoreEnv(t)
+	h.SetGitAgentPath(t, leaderPort, realUpstream, "auth/jwt/", h.GitUserAuthMount, "")
+	policy := h.GitMount + "-users-only"
+	h.MustNS(t, leaderPort, "", "POST", "sys/policies/git/"+policy, h.JSON(t, map[string]string{
+		"policy": fmt.Sprintf(`path "%s/gateway/%s.git/*" {
+  branch "mine/*" {
+    allowed   = ["create"]
+    condition = "user.present == true"
+  }
+}
+`, h.GitMount, h.GitRepo),
+	}))
+	access := h.Role{Policies: []string{h.GitMount + "-access"}, CredSpec: "git-e2e-pat"}
+	t.Cleanup(func() {
+		h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, access)
+		h.NSRequestBestEffort(leaderPort, "", "DELETE", "sys/policies/git/"+policy)
+	})
+	guarded := access
+	guarded.Policies = append([]string{policy}, access.Policies...)
+	h.WriteRoleInNS(t, leaderPort, "", h.GitAgentJWTRole, guarded)
+
+	git, mustGit := gitClient(t)
+	dir := filepath.Join(t.TempDir(), "clone")
+	asked := []string{"-c", "credential.helper=!f() { echo username=git; echo password=" + h.UserJWT(t) + "; }; f"}
+	mustGit(t.TempDir(), append(asked, "clone", "--quiet",
+		fmt.Sprintf("%s/v1/%s/role/%s/gateway/%s.git", h.NodeURL(leaderPort), h.GitMount, h.GitAgentJWTRole, h.GitRepo), dir)...)
+	push := func(branch string, args ...string) (string, error) {
+		return git(dir, slices.Concat(asked, args, []string{"push", "origin", "HEAD:refs/heads/mine/" + branch})...)
+	}
+
+	commitRandom(t, mustGit, dir, 10)
+	out, err := push("small")
+	require.NoError(t, err, out)
+
+	commitRandom(t, mustGit, dir, 4<<20)
+	out, err = push("large")
+	require.Error(t, err, out)
+	assert.Contains(t, out, "[remote rejected] HEAD -> mine/large (Warden: ")
+	assert.Contains(t, out, "run it with -c http.proactiveAuth=basic)")
+
+	out, err = push("large", "-c", "http.proactiveAuth=basic") // from git 2.46 on
+	require.NoError(t, err, out)
+	refs := mustGit(dir, append(asked, "ls-remote", "origin")...)
+	assert.Contains(t, refs, "refs/heads/mine/small")
+	assert.Contains(t, refs, mustGit(dir, "rev-parse", "HEAD")+"\trefs/heads/mine/large")
 }
 
 // gitClient returns a git that runs as the JWT agent and gives its output, and

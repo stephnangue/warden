@@ -1477,6 +1477,7 @@ func TestProviders_GitPushesAreJudged(t *testing.T) {
 		refused.GitPush = &wardenlogical.GitPushDescriptor{}
 		resp := renderer.RenderGatewayError(refused, &wardenlogical.GatewayFailure{
 			Class: wardenlogical.GatewayFailureDenied, Status: http.StatusForbidden, Err: sdklogical.ErrPermissionDenied,
+			Authenticated: true,
 		})
 		if assert.NotNil(t, resp, "%s: a refused push is not answered as git reads it", typ) {
 			assert.Equal(t, http.StatusOK, resp.StatusCode, typ)

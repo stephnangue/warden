@@ -48,10 +48,8 @@ func (e *ErrGitPolicyDenied) GitDenyDescription() string {
 	switch d.RuleType {
 	case gitRuleTypeDeniedRef, gitRuleTypeRefNotAllowed, gitRuleTypeCondition, gitRuleTypeConditionError:
 		return describeRefDenial(d.RuleType, d.Ref, d.Action)
-	case gitRuleTypeDeniedPushOption, gitRuleTypePushOptionNotAllowed:
-		return "push option " + d.PushOption + " is not allowed"
-	case gitRuleTypePushOptionUnknown:
-		return "push option " + d.PushOption + " is not one this host is known to take"
+	case gitRuleTypeDeniedPushOption, gitRuleTypePushOptionNotAllowed, gitRuleTypePushOptionUnknown:
+		return describeOptionDenial(d.RuleType, d.PushOption)
 	case logical.GitPushParseKindMalformed:
 		return "the push is not one that git sends"
 	case logical.GitPushParseKindTooLarge:
@@ -65,12 +63,24 @@ func (e *ErrGitPolicyDenied) GitDenyDescription() string {
 // GitRefDenyDescription implements logical.GitPushRefusal.
 func (e *ErrGitPolicyDenied) GitRefDenyDescription(i int, update *logical.GitRefUpdate) string {
 	if i >= len(e.Decision.Updates) || e.Decision.Updates[i].Decision != "deny" {
+		if o := e.Decision.RefusedOption; o.Name != "" {
+			return describeOptionDenial(o.RuleType, o.Name)
+		}
 		return ""
 	}
 	return describeRefDenial(e.Decision.Updates[i].RuleType, update.Ref, update.Action)
 }
 
 var _ logical.GitPushRefusal = (*ErrGitPolicyDenied)(nil)
+
+// describeOptionDenial says that the push option of that name was refused, and
+// why when ruleType is that of an option the host would not recognise.
+func describeOptionDenial(ruleType, name string) string {
+	if ruleType == gitRuleTypePushOptionUnknown {
+		return "push option " + name + " is not one this host is known to take"
+	}
+	return "push option " + name + " is not allowed"
+}
 
 // describeRefDenial says that action on ref was refused, and why when ruleType is
 // that of a condition.
@@ -198,8 +208,14 @@ func decideGit(scope *gitScope, push *logical.GitPushDescriptor, req *logical.Re
 			deciding, decidingUpdate = v, i
 		}
 	}
+	var refusedOption gitVerdict
 	for i := range push.Options {
-		if v := j.option(&push.Options[i]); v.rank() > deciding.rank() {
+		v := j.option(&push.Options[i])
+		if v.rank() > refusedOption.rank() {
+			refusedOption = v
+			d.RefusedOption = logical.GitOptionRefusal{Name: cutName(stripCTL(push.Options[i].Name)), RuleType: v.RuleType}
+		}
+		if v.rank() > deciding.rank() {
 			deciding, decidingUpdate = v, -1
 			d.PushOption = push.Options[i].Name
 		}
