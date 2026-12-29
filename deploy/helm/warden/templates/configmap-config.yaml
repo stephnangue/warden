@@ -50,10 +50,24 @@ data:
 
     listener "tcp" {
       address                 = "0.0.0.0:8400"
+    {{- if .Values.tls.disable }}
+      tls_disable             = true
+    {{- else }}
       tls_cert_file           = "/certs/{{ .Values.tls.certKey }}"
       tls_key_file            = "/certs/{{ .Values.tls.keyKey }}"
       tls_client_ca_file      = "/certs/{{ .Values.tls.caKey }}"
       tls_require_client_cert = {{ .Values.tls.requireClientCert }}
+    {{- end }}
+    {{- $listener := .Values.listener | default dict }}
+    {{- with $listener.trustedProxies }}
+      trusted_proxies         = {{ toJson . }}
+    {{- end }}
+    {{- with $listener.trustedProxyClientCertHeader }}
+      trusted_proxy_client_cert_header = {{ . | quote }}
+    {{- end }}
+    {{- with $listener.trustedProxyClientCertFormat }}
+      trusted_proxy_client_cert_format = {{ . | quote }}
+    {{- end }}
     }
 
   {{- if .Values.audit.enabled }}

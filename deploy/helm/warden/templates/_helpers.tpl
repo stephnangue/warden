@@ -199,6 +199,14 @@ producing manifests that crash-loop at pod startup.
 */}}
 {{- define "warden.preflight" -}}
 {{- $cmEnabled := .Values.tls.certManager.enabled -}}
+{{- if .Values.tls.disable -}}
+{{- if or $cmEnabled .Values.tls.existingSecret -}}
+{{- fail "tls.disable=true renders no TLS listener: unset tls.existingSecret and tls.certManager.enabled" -}}
+{{- end -}}
+{{- if .Values.tls.requireClientCert -}}
+{{- fail "tls.requireClientCert=true needs a TLS listener, and tls.disable=true renders none: unset one of them" -}}
+{{- end -}}
+{{- else -}}
 {{- if and $cmEnabled .Values.tls.existingSecret -}}
 {{- fail "tls.existingSecret and tls.certManager.enabled are mutually exclusive — pick one" -}}
 {{- end -}}
@@ -209,6 +217,7 @@ producing manifests that crash-loop at pod startup.
 {{- else -}}
 {{- if not .Values.tls.existingSecret -}}
 {{- fail "tls.existingSecret is required (or set tls.certManager.enabled=true): create a kubernetes.io/tls Secret and pass --set tls.existingSecret=<name>" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $storageType := include "warden.storageType" . -}}
@@ -387,9 +396,28 @@ Preflight enforces that exactly one branch is reachable.
 {{- end -}}
 
 {{- define "warden.apiAddrTemplate" -}}
-https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8400
+{{ include "warden.listenerScheme" . }}://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8400
 {{- end -}}
 
+{{/*
+The cluster port is always mTLS (listener/cluster/listener.go), whatever the
+API listener does with tls.disable, and the server rejects any other scheme
+for cluster_addr (config/config.go). Its scheme is https unconditionally.
+*/}}
 {{- define "warden.clusterAddrTemplate" -}}
 https://{{`{{ env "POD_NAME" }}`}}.{{ include "warden.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:8401
+{{- end -}}
+
+{{/*
+warden.listenerScheme is https while the listener runs TLS, http when tls.disable.
+*/}}
+{{- define "warden.listenerScheme" -}}
+{{- if .Values.tls.disable -}}http{{- else -}}https{{- end -}}
+{{- end -}}
+
+{{/*
+warden.probeScheme is HTTPS while the listener runs TLS, HTTP when tls.disable.
+*/}}
+{{- define "warden.probeScheme" -}}
+{{- if .Values.tls.disable -}}HTTP{{- else -}}HTTPS{{- end -}}
 {{- end -}}

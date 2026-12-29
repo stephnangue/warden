@@ -16,7 +16,7 @@ Ready, reach it, come in through an auth mount the block declares, and
 check what it applied:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "warden.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }} &
-  export WARDEN_ADDR=https://127.0.0.1:{{ .Values.service.port }} WARDEN_CACERT=<the TLS Secret's ca.crt>
+  export WARDEN_ADDR={{ include "warden.listenerScheme" . }}://127.0.0.1:{{ .Values.service.port }}{{ if not .Values.tls.disable }} WARDEN_CACERT=<the TLS Secret's ca.crt>{{ end }}
 {{- if .Values.tls.certManager.enabled }}
   # cert-manager's certificate names the Service, not 127.0.0.1:
   export WARDEN_TLS_SERVER_NAME={{ include "warden.fullname" . }}
@@ -27,6 +27,10 @@ check what it applied:
 
   # Through a cert mount, a client certificate it trusts, under a role
   # a group grants it:
+{{- if .Values.tls.disable }}
+  # (set WARDEN_ADDR to the proxy's address first: this listener takes no
+  # certificate from a client, only from a proxy that forwards it)
+{{- end }}
   export WARDEN_CLIENT_CERT=<cert file> WARDEN_CLIENT_KEY=<key file>
   export WARDEN_ROLE=<the role>
 
@@ -45,7 +49,7 @@ Service. Initialize the cluster manually:
 
   kubectl -n {{ .Release.Namespace }} port-forward pod/{{ include "warden.fullname" . }}-0 8400:8400 &
 
-  curl -k -X POST https://127.0.0.1:8400/v1/sys/init \
+  curl {{ if not .Values.tls.disable }}-k {{ end }}-X POST {{ include "warden.listenerScheme" . }}://127.0.0.1:8400/v1/sys/init \
     -H 'Content-Type: application/json' \
     -d '{"secret_shares": 1, "secret_threshold": 1}'
 
