@@ -28,6 +28,11 @@ const (
 	// gitRuleTypeNoUpdate allows a push that moves nothing, which git sends
 	// before a large one.
 	gitRuleTypeNoUpdate = "no_update"
+	// gitRuleTypeNoGitPolicy refuses a push to a path that no git policy covers,
+	// the one with no update included. It names no policy and no rule: there is
+	// none. A policy that covers the path and does not allow the push is
+	// gitRuleTypeRefNotAllowed, even when all it does is deny.
+	gitRuleTypeNoGitPolicy = "no_git_policy"
 )
 
 // ErrGitPolicyDenied is a push that git policies refused, or that could not be
@@ -50,6 +55,9 @@ func (e *ErrGitPolicyDenied) GitDenyDescription() string {
 		return describeRefDenial(d.RuleType, d.Ref, d.Action)
 	case gitRuleTypeDeniedPushOption, gitRuleTypePushOptionNotAllowed, gitRuleTypePushOptionUnknown:
 		return describeOptionDenial(d.RuleType, d.PushOption)
+	case gitRuleTypeNoGitPolicy:
+		// Not about the ref: another branch would be refused too.
+		return "no git policy covers this path"
 	case logical.GitPushParseKindMalformed:
 		return "the push is not one that git sends"
 	case logical.GitPushParseKindTooLarge:
@@ -67,6 +75,9 @@ func (e *ErrGitPolicyDenied) GitRefDenyDescription(i int, update *logical.GitRef
 			return describeOptionDenial(o.RuleType, o.Name)
 		}
 		return ""
+	}
+	if e.Decision.RuleType == gitRuleTypeNoGitPolicy {
+		return e.GitDenyDescription()
 	}
 	return describeRefDenial(e.Decision.Updates[i].RuleType, update.Ref, update.Action)
 }
@@ -180,8 +191,8 @@ func (r *gitRules) allows() bool {
 }
 
 // decideGit judges a push on the git policies in scope: every update must be
-// allowed, and every push option, or the push is refused whole. nil means that
-// no git policy is in scope and the push could be read.
+// allowed, and every push option, or the push is refused whole. With none in
+// scope it is refused too.
 //
 // path is what request.path reads in a condition, and now what now reads: one
 // instant for the whole push.
@@ -189,18 +200,22 @@ func decideGit(scope *gitScope, push *logical.GitPushDescriptor, req *logical.Re
 	if push.ParseErr != nil {
 		return &logical.GitDecision{Decision: "deny", RuleType: push.ParseErr.Kind}
 	}
-	if scope.empty() {
-		return nil
-	}
 
-	j := gitJudge{scope: scope, push: push, req: req, path: path, te: te, now: now, nsPath: nsPath}
 	d := &logical.GitDecision{Decision: "allow", RuleType: gitRuleTypeNoUpdate}
-
-	var deciding gitVerdict
-	decidingUpdate := -1
 	if len(push.Updates) > 0 {
 		d.Updates = make([]logical.GitRefDecision, len(push.Updates))
 	}
+	if scope.empty() {
+		d.Decision, d.RuleType = "deny", gitRuleTypeNoGitPolicy
+		for i := range d.Updates {
+			d.Updates[i] = logical.GitRefDecision{Decision: d.Decision, RuleType: d.RuleType}
+		}
+		return d
+	}
+
+	j := gitJudge{scope: scope, push: push, req: req, path: path, te: te, now: now, nsPath: nsPath}
+	var deciding gitVerdict
+	decidingUpdate := -1
 	for i := range push.Updates {
 		v := j.update(&push.Updates[i])
 		d.Updates[i] = v.GitRefDecision

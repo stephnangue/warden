@@ -110,8 +110,11 @@ gh api --paginate "$WARDEN_ADDR/v1/github/role/repo-reader/gateway/user/repos" \
   or a full body with `--input file.json`.
 - **Scope**: only `gh api` routes through Warden — it reaches any `api.github.com`
   REST endpoint, matching curl's reach. High-level subcommands (`gh repo`,
-  `gh issue`, `gh pr`) do not work through Warden, and GraphQL (`gh api graphql`)
-  is not proxied.
+  `gh issue`, `gh pr`) do not work through Warden, and neither does the
+  `gh api graphql` shorthand, which calls GitHub directly.
+- **GraphQL**: on a github.com mount, `POST` the query to
+  `$WARDEN_ADDR<gateway-url>graphql` with the same header, if your role allows
+  that path.
 
 ### SDK (Octokit JS / PyGithub)
 
@@ -184,6 +187,25 @@ git -c http.extraheader="X-Warden-Provider: <mount>" \
 
 `http.extraheader` persists into `.git/config` at clone time, so both
 headers carry through to follow-up operations automatically.
+
+### Push
+
+Your role decides which branches and tags you may create, update or delete.
+One ref or push option that it doesn't allow refuses the whole push, and
+nothing changes. Git prints the reason for each ref:
+
+```console
+ ! [remote rejected] main -> main (Warden git policy: update of branch main is not allowed)
+```
+
+- *"creation / update / deletion of … is not allowed"*: push to a branch name
+  your role allows, then open a pull request. The role's `description` may
+  give the names; if not, ask the operator. Forcing doesn't help.
+- *"not applied because …"*: this ref is allowed, and the reason is that of
+  another one. Push it alone.
+- *"push option … is not allowed"*: push again without that `-o`.
+- *"no git policy covers this path"*: your role can't push to this repository.
+  No other branch will work: ask the operator.
 
 ### Quirks
 

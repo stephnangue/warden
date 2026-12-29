@@ -372,6 +372,10 @@ func TestRenderGatewayFailure_RefusedPush(t *testing.T) {
 		{"a git policy, a ref and an option", "pusher", gitPushBody(created, "update refs/heads/main", "-o ci.skip") + pack, report(
 			"refs/heads/agent/a Warden git policy: push option ci.skip is not allowed",
 			"refs/heads/main Warden git policy: update of branch main is not allowed"), "permission denied"},
+		{"no git policy", "unruled", gitPushBody(created, "create refs/tags/v1") + pack, report(
+			"refs/heads/agent/a Warden git policy: no git policy covers this path",
+			"refs/tags/v1 Warden git policy: no git policy covers this path"), "permission denied"},
+		{"no git policy, the push before a large one", "unruled", "0000", empty, "permission denied"},
 		{"no grant", "cloner", gitPushBody(created) + pack, report("refs/heads/agent/a Warden: " + noGrant), "permission denied"},
 		{"no grant, the push before a large one", "cloner", "0000", empty, "permission denied"},
 		{"no grant on info/refs", "nothing", "", text(403, noGrant), "permission denied"},

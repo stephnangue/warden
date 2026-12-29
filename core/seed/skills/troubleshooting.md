@@ -49,6 +49,17 @@ role's policy decides. Branch on the status:
 | **409** *"namespace … is being created or deleted"* | the namespace isn't ready, or is going away | a few times with backoff; if it lasts, ask the operator |
 | **5xx** | Warden or the upstream failed; the body often carries the upstream's text verbatim | bounded retry with backoff on transient upstream errors; a genuine Warden 500 is a bug to report |
 
+**`git push`:** a refused push never changes the repository. Read what git
+prints, not its last line:
+
+| git prints | Meaning | Retry? |
+|---|---|---|
+| `[remote rejected] … (Warden git policy: …)` | the role doesn't allow that branch, tag or push option | only with a change: a branch name the role allows, or without the option. *"no git policy covers this path"* means the role can't push there at all: ask the operator |
+| `[remote rejected] … (Warden: …)` or `remote: Warden: …` | the role can't push, you don't hold it, or your JWT expired | see the **401** and **403** rows above |
+| `[remote rejected] … run it with -c http.proactiveAuth=basic)` | the push needs a signed-in user, and git can't ask for one on a push this large | yes, with `git -c http.proactiveAuth=basic push …`, so that git asks first |
+| `HTTP 400` or `HTTP 405`, or *"a git push is served at &lt;repo&gt;.git/git-receive-pack only"* | the remote's URL has no `.git` at its end, or has it in another letter case | yes, with the remote's URL ending in `.git` |
+| `HTTP 403` and no reason | the push was refused and the reason couldn't be sent: it is larger or slower than the mount allows, or has thousands of refs | once, with fewer commits or refs; then ask the operator |
+
 **Policy-filtered `tools/list`:** an MCP gateway lists only the tools the
 role allows. Fewer tools than you expected is not an error — it *is* the
 role's grant. If the tool you need isn't listed, that role can't call it.
