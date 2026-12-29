@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
@@ -1368,7 +1369,7 @@ func TestErrMCPPolicyDenied_UnwrapsToPermissionDenied(t *testing.T) {
 // Helper unit tests
 // =============================================================================
 
-func TestMatchMCPGlob(t *testing.T) {
+func TestMatchGlob(t *testing.T) {
 	cases := []struct {
 		value, pattern string
 		want           bool
@@ -1383,7 +1384,7 @@ func TestMatchMCPGlob(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.pattern+"_vs_"+c.value, func(t *testing.T) {
-			assert.Equal(t, c.want, matchMCPGlob(c.value, c.pattern))
+			assert.Equal(t, c.want, matchGlob(c.value, c.pattern))
 		})
 	}
 }
@@ -2082,5 +2083,313 @@ func TestMCPEval_ResourcesSubscribe_DoesNotDriveListFiltering(t *testing.T) {
 	assert.Equal(t, mcpMethodResourcesRead, mcpListMethodToCall["resources/list"])
 	for _, call := range mcpListMethodToCall {
 		assert.NotEqual(t, mcpMethodResourcesSubscribe, call)
+	}
+}
+
+const testGitPath = "github/gateway/acme/app.git/git-receive-pack"
+
+// gitPush is a push of the given updates ("create refs/heads/main") and options
+// ("-o ci.skip", "-o ci.variable=A=1"). An option that starts with "?" is one its
+// host would not recognise.
+func gitPush(items ...string) *logical.GitPushDescriptor {
+	push := &logical.GitPushDescriptor{}
+	for _, item := range items {
+		verb, rest, _ := strings.Cut(item, " ")
+		if verb == "-o" {
+			name, value, _ := strings.Cut(rest, "=")
+			known := !strings.HasPrefix(name, "?")
+			push.Options = append(push.Options, logical.GitPushOption{Name: strings.TrimPrefix(name, "?"), Value: value, Known: known})
+			continue
+		}
+		push.Updates = append(push.Updates, logical.GitRefUpdate{Ref: rest, Action: logical.GitRefAction(verb)})
+	}
+	return push
+}
+
+// judgeGitPush puts push to the given git documents, named p0, p1 and so on.
+func judgeGitPush(t testing.TB, push *logical.GitPushDescriptor, documents ...string) *logical.GitDecision {
+	t.Helper()
+	now := time.Now()
+	scope := mustGitCBP(t, documents...).gitScopeFor(testGitPath, now)
+	return decideGit(&scope, push, &logical.Request{}, testGitPath, nil, now, "")
+}
+
+// What a git policy answers to one update.
+func TestGitEval_Update(t *testing.T) {
+	const all = `["create", "update", "delete"]`
+	const agents = `branch "agent/*" { allowed = ["create", "update"] }`
+	for name, tc := range map[string]struct {
+		rules, update  string
+		ruleType, rule string
+	}{
+		"allowed":            {agents, "create refs/heads/agent/x", "allowed_ref", `branch "agent/*"`},
+		"second action":      {agents, "update refs/heads/agent/x", "allowed_ref", `branch "agent/*"`},
+		"action not listed":  {agents, "delete refs/heads/agent/x", "ref_not_allowed", ""},
+		"unknown action":     {`ref "*" { allowed = ` + all + ` }`, "move refs/heads/agent/x", "ref_not_allowed", ""},
+		"another ref":        {agents, "create refs/heads/main", "ref_not_allowed", ""},
+		"the prefix alone":   {agents, "create refs/heads/agent/", "allowed_ref", `branch "agent/*"`},
+		"short of prefix":    {agents, "create refs/heads/agent", "ref_not_allowed", ""},
+		"case":               {agents, "create refs/heads/Agent/x", "ref_not_allowed", ""},
+		"tag of that name":   {agents, "create refs/tags/agent/x", "ref_not_allowed", ""},
+		"exact":              {`branch "main" { allowed = ["update"] }`, "update refs/heads/main", "allowed_ref", `branch "main"`},
+		"exact, longer name": {`branch "main" { allowed = ["update"] }`, "update refs/heads/main2", "ref_not_allowed", ""},
+		"tag":                {`tag "v*" { allowed = ["create"] }`, "create refs/tags/v1", "allowed_ref", `tag "v*"`},
+		"tag made immutable": {`tag "v*" { allowed = ["create"] }`, "update refs/tags/v1", "ref_not_allowed", ""},
+		"ref, long form":     {`ref "refs/heads/main" { allowed = ["update"] }`, "update refs/heads/main", "allowed_ref", `ref "refs/heads/main"`},
+		"ref of no kind":     {`ref "refs/notes/*" { allowed = ["create"] }`, "create refs/notes/x", "allowed_ref", `ref "refs/notes/*"`},
+		"every branch":       {`branch "*" { allowed = ["create"] }`, "create refs/notes/x", "ref_not_allowed", ""},
+		"every ref":          {`ref "*" { allowed = ["create"] }`, "create refs/notes/x", "allowed_ref", `ref "*"`},
+
+		"denied":                     {`branch "main" { denied = ` + all + ` }`, "update refs/heads/main", "denied_ref", `branch "main"`},
+		"denied over a narrow allow": {"branch \"*\" {\ndenied = [\"update\"]\n}\nbranch \"main\" {\nallowed = [\"update\"]\n}", "update refs/heads/main", "denied_ref", `branch "*"`},
+		"denied over a broad allow":  {"ref \"*\" {\nallowed = " + all + "\n}\nbranch \"main\" {\ndenied = [\"update\"]\n}", "update refs/heads/main", "denied_ref", `branch "main"`},
+		"denied, with its case":      {`branch "Main" { denied = ` + all + ` }`, "update refs/heads/Main", "denied_ref", `branch "Main"`},
+		"denied in another case":     {"ref \"*\" {\nallowed = " + all + "\n}\nbranch \"Main\" {\ndenied = [\"update\"]\n}", "update refs/heads/main", "allowed_ref", `ref "*"`},
+		"another action denied":      {"ref \"*\" {\nallowed = " + all + "\n}\nbranch \"main\" {\ndenied = [\"delete\"]\n}", "update refs/heads/main", "allowed_ref", `ref "*"`},
+		"both lists, allowed":        {"tag \"v*\" {\nallowed = [\"create\"]\ndenied = [\"delete\"]\n}", "create refs/tags/v1", "allowed_ref", `tag "v*"`},
+		"both lists, denied":         {"tag \"v*\" {\nallowed = [\"create\"]\ndenied = [\"delete\"]\n}", "delete refs/tags/v1", "denied_ref", `tag "v*"`},
+		"both lists, neither":        {"tag \"v*\" {\nallowed = [\"create\"]\ndenied = [\"delete\"]\n}", "update refs/tags/v1", "ref_not_allowed", ""},
+		"a narrow rule narrows not":  {"branch \"agent/*\" {\nallowed = [\"create\"]\n}\nbranch \"agent/release-*\" {\nallowed = [\"update\"]\n}", "create refs/heads/agent/release-1", "allowed_ref", `branch "agent/*"`},
+		"a broad rule allows too":    {"branch \"agent/*\" {\nallowed = [\"create\"]\n}\nbranch \"*\" {\nallowed = [\"update\"]\n}", "update refs/heads/agent/x", "allowed_ref", `branch "*"`},
+		"no rule at all":             {"", "create refs/heads/x", "ref_not_allowed", ""},
+		"options alone":              {"push_options {\nallowed = [\"*\"]\n}", "create refs/heads/x", "ref_not_allowed", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := judgeGitPush(t, gitPush(tc.update), testGitStanza(tc.rules))
+			require.NotNil(t, d)
+			decision := "deny"
+			if tc.ruleType == "allowed_ref" {
+				decision = "allow"
+			}
+			verb, ref, _ := strings.Cut(tc.update, " ")
+			assert.Equal(t, &logical.GitDecision{
+				Decision: decision, RuleType: tc.ruleType, PolicyName: "p0", MatchedRule: tc.rule,
+				Ref: ref, Action: logical.GitRefAction(verb), Updates: d.Updates,
+			}, d)
+			require.Len(t, d.Updates, 1)
+			perRef := logical.GitRefDecision{Decision: decision, RuleType: tc.ruleType, MatchedRule: tc.rule}
+			if tc.rule != "" {
+				perRef.PolicyName = "p0"
+			}
+			assert.Equal(t, perRef, d.Updates[0])
+		})
+	}
+}
+
+// A push is allowed whole or refused whole, by all the git policies in scope
+// together, and the decision names the refusal that says the most.
+func TestGitEval_Push(t *testing.T) {
+	const (
+		branches = "branch \"*\" {\nallowed = [\"create\", \"update\"]\n}"
+		tags     = "tag \"*\" {\nallowed = [\"create\"]\n}"
+		floor    = "path \"*\" {\nbranch \"main\" {\ndenied = [\"create\", \"update\", \"delete\"]\n}\npush_options {\ndenied = [\"merge_request.*\"]\n}\n}"
+		anything = "path \"github/gateway/*\" {\nref \"*\" {\nallowed = [\"create\", \"update\", \"delete\"]\n}\npush_options {\nallowed = [\"*\"]\n}\n}"
+	)
+	answers := func(d *logical.GitDecision) (out []string) {
+		for _, u := range d.Updates {
+			out = append(out, strings.TrimSpace(u.RuleType+" "+u.PolicyName))
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		documents []string
+		push      []string
+		want      logical.GitDecision
+		updates   []string
+	}{
+		"nothing to judge": {
+			[]string{testGitStanza(branches)}, nil,
+			logical.GitDecision{Decision: "allow", RuleType: "no_update"}, nil,
+		},
+		"nothing to judge, only a deny in scope": {
+			[]string{floor}, nil,
+			logical.GitDecision{Decision: "allow", RuleType: "no_update"}, nil,
+		},
+		"two policies allow one each": {
+			[]string{testGitStanza(branches), testGitStanza(tags)},
+			[]string{"create refs/heads/x", "create refs/tags/v1"},
+			logical.GitDecision{Decision: "allow", RuleType: "allowed_ref", PolicyName: "p0", MatchedRule: `branch "*"`, Ref: "refs/heads/x", Action: "create"},
+			[]string{"allowed_ref p0", "allowed_ref p1"},
+		},
+		"one refused refuses all": {
+			[]string{testGitStanza(branches), testGitStanza(tags)},
+			[]string{"create refs/heads/x", "delete refs/tags/v1", "create refs/tags/v2"},
+			logical.GitDecision{Decision: "deny", RuleType: "ref_not_allowed", PolicyName: "p0", Ref: "refs/tags/v1", Action: "delete"},
+			[]string{"allowed_ref p0", "ref_not_allowed", "allowed_ref p1"},
+		},
+		"a deny is named before a missing allow": {
+			[]string{floor, anything, testGitStanza(tags)},
+			[]string{"create refs/heads/x", "update refs/heads/main"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_ref", PolicyName: "p0", MatchedRule: `branch "main"`, Ref: "refs/heads/main", Action: "update"},
+			[]string{"ref_not_allowed", "denied_ref p0"},
+		},
+		"of two alike, the first": {
+			[]string{testGitStanza(tags)},
+			[]string{"create refs/heads/x", "create refs/heads/y"},
+			logical.GitDecision{Decision: "deny", RuleType: "ref_not_allowed", PolicyName: "p0", Ref: "refs/heads/x", Action: "create"},
+			[]string{"ref_not_allowed", "ref_not_allowed"},
+		},
+		"a floor under a policy that allows everything": {
+			[]string{anything, floor},
+			[]string{"create refs/heads/x", "delete refs/heads/main"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_ref", PolicyName: "p1", MatchedRule: `branch "main"`, Ref: "refs/heads/main", Action: "delete"},
+			[]string{"allowed_ref p0", "denied_ref p1"},
+		},
+		"a floor alone allows nothing, and names no policy": {
+			[]string{floor},
+			[]string{"create refs/heads/x"},
+			logical.GitDecision{Decision: "deny", RuleType: "ref_not_allowed", Ref: "refs/heads/x", Action: "create"},
+			[]string{"ref_not_allowed"},
+		},
+		"a broader allow adds nothing": {
+			[]string{anything, testGitStanza(tags)},
+			[]string{"create refs/heads/x"},
+			logical.GitDecision{Decision: "deny", RuleType: "ref_not_allowed", PolicyName: "p1", Ref: "refs/heads/x", Action: "create"},
+			[]string{"ref_not_allowed"},
+		},
+
+		"an allowed option": {
+			[]string{anything, floor},
+			[]string{"create refs/heads/x", "-o ci.skip"},
+			logical.GitDecision{Decision: "allow", RuleType: "allowed_ref", PolicyName: "p0", MatchedRule: `ref "*"`, Ref: "refs/heads/x", Action: "create"},
+			[]string{"allowed_ref p0"},
+		},
+		"an option denied by a broader path": {
+			[]string{anything, floor},
+			[]string{"create refs/heads/x", "-o ci.skip", "-o merge_request.target=main"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_push_option", PolicyName: "p1", MatchedRule: "merge_request.*", PushOption: "merge_request.target"},
+			[]string{"allowed_ref p0"},
+		},
+		"an option no rule allows": {
+			[]string{testGitStanza(branches)},
+			[]string{"create refs/heads/x", "-o ci.variable=TOKEN=s3cret"},
+			logical.GitDecision{Decision: "deny", RuleType: "push_option_not_allowed", PolicyName: "p0", PushOption: "ci.variable"},
+			[]string{"allowed_ref p0"},
+		},
+		"an option its host doesn't know": {
+			[]string{anything},
+			[]string{"create refs/heads/x", "-o ?mr.new"},
+			logical.GitDecision{Decision: "deny", RuleType: "push_option_unknown", PushOption: "mr.new"},
+			[]string{"allowed_ref p0"},
+		},
+		"an option on a push that moves nothing": {
+			[]string{testGitStanza(branches)},
+			[]string{"-o ci.skip"},
+			logical.GitDecision{Decision: "deny", RuleType: "push_option_not_allowed", PolicyName: "p0", PushOption: "ci.skip"}, nil,
+		},
+		"a ref before an option": {
+			[]string{floor},
+			[]string{"-o merge_request.create", "delete refs/heads/main"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_ref", PolicyName: "p0", MatchedRule: `branch "main"`, Ref: "refs/heads/main", Action: "delete"},
+			[]string{"denied_ref p0"},
+		},
+		"a denied option before a missing allow": {
+			[]string{floor},
+			[]string{"create refs/heads/x", "-o merge_request.create"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_push_option", PolicyName: "p0", MatchedRule: "merge_request.*", PushOption: "merge_request.create"},
+			[]string{"ref_not_allowed"},
+		},
+		"of two options, the one denied": {
+			[]string{floor},
+			[]string{"-o ci.skip", "-o merge_request.create"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_push_option", PolicyName: "p0", MatchedRule: "merge_request.*", PushOption: "merge_request.create"}, nil,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := judgeGitPush(t, gitPush(tc.push...), tc.documents...)
+			require.NotNil(t, d)
+			assert.Equal(t, tc.updates, answers(d))
+			d.Updates = nil
+			assert.Equal(t, tc.want, *d)
+		})
+	}
+
+	// With no git policy in scope there is nothing to say, unless the push could
+	// not be read: then it is refused whatever the policies.
+	assert.Nil(t, judgeGitPush(t, gitPush("create refs/heads/x"), "path \"gitlab/gateway/*\" {\nbranch \"*\" {\nallowed = [\"create\"]\n}\n}"))
+	unread := &logical.GitPushDescriptor{ParseErr: &logical.GitPushParseError{Kind: logical.GitPushParseKindMalformed, Msg: "x"}}
+	for _, documents := range [][]string{nil, {anything}} {
+		assert.Equal(t, &logical.GitDecision{Decision: "deny", RuleType: "malformed_push"}, judgeGitPush(t, unread, documents...))
+	}
+
+	// Nothing a client wrote reaches the record with a control character in it.
+	d := judgeGitPush(t, gitPush("create refs/heads/x", "-o ?a\nb"), anything)
+	assert.Equal(t, "ab", d.PushOption)
+	d = judgeGitPush(t, gitPush("create refs/heads/x\x1b[2J"), floor)
+	assert.Equal(t, "refs/heads/x[2J", d.Ref)
+	d = judgeGitPush(t, gitPush("create refs/heads/agent/0\x1b[2J"), gitCondRules("ref.short == 'x'"))
+	assert.Equal(t, map[string]string{"ref.short": "agent/0[2J"}, d.Condition.Inputs)
+	// Nor anything a policy says.
+	cbp := mustGitCBP(t, testGitStanza("push_options {\ndenied = [\"a\\u001bb*\"]\n}"))
+	cbp.gitPolicies[0].Name = "p\x1b0"
+	scope := cbp.gitScopeFor(testGitPath, time.Now())
+	d = decideGit(&scope, gitPush("-o a\x1bbc"), &logical.Request{}, testGitPath, nil, time.Now(), "")
+	assert.Equal(t, []string{"denied_push_option", "ab*", "p0", "abc"}, []string{d.RuleType, d.MatchedRule, d.PolicyName, d.PushOption})
+}
+
+// A pattern with no "=" is on the name of an option, whatever its value; one
+// with it is on the value of the option it names.
+func TestMatchPushOption(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, option string
+		want            bool
+	}{
+		{"ci.skip", "ci.skip", true},
+		{"ci.skip", "ci.skip=1", true},
+		{"ci.skip", "ci.skipped", false},
+		{"ci.skip", "CI.skip", false},
+		{"ci.*", "ci.variable=A=1", true},
+		{"ci.*", "merge_request.create", false},
+		{"*", "anything=x", true},
+		{"merge_request.target=main", "merge_request.target=main", true},
+		{"merge_request.target=main", "merge_request.target=main2", false},
+		{"merge_request.target=main", "merge_request.target", false},
+		{"merge_request.target=agent/*", "merge_request.target=agent/x", true},
+		{"merge_request.target=agent/*", "merge_request.target=main", false},
+		{"merge_request.target=*", "merge_request.title=x", false},
+		{"ci.variable=A=*", "ci.variable=A=1", true},
+		{"ci.variable=A=*", "ci.variable=B=1", false},
+	} {
+		o := gitPush("-o " + tc.option).Options[0]
+		want := ""
+		if tc.want {
+			want = tc.pattern
+		}
+		assert.Equal(t, want, matchPushOption(&o, []string{"other", tc.pattern}), "%s against %s", tc.option, tc.pattern)
+	}
+}
+
+// BenchmarkGitDecide is what a push costs in policy: finding its stanzas, then
+// judging each update against ten patterns.
+func BenchmarkGitDecide(b *testing.B) {
+	stanza := func(condition string) string {
+		var sb strings.Builder
+		for i := range 9 {
+			fmt.Fprintf(&sb, "branch \"release-%d/*\" {\ndenied = [\"create\", \"update\", \"delete\"]\n}\n", i)
+		}
+		fmt.Fprintf(&sb, "branch \"agent/*\" {\nallowed = [\"create\"]\n%s\n}\n", condition)
+		return testGitStanza(sb.String())
+	}
+	for _, bc := range []struct{ name, condition string }{
+		{"no condition", ""},
+		{"condition on the ref", `condition = "ref.short.startsWith('agent/' + agent.principal + '/')"`},
+		{"condition on every ref", `condition = "push.refs.all(r, r.startsWith('refs/heads/'))"`},
+		{"condition on both", `condition = "!(ref.new in push.refs)"`},
+	} {
+		cbp := mustGitCBP(b, stanza(bc.condition))
+		for _, updates := range []int{1, 300, 10_000} {
+			items := make([]string, updates)
+			for i := range items {
+				items[i] = fmt.Sprintf("create refs/heads/agent/bot/%d", i)
+			}
+			push, te, now := gitPush(items...), &logical.TokenEntry{PrincipalID: "bot"}, time.Now()
+			b.Run(fmt.Sprintf("%s/%d", bc.name, updates), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					scope := cbp.gitScopeFor(testGitPath, now)
+					decideGit(&scope, push, &logical.Request{}, testGitPath, te, now, "")
+				}
+			})
+		}
 	}
 }

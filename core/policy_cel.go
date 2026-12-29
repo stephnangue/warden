@@ -11,12 +11,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cel.dev/cel-go/cel"
 	celast "cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/common/cost"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/interpreter"
 
 	"github.com/stephnangue/warden/logical"
@@ -28,8 +30,9 @@ import (
 // evaluator.
 //
 // Design notes:
-//   - Two envs: a base env (request/agent/now) for path-level conditions and an
-//     MCP env (base + call) for MCP policies conditions. Two envs make a path-level
+//   - Three envs: a base env (request/agent/now) for path-level conditions, an
+//     MCP env (base + call) for MCP policies conditions and a git env (base + ref
+//     and push) for git policies conditions. Separate envs make a path-level
 //     condition that references call.* a COMPILE error, not a silent runtime
 //     deny.
 //   - request/agent/call are map(string, dyn): the env is shared across every
@@ -56,6 +59,8 @@ import (
 //	user.<same, minus policies and groups>
 //	now (timestamp)
 //	call.method, call.tool, call.args.<k>, call.batch_index   (MCP policy only)
+//	ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, push.refs,
+//	  push.option_names   (git policy only, see gitCELEnv)
 //
 // `agent` is the request's authenticating principal and the sole authorizer.
 // `user` is the optional second principal it acts for, resolved before the
@@ -301,8 +306,10 @@ func compileCELConditionWithLimits(env *cel.Env, src string, maxCost, sizeBound 
 	if err != nil {
 		return nil, err
 	}
+	fixedCost := est.Max
 	if sizeDependent {
 		progOpts = append(progOpts, cel.CostLimit(maxCost))
+		fixedCost = 0
 	}
 
 	// Constant work moves to build time: an `in` over a constant list becomes a
@@ -335,6 +342,7 @@ func compileCELConditionWithLimits(env *cel.Env, src string, maxCost, sizeBound 
 		UsrFields:  usrF,
 		CallFields: callF,
 		Path:       readConditionPath(ast),
+		fixedCost:  fixedCost,
 	}, nil
 }
 
@@ -438,7 +446,8 @@ func unionFieldSets(a, b fieldSet) fieldSet {
 //
 // Audit paths capture only clean, Ident-rooted field-selection chains; has()
 // test-only selects and index/optional access contribute no path, and now.* is
-// intentionally excluded (the expression text carries the bound).
+// intentionally excluded (the expression text carries the bound). A git variable
+// is one path whole, "ref.short", however the expression uses it.
 //
 // Field-sets are a superset of what eval touches: for every Select whose operand
 // is a root Ident, the field name is recorded (this catches has(), index, and
@@ -459,6 +468,7 @@ func celAnalyzeRefs(a *cel.Ast) (paths []string, segs [][]string, req, agt, usr,
 	skip := map[int64]bool{}         // container of an index/optional access — not a field path
 	identCovered := map[int64]bool{} // root-Ident IDs that are a Select operand
 	var rootIdents []celast.Expr     // Idents named request/agent/user/call
+	pset := map[string]bool{}        // the audit paths
 	celast.PostOrderVisit(native.Expr(), celast.NewExprVisitor(func(e celast.Expr) {
 		switch e.Kind() {
 		case celast.SelectKind:
@@ -483,9 +493,11 @@ func celAnalyzeRefs(a *cel.Ast) (paths []string, segs [][]string, req, agt, usr,
 				}
 			}
 		case celast.IdentKind:
-			switch e.AsIdent() {
-			case "request", "agent", "user", "call":
+			switch name := e.AsIdent(); {
+			case name == "request" || name == "agent" || name == "user" || name == "call":
 				rootIdents = append(rootIdents, e)
+			case gitCELVar(name) != "":
+				pset[gitCELVar(name)] = true
 			}
 		case celast.CallKind:
 			c := e.AsCall()
@@ -499,7 +511,6 @@ func celAnalyzeRefs(a *cel.Ast) (paths []string, segs [][]string, req, agt, usr,
 	}))
 
 	// Audit paths: maximal Ident-rooted select chains.
-	pset := map[string]bool{}
 	for _, e := range selects {
 		if consumed[e.ID()] || skip[e.ID()] {
 			continue
@@ -516,6 +527,10 @@ func celAnalyzeRefs(a *cel.Ast) (paths []string, segs [][]string, req, agt, usr,
 		sort.Strings(paths)
 		segs = make([][]string, len(paths))
 		for i, p := range paths {
+			if gitCELVar(p) != "" {
+				segs[i] = []string{p}
+				continue
+			}
 			segs[i] = strings.Split(p, ".")
 		}
 	}
@@ -580,6 +595,22 @@ func celSelectPath(e celast.Expr) (string, bool) {
 // audit categorization only and must not be surfaced to clients verbatim.
 func evalCELCondition(prg cel.Program, activation any) (bool, error) {
 	out, _, err := prg.Eval(activation)
+	return celOutcome(out, err)
+}
+
+// evalCELConditionCost is evalCELCondition that also returns what the evaluation
+// cost, in the unit of maxConditionCost and never 0.
+func evalCELConditionCost(c *compiledCondition, activation any) (bool, uint64, error) {
+	out, details, err := c.Program.Eval(activation)
+	cost := c.fixedCost
+	if measured := details.ActualCost(); measured != nil {
+		cost = *measured
+	}
+	held, err := celOutcome(out, err)
+	return held, max(cost, 1), err
+}
+
+func celOutcome(out ref.Val, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
@@ -908,9 +939,10 @@ type compiledCondition struct {
 	// that ConditionResult.Sanitize finds none to strip on every evaluation.
 	Source  string
 	Program cel.Program
-	// RefPaths are the dotted request/agent/user/call variable paths the expression
-	// reads, snapshotted into the audited ConditionResult.Inputs at eval time.
-	// RefSegs is the pre-split form (compile-time) so eval avoids strings.Split.
+	// RefPaths are the dotted request/agent/user/call variable paths, and the git
+	// variables, the expression reads, snapshotted into the audited
+	// ConditionResult.Inputs at eval time. RefSegs is the pre-split form
+	// (compile-time) so eval avoids strings.Split.
 	RefPaths []string
 	RefSegs  [][]string
 	// ReqFields/AgtFields/UsrFields/CallFields are the top-level namespace fields
@@ -921,6 +953,9 @@ type compiledCondition struct {
 	CallFields fieldSet
 	// Path is how the expression uses request.path.
 	Path conditionPath
+	// fixedCost is the most one evaluation can cost, when that doesn't depend on
+	// what it reads. 0 when it does: the program then reports each one's cost.
+	fixedCost uint64
 }
 
 // Package-level envs, built once and reused. The base env compiles path-level
@@ -966,10 +1001,141 @@ func gitCELEnv() (*cel.Env, error) {
 			// The names alone: a value may be a secret, and what a condition
 			// reads is audited.
 			cel.Variable("push.option_names", cel.ListType(cel.StringType)),
-			cel.Variable("push.signed", cel.BoolType),
+			// Not whether the push has a certificate: Warden does not check its
+			// signature, and a condition on it would read as if it did.
 		)
 	})
 	return gitEnv, gitEnvErr
+}
+
+// gitCELVar returns the variable gitCELEnv adds that an identifier of a checked
+// expression names, "" when it names another. Where a condition calls a variable
+// of its own ref, in push.refs.all(ref, …), it writes the other as .ref.name, and
+// the checker keeps the leading dot. No other variable has a dot inside its name.
+func gitCELVar(ident string) string {
+	name := strings.TrimPrefix(ident, ".")
+	if strings.HasPrefix(name, "ref.") || strings.HasPrefix(name, "push.") {
+		return name
+	}
+	return ""
+}
+
+// gitActivation is celActivation for the condition of a rule of a git policy: it
+// adds the push, and the update being judged, which its user sets before each
+// evaluation. It belongs to one push, as celActivation does to one request.
+type gitActivation struct {
+	celActivation
+	push   *logical.GitPushDescriptor
+	update *logical.GitRefUpdate
+	// updateRead is set when an evaluation reads the update.
+	updateRead bool
+
+	// Built when a condition first reads them, then shared by every update.
+	refs, optionNames ref.Val
+}
+
+func (a *gitActivation) ResolveName(name string) (any, bool) {
+	if strings.HasPrefix(name, "ref.") {
+		return a.resolveRef(name)
+	}
+	switch name {
+	case "push.refs":
+		if a.refs == nil {
+			refs := make([]string, len(a.push.Updates))
+			for i := range a.push.Updates {
+				refs[i] = a.push.Updates[i].Ref
+			}
+			a.refs = types.NewStringList(types.DefaultTypeAdapter, refs)
+		}
+		return a.refs, true
+	case "push.option_names":
+		if a.optionNames == nil {
+			names := make([]string, len(a.push.Options))
+			for i := range a.push.Options {
+				names[i] = a.push.Options[i].Name
+			}
+			a.optionNames = types.NewStringList(types.DefaultTypeAdapter, names)
+		}
+		return a.optionNames, true
+	}
+	return a.celActivation.ResolveName(name)
+}
+
+// resolveRef is the only way from a condition to the update.
+func (a *gitActivation) resolveRef(name string) (any, bool) {
+	a.updateRead = true
+	switch name {
+	case "ref.name":
+		return types.String(a.update.Ref), true
+	case "ref.short":
+		_, short := splitRef(a.update.Ref)
+		return types.String(short), true
+	case "ref.type":
+		kind, _ := splitRef(a.update.Ref)
+		return types.String(kind), true
+	case "ref.action":
+		return types.String(a.update.Action), true
+	case "ref.old":
+		return types.String(a.update.Old), true
+	case "ref.new":
+		return types.String(a.update.New), true
+	}
+	return nil, false
+}
+
+// splitRef returns the type of a full ref name, "branch", "tag" or "other", and
+// its short name, which for "other" is the full one.
+func splitRef(name string) (kind, short string) {
+	if short, ok := strings.CutPrefix(name, "refs/heads/"); ok {
+		return "branch", short
+	}
+	if short, ok := strings.CutPrefix(name, "refs/tags/"); ok {
+		return "tag", short
+	}
+	return "other", name
+}
+
+// The most that is audited of a list of names, and of one name. A push can carry
+// thousands of names, each of any length up to 64 KiB.
+const (
+	maxAuditedNames     = 100
+	maxAuditedNameBytes = 8 << 10
+)
+
+// formatNameList renders a list of names for audit as fmt does, "[a b]", but
+// quotes a name that would read as several: the option "a b" is not two. A list
+// that is cut says how many names it holds: "[a b ...] (2 of 9)".
+func formatNameList(names []string) string {
+	var list strings.Builder
+	list.WriteByte('[')
+	for i, name := range names {
+		if strings.ContainsAny(name, ` "`) {
+			name = strconv.Quote(name)
+		}
+		if i == maxAuditedNames || list.Len()+len(name) > maxAuditedNameBytes {
+			fmt.Fprintf(&list, " ...] (%d of %d)", i, len(names))
+			return list.String()
+		}
+		if i > 0 {
+			list.WriteByte(' ')
+		}
+		list.WriteString(name)
+	}
+	list.WriteByte(']')
+	return list.String()
+}
+
+// cutName is name as audited: its first maxAuditedNameBytes, with its length
+// when that is not all of it.
+func cutName(name string) string {
+	if len(name) <= maxAuditedNameBytes {
+		return name
+	}
+	end := maxAuditedNameBytes
+	for end > 0 && !utf8.RuneStart(name[end]) {
+		end--
+	}
+	return fmt.Sprintf("%s... (%d bytes)", name[:end], len(name))
 }
 
 // compileGitCondition compiles the condition of a rule of a git policy.
@@ -983,7 +1149,7 @@ func compileGitCondition(src string) (*compiledCondition, error) {
 		for _, root := range []string{"'ref'", "'ref.", "'push'", "'push."} {
 			if strings.Contains(err.Error(), "undeclared reference to "+root) {
 				return nil, fmt.Errorf("%w (a git policy's condition reads ref.name, ref.short, ref.type, ref.action, ref.old, ref.new, "+
-					"push.refs, push.option_names and push.signed)", err)
+					"push.refs and push.option_names)", err)
 			}
 		}
 		return nil, err
@@ -1214,7 +1380,7 @@ func conditionsReferenceUser(conds []*compiledCondition) bool {
 // formatted to strings in clear (sensitive keys are protected by optional
 // salt_fields at the audit format layer, not here). Absent keys — the
 // fail-closed case — are omitted. Returns nil when nothing resolved.
-func resolveConditionInputs(refPaths []string, refSegs [][]string, act *celActivation) map[string]string {
+func resolveConditionInputs(refPaths []string, refSegs [][]string, act interpreter.Activation) map[string]string {
 	if len(refSegs) == 0 || act == nil {
 		return nil
 	}
@@ -1250,8 +1416,9 @@ func resolveConditionInputs(refPaths []string, refSegs [][]string, act *celActiv
 }
 
 // formatCELValue renders a resolved activation value as an audit string.
-// Scalars format precisely; non-scalars (lists/maps such as agent.policies /
-// agent.actors) fall back to %v.
+// Scalars format precisely; a list a push supplies is cut (formatNameList);
+// other non-scalars (lists/maps such as agent.policies / agent.actors) fall back
+// to %v.
 func formatCELValue(v any) string {
 	switch t := v.(type) {
 	case string:
@@ -1266,7 +1433,10 @@ func formatCELValue(v any) string {
 		return strconv.FormatInt(t, 10)
 	case int:
 		return strconv.Itoa(t)
-	default:
-		return fmt.Sprintf("%v", t)
+	case traits.Lister:
+		if names, ok := t.Value().([]string); ok {
+			return formatNameList(names)
+		}
 	}
+	return fmt.Sprintf("%v", v)
 }

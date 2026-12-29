@@ -63,6 +63,11 @@ type CBP struct {
 	// apart from the MCP index, whose single winner only says what is allowed.
 	mcpDenyRules []mcpDenyRule
 
+	// gitPolicies are the git policies of this compile. They are not indexed:
+	// only a push asks them, once, and every other request would pay for the
+	// index (gitScopeFor).
+	gitPolicies []*Policy
+
 	// root is enabled if the "root" named policy is present.
 	root bool
 
@@ -102,7 +107,14 @@ func (r *denyRule) appliesTo(path string, op logical.Operation) bool {
 }
 
 func (r *denyRule) matches(path string) bool {
-	switch pc := r.stanza; {
+	_, ok := r.stanza.match(path)
+	return ok
+}
+
+// match reports whether the stanza's path matches the canonical request path,
+// and how many "+" segments it has when it does.
+func (pc *PathRules) match(path string) (wildcards int, ok bool) {
+	switch {
 	case pc.HasSegmentWildcards:
 		segments := pc.segments
 		if segments == nil {
@@ -111,12 +123,11 @@ func (r *denyRule) matches(path string) bool {
 			// pattern, which doesn't need it, still works.
 			segments = strings.Split(strings.TrimSuffix(pc.Path, "*"), "/")
 		}
-		_, ok := matchSegments(segments, strings.HasSuffix(pc.Path, "*"), path)
-		return ok
+		return matchSegments(segments, strings.HasSuffix(pc.Path, "*"), path)
 	case pc.IsPrefix:
-		return strings.HasPrefix(path, pc.Path)
+		return 0, strings.HasPrefix(path, pc.Path)
 	default:
-		return path == pc.Path
+		return 0, path == pc.Path
 	}
 }
 
@@ -332,9 +343,10 @@ func NewCBP(ctx context.Context, policies []*Policy) (*CBP, error) {
 			continue
 		}
 
-		// Before the line below: a git policy decides nothing yet, so it must
-		// not change the paths the others are judged on.
+		// Before the line below: a push is judged on its <mount>/gateway path
+		// alone, so a git policy never asks for the role path.
 		if policy.Type == PolicyTypeGit {
+			a.gitPolicies = append(a.gitPolicies, policy)
 			continue
 		}
 
@@ -1111,6 +1123,49 @@ type wcPathDescr struct {
 	perms         *CBPPermissions
 }
 
+// less reports whether pdi is the less specific of two paths matching one
+// request. Every type of policy ranks its stanzas by it.
+//
+// In the case of multiple matches, we use this priority order,
+// which tries to most closely match longest-prefix:
+//
+//   - First glob or wildcard position (prefer foo/a* over foo/+,
+//     foo/bar/+/baz over foo/+/bar/baz)
+//   - Whether it's a prefix (prefer foo/+/bar over foo/+/ba*,
+//     foo/+ over foo/*)
+//   - Number of wildcard segments (prefer foo/bar/+/baz over foo/+/+/baz)
+//   - Length check (prefer foo/+/bar/ba* over foo/+/bar/b*)
+//   - Lexicographical ordering (preferring less, arbitrarily)
+//
+// That final case (lexicographical) should never really come up. It's more
+// of a throwing-up-hands scenario akin to panic("should not be here")
+// statements, but less panicky.
+func (pdi *wcPathDescr) less(pdj *wcPathDescr) bool {
+	// If the first wildcard (+) or glob (*) occurs earlier in pdi,
+	// pdi is lower priority
+	if pdi.firstWCOrGlob != pdj.firstWCOrGlob {
+		return pdi.firstWCOrGlob < pdj.firstWCOrGlob
+	}
+
+	// If pdi ends in * and pdj doesn't, pdi is lower priority
+	if pdi.isPrefix != pdj.isPrefix {
+		return pdi.isPrefix
+	}
+
+	// If pdi has more wc segs, pdi is lower priority
+	if pdi.wildcards != pdj.wildcards {
+		return pdi.wildcards > pdj.wildcards
+	}
+
+	// If pdi is shorter, it is lower priority
+	if len(pdi.wcPath) != len(pdj.wcPath) {
+		return len(pdi.wcPath) < len(pdj.wcPath)
+	}
+
+	// If pdi is smaller lexicographically, it is lower priority
+	return pdi.wcPath < pdj.wcPath
+}
+
 // CheckAllowedFromNonExactPaths returns permissions corresponding to a
 // matching path with wildcards/globs. If bareMount is true, the path should
 // correspond to a mount prefix, and what is returned is either a non-nil set
@@ -1209,62 +1264,7 @@ func rankNonExactPaths(
 	bareMount bool,
 ) *CBPPermissions {
 	wcPathDescrs := make([]wcPathDescr, 0, len(segmentWildcardPaths)+1)
-
-	less := func(i, j int) bool {
-		// In the case of multiple matches, we use this priority order,
-		// which tries to most closely match longest-prefix:
-		//
-		// * First glob or wildcard position (prefer foo/a* over foo/+,
-		//   foo/bar/+/baz over foo/+/bar/baz)
-		// * Whether it's a prefix (prefer foo/+/bar over foo/+/ba*,
-		//   foo/+ over foo/*)
-		// * Number of wildcard segments (prefer foo/bar/+/baz over foo/+/+/baz)
-		// * Length check (prefer foo/+/bar/ba* over foo/+/bar/b*)
-		// * Lexicographical ordering (preferring less, arbitrarily)
-		//
-		// That final case (lexigraphical) should never really come up. It's more
-		// of a throwing-up-hands scenario akin to panic("should not be here")
-		// statements, but less panicky.
-
-		pdi, pdj := wcPathDescrs[i], wcPathDescrs[j]
-
-		// If the first wildcard (+) or glob (*) occurs earlier in pdi,
-		// pdi is lower priority
-		if pdi.firstWCOrGlob < pdj.firstWCOrGlob {
-			return true
-		} else if pdi.firstWCOrGlob > pdj.firstWCOrGlob {
-			return false
-		}
-
-		// If pdi ends in * and pdj doesn't, pdi is lower priority
-		if pdi.isPrefix && !pdj.isPrefix {
-			return true
-		} else if !pdi.isPrefix && pdj.isPrefix {
-			return false
-		}
-
-		// If pdi has more wc segs, pdi is lower priority
-		if pdi.wildcards > pdj.wildcards {
-			return true
-		} else if pdi.wildcards < pdj.wildcards {
-			return false
-		}
-
-		// If pdi is shorter, it is lower priority
-		if len(pdi.wcPath) < len(pdj.wcPath) {
-			return true
-		} else if len(pdi.wcPath) > len(pdj.wcPath) {
-			return false
-		}
-
-		// If pdi is smaller lexicographically, it is lower priority
-		if pdi.wcPath < pdj.wcPath {
-			return true
-		} else if pdi.wcPath > pdj.wcPath {
-			return false
-		}
-		return false
-	}
+	less := func(i, j int) bool { return wcPathDescrs[i].less(&wcPathDescrs[j]) }
 
 	// Find a prefix rule if any, to rank against the segment wildcards.
 	if prefixRules != nil {

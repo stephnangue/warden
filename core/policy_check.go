@@ -86,6 +86,9 @@ func CheckPolicy(policyType PolicyType, body string) ([]PolicyNote, error) {
 		for _, f := range conditions {
 			notes = append(notes, p.findingNote(f))
 		}
+		if pc.git != nil {
+			continue // the rest is on what a role path changes, and a push is judged on none
+		}
 
 		written := writtenPath(pc)
 		spelling := classifyRoleSpelling(pc, "")
