@@ -908,6 +908,105 @@ func TestRotateOIDCKey_CancelDuringFloorWait(t *testing.T) {
 	assert.Len(t, pRetired, 0)
 }
 
+// countingKeySource is a localKeySource that counts the next keys asked of it.
+type countingKeySource struct {
+	localKeySource
+	nextKeys int
+}
+
+func (s *countingKeySource) nextKey(ctx context.Context, alg string) (*signingKey, error) {
+	s.nextKeys++
+	return s.localKeySource.nextKey(ctx, alg)
+}
+
+// A node whose term has ended rotates nothing, with no propagation floor to wait
+// out either: no key is asked for, and the keyset is unchanged.
+func TestRotateOIDCKey_CancelledWithNoFloor(t *testing.T) {
+	core := createTestCore(t)
+	defer core.tokenStore.Close()
+	iss := enableIssuer(t, core)
+	before, beforeNext, _ := rs256Keys(iss)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	source := &countingKeySource{}
+	require.ErrorIs(t, core.rotateOIDCKey(ctx, source, iss, nil, 0, defaultRetiredKeyGrace), context.Canceled)
+	assert.Zero(t, source.nextKeys, "a cancelled rotation must not create a key")
+
+	after, afterNext, retired := rs256Keys(iss)
+	assert.Equal(t, before.kid, after.kid)
+	assert.Equal(t, beforeNext.kid, afterNext.kid)
+	assert.Empty(t, retired)
+
+	pActive, pNext, pRetired, err := loadRS256(context.Background(), NewBarrierView(core.barrier, oidcIssuerStorePrefix))
+	require.NoError(t, err)
+	assert.Equal(t, before.kid, pActive.kid)
+	assert.Equal(t, beforeNext.kid, pNext.kid)
+	assert.Empty(t, pRetired)
+}
+
+// A rotation already due when a node is promoted runs then, and once: the next
+// promotion finds nothing due.
+func TestOIDCKeyRotation_OverdueAtPromotion(t *testing.T) {
+	origSleep := manualStepDownSleepPeriod
+	manualStepDownSleepPeriod = 100 * time.Millisecond
+	defer func() { manualStepDownSleepPeriod = origSleep }()
+
+	active, standby, core1, core2, _ := setupTwoNodeHA(t)
+	defer core1.Shutdown()
+	defer core2.Shutdown()
+	ctx := context.Background()
+
+	const period = time.Hour
+	storage := NewBarrierView(active.barrier, oidcIssuerStorePrefix)
+	require.NoError(t, saveIssuerConfig(ctx, storage, &issuerConfig{
+		Enabled: true, IssuerURL: "https://iss.example", KeyRotationPeriod: period.String(),
+	}))
+	require.NoError(t, active.setupOIDCIssuer(ctx, false, false))
+
+	// The next keys are older than the period: the rotation is overdue.
+	stored, err := loadKeySet(ctx, storage, nil, 0, nil)
+	require.NoError(t, err)
+	require.Len(t, stored, len(oidcSupportedAlgs))
+	for _, ks := range stored {
+		ks.next.createdAt = time.Now().Add(-2 * period)
+	}
+	require.NoError(t, persistKeySet(ctx, storage, stored))
+
+	stepDownAt := time.Now()
+	require.NoError(t, active.StepDown())
+	require.Same(t, standby, waitForActiveNode(t, []*Core{standby}, 10*time.Second))
+
+	// The state is written last, so the rotation is over once it shows.
+	storage = NewBarrierView(standby.barrier, oidcIssuerStorePrefix)
+	var state *oidcKeyRotationState
+	require.Eventually(t, func() bool {
+		state, err = loadOIDCKeyRotationState(ctx, storage)
+		return err == nil && state != nil && state.LastRotatedAt.After(stepDownAt)
+	}, 10*time.Second, 20*time.Millisecond, "the rotation loop must run at the promotion")
+	assert.Empty(t, state.LastError)
+
+	rotated, err := loadKeySet(ctx, storage, nil, 0, nil)
+	require.NoError(t, err)
+	live := standby.OIDCIssuer().Keys()
+	for _, alg := range oidcSupportedAlgs {
+		require.Equal(t, stored[alg].next.kid, rotated[alg].active.kid, "%s: the next key must be promoted", alg)
+		assert.NotEqual(t, stored[alg].next.kid, rotated[alg].next.kid, "%s: a fresh next key must be stored", alg)
+		require.Len(t, rotated[alg].retired, 1, alg)
+		assert.Equal(t, stored[alg].active.kid, rotated[alg].retired[0].kid, "%s: the old active key must be retired", alg)
+		assert.Equal(t, rotated[alg].active.kid, live[alg].active.kid, "%s: the node must sign with the stored key", alg)
+	}
+
+	// Back to the first node: the next rotation is a period away.
+	require.NoError(t, standby.StepDown())
+	require.Same(t, active, waitForActiveNode(t, []*Core{active}, 10*time.Second))
+	live = active.OIDCIssuer().Keys()
+	assert.Greater(t, oidcRotationFirstTick(live, period), period-time.Minute, "nothing must be due at the second promotion")
+	for _, alg := range oidcSupportedAlgs {
+		assert.Equal(t, rotated[alg].active.kid, live[alg].active.kid, "%s: the second promotion must not rotate", alg)
+	}
+}
+
 // TestRotateOIDCKey_PublishesOnceWithFullKeyset checks a steady-state rotation
 // (floor already satisfied) publishes exactly once, with the promoted active, the
 // fresh next, and the retired old active.
