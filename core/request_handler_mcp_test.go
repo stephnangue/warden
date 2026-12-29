@@ -5,11 +5,13 @@ package core
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -673,6 +675,16 @@ func gitPushBody(items ...string) string {
 	return updates.String() + "0000" + options.String() + "0000"
 }
 
+func gzipped(t testing.TB, s string) string {
+	t.Helper()
+	var b strings.Builder
+	w := gzip.NewWriter(&b)
+	_, err := io.WriteString(w, s)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return b.String()
+}
+
 func TestExtractGitPush(t *testing.T) {
 	const pack = "PACK\x00\x00\x00\x02 and the rest"
 	request := func(method string, body io.Reader) *logical.Request {
@@ -707,21 +719,145 @@ func TestExtractGitPush(t *testing.T) {
 		require.NotNil(t, req.GitPush)
 		assert.False(t, gitPushMovesRefs(req))
 	})
+	t.Run("a gzipped push is judged and forwarded as what it holds", func(t *testing.T) {
+		body := gitPushBody("create refs/heads/a", "-o ci.skip") + strings.Repeat(pack, 10_000)
+		for name, encoding := range map[string]string{"as JGit sends it": "gzip", "in capitals": "GZIP"} {
+			sent := &closeCounter{Reader: iotest.OneByteReader(strings.NewReader(gzipped(t, body)))}
+			req := request(http.MethodPost, sent)
+			r := req.HTTPRequest
+			r.ContentLength = 1234
+			r.Header.Set("Content-Encoding", encoding)
+			r.Header.Set("Content-Length", "1234")
+			require.NoError(t, extractGitPush(req, &pushingBackend{}), name)
+			require.Nil(t, req.GitPush.ParseErr, name)
+			require.Len(t, req.GitPush.Updates, 1)
+			assert.Equal(t, "refs/heads/a", req.GitPush.Updates[0].Ref)
+			assert.Len(t, req.GitPush.Options, 1)
+
+			assert.Empty(t, r.Header, "nothing says that it was encoded")
+			assert.EqualValues(t, -1, r.ContentLength)
+			got, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			assert.True(t, body == string(got), name)
+			require.NoError(t, r.Body.Close())
+			assert.Equal(t, 1, sent.closed)
+		}
+	})
+	t.Run("a gzipped push of what gzip makes no smaller", func(t *testing.T) {
+		noise := make([]byte, 4<<20)
+		_, _ = rand.NewChaCha8([32]byte{}).Read(noise)
+		body := gitPushBody("create refs/heads/a") + string(noise)
+		req := request(http.MethodPost, strings.NewReader(gzipped(t, body)))
+		req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		require.Nil(t, req.GitPush.ParseErr)
+		got, err := io.ReadAll(req.HTTPRequest.Body)
+		require.NoError(t, err)
+		assert.True(t, body == string(got))
+	})
+	t.Run("a gzipped push that moves nothing", func(t *testing.T) {
+		req := request(http.MethodPost, strings.NewReader(gzipped(t, "0000")))
+		req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		assert.False(t, gitPushMovesRefs(req))
+	})
+	t.Run("a gzip that can't be read is no push to judge", func(t *testing.T) {
+		whole := gzipped(t, gitPushBody("create refs/heads/a"))
+		for name, body := range map[string]string{"not a gzip": gitPushBody("create refs/heads/a"), "corrupt": whole[:12] + "\xff\xff\xff\xff" + whole[16:]} {
+			req := request(http.MethodPost, strings.NewReader(body))
+			req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			err := extractGitPush(req, &pushingBackend{})
+			assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(err), name)
+			assert.Nil(t, req.GitPush, name)
+		}
+		for name, body := range map[string]string{"empty": "", "cut in the head": whole[:len(whole)/2]} {
+			req := request(http.MethodPost, strings.NewReader(body))
+			req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			require.NoError(t, extractGitPush(req, &pushingBackend{}), name)
+			require.NotNil(t, req.GitPush.ParseErr, name)
+			assert.Equal(t, "malformed_push", req.GitPush.ParseErr.Kind, name)
+		}
+	})
+	t.Run("what follows bytes that are no gzip is not read as one", func(t *testing.T) {
+		junk := strings.Repeat("x", 4096) // what one read takes
+		req := request(http.MethodPost, strings.NewReader(junk+gzipped(t, gitPushBody("create refs/heads/a"))))
+		gunzipPush(req.HTTPRequest)
+		for range 2 {
+			got, err := io.ReadAll(req.HTTPRequest.Body)
+			assert.ErrorIs(t, err, gzip.ErrHeader)
+			assert.Empty(t, got)
+		}
+	})
+	// The error ends the request to the host, which must not take what it got for
+	// a whole push.
+	t.Run("a gzip that goes wrong after the head", func(t *testing.T) {
+		whole := gzipped(t, gitPushBody("create refs/heads/a")+strings.Repeat(pack, 10_000))
+		blocks := strings.Repeat("\x00\x00\x00\xff\xff", 1<<20) // stored, of no bytes
+		for name, body := range map[string]string{
+			"cut":                 whole[:len(whole)-9],
+			"a wrong checksum":    whole[:len(whole)-8] + "\x00\x00\x00\x00" + whole[len(whole)-4:],
+			"followed by more":    whole + "more bytes",
+			"then holds nothing":  whole + "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" + blocks,
+			"a header, then more": whole + "\x1f\x8b\x08",
+		} {
+			req := request(http.MethodPost, strings.NewReader(body))
+			req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			require.NoError(t, extractGitPush(req, &pushingBackend{}), name)
+			require.Nil(t, req.GitPush.ParseErr, name)
+			for range 2 {
+				_, err := io.Copy(io.Discard, req.HTTPRequest.Body)
+				assert.Error(t, err, name)
+			}
+		}
+	})
+	t.Run("two gzips, one after the other, are one push", func(t *testing.T) {
+		head, rest := gitPushBody("create refs/heads/a"), strings.Repeat(pack, 100)
+		req := request(http.MethodPost, strings.NewReader(gzipped(t, head[:20])+gzipped(t, head[20:]+rest)))
+		req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		require.Len(t, req.GitPush.Updates, 1)
+		got, err := io.ReadAll(req.HTTPRequest.Body)
+		require.NoError(t, err)
+		assert.Equal(t, head+rest, string(got))
+	})
+	t.Run("a gzip that holds too much, or nothing for too long", func(t *testing.T) {
+		items := make([]string, 12_000)
+		for i := range items {
+			items[i] = fmt.Sprintf("create refs/heads/%06d", i)
+		}
+		// Stored blocks of no bytes: a valid gzip that goes on without a byte of push.
+		const header, emptyBlock = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", "\x00\x00\x00\xff\xff"
+		for name, body := range map[string]string{
+			"too much": gzipped(t, gitPushBody(items...)),
+			"nothing":  header + strings.Repeat(emptyBlock, 1<<20),
+		} {
+			sent := strings.NewReader(body)
+			req := request(http.MethodPost, sent)
+			req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			require.NoError(t, extractGitPush(req, &pushingBackend{}), name)
+			require.NotNil(t, req.GitPush.ParseErr, name)
+			assert.Equal(t, "push_head_too_large", req.GitPush.ParseErr.Kind, name)
+			if name == "nothing" {
+				assert.Equal(t, gzipAhead, len(body)-sent.Len())
+			}
+		}
+	})
 	t.Run("refused as it stands", func(t *testing.T) {
-		encoded := request(http.MethodPost, strings.NewReader(gitPushBody("create refs/heads/a")))
-		encoded.HTTPRequest.Header["Content-Encoding"] = []string{""}
+		for name, encodings := range map[string][]string{"none named": {""}, "another": {"deflate"}, "two": {"gzip, gzip"}, "two headers": {"gzip", "gzip"}} {
+			req := request(http.MethodPost, strings.NewReader(gitPushBody("create refs/heads/a")))
+			req.HTTPRequest.Header["Content-Encoding"] = encodings
+			require.NoError(t, extractGitPush(req, &pushingBackend{}))
+			require.NotNil(t, req.GitPush.ParseErr, name)
+			assert.Equal(t, "encoded_body", req.GitPush.ParseErr.Kind, name)
+			assert.True(t, gitPushMovesRefs(req), name)
+		}
 		bodyless := request(http.MethodPost, nil)
 		bodyless.HTTPRequest.Body = nil
 		big := request(http.MethodPost, strings.NewReader(strings.Repeat("ffffx", 1<<19)))
-		for want, req := range map[string]*logical.Request{
-			"encoded_body":   encoded,
-			"malformed_push": bodyless,
-		} {
-			require.NoError(t, extractGitPush(req, &pushingBackend{}))
-			require.NotNil(t, req.GitPush.ParseErr, want)
-			assert.Equal(t, want, req.GitPush.ParseErr.Kind)
-			assert.True(t, gitPushMovesRefs(req), want)
-		}
+		require.NoError(t, extractGitPush(bodyless, &pushingBackend{}))
+		require.NotNil(t, bodyless.GitPush.ParseErr)
+		assert.Equal(t, "malformed_push", bodyless.GitPush.ParseErr.Kind)
+		assert.True(t, gitPushMovesRefs(bodyless))
 		require.NoError(t, extractGitPush(big, &pushingBackend{}))
 		assert.NotNil(t, big.GitPush.ParseErr)
 	})
@@ -778,19 +914,23 @@ func TestPushBody(t *testing.T) {
 }
 
 func BenchmarkExtractGitPush(b *testing.B) {
-	for _, bc := range []struct{ name, method, body string }{
-		{"not a push", http.MethodGet, ""},
-		{"one update", http.MethodPost, gitPushBody("create refs/heads/agent/fix")},
+	for _, bc := range []struct{ name, method, body, encoding string }{
+		{"not a push", http.MethodGet, "", ""},
+		{"one update", http.MethodPost, gitPushBody("create refs/heads/agent/fix"), ""},
+		{"one update, gzipped", http.MethodPost, gzipped(b, gitPushBody("create refs/heads/agent/fix")), "gzip"},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
 			reader := strings.NewReader("")
 			r := httptest.NewRequest(bc.method, "/v1/github/gateway/acme/app.git/git-receive-pack", nil)
 			body := io.NopCloser(reader)
-			req, backend := &logical.Request{HTTPRequest: r}, &pushingBackend{}
+			req, backend, encoding := &logical.Request{HTTPRequest: r}, &pushingBackend{}, []string{bc.encoding}
 			b.ReportAllocs()
 			for b.Loop() {
 				reader.Reset(bc.body)
 				r.Body = body
+				if bc.encoding != "" {
+					r.Header["Content-Encoding"] = encoding
+				}
 				if err := extractGitPush(req, backend); err != nil {
 					b.Fatal(err)
 				}

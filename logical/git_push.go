@@ -103,9 +103,9 @@ const (
 	// GitPushParseKindTooLarge is a head over the size Warden reads.
 	GitPushParseKindTooLarge = "push_head_too_large"
 
-	// GitPushParseKindEncoded is a push whose body has a Content-Encoding: the
-	// host may decode it, and would then run another push than the one read here.
-	// git does not encode a push.
+	// GitPushParseKindEncoded is a push whose body has a Content-Encoding that is
+	// not decoded here: the host may decode it, and would then run another push
+	// than the one read here. gzip, which JGit uses, is decoded.
 	GitPushParseKindEncoded = "encoded_body"
 )
 

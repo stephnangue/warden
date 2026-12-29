@@ -2408,7 +2408,7 @@ func TestGitDenyDescription(t *testing.T) {
 		"push option x is not one this host is known to take":                            {RuleType: "push_option_unknown", PushOption: "x"},
 		"the push is not one that git sends":                                             {RuleType: logical.GitPushParseKindMalformed},
 		"the push has too many refs: push fewer at once":                                 {RuleType: logical.GitPushParseKindTooLarge},
-		"a push can't have a Content-Encoding":                                           {RuleType: logical.GitPushParseKindEncoded},
+		"a push can't have a Content-Encoding other than gzip":                           {RuleType: logical.GitPushParseKindEncoded},
 		"the push is not allowed":                                                        {RuleType: "another"},
 	} {
 		err := &ErrGitPolicyDenied{Decision: &d}

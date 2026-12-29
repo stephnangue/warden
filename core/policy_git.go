@@ -71,7 +71,7 @@ func (e *ErrGitPolicyDenied) GitDenyDescription() string {
 	case logical.GitPushParseKindTooLarge:
 		return "the push has too many refs: push fewer at once"
 	case logical.GitPushParseKindEncoded:
-		return "a push can't have a Content-Encoding"
+		return "a push can't have a Content-Encoding other than gzip"
 	}
 	return "the push is not allowed"
 }

@@ -566,12 +566,26 @@ func TestGitPush_Enforced(t *testing.T) {
 				e, b := gitPushEnv(t)
 				req := pushRequest(path, body, role)
 				if kind == "encoded_body" {
-					req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+					req.HTTPRequest.Header.Set("Content-Encoding", "deflate")
 				}
 				_, auth, err := e.c.handleNonLoginRequest(e.ctx, req)
-				description := map[string]string{"malformed_push": "the push is not one that git sends", "encoded_body": "a push can't have a Content-Encoding"}[kind]
+				description := map[string]string{"malformed_push": "the push is not one that git sends", "encoded_body": "a push can't have a Content-Encoding other than gzip"}[kind]
 				denied(t, b, auth, err, kind, description)
 			}
+		}
+	})
+	t.Run("a gzipped push answers to them too", func(t *testing.T) {
+		for body, lands := range map[string]bool{allowed: true, refused: false} {
+			e, b := gitPushEnv(t)
+			req := pushRequest(path, gzipped(t, body), "pusher")
+			req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			_, auth, err := e.c.handleNonLoginRequest(e.ctx, req)
+			if !lands {
+				denied(t, b, auth, err, "ref_not_allowed", "update of branch main is not allowed")
+				continue
+			}
+			require.NoError(t, err)
+			assert.Equal(t, body, b.body)
 		}
 	})
 	t.Run("a capability denial comes first", func(t *testing.T) {
