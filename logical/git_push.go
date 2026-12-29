@@ -3,7 +3,10 @@
 
 package logical
 
-import "net/http"
+import (
+	"io"
+	"net/http"
+)
 
 // GitPushEnforced is implemented by a streaming backend that carries git pushes.
 // Core reads the head of each push before policy is asked, so that git policies
@@ -14,6 +17,12 @@ type GitPushEnforced interface {
 	// takes the text around the option's first "=". It is asked of every request
 	// to the backend, before authentication, and must not read the body.
 	GitPush(r *http.Request) (canonical func(option string) (name, value string, ok bool), push bool)
+}
+
+// EncodedBody is a request body that is decoded as it is read. Encoded is what
+// is left of it as it was sent, for a reader that only throws it away.
+type EncodedBody interface {
+	Encoded() io.Reader
 }
 
 // GitPushDescriptor is what the head of a git push says: the refs it moves and
@@ -40,6 +49,10 @@ type GitPushDescriptor struct {
 	// that it reads one wrapped in the side-band-64k framing.
 	ReportStatus bool
 	SideBand     bool
+
+	// Unsized reports that the client sent the push without its length, as git
+	// does for a large one, which it can't send again.
+	Unsized bool
 
 	ParseErr *GitPushParseError
 

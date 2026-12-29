@@ -365,7 +365,7 @@ func TestRenderGatewayFailure_RefusedPush(t *testing.T) {
 		audited          string
 	}{
 		{"a git policy", "pusher", gitPushBody(created, "update refs/heads/main") + pack, report(
-			"refs/heads/agent/a Warden git policy: not applied: another ref in this push was refused",
+			"refs/heads/agent/a Warden git policy: not applied because update of branch main is not allowed",
 			"refs/heads/main Warden git policy: update of branch main is not allowed"), "permission denied"},
 		{"a git policy, an option", "pusher", gitPushBody(created, "-o ci.variable=TOKEN=s3cret") + pack, report(
 			"refs/heads/agent/a Warden git policy: push option ci.variable is not allowed"), "permission denied"},
@@ -481,20 +481,27 @@ func TestRenderGatewayFailure_RefusedPush(t *testing.T) {
 	// git asks for a credential on the 401 of a push it can send again, one with a
 	// length, and could do nothing about the 401 of another.
 	t.Run("a push that needs a user", func(t *testing.T) {
-		for _, chunked := range []bool{false, true} {
+		for _, tc := range []struct{ chunked, gzipped bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
 			e, b := gitPushEnv(t, func(b *gitPushBackend) { b.userAuthPath = "auth/user-jwt/" })
 			b.native = nativeGitRefusals(t)
-			req := pushRequest(receive, gitPushBody("create refs/heads/mine/ana")+pack, "")
+			body := gitPushBody("create refs/heads/mine/ana") + pack
+			if tc.gzipped {
+				body = gzipped(t, body)
+			}
+			req := pushRequest(receive, body, "")
 			req.HTTPRequest.Header.Set("X-Warden-Agent-Token", "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
 			req.HTTPRequest.Header.Set("X-Warden-Role", "pusher")
-			if chunked {
+			if tc.gzipped {
+				req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			}
+			if tc.chunked {
 				req.HTTPRequest.ContentLength = -1
 			}
 			resp, err := e.c.handleCancelableRequest(e.ctx, req)
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			assert.Zero(t, b.forwarded)
-			if !chunked {
+			if !tc.chunked {
 				assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 				assert.Contains(t, resp.Headers.Get("WWW-Authenticate"), `Basic realm="warden"`)
 				continue

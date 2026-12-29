@@ -223,6 +223,9 @@ func TestProxyBackend_RenderGatewayError_DrainsAPush(t *testing.T) {
 		}
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Body = &countedBody{ReadCloser: r.Body, n: drained}
+			if r.Header.Get("Content-Encoding") != "" {
+				r.Body = undecodedBody{r.Body}
+			}
 			resp := pb.RenderGatewayError(&logical.Request{HTTPRequest: r, ResponseWriter: w, GitPush: push},
 				&logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: errors.New("no"),
 					Authenticated: r.Header.Get("Authorization") != "none"})
@@ -257,6 +260,19 @@ func TestProxyBackend_RenderGatewayError_DrainsAPush(t *testing.T) {
 			addr, drained := serve(t, false, time.Minute)
 			assert.Equal(t, http.StatusOK, post(t, addr, body), name)
 			assert.EqualValues(t, limit, drained.Load(), name)
+		}
+	})
+	t.Run("as it was sent, when Warden decodes it", func(t *testing.T) {
+		for sent, want := range map[int]int{limit: http.StatusOK, limit + 1: http.StatusForbidden} {
+			addr, drained := serve(t, false, time.Minute)
+			req, err := http.NewRequest(http.MethodPost, addr+"/gateway/a.git/git-receive-pack", chunked(sent))
+			require.NoError(t, err)
+			req.Header.Set("Content-Encoding", "gzip")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, want, resp.StatusCode)
+			assert.EqualValues(t, sent, drained.Load())
 		}
 	})
 	t.Run("and its deadline ends with it", func(t *testing.T) {
@@ -304,6 +320,14 @@ func TestProxyBackend_RenderGatewayError_DrainsAPush(t *testing.T) {
 		assert.Zero(t, drained.Load())
 	})
 }
+
+// undecodedBody is a body that Warden decodes as it is read, and that must be
+// thrown away without that.
+type undecodedBody struct{ io.ReadCloser }
+
+func (undecodedBody) Read([]byte) (int, error) { return 0, errors.New("decoded") }
+
+func (b undecodedBody) Encoded() io.Reader { return b.ReadCloser }
 
 type countedBody struct {
 	io.ReadCloser

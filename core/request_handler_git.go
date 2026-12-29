@@ -45,6 +45,7 @@ func extractGitPush(req *logical.Request, backend logical.Backend) error {
 		req.GitPush = refusedGitPush(logical.GitPushParseKindMalformed, "the push has no body")
 		return nil
 	}
+	unsized := r.ContentLength < 0
 	if len(encoding) == 1 {
 		gunzipPush(r)
 	}
@@ -52,6 +53,7 @@ func extractGitPush(req *logical.Request, backend logical.Backend) error {
 	if err != nil {
 		return logical.ErrBadRequest("the push could not be read")
 	}
+	desc.Unsized = unsized
 	req.GitPush = desc
 	r.Body = &pushBody{head: head, rest: r.Body}
 	return nil
@@ -93,6 +95,9 @@ func (b *gzippedBody) Read(p []byte) (int, error) {
 }
 
 func (b *gzippedBody) Close() error { return b.body.Close() }
+
+// Encoded implements logical.EncodedBody.
+func (b *gzippedBody) Encoded() io.Reader { return b.body }
 
 // boundedReader reads at most left bytes of r, then says that the push is too
 // large.
@@ -139,3 +144,12 @@ func (b *pushBody) Read(p []byte) (int, error) {
 }
 
 func (b *pushBody) Close() error { return b.rest.Close() }
+
+// Encoded implements logical.EncodedBody. A push that was not gzipped is its own
+// encoded form.
+func (b *pushBody) Encoded() io.Reader {
+	if e, ok := b.rest.(logical.EncodedBody); ok {
+		return e.Encoded()
+	}
+	return b
+}

@@ -1402,10 +1402,21 @@ func TestRenderGatewayError(t *testing.T) {
 		err := multierror.Append(nil, &policyRefusal{push: "update of branch main is not allowed",
 			refs: []string{"", "update of branch main is not allowed", "update of branch b is not allowed"}})
 		assert.Equal(t, []string{
-			"ng refs/heads/a Warden git policy: not applied: another ref in this push was refused\n",
+			"ng refs/heads/a Warden git policy: not applied because update of branch main is not allowed\n",
 			"ng refs/heads/main Warden git policy: update of branch main is not allowed\n",
 			"ng refs/heads/b Warden git policy: update of branch b is not allowed\n",
 		}, report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a", "refs/heads/main", "refs/heads/b")), refused(err))))
+	})
+	t.Run("git policies, a long reason is cut on the other refs", func(t *testing.T) {
+		long := "update of branch " + strings.Repeat("b", 500) + " is not allowed"
+		err := &policyRefusal{push: long, refs: []string{"", long}}
+		lines := report(t, RenderGatewayError(request("POST", receive, push("refs/heads/a", "refs/heads/b")), refused(err)))
+		require.Len(t, lines, 2)
+		other := strings.TrimSuffix(strings.TrimPrefix(lines[0], "ng refs/heads/a "), "\n")
+		assert.LessOrEqual(t, len(other), maxOtherReasonSize)
+		assert.True(t, strings.HasPrefix(other, "Warden git policy: not applied because update of branch bbb"), other)
+		assert.True(t, strings.HasSuffix(other, "b..."), other)
+		assert.Equal(t, "ng refs/heads/b Warden git policy: "+long+"\n", lines[1])
 	})
 	t.Run("git policies, a push option refused", func(t *testing.T) {
 		err := &policyRefusal{push: "push option ci.skip is not allowed", refs: []string{"", ""}}
@@ -1474,21 +1485,25 @@ func TestRenderGatewayError(t *testing.T) {
 	t.Run("a push that needs a credential git can't be asked for", func(t *testing.T) {
 		unsigned := &logical.GatewayFailure{Class: logical.GatewayFailureAuth, Status: http.StatusUnauthorized,
 			Err: errors.New("a user is needed"), Authenticated: true}
-		r := request("POST", receive, push("refs/heads/a"))
-		r.ContentLength = -1
+		unsized := func(names ...string) *logical.GitPushDescriptor {
+			d := push(names...)
+			d.Unsized = true
+			return d
+		}
 		assert.Equal(t, []string{"ng refs/heads/a Warden: a user is needed: git can't ask for a credential on a push this large, " +
-			"so run it with -c http.proactiveAuth=basic\n"}, report(t, RenderGatewayError(r, unsigned)))
+			"so run it with -c http.proactiveAuth=basic\n"},
+			report(t, RenderGatewayError(request("POST", receive, unsized("refs/heads/a")), unsigned)))
 
 		// git asks for one on the push before a large one.
-		r = request("POST", receive, push())
-		r.ContentLength = -1
-		assert.Nil(t, RenderGatewayError(r, unsigned))
+		assert.Nil(t, RenderGatewayError(request("POST", receive, unsized()), unsigned))
 		// It is the caller's own credential that is missing.
 		unknown := *unsigned
 		unknown.Authenticated = false
-		r = request("POST", receive, push("refs/heads/a"))
+		assert.Nil(t, RenderGatewayError(request("POST", receive, unsized("refs/heads/a")), &unknown))
+		// A push that Warden decompressed has no length left, but came with one.
+		r := request("POST", receive, push("refs/heads/a"))
 		r.ContentLength = -1
-		assert.Nil(t, RenderGatewayError(r, &unknown))
+		assert.Nil(t, RenderGatewayError(r, unsigned))
 	})
 	t.Run("Warden's own answer is kept", func(t *testing.T) {
 		noReport := push("refs/heads/a")
