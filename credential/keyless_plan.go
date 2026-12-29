@@ -83,7 +83,9 @@ type PlannedSpec struct {
 
 // TrustEnv is what the issuer side contributes to rendered prerequisites.
 type TrustEnv struct {
-	// IssuerURL and JWKSURL are Warden's OIDC issuer and key set.
+	// IssuerURL is the iss claim of Warden's assertions, and JWKSURL the
+	// jwks_uri of its discovery document, both unaltered: verifiers compare
+	// the issuer byte for byte.
 	IssuerURL string
 	JWKSURL   string
 

@@ -102,7 +102,7 @@ func (p *oidcPublication) publish(ctx context.Context, issuer *OIDCIssuer) error
 
 func (p *oidcPublication) send(ctx context.Context, issuer *OIDCIssuer) error {
 	ctx = credential.WithAssertionTrigger(ctx, credential.TriggerPublish)
-	discovery, err := issuer.DiscoveryDocument(issuer.IssuerURL() + "/" + oidcJWKSObjectPath)
+	discovery, err := issuer.DiscoveryDocument(issuer.JWKSURI())
 	if err != nil {
 		return err
 	}

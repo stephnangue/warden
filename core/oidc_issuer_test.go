@@ -692,8 +692,9 @@ func jwksKIDs(t *testing.T, iss *OIDCIssuer) map[string]bool {
 // spyPublisher records the JWKS bytes of each Publish call that succeeds: all
 // of them while err is nil.
 type spyPublisher struct {
-	jwks  [][]byte
-	tries []time.Time
+	discovery []byte // the last one published
+	jwks      [][]byte
+	tries     []time.Time
 
 	mu  sync.Mutex
 	err error
@@ -714,13 +715,14 @@ func (s *spyPublisher) seen() (tries []time.Time, successes int) {
 }
 
 func (s *spyPublisher) Type() string { return "spy" }
-func (s *spyPublisher) Publish(_ context.Context, _, jwks []byte) error {
+func (s *spyPublisher) Publish(_ context.Context, discovery, jwks []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tries = append(s.tries, time.Now())
 	if s.err != nil {
 		return s.err
 	}
+	s.discovery = slices.Clone(discovery)
 	s.jwks = append(s.jwks, append([]byte(nil), jwks...))
 	return nil
 }

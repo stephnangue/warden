@@ -37,7 +37,7 @@ func handleOIDCDiscovery(c *core.Core, log *logger.GatedLogger) http.Handler {
 			respondError(w, http.StatusServiceUnavailable, "oidc issuer not available")
 			return
 		}
-		doc, err := issuer.DiscoveryDocument(issuer.IssuerURL() + oidcJWKSPath)
+		doc, err := issuer.DiscoveryDocument(issuer.JWKSURI())
 		if err != nil {
 			log.Error("failed to build oidc discovery document", logger.Err(err))
 			respondError(w, http.StatusInternalServerError, "failed to build discovery document")

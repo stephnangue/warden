@@ -207,6 +207,19 @@ func (i *OIDCIssuer) Ready() bool {
 	return true
 }
 
+// JWKSURI returns the public address of the key set, under the issuer URL
+// whatever its path. The discovery document and whatever tells an operator
+// where the keys are must both use it, so that they agree.
+func (i *OIDCIssuer) JWKSURI() string {
+	return issuerDocumentURL(i.IssuerURL(), oidcJWKSObjectPath)
+}
+
+// issuerDocumentURL returns the address of a public document of the issuer: its
+// path under the issuer URL, which may end in a slash.
+func issuerDocumentURL(issuerURL, path string) string {
+	return strings.TrimRight(issuerURL, "/") + "/" + path
+}
+
 // IssuerURL returns the configured issuer URL (the `iss` claim value).
 func (i *OIDCIssuer) IssuerURL() string {
 	i.mu.RLock()
