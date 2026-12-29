@@ -155,11 +155,18 @@ and so do edits to a mount's `facts` and `entity_kind`, even for cached
 admissions. If an [entity](/identity/entities/) in the identity store claims the
 native identity, the request is attributed to that entity.
 
-An explicit login against an agent mount runs the same checks and reports what
-they verified, but hands out nothing to present on later requests. Agents
-authenticate by presenting their own credential every time. The
-[discovery server](/concepts/discovery-and-skills/) works the same way: it
-admits the credential without a role and lists the roles it would be granted.
+Agents have no login step: they present their own credential on every request,
+and Warden never gives them a token of its own. A login against a `jwt`, `cert`,
+`spiffe` or `kubernetes` mount (`auth/<mount>/login`) is refused, even with a
+valid credential:
+
+```
+explicit login is not supported for transparent auth methods; clients authenticate implicitly via gateway requests
+```
+
+To see which roles a credential would be granted, ask the
+[discovery server](/concepts/discovery-and-skills/): it admits the credential
+without a role and lists them.
 
 ## Mount configuration
 

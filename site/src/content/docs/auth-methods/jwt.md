@@ -309,7 +309,7 @@ The built-in facts are `mount`, `kind`, `sub`, `iss` and `aud`. Tokens must be s
 
 **`max_age` refuses every token.** The token must carry an `iat` for the check to work. If your IdP omits it, configure the IdP to emit it or clear `max_age`.
 
-**`admission token presented explicitly; present the credential instead`.** The request presented, as a Warden token, what an explicit login against the mount returned. A login hands out nothing to present later: send the JWT itself as `Authorization: Bearer` on every request.
+**`admission token presented explicitly; present the credential instead`.** The request presented a Warden token instead of the JWT. Workloads have no login step and get no Warden token: send the JWT itself as `Authorization: Bearer` on every request.
 
 ## See Also
 
