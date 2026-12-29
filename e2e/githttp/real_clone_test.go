@@ -3,8 +3,11 @@
 package githttp
 
 import (
+	"compress/gzip"
 	"crypto/rand"
+	"crypto/sha1"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -230,7 +233,7 @@ func TestRealGit_GitPolicy(t *testing.T) {
 				"a new branch": {[]string{"push", "origin", "HEAD:refs/heads/other"},
 					[]string{"HEAD -> other (Warden git policy: creation of branch other is not allowed)"}},
 				"one of two": {[]string{"push", "origin", "HEAD:refs/heads/" + branch, "HEAD:refs/heads/main"}, []string{
-					"HEAD -> " + branch + " (Warden git policy: not applied: another ref in this push was refused)",
+					"HEAD -> " + branch + " (Warden git policy: not applied because update of branch main is not allowed)",
 					"HEAD -> main (Warden git policy: update of branch main is not allowed)"}},
 				"a deletion": {[]string{"push", "origin", "--delete", branch},
 					[]string{branch + " (Warden git policy: deletion of branch " + branch + " is not allowed)"}},
@@ -291,13 +294,24 @@ func TestRealGit_GitPolicy(t *testing.T) {
 
 	// The answers themselves, asked for by hand: a client that reads no report gets
 	// the status, with the reason in the body.
-	push := func(port int, path, capabilities string, headers map[string]string) (int, string, http.Header) {
-		line := strings.Repeat("0", 40) + " " + strings.Repeat("1", 40) + " refs/heads/main\x00" + capabilities
-		body := fmt.Sprintf("%04x%s0000", len(line)+4, line)
+	create := func(port int, path, ref, id, capabilities, pack string, headers map[string]string) (int, string, http.Header) {
+		line := strings.Repeat("0", 40) + " " + id + " " + ref + "\x00" + capabilities
+		body := fmt.Sprintf("%04x%s0000%s", len(line)+4, line, pack)
+		if headers["Content-Encoding"] == "gzip" {
+			var zipped strings.Builder
+			w := gzip.NewWriter(&zipped)
+			_, err := io.WriteString(w, body)
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+			body = zipped.String()
+		}
 		headers["Content-Type"] = "application/x-git-receive-pack-request"
 		status, answer, respHeaders := h.DoRequestWithResponseHeaders(t, "POST",
 			fmt.Sprintf("%s/v1/%s/gateway/%s", h.NodeURL(port), h.GitMount, path), headers, body)
 		return status, string(answer), respHeaders
+	}
+	push := func(port int, path, capabilities string, headers map[string]string) (int, string, http.Header) {
+		return create(port, path, "refs/heads/main", strings.Repeat("1", 40), capabilities, "", headers)
 	}
 	agent := func() map[string]string {
 		return map[string]string{
@@ -305,11 +319,31 @@ func TestRealGit_GitPolicy(t *testing.T) {
 			"Authorization":        basicAuth(h.GitAgentJWTRole, h.UserJWT(t)),
 		}
 	}
-	for _, port := range []int{leaderPort, h.GetStandbyPort(t)} {
+	// A pack of no objects: the new branch is on a commit the repository has.
+	emptyPack := "PACK\x00\x00\x00\x02\x00\x00\x00\x00"
+	sum := sha1.Sum([]byte(emptyPack))
+	emptyPack += string(sum[:])
+	mainID := strings.Fields(mustGit(clones[0].dir, "ls-remote", "origin", "refs/heads/main"))[0]
+	for i, port := range []int{leaderPort, h.GetStandbyPort(t)} {
 		status, answer, headers := push(port, h.GitRepo+".git/git-receive-pack", " report-status", agent())
 		assert.Equal(t, http.StatusOK, status)
 		assert.Equal(t, "application/x-git-receive-pack-result", headers.Get("Content-Type"))
 		assert.Contains(t, answer, "ng refs/heads/main Warden git policy: creation of branch main is not allowed\n")
+
+		// JGit compresses a push that fits its buffer.
+		zipped := agent()
+		zipped["Content-Encoding"] = "gzip"
+		status, answer, _ = push(port, h.GitRepo+".git/git-receive-pack", " report-status", zipped)
+		assert.Equal(t, http.StatusOK, status)
+		assert.Contains(t, answer, "ng refs/heads/main Warden git policy: creation of branch main is not allowed\n")
+
+		zipped = agent()
+		zipped["Content-Encoding"] = "gzip"
+		ref := fmt.Sprintf("refs/heads/agent/zipped-%d", i)
+		status, answer, _ = create(port, h.GitRepo+".git/git-receive-pack", ref, mainID, " report-status", emptyPack, zipped)
+		assert.Equal(t, http.StatusOK, status, answer)
+		assert.Contains(t, answer, "ok "+ref+"\n")
+		assert.Contains(t, mustGit(clones[0].dir, "ls-remote", "origin"), mainID+"\t"+ref)
 
 		status, answer, _ = push(port, h.GitRepo+".git/git-receive-pack", "", agent())
 		assert.Equal(t, http.StatusForbidden, status)

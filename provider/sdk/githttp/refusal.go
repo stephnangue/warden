@@ -19,9 +19,12 @@ const (
 	reasonPrefix       = "Warden: "
 	policyReasonPrefix = "Warden git policy: "
 
-	// notApplied is the reason of an update the policies allow, in a push they
-	// refuse for another.
-	notApplied = "not applied: another ref in this push was refused"
+	// notApplied begins the reason of an update the policies allow, in a push they
+	// refuse for another. The first refusal ends it: some clients print the reason
+	// of one ref only. A push can repeat it for thousands of refs, so it is cut
+	// shorter, to maxOtherReasonSize.
+	notApplied         = "not applied because "
+	maxOtherReasonSize = 300
 
 	// askFirst ends the reason of a push that needs a credential and that git
 	// can't send again with one (needsCredential).
@@ -58,7 +61,7 @@ func RenderGatewayError(r *http.Request, f *logical.GatewayFailure) *logical.Res
 		}
 	}
 
-	if (f.Class != logical.GatewayFailureDenied && !needsCredential(r, push, f)) || push.ParseErr != nil {
+	if (f.Class != logical.GatewayFailureDenied && !needsCredential(push, f)) || push.ParseErr != nil {
 		return nil
 	}
 	body := []byte{}
@@ -83,8 +86,8 @@ func RenderGatewayError(r *http.Request, f *logical.GatewayFailure) *logical.Res
 // sent without its length. git reads such a push as it sends it, so it can't send
 // it again. It asks for a credential on the push with no update it sent before,
 // which names no ref a policy could ask one for.
-func needsCredential(r *http.Request, push *logical.GitPushDescriptor, f *logical.GatewayFailure) bool {
-	return f.Class == logical.GatewayFailureAuth && f.Authenticated && r.ContentLength < 0 && len(push.Updates) > 0
+func needsCredential(push *logical.GitPushDescriptor, f *logical.GatewayFailure) bool {
+	return f.Class == logical.GatewayFailureAuth && f.Authenticated && push.Unsized && len(push.Updates) > 0
 }
 
 // isPushDiscovery reports whether r is the request a push begins with, which asks
@@ -112,18 +115,20 @@ func refusalReasons(push *logical.GitPushDescriptor, f *logical.GatewayFailure) 
 		return reasons
 	}
 
-	refused := false
+	first := ""
 	for i := range push.Updates {
 		if d := refusal.GitRefDenyDescription(i, &push.Updates[i]); d != "" {
-			reasons[i] = reasonLine(policyReasonPrefix + d)
-			refused = true
+			reasons[i] = reasonLine(policyReasonPrefix+d, maxReasonSize)
+			if first == "" {
+				first = d
+			}
 		}
 	}
-	others := notApplied
-	if !refused {
+	others := notApplied + first
+	if first == "" {
 		others = refusal.GitDenyDescription() // a push option was refused
 	}
-	others = reasonLine(policyReasonPrefix + others)
+	others = reasonLine(policyReasonPrefix+others, maxOtherReasonSize)
 	for i := range reasons {
 		if reasons[i] == "" {
 			reasons[i] = others
@@ -145,23 +150,23 @@ func refusalReason(f *logical.GatewayFailure, advice string) string {
 			messages[i] += denied
 		}
 	}
-	return reasonLine(reasonPrefix + strings.Join(messages, "; ") + advice)
+	return reasonLine(reasonPrefix+strings.Join(messages, "; ")+advice, maxReasonSize)
 }
 
-// reasonLine is s as one line that a terminal can print, cut to maxReasonSize.
+// reasonLine is s as one line that a terminal can print, cut to size bytes.
 // strings.Map makes it valid UTF-8 too.
-func reasonLine(s string) string {
+func reasonLine(s string, size int) string {
 	s = strings.Map(func(c rune) rune {
 		if unicode.IsControl(c) {
 			return ' '
 		}
 		return c
 	}, s)
-	if len(s) <= maxReasonSize {
+	if len(s) <= size {
 		return s
 	}
 	const more = "..."
-	end := maxReasonSize - len(more)
+	end := size - len(more)
 	for !utf8.RuneStart(s[end]) {
 		end--
 	}

@@ -768,8 +768,9 @@ func GitPushOf(r *http.Request) *logical.GitPushDescriptor {
 // answer of a server that stops reading.
 //
 // Nothing of it is held in memory. It is bounded as a push that is forwarded: by
-// the largest body the mount takes, and by the mount's timeout. Only a push whose
-// caller Warden has authenticated gets here (RenderGatewayError).
+// the largest body the mount takes, here in bytes as they were sent, and by the
+// mount's timeout. Only a push whose caller Warden has authenticated gets here
+// (RenderGatewayError).
 func (b *proxyBackend) drainPush(req *logical.Request) bool {
 	limit, timeout := b.MaxBodySize(), b.Timeout()
 	b.mu.RLock()
@@ -794,7 +795,11 @@ func (b *proxyBackend) drainPush(req *logical.Request) bool {
 	if err := logical.SetStreamReadDeadline(req.ResponseWriter, time.Now().Add(timeout)); err != nil {
 		return false
 	}
-	n, err := io.Copy(io.Discard, io.LimitReader(r.Body, limit+1))
+	rest := io.Reader(r.Body)
+	if e, ok := rest.(logical.EncodedBody); ok {
+		rest = e.Encoded() // nobody reads what it holds: don't pay to decode it
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(rest, limit+1))
 	if err != nil || n > limit {
 		// The deadline stays: it bounds what net/http still reads of the body once
 		// the request is answered.
