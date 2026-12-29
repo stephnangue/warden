@@ -87,7 +87,7 @@ var tokenFields = map[string]string{
 	credential.TypeAPIKey:            "api_key",
 }
 
-// gitHooks bundles the three ProviderSpec hooks the mount wires for git
+// gitHooks bundles the four ProviderSpec hooks the mount wires for git
 // smart-HTTP. GitLab serves REST under /api/v4/* and git under
 // /<group>/<repo>.git, both off the same host root, so the configured
 // gitlab_address works for both — git URL derivation is identity, which
@@ -97,8 +97,9 @@ var tokenFields = map[string]string{
 // for OAuth2-minted tokens and accepted for personal/project/group access
 // tokens. Parallels GitHub's "x-access-token".
 var gitHooks = githttp.BuildHooks(githttp.Options{
-	BasicAuthUsername: "oauth2",
-	Tokens:            tokenFields,
+	BasicAuthUsername:   "oauth2",
+	Tokens:              tokenFields,
+	CanonicalPushOption: canonicalPushOption,
 })
 
 // Spec defines the GitLab provider configuration for the httpproxy framework.
@@ -212,6 +213,7 @@ var Spec = &httpproxy.ProviderSpec{
 	ResolveUpstream:          gitHooks.ResolveUpstream,
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
+	GitPush:                  gitHooks.GitPush,
 	RefuseRequest:            refuseRequest,
 	CheckForm:                checkForm,
 	PreserveEscapedPath:      preserveEscapedPath,

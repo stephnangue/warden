@@ -35,13 +35,17 @@ var graphQLFields = map[string]struct{}{
 	"remove_deprecated": {},
 }
 
-// refuseRequest refuses what the gateway does not forward: a POST to a Git path
-// that is not a Git request (githttp.CheckRequestType), a POST GitLab would not
+// refuseRequest refuses what the gateway does not forward: a push that is not
+// sent as one (githttp.CheckPushPath), a POST to a Git path that is not a Git
+// request (githttp.CheckRequestType), a POST GitLab would not
 // read as policy did (refuseMethodField), a GraphQL request of another shape
 // than refuseGraphQL's, a request that manages the credentials of the injected
 // token's user (managesOwnCredentials), and, on a mount that blocks them, a
 // write that carries a quick action (refuseQuickActions).
 func refuseRequest(req *logical.Request, _ string, state map[string]any) (int, error) {
+	if status, err := githttp.CheckPushPath(req.HTTPRequest); err != nil {
+		return status, err
+	}
 	if status, err := githttp.CheckRequestType(req.HTTPRequest); err != nil {
 		return status, err
 	}

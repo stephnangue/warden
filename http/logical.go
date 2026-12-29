@@ -78,6 +78,12 @@ func handleLogical(c *core.Core, log *logger.GatedLogger, forwarder *standbyForw
 				return
 			}
 
+			var gitErr *core.ErrGitPolicyDenied
+			if errors.As(err, &gitErr) {
+				respondGitDeny(w, statusCode, gitErr)
+				return
+			}
+
 			respondErr(w, statusCode, err)
 			return
 		}

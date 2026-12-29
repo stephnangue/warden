@@ -4,6 +4,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
@@ -2391,5 +2393,132 @@ func BenchmarkGitDecide(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// The text a client reads for each refusal.
+func TestGitDenyDescription(t *testing.T) {
+	for want, d := range map[string]logical.GitDecision{
+		"creation of branch agent/x is not allowed":                                      {RuleType: "ref_not_allowed", Ref: "refs/heads/agent/x", Action: logical.GitRefActionCreate},
+		"deletion of tag v1 is not allowed":                                              {RuleType: "denied_ref", Ref: "refs/tags/v1", Action: logical.GitRefActionDelete},
+		"update of ref refs/notes/x is not allowed: a condition on it does not hold":     {RuleType: "condition", Ref: "refs/notes/x", Action: logical.GitRefActionUpdate},
+		"update of branch main is not allowed: a condition on it could not be evaluated": {RuleType: "condition_error", Ref: "refs/heads/main", Action: logical.GitRefActionUpdate},
+		"push option ci.skip is not allowed":                                             {RuleType: "denied_push_option", PushOption: "ci.skip"},
+		"push option ci.input is not allowed":                                            {RuleType: "push_option_not_allowed", PushOption: "ci.input"},
+		"push option x is not one this host is known to take":                            {RuleType: "push_option_unknown", PushOption: "x"},
+		"the push is not one that git sends":                                             {RuleType: logical.GitPushParseKindMalformed},
+		"the push has too many refs: push fewer at once":                                 {RuleType: logical.GitPushParseKindTooLarge},
+		"a push can't have a Content-Encoding other than gzip":                           {RuleType: logical.GitPushParseKindEncoded},
+		"the push is not allowed":                                                        {RuleType: "another"},
+	} {
+		err := &ErrGitPolicyDenied{Decision: &d}
+		assert.Equal(t, want, err.GitDenyDescription())
+		assert.ErrorIs(t, err, sdklogical.ErrPermissionDenied)
+		assert.Equal(t, sdklogical.ErrPermissionDenied.Error(), err.Error())
+	}
+}
+
+// What the capability policies decide comes first, and the git policies are asked
+// about a push it allows alone.
+func TestAllowOperation_GitPush(t *testing.T) {
+	const grant = "path \"github/gateway/*\" {\n capabilities = [\"create\"]\n}"
+	policies := func(t testing.TB, documents ...string) []*Policy {
+		t.Helper()
+		access, err := ParseCBPPolicy(namespace.RootNamespace, grant)
+		require.NoError(t, err)
+		access.Name = "access"
+		all := []*Policy{access}
+		for i, doc := range documents {
+			p, err := ParseGitPolicy(namespace.RootNamespace, doc)
+			require.NoError(t, err)
+			p.Name = fmt.Sprintf("p%d", i)
+			all = append(all, p)
+		}
+		return all
+	}
+	type answer struct {
+		*CBPResults
+		GitDecision *logical.GitDecision
+	}
+	ask := func(t *testing.T, all []*Policy, path string, push *logical.GitPushDescriptor, capCheckOnly bool) answer {
+		t.Helper()
+		cbp, err := NewCBP(testContext(), all)
+		require.NoError(t, err)
+		res := cbp.AllowOperation(testContext(), &logical.Request{Operation: logical.CreateOperation, Path: path, GitPush: push}, nil, capCheckOnly)
+		if push == nil {
+			return answer{res, nil}
+		}
+		return answer{res, push.Decision}
+	}
+	agents := testGitStanza(`branch "agent/*" { allowed = ["create"] }`)
+
+	res := ask(t, policies(t, agents), testGitPath, gitPush("create refs/heads/agent/x"), false)
+	assert.True(t, res.Allowed)
+	assert.NotEmpty(t, res.GrantingPolicies)
+	assert.Equal(t, "p0", res.GitDecision.PolicyName)
+
+	res = ask(t, policies(t, agents), testGitPath, gitPush("create refs/heads/x"), false)
+	assert.False(t, res.Allowed)
+	assert.Empty(t, res.GrantingPolicies)
+	assert.Equal(t, "ref_not_allowed", res.GitDecision.RuleType)
+
+	res = ask(t, policies(t, agents), testGitPath, nil, false)
+	assert.True(t, res.Allowed, "not a push")
+	res = ask(t, policies(t, agents), "github/gateway/other/app.git/git-receive-pack", gitPush("create refs/heads/x"), false)
+	assert.True(t, res.Allowed, "no git policy in scope")
+	assert.Nil(t, res.GitDecision)
+	res = ask(t, policies(t, agents), "gitlab/gateway/acme/app.git/git-receive-pack", gitPush("create refs/heads/x"), false)
+	assert.False(t, res.Allowed, "no grant")
+	assert.Nil(t, res.GitDecision)
+	res = ask(t, policies(t, agents), testGitPath, gitPush("create refs/heads/x"), true)
+	assert.Nil(t, res.GitDecision, "a capability check judges no push")
+
+	// One that could not be read is refused with no git policy at all, but root
+	// answers to none of this.
+	unread := &logical.GitPushDescriptor{ParseErr: &logical.GitPushParseError{Kind: logical.GitPushParseKindMalformed}}
+	res = ask(t, policies(t), testGitPath, unread, false)
+	assert.False(t, res.Allowed)
+	assert.Equal(t, "malformed_push", res.GitDecision.RuleType)
+	res = ask(t, []*Policy{{Name: "root"}}, testGitPath, unread, false)
+	assert.True(t, res.Allowed)
+	assert.Nil(t, res.GitDecision)
+
+	// Conditions in a namespace read the path without it, and the time.
+	ns := &namespace.Namespace{ID: "team", Path: "team-a/"}
+	access, err := ParseCBPPolicy(ns, grant)
+	require.NoError(t, err)
+	git, err := ParseGitPolicy(ns, testGitStanza("branch \"*\" {\nallowed = [\"create\"]\ncondition = \"request.path == '"+testGitPath+"' && now > timestamp('2020-01-01T00:00:00Z')\"\n}"))
+	require.NoError(t, err)
+	ctx := namespace.ContextWithNamespace(context.Background(), ns)
+	cbp, err := NewCBP(ctx, []*Policy{access, git})
+	require.NoError(t, err)
+	assert.True(t, cbp.AllowOperation(ctx, &logical.Request{Operation: logical.CreateOperation, Path: testGitPath, GitPush: gitPush("create refs/heads/x")}, nil, false).Allowed)
+}
+
+func BenchmarkAllowOperation_GitPush(b *testing.B) {
+	access, err := ParseCBPPolicy(namespace.RootNamespace, "path \"github/gateway/*\" {\n capabilities = [\"create\"]\n}")
+	require.NoError(b, err)
+	git, err := ParseGitPolicy(namespace.RootNamespace, testGitStanza(`branch "agent/*" { allowed = ["create"] }`))
+	require.NoError(b, err)
+	for _, bc := range []struct {
+		name     string
+		policies []*Policy
+		push     *logical.GitPushDescriptor
+	}{
+		{"not a push, no git policy", []*Policy{access}, nil},
+		{"not a push", []*Policy{access, git}, nil},
+		{"one update", []*Policy{access, git}, gitPush("create refs/heads/agent/x")},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			cbp, err := NewCBP(testContext(), bc.policies)
+			require.NoError(b, err)
+			ctx, req := testContext(), &logical.Request{Operation: logical.CreateOperation, Path: testGitPath, GitPush: bc.push}
+			b.ReportAllocs()
+			for b.Loop() {
+				if !cbp.AllowOperation(ctx, req, nil, false).Allowed {
+					b.Fatal("refused")
+				}
+			}
+		})
 	}
 }

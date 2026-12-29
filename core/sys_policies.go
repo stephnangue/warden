@@ -105,8 +105,8 @@ func policyHelpDescription(policyType PolicyType) string {
 	case PolicyTypeGit:
 		return "Create, read, update, and delete git policies. A git policy says which branches, " +
 			"tags and other refs a git push on a path may create, update or delete, and which " +
-			"push options it may carry. It never grants access on its own. Git policies are " +
-			"stored and checked, and not enforced yet."
+			"push options it may carry. It never grants access on its own: the request must " +
+			"already be allowed by a capability-based policy."
 	default:
 		return "Create, read, update, and delete capability-based policies."
 	}

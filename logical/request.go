@@ -239,6 +239,11 @@ type Request struct {
 	// deep-copy field via MCPRequestDescriptor.Clone.
 	MCPDescriptor *MCPRequestDescriptor `json:"-"`
 
+	// GitPush is what the head of a git push says. Core sets it when the routed
+	// backend takes the request for a push (GitPushEnforced); nil for any other
+	// request. From then on only its Decision is written, by policy.
+	GitPush *GitPushDescriptor `json:"-"`
+
 	// MCPListFilter is set by the policy layer when an allowed MCP list
 	// request (tools/list, resources/list, prompts/list, skills/list,
 	// resources/directory/read) should have its response filtered to the

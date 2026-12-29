@@ -136,6 +136,10 @@ var Spec = &httpproxy.ProviderSpec{
 	ResolveUpstream:          gitHooks.ResolveUpstream,
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
+	GitPush:                  gitHooks.GitPush,
+	RefuseRequest: func(req *logical.Request, _ string, _ map[string]any) (int, error) {
+		return githttp.CheckPushPath(req.HTTPRequest)
+	},
 }
 
 // Factory creates a new GitHub provider backend.

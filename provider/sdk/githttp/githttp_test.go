@@ -728,10 +728,11 @@ func pushHeadCases() []pushHeadCase {
 func TestParsePushHead(t *testing.T) {
 	for _, tc := range pushHeadCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			r := strings.NewReader(tc.head + pack)
-			if tc.refused == "ends inside its head" {
-				r = strings.NewReader(tc.head)
+			pack := pack
+			if tc.refused == "ends inside its head" || tc.refused == "" && len(tc.want.Updates) == 0 {
+				pack = ""
 			}
+			r := strings.NewReader(tc.head + pack)
 			whole := r.Len()
 
 			head, push, err := ParsePushHead(r, MaxPushHeadSize, nil)
@@ -754,6 +755,31 @@ func TestParsePushHead(t *testing.T) {
 			assert.Equal(t, pack, string(rest), "the pack is not read")
 			requireGitAgrees(t, tc.head+pack, push, len(head))
 		})
+	}
+}
+
+// A push with no update ends at its flush: one that goes on is refused, and one
+// whose end can't be seen is not accepted either.
+func TestParsePushHead_NoUpdateEnds(t *testing.T) {
+	for _, head := range []string{"0000", pkt("shallow "+idA) + "0000"} {
+		for _, more := range []string{"0", pack, pkt(zeroID+" "+idA+" refs/heads/x\x00"+stockCaps) + "0000"} {
+			r := strings.NewReader(head + more)
+			got, push, err := ParsePushHead(r, MaxPushHeadSize, nil)
+			require.NoError(t, err)
+			require.NotNil(t, push.ParseErr)
+			assert.Equal(t, logical.GitPushParseKindMalformed, push.ParseErr.Kind)
+			assert.Contains(t, push.ParseErr.Msg, "more after its head")
+			rest, _ := io.ReadAll(r)
+			assert.Equal(t, head+more, string(got)+string(rest), "every byte read is given back")
+		}
+		_, push, err := ParsePushHead(strings.NewReader(head), len(head), nil)
+		require.NoError(t, err)
+		require.NotNil(t, push.ParseErr)
+		assert.Equal(t, logical.GitPushParseKindTooLarge, push.ParseErr.Kind)
+
+		boom := errors.New("boom")
+		_, _, err = ParsePushHead(io.MultiReader(strings.NewReader(head), iotest.ErrReader(boom)), MaxPushHeadSize, nil)
+		assert.ErrorIs(t, err, boom)
 	}
 }
 
@@ -1252,4 +1278,68 @@ func BenchmarkParsePushHead(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Whatever a host could run as a push is one that core judges, or is refused.
+func TestCheckPushPath(t *testing.T) {
+	const push = "/v1/github/gateway/owner/repo.git/git-receive-pack"
+	hooks := testHooks(t)
+	for _, tc := range []struct {
+		method, path string
+		push         bool
+		status       int
+	}{
+		{"POST", push, true, 0},
+		{"POST", "/v1/github/role/r/gateway/owner/repo.git/git-receive-pack", true, 0},
+		{"POST", "/v1/ns/github/gateway/group/sub/repo.git/git-receive-pack", true, 0},
+		{"POST", "/v1/github/gateway/owner/repo.git%2Fgit-receive-pack", true, 0},
+		{"POST", "/v1/github/gateway/owner/repo%2Egit/git-receive-pac%6B", true, 0},
+
+		{"GET", push, false, 405},
+		{"HEAD", push, false, 405},
+		{"PUT", push, false, 405},
+		{"PATCH", push, false, 405},
+		{"DELETE", push, false, 405},
+		{"post", push, false, 405},
+
+		{"POST", "/v1/github/gateway/owner/repo/git-receive-pack", false, 400},
+		{"POST", "/v1/github/gateway/owner/repo.GIT/git-receive-pack", false, 400},
+		{"POST", "/v1/github/gateway/owner/repo.git/GIT-Receive-Pack", false, 400},
+		{"POST", push + "/", false, 400},
+		{"POST", "/v1/github/gateway/git-receive-pack", false, 400},
+		{"POST", "/v1/github/gateway/api/v3/git-receive-pack", false, 400},
+		{"POST", "/v1/github/gateway/api/v3/git-receive-pack/", false, 400},
+
+		{"GET", "/v1/github/gateway/owner/repo/git-receive-pack", false, 0},
+		{"GET", "/v1/github/gateway/owner/repo.git/info/refs", false, 0},
+		{"POST", "/v1/github/gateway/owner/repo.git/git-upload-pack", false, 0},
+		{"POST", "/v1/github/gateway/repos/owner/repo/git/refs", false, 0},
+		{"POST", "/v1/github/gateway/owner/repo.git/not-git-receive-pack", false, 0},
+		// A file's name in the REST API.
+		{"POST", "/v1/gitlab/gateway/api/v4/projects/1/repository/files/git-receive-pack", false, 0},
+		{"POST", "/v1/gitlab/gateway/api/v4/projects/1/repository/files/x.git%2Fgit-receive-pack", false, 0},
+		{"PUT", "/v1/gitlab/gateway/api/v4/projects/1/repository/files/x.git%2Fgit-receive-pack", false, 0},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			r := httptest.NewRequest("GET", tc.path, nil)
+			r.Method = tc.method
+			_, push := hooks.GitPush(r)
+			assert.Equal(t, tc.push, push)
+			status, err := CheckPushPath(r)
+			assert.Equal(t, tc.status, status)
+			assert.Equal(t, tc.status != 0, err != nil)
+			assert.Zero(t, testing.AllocsPerRun(100, func() {
+				_, _ = CheckPushPath(r)
+				_, _ = hooks.GitPush(r)
+			}))
+
+			// A push is forwarded as Git, with its body left for the push reader.
+			if tc.push {
+				d, ok := hooks.ResolveUpstream(r, "https://api.github.com", nil)
+				assert.True(t, ok && d.BypassBodyParsing)
+			}
+		})
+	}
+	_, isPush := hooks.GitPush(nil)
+	assert.False(t, isPush)
 }

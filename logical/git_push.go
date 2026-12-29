@@ -3,6 +3,19 @@
 
 package logical
 
+import "net/http"
+
+// GitPushEnforced is implemented by a streaming backend that carries git pushes.
+// Core reads the head of each push before policy is asked, so that git policies
+// can judge it.
+type GitPushEnforced interface {
+	// GitPush reports whether r is a push the backend would forward as one.
+	// canonical then maps a push option to the name and value the host reads; nil
+	// takes the text around the option's first "=". It is asked of every request
+	// to the backend, before authentication, and must not read the body.
+	GitPush(r *http.Request) (canonical func(option string) (name, value string, ok bool), push bool)
+}
+
 // GitPushDescriptor is what the head of a git push says: the refs it moves and
 // the options it carries. The pack that follows the head is not part of it.
 //
@@ -10,7 +23,7 @@ package logical
 // then unspecified. With ParseErr nil, Updates may be empty: git sends a push
 // with no update before a large one, to test its credentials.
 //
-// It is built and read by the goroutine of one request.
+// It is built, judged and read by the goroutine of one request.
 type GitPushDescriptor struct {
 	// Updates are the ref updates, in the order the push lists them.
 	Updates []GitRefUpdate
@@ -29,6 +42,11 @@ type GitPushDescriptor struct {
 	SideBand     bool
 
 	ParseErr *GitPushParseError
+
+	// Decision is what the git policies answered, set each time policy judges the
+	// push. Nil for root, when the rest of policy refused the push, and when no git
+	// policy is in scope; but a push that could not be read is denied without one.
+	Decision *GitDecision
 }
 
 // GitRefAction is what a ref update does to its ref.
@@ -84,6 +102,11 @@ const (
 
 	// GitPushParseKindTooLarge is a head over the size Warden reads.
 	GitPushParseKindTooLarge = "push_head_too_large"
+
+	// GitPushParseKindEncoded is a push whose body has a Content-Encoding that is
+	// not decoded here: the host may decode it, and would then run another push
+	// than the one read here. gzip, which JGit uses, is decoded.
+	GitPushParseKindEncoded = "encoded_body"
 )
 
 // GitDecision is what git policies answered to a push. One refused update or

@@ -3,11 +3,17 @@ package core
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logical"
@@ -409,4 +415,300 @@ func TestStreamUnauthenticatedGate_MCPBodyIsRefused(t *testing.T) {
 		require.NotNil(t, resp.Err)
 		assert.Contains(t, resp.Err.Error(), "unauthenticated streaming paths")
 	})
+}
+
+// gitPushBackend is a git provider that takes pushes, and keeps what it gets to
+// forward.
+type gitPushBackend struct {
+	gitProbeBackend
+	forwarded int
+	body      string
+	started   chan struct{} // closed once the first byte of the body is read, when set
+}
+
+func (b *gitPushBackend) GitPush(r *http.Request) (func(string) (string, string, bool), bool) {
+	return gitProbeHooks.GitPush(r)
+}
+
+// RoutesStreamingPath routes the paths with a role, as the git providers do.
+func (b *gitPushBackend) RoutesStreamingPath(path string) bool {
+	return strings.HasPrefix(path, "gateway") || strings.HasPrefix(path, "role/")
+}
+
+func (b *gitPushBackend) HandleRequest(_ context.Context, req *logical.Request) (*logical.Response, error) {
+	b.forwarded++
+	if b.started != nil {
+		_, _ = io.ReadFull(req.HTTPRequest.Body, make([]byte, 1))
+		close(b.started)
+	}
+	body, err := io.ReadAll(req.HTTPRequest.Body)
+	b.body = string(body)
+	return &logical.Response{StatusCode: http.StatusOK, Streamed: true}, err
+}
+
+// gitPushEnv is a gitGateEnv whose role "pusher" also has the git policy "push",
+// which lets it create branches under agent/. "role-pusher" has it beside a grant
+// on the path with the role, and "unruled" has no git policy.
+func gitPushEnv(t *testing.T, configure ...func(*gitPushBackend)) (*gitGateEnv, *gitPushBackend) {
+	t.Helper()
+	b := &gitPushBackend{gitProbeBackend: *gitBackend("jwt")}
+	for _, c := range configure {
+		c(b)
+	}
+	e := newGitGateEnv(t, "jwt", b)
+	require.NoError(t, setRawPolicy(t, e.c.policyStore, "push", PolicyTypeGit, `
+path "gl/gateway/team/*" {
+  branch "agent/*" { allowed = ["create"] }
+  branch "mine/*" {
+    allowed   = ["create"]
+    condition = "user.present && ref.short == 'mine/' + user.principal"
+  }
+}`))
+	// As an older version stored it: it grants on the path with the role alone.
+	putRawPolicy(t, e.c, namespace.RootNamespace, "role-path", PolicyTypeCBP, `path "gl/role/+/gateway/*" { capabilities = ["create"] }`)
+	require.NoError(t, e.c.credConfigStore.CreateSource(e.ctx, &credential.CredSource{Name: "push-src", Type: "local"}))
+	require.NoError(t, e.c.credConfigStore.CreateSpec(e.ctx, &credential.CredSpec{
+		Name: "push-token", Type: credential.TypeAPIKey, Source: "push-src",
+		Config: credential.NewConfig(map[string]string{"api_key": "secret"}),
+	}))
+	for role, policies := range map[string][]string{
+		"pusher": {"access-reader", "push"}, "role-pusher": {"role-path", "push"}, "unruled": {"access-reader"},
+	} {
+		grantRole(t, e.c, e.ctx, testGrant{Role: role, Policies: policies, Spec: "push-token", Mount: "auth/jwt/"})
+	}
+	return e, b
+}
+
+func pushRequest(path, body, role string) *logical.Request {
+	req := gitRequest(http.MethodPost, path, "", nil)
+	req.HTTPRequest.Body = io.NopCloser(strings.NewReader(body))
+	req.HTTPRequest.ContentLength = int64(len(body))
+	if role != "" {
+		req.HTTPRequest.SetBasicAuth(role, "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+	}
+	return req
+}
+
+// A push through the whole request path: it is forwarded byte for byte when git
+// policies allow it, and never when they don't.
+func TestGitPush_Enforced(t *testing.T) {
+	const path = "gateway/team/notes.git/git-receive-pack"
+	const pack = "PACK and what follows"
+	allowed, refused := gitPushBody("create refs/heads/agent/a")+pack, gitPushBody("create refs/heads/agent/a", "update refs/heads/main")+pack
+
+	denied := func(t *testing.T, b *gitPushBackend, auth *logical.Auth, err error, ruleType, description string) {
+		t.Helper()
+		require.ErrorIs(t, err, sdklogical.ErrPermissionDenied)
+		assert.Equal(t, http.StatusForbidden, logical.GetErrorCode(err))
+		var gitErr *ErrGitPolicyDenied
+		require.ErrorAs(t, err, &gitErr)
+		assert.Equal(t, ruleType, gitErr.Decision.RuleType)
+		assert.Equal(t, description, gitErr.GitDenyDescription())
+		assert.Same(t, gitErr.Decision, auth.GitDecision)
+		assert.Zero(t, b.forwarded)
+	}
+
+	// One stanza answers for every way to name the role.
+	for name, tc := range map[string]struct {
+		path, user string
+		role       string // in X-Warden-Role
+		configure  func(*gitPushBackend)
+	}{
+		"role as the user name":  {path: path, user: "pusher"},
+		"role in the path":       {path: "role/pusher/" + path, user: "x"},
+		"role in X-Warden-Role":  {path: path, user: "x", role: "pusher"},
+		"default_role":           {path: path, user: "", configure: func(b *gitPushBackend) { b.defaultAuthRole = "pusher" }},
+		"granted on a role path": {path: path, user: "role-pusher"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, body := range []string{allowed, refused} {
+				configure := tc.configure
+				if configure == nil {
+					configure = func(*gitPushBackend) {}
+				}
+				e, b := gitPushEnv(t, configure)
+				req := pushRequest(tc.path, body, "x")
+				req.HTTPRequest.SetBasicAuth(tc.user, "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+				if tc.role != "" {
+					req.HTTPRequest.Header.Set("X-Warden-Role", tc.role)
+				}
+				_, auth, err := e.c.handleNonLoginRequest(e.ctx, req)
+				if body == refused {
+					denied(t, b, auth, err, "ref_not_allowed", "update of branch main is not allowed")
+					assert.False(t, auth.PolicyRoleForm)
+					continue
+				}
+				require.NoError(t, err)
+				assert.Equal(t, body, b.body)
+				require.NotNil(t, auth.GitDecision)
+				assert.Equal(t, "push", auth.GitDecision.PolicyName)
+			}
+		})
+	}
+
+	t.Run("the push before a large one is forwarded", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		_, auth, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, "0000", "pusher"))
+		require.NoError(t, err)
+		assert.Equal(t, "0000", b.body)
+		assert.Equal(t, "no_update", auth.GitDecision.RuleType)
+	})
+	t.Run("no git policy in scope", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		_, auth, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, refused, "unruled"))
+		require.NoError(t, err)
+		assert.Equal(t, refused, b.body)
+		assert.Nil(t, auth.GitDecision)
+	})
+	t.Run("a push that can't be read, with no git policy either", func(t *testing.T) {
+		for kind, body := range map[string]string{"malformed_push": "", "encoded_body": refused} {
+			for _, role := range []string{"pusher", "unruled"} {
+				e, b := gitPushEnv(t)
+				req := pushRequest(path, body, role)
+				if kind == "encoded_body" {
+					req.HTTPRequest.Header.Set("Content-Encoding", "deflate")
+				}
+				_, auth, err := e.c.handleNonLoginRequest(e.ctx, req)
+				description := map[string]string{"malformed_push": "the push is not one that git sends", "encoded_body": "a push can't have a Content-Encoding other than gzip"}[kind]
+				denied(t, b, auth, err, kind, description)
+			}
+		}
+	})
+	t.Run("a gzipped push answers to them too", func(t *testing.T) {
+		for body, lands := range map[string]bool{allowed: true, refused: false} {
+			e, b := gitPushEnv(t)
+			req := pushRequest(path, gzipped(t, body), "pusher")
+			req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+			_, auth, err := e.c.handleNonLoginRequest(e.ctx, req)
+			if !lands {
+				denied(t, b, auth, err, "ref_not_allowed", "update of branch main is not allowed")
+				continue
+			}
+			require.NoError(t, err)
+			assert.Equal(t, body, b.body)
+		}
+	})
+	t.Run("a capability denial comes first", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		require.NoError(t, setRawPolicy(t, e.c.policyStore, "access-reader", PolicyTypeCBP, `path "gl/*" { capabilities = ["read"] }`))
+		_, auth, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, allowed, "pusher"))
+		require.ErrorIs(t, err, sdklogical.ErrPermissionDenied)
+		var gitErr *ErrGitPolicyDenied
+		assert.False(t, errors.As(err, &gitErr))
+		assert.Nil(t, auth.GitDecision)
+		assert.Zero(t, b.forwarded)
+	})
+	t.Run("a fetch answers to no git policy", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		req := pushRequest("gateway/team/notes.git/git-upload-pack", "0032want", "pusher")
+		_, auth, err := e.c.handleNonLoginRequest(e.ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, "0032want", b.body)
+		assert.Nil(t, req.GitPush)
+		assert.Nil(t, auth.GitDecision)
+	})
+	t.Run("a client that stops sending", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		req := pushRequest(path, "", "pusher")
+		req.HTTPRequest.Body = io.NopCloser(iotest.ErrReader(errors.New("i/o timeout")))
+		resp, _, err := e.c.handleNonLoginRequest(e.ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusBadRequest, logical.GetErrorCode(resp.Err))
+		assert.Zero(t, b.forwarded)
+	})
+
+	t.Run("a condition that needs a user asks for one", func(t *testing.T) {
+		mine := gitPushBody("create refs/heads/mine/ana")
+		for _, tc := range []struct {
+			name, body string
+			userLeg    bool
+			challenged bool
+		}{
+			{"on a mount with a user", mine, true, true},
+			{"on a mount without one", mine, false, false},
+			{"not when a user would not help", gitPushBody("create refs/heads/mine/ana", "update refs/heads/main"), true, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, b := gitPushEnv(t, func(b *gitPushBackend) {
+					if tc.userLeg {
+						b.userAuthPath = "auth/user-jwt/"
+					}
+				})
+				req := pushRequest(path, tc.body, "pusher")
+				if tc.userLeg { // the password is the user's then
+					req.HTTPRequest.Header.Del("Authorization")
+					req.HTTPRequest.Header.Set("X-Warden-Agent-Token", "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.x")
+					req.HTTPRequest.Header.Set("X-Warden-Role", "pusher")
+				}
+				resp, _, err := e.c.handleNonLoginRequest(e.ctx, req)
+				assert.Zero(t, b.forwarded)
+				if !tc.challenged {
+					require.ErrorIs(t, err, sdklogical.ErrPermissionDenied)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+				assert.Contains(t, resp.Headers.Get("WWW-Authenticate"), `Basic realm="warden"`)
+			})
+		}
+	})
+}
+
+// A push with no credential is not passed to the host, unless it moves nothing.
+func TestGitPush_Unauthenticated(t *testing.T) {
+	const path = "role/pusher/gateway/team/notes.git/git-receive-pack"
+	for name, body := range map[string]string{
+		"allowed":             gitPushBody("create refs/heads/agent/a"),
+		"refused":             gitPushBody("update refs/heads/main"),
+		"unreadable":          "not a push",
+		"no update, and more": "0000" + gitPushBody("update refs/heads/main"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, b := gitPushEnv(t)
+			resp, _, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, body, ""))
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+			assert.Equal(t, `Basic realm="warden"`, resp.Headers.Get("WWW-Authenticate"))
+			assert.Zero(t, b.forwarded)
+		})
+	}
+	t.Run("another spelling of the path", func(t *testing.T) {
+		for _, body := range []string{"0000", gitPushBody("update refs/heads/main")} {
+			e, b := gitPushEnv(t)
+			resp, _, err := e.c.handleNonLoginRequest(e.ctx, pushRequest("role/pusher/gateway/team/notes/git-receive-pack", body, ""))
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusUnauthorized, logical.GetErrorCode(resp.Err))
+			assert.Zero(t, b.forwarded)
+		}
+	})
+	t.Run("the push before a large one", func(t *testing.T) {
+		e, b := gitPushEnv(t)
+		_, _, err := e.c.handleNonLoginRequest(e.ctx, pushRequest(path, "0000", ""))
+		require.NoError(t, err)
+		assert.Equal(t, 1, b.forwarded)
+		assert.Equal(t, "0000", b.body)
+	})
+}
+
+// The pack streams: the backend reads it while the client is still sending.
+func TestGitPush_PackStreams(t *testing.T) {
+	e, b := gitPushEnv(t, func(b *gitPushBackend) { b.started = make(chan struct{}) })
+	head, pack := gitPushBody("create refs/heads/agent/a"), strings.Repeat("0123456789abcdef", 4<<20/16)
+	r, w := io.Pipe()
+	req := pushRequest("gateway/team/notes.git/git-receive-pack", "", "pusher")
+	req.HTTPRequest.Body, req.HTTPRequest.ContentLength = r, int64(len(head)+len(pack))
+
+	go func() {
+		_, _ = io.WriteString(w, head)
+		select {
+		case <-b.started:
+			_, _ = io.WriteString(w, pack)
+			_ = w.Close()
+		case <-time.After(10 * time.Second):
+			_ = w.CloseWithError(errors.New("nothing was forwarded before the pack was sent"))
+		}
+	}()
+	_, _, err := e.c.handleNonLoginRequest(e.ctx, req)
+	require.NoError(t, err)
+	assert.True(t, head[1:]+pack == b.body, "the push is forwarded byte for byte")
 }

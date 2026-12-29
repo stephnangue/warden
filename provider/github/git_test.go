@@ -164,3 +164,20 @@ func TestSpec_WiringSanity(t *testing.T) {
 
 	var _ *httpproxy.ProviderSpec = Spec
 }
+
+// A push is read for policy under GitHub's names for its options, which are as
+// written, and one sent another way is not forwarded.
+func TestSpec_GitPush(t *testing.T) {
+	r := httptest.NewRequest("POST", "/v1/github/gateway/owner/repo.git/git-receive-pack", nil)
+	canonical, push := Spec.GitPush(r)
+	assert.True(t, push)
+	assert.Nil(t, canonical)
+	status, err := Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, DefaultGitHubURL, nil)
+	assert.NoError(t, err)
+	assert.Zero(t, status)
+
+	r = httptest.NewRequest("POST", "/v1/github/gateway/owner/repo/git-receive-pack", nil)
+	status, err = Spec.RefuseRequest(&logical.Request{HTTPRequest: r}, DefaultGitHubURL, nil)
+	assert.Error(t, err)
+	assert.Equal(t, 400, status)
+}

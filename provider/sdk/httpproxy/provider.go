@@ -302,6 +302,13 @@ type ProviderSpec struct {
 	// the MCP extractor runs.
 	ShouldEnforceMCPPolicy func(req *logical.Request) bool
 
+	// GitPush optionally reports that a request is a git push, so that core reads
+	// its head and git policies judge it (logical.GitPushEnforced). canonical maps
+	// a push option to the name and value the host reads; nil takes the text
+	// around the option's first "=". A spec that sets it forwards such a request
+	// with BypassBodyParsing, or core would read the body twice.
+	GitPush func(r *http.Request) (canonical func(option string) (name, value string, ok bool), push bool)
+
 	// SelectTimeout optionally picks a per-request deadline in place of the
 	// mount's timeout, from whatever the gateway already knows about the
 	// request — for MCP providers, the parsed method on req.MCPDescriptor.
@@ -818,6 +825,16 @@ func (b *proxyBackend) ShouldEnforceMCPPolicy(req *logical.Request) (bool, int64
 	// MaxBodySize is atomic on StreamingBackend — race-detector clean
 	// against concurrent reconfigures without holding b.mu.
 	return true, b.MaxBodySize()
+}
+
+var _ logical.GitPushEnforced = (*proxyBackend)(nil)
+
+// GitPush delegates to the optional spec hook. Without one, no request is a push.
+func (b *proxyBackend) GitPush(r *http.Request) (canonical func(option string) (name, value string, ok bool), push bool) {
+	if b.spec.GitPush == nil {
+		return nil, false
+	}
+	return b.spec.GitPush(r)
 }
 
 // ShouldParseStreamBody overrides the embedded StreamingBackend's default to

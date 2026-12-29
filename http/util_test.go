@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stephnangue/warden/core"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -525,4 +526,15 @@ func TestRespondMCPHeaderMismatch_LeaksNothing(t *testing.T) {
 	for _, leak := range []string{"Mcp-Method", "Mcp-Name", "MCP-Protocol-Version", "tools/call"} {
 		assert.NotContains(t, body, leak)
 	}
+}
+
+// The answer names what was refused, and nothing of the policy.
+func TestRespondGitDeny(t *testing.T) {
+	w := httptest.NewRecorder()
+	respondGitDeny(w, http.StatusForbidden, &core.ErrGitPolicyDenied{Decision: &logical.GitDecision{
+		Decision: "deny", RuleType: "denied_ref", PolicyName: "floor", MatchedRule: `branch "ma*"`,
+		Ref: "refs/heads/main", Action: logical.GitRefActionDelete,
+	}})
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.JSONEq(t, `{"errors": ["Warden git policy: deletion of branch main is not allowed"]}`, w.Body.String())
 }

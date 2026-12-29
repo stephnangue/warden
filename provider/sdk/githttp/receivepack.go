@@ -61,7 +61,8 @@ func defaultPushOption(option string) (name, value string, ok bool) {
 }
 
 // ParsePushHead reads the head of a push from r, and not one byte of the pack.
-// It returns the bytes it read, for the caller to put back in front of r.
+// It returns the bytes it read, for the caller to put back in front of r. A push
+// with no update has no pack, so r must end where its head does.
 //
 // A head it can't accept, or one cut short, is reported in the descriptor's
 // ParseErr. err is for any other failure of r, and the descriptor is then nil. A
@@ -102,8 +103,14 @@ func (h *headReader) parse(push *logical.GitPushDescriptor, canonical CanonicalP
 	}
 	// One string for the whole section: every ref and object id is a part of it.
 	hasOptions, err := parseUpdates(string(h.buf), packets, push)
-	if err != nil || !hasOptions {
+	if err != nil {
 		return err
+	}
+	if len(push.Updates) == 0 {
+		return h.atEnd()
+	}
+	if !hasOptions {
+		return nil
 	}
 
 	start := len(h.buf)
@@ -111,6 +118,21 @@ func (h *headReader) parse(push *logical.GitPushDescriptor, canonical CanonicalP
 		return err
 	}
 	return parsePushOptions(string(h.buf[start:]), packets, push, canonical)
+}
+
+// atEnd checks that nothing follows a push with no update. git sends nothing
+// there, and a host might not stop reading where git does.
+func (h *headReader) atEnd() error {
+	have := len(h.buf)
+	err := h.read(1)
+	if len(h.buf) > have {
+		return malformed("a push with no update has more after its head")
+	}
+	var parseErr *logical.GitPushParseError
+	if errors.As(err, &parseErr) && parseErr.Kind == logical.GitPushParseKindMalformed {
+		return nil // the end, where a byte was asked for
+	}
+	return err
 }
 
 // readSection reads packets up to and including the next flush, and returns how

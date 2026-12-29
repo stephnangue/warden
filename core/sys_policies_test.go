@@ -72,9 +72,8 @@ path "github/gateway/acme/*" {
 		require.NoError(t, err)
 		require.Nil(t, resp.Err, op)
 		warnings, _ := resp.Data["warnings"].([]string)
-		require.Len(t, warnings, 2, op)
-		assert.Equal(t, gitPolicyNotEnforced, warnings[0])
-		assert.Contains(t, warnings[1], "expires on 2999-01-31T00:00:00Z")
+		require.Len(t, warnings, 1, op)
+		assert.Contains(t, warnings[0], "expires on 2999-01-31T00:00:00Z")
 
 		wrong := map[string]any{"name": "wrong", "policy": testGatewayBody(PolicyTypeMCP, "github/gateway/*")}
 		resp, err = h(ctx, createTestRequest(op, "policies/git/wrong", wrong), createFieldData(schema, wrong))
@@ -322,12 +321,6 @@ func TestSystemBackend_PolicyRoleForm(t *testing.T) {
 			resp, err := h(policyType)(ctx, createTestRequest(op, path, raw), createFieldData(schema, raw))
 			require.NoError(t, err)
 			require.NotNil(t, resp)
-			// What a write of a git policy always says is not what this is about.
-			if warnings, _ := resp.Data["warnings"].([]string); len(warnings) > 0 && warnings[0] == gitPolicyNotEnforced {
-				if resp.Data["warnings"] = warnings[1:]; len(warnings) == 1 {
-					delete(resp.Data, "warnings")
-				}
-			}
 			return resp
 		}
 		warned := func(resp *logical.Response, advice, what string) {

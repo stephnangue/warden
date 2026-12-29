@@ -315,13 +315,21 @@ func headerSafe(s string) bool {
 //     unsatisfiable forever.
 //
 // Both nil checks are load-bearing: auth is nil when the agent's own token
-// failed, and auth.Condition is nil on a capability denial, which returns before
-// the condition gate ever runs.
+// failed, and there is no condition on a capability denial, which returns before
+// the condition gate ever runs, or on a push that a git rule refused by itself.
 func (c *Core) userChallengeForDeny(ctx context.Context, req *logical.Request, auth *logical.Auth, userLegMount bool) *logical.Response {
 	if !req.Streamed || !userLegMount {
 		return nil
 	}
-	if auth == nil || auth.Condition == nil || !auth.Condition.UserAbsent {
+	if auth == nil {
+		return nil
+	}
+	condition := auth.Condition
+	if auth.GitDecision != nil && auth.GitDecision.Decision == "deny" {
+		// Git policies are asked last: the path's own condition held.
+		condition = auth.GitDecision.Condition
+	}
+	if condition == nil || !condition.UserAbsent {
 		return nil
 	}
 

@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +28,7 @@ import (
 	"github.com/hashicorp/go-hclog"
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	aead "github.com/openbao/go-kms-wrapping/v2/aead"
+	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	phy "github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1428,4 +1430,46 @@ func TestRunUnseal_InitializesWithABootstrapBlock(t *testing.T) {
 	init, err := c.Initialized(context.Background())
 	require.NoError(t, err)
 	assert.True(t, init)
+}
+
+// A provider that lets git's first request through without a credential carries
+// Git, so its pushes must reach the git policies: it says which requests are
+// pushes, and refuses what a host could take for one.
+func TestProviders_GitPushesAreJudged(t *testing.T) {
+	logger, _ := log.NewGatedLogger(log.DefaultConfig(), log.GatedWriterConfig{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // so that nothing is sent, whatever a provider does
+	request := func(method, path string) *wardenlogical.Request {
+		w := httptest.NewRecorder()
+		return &wardenlogical.Request{
+			Path: path, HTTPRequest: httptest.NewRequest(method, "/v1/m/"+path, http.NoBody),
+			ResponseWriter: w, Streamed: true,
+		}
+	}
+	var carryGit []string
+	for typ, factory := range providers {
+		b, err := factory(context.Background(), &wardenlogical.BackendConfig{Logger: logger, StorageView: &sdklogical.InmemStorage{}})
+		require.NoError(t, err, typ)
+		probe := request("GET", "gateway/o/r.git/info/refs")
+		stream, ok := b.(interface {
+			IsUnauthenticatedPath(r *http.Request, path string) bool
+		})
+		if !ok || !stream.IsUnauthenticatedPath(probe.HTTPRequest, probe.Path) {
+			continue
+		}
+		carryGit = append(carryGit, typ)
+
+		git, ok := b.(wardenlogical.GitPushEnforced)
+		require.True(t, ok, typ)
+		_, push := git.GitPush(request("POST", "gateway/o/r.git/git-receive-pack").HTTPRequest)
+		assert.True(t, push, "%s: a push is not judged", typ)
+
+		misplaced := request("POST", "gateway/o/r/git-receive-pack")
+		_, _ = b.HandleRequest(ctx, misplaced)
+		answer := misplaced.ResponseWriter.(*httptest.ResponseRecorder)
+		assert.Equal(t, http.StatusBadRequest, answer.Code, "%s: %s", typ, answer.Body)
+		assert.Contains(t, answer.Body.String(), "git-receive-pack only", typ)
+	}
+	slices.Sort(carryGit)
+	assert.Equal(t, []string{"github", "gitlab"}, carryGit)
 }

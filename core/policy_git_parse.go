@@ -376,18 +376,13 @@ var gitlabOptionAliases = []struct{ written, main string }{
 	{"secret_detection.", "secret_push_protection."},
 }
 
-// gitPolicyNotEnforced tells whoever writes a git policy that it protects
-// nothing yet. It goes once pushes are judged on git policies.
-const gitPolicyNotEnforced = "this version of Warden checks and stores git policies but does not enforce them: a git push is not judged on this policy"
-
 // gitPolicyWarnings returns the write-time warnings for p, none for a policy of
-// another type: that it is not enforced, and the stanzas whose denies lapse with
-// them.
+// another type: the stanzas whose denies lapse with them.
 func gitPolicyWarnings(p *Policy) []string {
 	if p.Type != PolicyTypeGit {
 		return nil
 	}
-	warnings := []string{gitPolicyNotEnforced}
+	var warnings []string
 	for _, pc := range p.Paths {
 		if pc.Expiration.IsZero() || !pc.git.denies() {
 			continue

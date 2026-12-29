@@ -3,8 +3,10 @@
 package helpers
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
@@ -196,6 +198,15 @@ func StartRealGitUpstream(t *testing.T) string {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		// Git sends a large push with no length, which the CGI handler refuses.
+		if r.ContentLength < 0 {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
+		}
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
@@ -236,6 +247,8 @@ func seedBareRepo(t *testing.T, bareDir string) {
 	// git-http-backend refuses a push unless the web server names the user,
 	// which this one doesn't, or the repository allows it.
 	run(bareDir, "config", "http.receivepack", "true")
+	// Without this git refuses "push -o" by itself.
+	run(bareDir, "config", "receive.advertisePushOptions", "true")
 	// Without this git-http-backend refuses the fetch as a non-exported repo on
 	// hosts where GIT_HTTP_EXPORT_ALL is not honoured.
 	write(filepath.Join(bareDir, "git-daemon-export-ok"), "")

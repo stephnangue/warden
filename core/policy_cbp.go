@@ -785,6 +785,9 @@ func (a *CBP) AllowOperation(ctx context.Context, req *logical.Request, te *logi
 // otherwise RootPrivs comes back false for it, and nothing reads it.
 func (a *CBP) allowOperation(ctx context.Context, req *logical.Request, te *logical.TokenEntry, capCheckOnly, needSudo bool) (ret *CBPResults) {
 	ret = new(CBPResults)
+	if req.GitPush != nil {
+		req.GitPush.Decision = nil
+	}
 
 	// Fast-path root.
 	//
@@ -841,7 +844,25 @@ func (a *CBP) allowOperation(ctx context.Context, req *logical.Request, te *logi
 	if denied := a.judge(ret, &q, false); !denied && !ret.Allowed && rolePath != "" {
 		a.judgeRolePath(ret, &q)
 	}
+	if ret.Allowed && req.GitPush != nil {
+		a.judgeGitPush(ret, &q)
+	}
 	return ret
+}
+
+// judgeGitPush asks the git policies about q, a push that the rest of policy
+// allows, and turns ret into a refusal when they refuse it. They are asked once,
+// on the path without the role: a git policy can't be written for the other. The
+// answer is left on the push, so that a request that is not one pays nothing for
+// it.
+func (a *CBP) judgeGitPush(ret *CBPResults, q *question) {
+	push := q.req.GitPush
+	scope := a.gitScopeFor(q.path, q.now)
+	push.Decision = decideGit(&scope, push, q.req, q.path[len(q.nsPath):], q.te, q.now, q.nsPath)
+	if push.Decision == nil || push.Decision.Decision == "allow" {
+		return
+	}
+	ret.Allowed, ret.RoleForm, ret.GrantingPolicies = false, false, nil
 }
 
 // judgeRolePath judges q on its role path, once its path did not allow it and no
@@ -875,7 +896,8 @@ type question struct {
 	// deniesAsked is set once the conditional denies were asked, on both paths.
 	deniesAsked bool
 	// now is snapshotted once so every condition of the request evaluates
-	// against a single, consistent instant. Kept only for a second judgement.
+	// against a single, consistent instant. Kept only for a second judgement, or
+	// for the git policies.
 	now time.Time
 }
 
@@ -931,7 +953,7 @@ func (a *CBP) judge(ret *CBPResults, q *question, onRolePath bool) (denied bool)
 	now := q.now
 	if now.IsZero() {
 		now = time.Now()
-		if q.rolePath != "" {
+		if q.rolePath != "" || req.GitPush != nil {
 			q.now = now
 		}
 	}
