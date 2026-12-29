@@ -319,6 +319,41 @@ jobs:
             grep -qF "$line" signer.yaml || { echo "the signer has no $line"; exit 1; }
           done
 
+      # Behind a proxy that terminates TLS: nothing may still expect a
+      # certificate, and the cluster port keeps its TLS.
+      - name: helm lint and kubeconform (plaintext listener)
+        run: |
+          set -o pipefail
+          values="-f deploy/helm/warden/ci/smoke-values.yaml --set tls.existingSecret= --set tls.disable=true"
+          helm lint deploy/helm/warden $values
+          helm template warden deploy/helm/warden --namespace warden $values \
+            --set 'listener.trustedProxies={10.0.0.0/8}' > plaintext.yaml
+          kubeconform -strict -summary -verbose plaintext.yaml
+          if grep -nE 'tls_cert_file|/certs|scheme: HTTPS|URL="https:|api_addr +=.*https:' plaintext.yaml; then
+            echo "a plaintext listener left TLS behind"; exit 1
+          fi
+          for line in 'tls_disable             = true' 'trusted_proxies         = ["10.0.0.0/8"]' 'cluster_addr = "https://'; do
+            grep -qF "$line" plaintext.yaml || { echo "the plaintext listener has no $line"; exit 1; }
+          done
+          # A release upgraded with --reuse-values from a chart that had no
+          # listener values.
+          helm template warden deploy/helm/warden --namespace warden \
+            -f deploy/helm/warden/ci/smoke-values.yaml --set listener=null \
+            | kubeconform -strict -summary -verbose
+          refused() {
+            want="$1"; shift
+            if out=$(helm template warden deploy/helm/warden $values "$@" 2>&1); then
+              echo "not refused: $*"; exit 1
+            fi
+            case "$out" in
+              *"$want"*) ;;
+              *) echo "refused for another reason: $out"; exit 1 ;;
+            esac
+          }
+          refused 'tls.disable=true renders no TLS listener' --set tls.existingSecret=warden-tls
+          refused 'tls.disable=true renders no TLS listener' --set tls.certManager.enabled=true
+          refused 'tls.requireClientCert=true needs a TLS listener' --set tls.requireClientCert=true
+
       # What the chart fills in itself, and what would put a password in the
       # ConfigMap. The server checks the rest: see the preflight below.
       - name: custodian refusals
@@ -419,12 +454,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # The server's preflight on the config the dev profile and a custodian's
-      # values render, the dev profile's bootstrap block included: a block the
-      # server would refuse fails here, not in a pod that never turns Ready.
+      # The server's preflight on the config that the dev profile, a custodian's
+      # values and a plaintext listener render, the dev profile's bootstrap
+      # block included: a block the server would refuse fails here, not in a
+      # pod that never turns Ready.
       # Each ConfigMap entry is a block scalar indented by four spaces; a
       # reference to a file the pod mounts is a warning.
-      - name: preflight (dev and custodian values)
+      - name: preflight (dev, custodian and plaintext listener values)
         run: |
           preflight() {
             want="$1"; shift
@@ -455,6 +491,12 @@ jobs:
           preflight 25-custodians.hcl $custodian \
             --set custodians.vault.authMethod=client_cert \
             --set custodians.vault.clientCert.podCertificate.signerName=example.com/client
+          preflight 00-base.hcl \
+            -f deploy/helm/warden/ci/smoke-values.yaml \
+            --set tls.existingSecret= --set tls.disable=true \
+            --set 'listener.trustedProxies={10.0.0.0/8}' \
+            --set listener.trustedProxyClientCertHeader=X-Client-Cert \
+            --set listener.trustedProxyClientCertFormat=urlencoded-pem
 
   helm-smoke:
     name: helm-smoke
