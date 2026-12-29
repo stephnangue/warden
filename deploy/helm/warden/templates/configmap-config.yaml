@@ -58,7 +58,8 @@ data:
       tls_client_ca_file      = "/certs/{{ .Values.tls.caKey }}"
       tls_require_client_cert = {{ .Values.tls.requireClientCert }}
     {{- end }}
-    {{- with .Values.listener.trustedProxies }}
+    {{- $listener := .Values.listener | default dict }}
+    {{- with $listener.trustedProxies }}
       trusted_proxies         = {{ toJson . }}
     {{- end }}
     }
