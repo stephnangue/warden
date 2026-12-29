@@ -6,7 +6,8 @@
 // exposes them through a single BuildHooks(Options) constructor that
 // returns the four httpproxy.ProviderSpec hooks a git-aware provider must
 // wire (ResolveUpstream, GetAuthRoleFromRequest, IsUnauthenticatedRequest,
-// GitPush). The provider's RefuseRequest also calls CheckPushPath.
+// GitPush). The provider's RefuseRequest also calls CheckPushPath, and its
+// RenderGatewayError hook is the one here.
 //
 // Each consumer supplies host-specific knobs via Options: the Basic Auth
 // username (GitHub uses "x-access-token", GitLab uses "oauth2"), the

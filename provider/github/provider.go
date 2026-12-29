@@ -137,6 +137,7 @@ var Spec = &httpproxy.ProviderSpec{
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
 	GitPush:                  gitHooks.GitPush,
+	RenderGatewayError:       githttp.RenderGatewayError,
 	RefuseRequest: func(req *logical.Request, _ string, _ map[string]any) (int, error) {
 		return githttp.CheckPushPath(req.HTTPRequest)
 	},

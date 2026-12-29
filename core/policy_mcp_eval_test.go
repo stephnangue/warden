@@ -2282,7 +2282,8 @@ func TestGitEval_Push(t *testing.T) {
 		"a ref before an option": {
 			[]string{floor},
 			[]string{"-o merge_request.create", "delete refs/heads/main"},
-			logical.GitDecision{Decision: "deny", RuleType: "denied_ref", PolicyName: "p0", MatchedRule: `branch "main"`, Ref: "refs/heads/main", Action: "delete"},
+			logical.GitDecision{Decision: "deny", RuleType: "denied_ref", PolicyName: "p0", MatchedRule: `branch "main"`, Ref: "refs/heads/main", Action: "delete",
+				RefusedOption: logical.GitOptionRefusal{Name: "merge_request.create", RuleType: "denied_push_option"}},
 			[]string{"denied_ref p0"},
 		},
 		"a denied option before a missing allow": {
@@ -2291,9 +2292,9 @@ func TestGitEval_Push(t *testing.T) {
 			logical.GitDecision{Decision: "deny", RuleType: "denied_push_option", PolicyName: "p0", MatchedRule: "merge_request.*", PushOption: "merge_request.create"},
 			[]string{"ref_not_allowed"},
 		},
-		"of two options, the one denied": {
+		"of several options, the one denied": {
 			[]string{floor},
-			[]string{"-o ci.skip", "-o merge_request.create"},
+			[]string{"-o ci.skip", "-o merge_request.create", "-o ci.input"},
 			logical.GitDecision{Decision: "deny", RuleType: "denied_push_option", PolicyName: "p0", MatchedRule: "merge_request.*", PushOption: "merge_request.create"}, nil,
 		},
 	} {
@@ -2302,6 +2303,9 @@ func TestGitEval_Push(t *testing.T) {
 			require.NotNil(t, d)
 			assert.Equal(t, tc.updates, answers(d))
 			d.Updates = nil
+			if tc.want.PushOption != "" { // the option that decided is the one refused
+				tc.want.RefusedOption = logical.GitOptionRefusal{Name: tc.want.PushOption, RuleType: tc.want.RuleType}
+			}
 			assert.Equal(t, tc.want, *d)
 		})
 	}
@@ -2415,6 +2419,29 @@ func TestGitDenyDescription(t *testing.T) {
 		assert.Equal(t, want, err.GitDenyDescription())
 		assert.ErrorIs(t, err, sdklogical.ErrPermissionDenied)
 		assert.Equal(t, sdklogical.ErrPermissionDenied.Error(), err.Error())
+	}
+}
+
+// Each update has the reason it would be refused for if pushed alone, and none when
+// it would not be. A push option comes with each of them.
+func TestGitRefDenyDescription(t *testing.T) {
+	err := &ErrGitPolicyDenied{Decision: &logical.GitDecision{Decision: "deny", Updates: []logical.GitRefDecision{
+		{Decision: "allow", RuleType: "allowed_ref"}, {Decision: "deny", RuleType: "denied_ref"}, {Decision: "deny", RuleType: "condition"},
+	}}}
+	main := &logical.GitRefUpdate{Ref: "refs/heads/main", Action: logical.GitRefActionDelete}
+	for i, want := range []string{
+		"", "deletion of branch main is not allowed", "deletion of branch main is not allowed: a condition on it does not hold",
+		"", // not judged
+	} {
+		assert.Equal(t, want, err.GitRefDenyDescription(i, main))
+	}
+	for ruleType, want := range map[string]string{
+		"denied_push_option":  "push option ci.skip is not allowed",
+		"push_option_unknown": "push option ci.skip is not one this host is known to take",
+	} {
+		err.Decision.RefusedOption = logical.GitOptionRefusal{Name: "ci.skip", RuleType: ruleType}
+		assert.Equal(t, want, err.GitRefDenyDescription(0, main))
+		assert.Equal(t, "deletion of branch main is not allowed", err.GitRefDenyDescription(1, main))
 	}
 }
 

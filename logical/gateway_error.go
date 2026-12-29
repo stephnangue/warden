@@ -47,6 +47,10 @@ type GatewayFailure struct {
 	Status int
 	// Err is the underlying error. Its text is what Warden would have sent.
 	Err error
+	// Authenticated is whether Warden had accepted the caller's credential when
+	// the request failed. It says nothing of what the caller may do: the failure
+	// can be that no role is granted to it.
+	Authenticated bool
 	// RequestID is Warden's id for the request, for the client to report.
 	RequestID string
 }
@@ -88,6 +92,20 @@ type MCPPolicyRefusal interface {
 type MCPHeaderRefusal interface {
 	error
 	MCPHeaderMismatch()
+}
+
+// GitPushRefusal is implemented by the error core raises when git policies refuse
+// a push, or when its head could not be read. A renderer finds it with errors.As
+// on GatewayFailure.Err. Its texts are for the client: they name what was refused
+// and nothing of the policy that refused it.
+type GitPushRefusal interface {
+	error
+	// GitDenyDescription is why the push was refused.
+	GitDenyDescription() string
+	// GitRefDenyDescription is why update, the push's i-th, would be refused if it
+	// were pushed alone: for itself, or for a push option. "" when it would not
+	// be: another update refused the push.
+	GitRefDenyDescription(i int, update *GitRefUpdate) string
 }
 
 // ClassifyGatewayFailure classifies a gateway failure from the HTTP status Warden

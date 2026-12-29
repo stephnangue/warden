@@ -198,8 +198,9 @@ func writeLogicalResponse(w http.ResponseWriter, resp *logical.Response) {
 	}
 	if resp.Body != nil && len(resp.Body) > 0 {
 		body = resp.Body
-	} else if resp.Err != nil {
-		// Serialize error to JSON
+	} else if resp.Err != nil && resp.Body == nil {
+		// Serialize error to JSON. A body that is empty but not nil is an answer
+		// with nothing in it: the error is then for the audit alone.
 		w.Header().Set("Content-Type", "application/json")
 		jsonBody, err := json.Marshal(map[string]any{"errors": logical.ErrorMessages(resp.Err)})
 		if err == nil {

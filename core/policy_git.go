@@ -45,27 +45,11 @@ func (e *ErrGitPolicyDenied) Unwrap() error { return sdklogical.ErrPermissionDen
 // the action, or the option, that was refused, and nothing of the policy.
 func (e *ErrGitPolicyDenied) GitDenyDescription() string {
 	d := e.Decision
-	ref := func() string {
-		kind, short := splitRef(d.Ref)
-		if kind == "other" {
-			kind = "ref"
-		}
-		action := map[logical.GitRefAction]string{
-			logical.GitRefActionCreate: "creation", logical.GitRefActionUpdate: "update", logical.GitRefActionDelete: "deletion",
-		}[d.Action]
-		return action + " of " + kind + " " + short
-	}
 	switch d.RuleType {
-	case gitRuleTypeDeniedRef, gitRuleTypeRefNotAllowed:
-		return ref() + " is not allowed"
-	case gitRuleTypeCondition:
-		return ref() + " is not allowed: a condition on it does not hold"
-	case gitRuleTypeConditionError:
-		return ref() + " is not allowed: a condition on it could not be evaluated"
-	case gitRuleTypeDeniedPushOption, gitRuleTypePushOptionNotAllowed:
-		return "push option " + d.PushOption + " is not allowed"
-	case gitRuleTypePushOptionUnknown:
-		return "push option " + d.PushOption + " is not one this host is known to take"
+	case gitRuleTypeDeniedRef, gitRuleTypeRefNotAllowed, gitRuleTypeCondition, gitRuleTypeConditionError:
+		return describeRefDenial(d.RuleType, d.Ref, d.Action)
+	case gitRuleTypeDeniedPushOption, gitRuleTypePushOptionNotAllowed, gitRuleTypePushOptionUnknown:
+		return describeOptionDenial(d.RuleType, d.PushOption)
 	case logical.GitPushParseKindMalformed:
 		return "the push is not one that git sends"
 	case logical.GitPushParseKindTooLarge:
@@ -74,6 +58,48 @@ func (e *ErrGitPolicyDenied) GitDenyDescription() string {
 		return "a push can't have a Content-Encoding other than gzip"
 	}
 	return "the push is not allowed"
+}
+
+// GitRefDenyDescription implements logical.GitPushRefusal.
+func (e *ErrGitPolicyDenied) GitRefDenyDescription(i int, update *logical.GitRefUpdate) string {
+	if i >= len(e.Decision.Updates) || e.Decision.Updates[i].Decision != "deny" {
+		if o := e.Decision.RefusedOption; o.Name != "" {
+			return describeOptionDenial(o.RuleType, o.Name)
+		}
+		return ""
+	}
+	return describeRefDenial(e.Decision.Updates[i].RuleType, update.Ref, update.Action)
+}
+
+var _ logical.GitPushRefusal = (*ErrGitPolicyDenied)(nil)
+
+// describeOptionDenial says that the push option of that name was refused, and
+// why when ruleType is that of an option the host would not recognise.
+func describeOptionDenial(ruleType, name string) string {
+	if ruleType == gitRuleTypePushOptionUnknown {
+		return "push option " + name + " is not one this host is known to take"
+	}
+	return "push option " + name + " is not allowed"
+}
+
+// describeRefDenial says that action on ref was refused, and why when ruleType is
+// that of a condition.
+func describeRefDenial(ruleType, ref string, action logical.GitRefAction) string {
+	kind, short := splitRef(ref)
+	if kind == "other" {
+		kind = "ref"
+	}
+	noun := map[logical.GitRefAction]string{
+		logical.GitRefActionCreate: "creation", logical.GitRefActionUpdate: "update", logical.GitRefActionDelete: "deletion",
+	}[action]
+	text := noun + " of " + kind + " " + short + " is not allowed"
+	switch ruleType {
+	case gitRuleTypeCondition:
+		text += ": a condition on it does not hold"
+	case gitRuleTypeConditionError:
+		text += ": a condition on it could not be evaluated"
+	}
+	return text
 }
 
 // gitStanza is what one stanza says about a push, and the policy it is in.
@@ -182,8 +208,14 @@ func decideGit(scope *gitScope, push *logical.GitPushDescriptor, req *logical.Re
 			deciding, decidingUpdate = v, i
 		}
 	}
+	var refusedOption gitVerdict
 	for i := range push.Options {
-		if v := j.option(&push.Options[i]); v.rank() > deciding.rank() {
+		v := j.option(&push.Options[i])
+		if v.rank() > refusedOption.rank() {
+			refusedOption = v
+			d.RefusedOption = logical.GitOptionRefusal{Name: cutName(stripCTL(push.Options[i].Name)), RuleType: v.RuleType}
+		}
+		if v.rank() > deciding.rank() {
 			deciding, decidingUpdate = v, -1
 			d.PushOption = push.Options[i].Name
 		}

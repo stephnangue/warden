@@ -1,13 +1,17 @@
 package httpproxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/middleware"
 	"github.com/hashicorp/go-multierror"
@@ -191,4 +195,147 @@ func TestHandleGateway_UpstreamReceivesTheAuthorizedPath(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "/repos/org/public/%252e%252e/secret", gotRequestURI)
 	assert.Equal(t, "/repos/org/public/%2e%2e/secret", gotPath)
+}
+
+// A refused push is read to its end before it is answered, within the bounds of a
+// push that is forwarded. When it can't be, the spec's answer is not used.
+func TestProxyBackend_RenderGatewayError_DrainsAPush(t *testing.T) {
+	const limit = 1 << 20
+	serve := func(t *testing.T, declines bool, timeout time.Duration) (addr string, drained *atomic.Int64) {
+		t.Helper()
+		spec := testSpec()
+		spec.ResolveUpstream = func(*http.Request, string, map[string]any) (Dispatch, bool) {
+			return Dispatch{MaxBodySize: limit}, timeout > 0
+		}
+		push := &logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{{Ref: "refs/heads/a"}}}
+		drained = &atomic.Int64{}
+		spec.RenderGatewayError = func(r *http.Request, f *logical.GatewayFailure) *logical.Response {
+			assert.Same(t, push, GitPushOf(r))
+			if declines {
+				return nil
+			}
+			return &logical.Response{StatusCode: http.StatusOK, Body: []byte("refused")}
+		}
+		pb := setupBackend(t, spec).(*proxyBackend)
+		pb.SetTimeout(timeout)
+		if timeout == 0 {
+			pb.SetMaxBodySize(0)
+		}
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = &countedBody{ReadCloser: r.Body, n: drained}
+			if r.Header.Get("Content-Encoding") != "" {
+				r.Body = undecodedBody{r.Body}
+			}
+			resp := pb.RenderGatewayError(&logical.Request{HTTPRequest: r, ResponseWriter: w, GitPush: push},
+				&logical.GatewayFailure{Class: logical.GatewayFailureDenied, Status: http.StatusForbidden, Err: errors.New("no"),
+					Authenticated: r.Header.Get("Authorization") != "none"})
+			if resp == nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if timeout < time.Second {
+				time.Sleep(timeout + 50*time.Millisecond)
+			}
+			if err := r.Context().Err(); err != nil {
+				t.Errorf("the request ended with the drain: %v", err)
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(resp.Body)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL, drained
+	}
+	post := func(t *testing.T, addr string, body io.Reader) int {
+		t.Helper()
+		resp, err := http.Post(addr+"/gateway/a.git/git-receive-pack", "", body)
+		require.NoError(t, err)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	zeros := func(n int) *bytes.Reader { return bytes.NewReader(make([]byte, n)) }
+	chunked := func(n int) io.Reader { return io.MultiReader(zeros(n)) }
+
+	t.Run("to its end", func(t *testing.T) {
+		for name, body := range map[string]io.Reader{"with a length": zeros(limit), "chunked": chunked(limit)} {
+			addr, drained := serve(t, false, time.Minute)
+			assert.Equal(t, http.StatusOK, post(t, addr, body), name)
+			assert.EqualValues(t, limit, drained.Load(), name)
+		}
+	})
+	t.Run("as it was sent, when Warden decodes it", func(t *testing.T) {
+		for sent, want := range map[int]int{limit: http.StatusOK, limit + 1: http.StatusForbidden} {
+			addr, drained := serve(t, false, time.Minute)
+			req, err := http.NewRequest(http.MethodPost, addr+"/gateway/a.git/git-receive-pack", chunked(sent))
+			require.NoError(t, err)
+			req.Header.Set("Content-Encoding", "gzip")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, want, resp.StatusCode)
+			assert.EqualValues(t, sent, drained.Load())
+		}
+	})
+	t.Run("and its deadline ends with it", func(t *testing.T) {
+		addr, drained := serve(t, false, 500*time.Millisecond)
+		assert.Equal(t, http.StatusOK, post(t, addr, zeros(1000)))
+		assert.EqualValues(t, 1000, drained.Load())
+	})
+	t.Run("on a mount with no limit and no timeout of its own", func(t *testing.T) {
+		addr, drained := serve(t, false, 0)
+		assert.Equal(t, http.StatusOK, post(t, addr, zeros(limit)))
+		assert.EqualValues(t, limit, drained.Load())
+	})
+	t.Run("not past the largest body the mount takes", func(t *testing.T) {
+		addr, drained := serve(t, false, time.Minute)
+		assert.Equal(t, http.StatusForbidden, post(t, addr, zeros(limit+1)))
+		assert.Zero(t, drained.Load(), "its length says so")
+
+		addr, drained = serve(t, false, time.Minute)
+		assert.Equal(t, http.StatusForbidden, post(t, addr, chunked(limit+1)))
+		assert.EqualValues(t, limit+1, drained.Load())
+	})
+	t.Run("not past the mount's timeout", func(t *testing.T) {
+		addr, _ := serve(t, false, 50*time.Millisecond)
+		body, stalled := io.Pipe()
+		defer stalled.Close()
+		go func() { _, _ = stalled.Write([]byte("some")) }()
+		start := time.Now()
+		assert.Equal(t, http.StatusForbidden, post(t, addr, body))
+		assert.Less(t, time.Since(start), 10*time.Second)
+	})
+	t.Run("not when the spec keeps Warden's answer", func(t *testing.T) {
+		addr, drained := serve(t, true, time.Minute)
+		assert.Equal(t, http.StatusForbidden, post(t, addr, zeros(1000)))
+		assert.Zero(t, drained.Load())
+	})
+	t.Run("not for a caller Warden has not authenticated", func(t *testing.T) {
+		addr, drained := serve(t, false, time.Minute)
+		req, err := http.NewRequest(http.MethodPost, addr+"/gateway/a.git/git-receive-pack", zeros(1000))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "none")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+		assert.Zero(t, drained.Load())
+	})
+}
+
+// undecodedBody is a body that Warden decodes as it is read, and that must be
+// thrown away without that.
+type undecodedBody struct{ io.ReadCloser }
+
+func (undecodedBody) Read([]byte) (int, error) { return 0, errors.New("decoded") }
+
+func (b undecodedBody) Encoded() io.Reader { return b.ReadCloser }
+
+type countedBody struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(n))
+	return n, err
 }

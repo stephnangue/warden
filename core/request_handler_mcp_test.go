@@ -733,6 +733,7 @@ func TestExtractGitPush(t *testing.T) {
 			require.Len(t, req.GitPush.Updates, 1)
 			assert.Equal(t, "refs/heads/a", req.GitPush.Updates[0].Ref)
 			assert.Len(t, req.GitPush.Options, 1)
+			assert.False(t, req.GitPush.Unsized, "it came with a length")
 
 			assert.Empty(t, r.Header, "nothing says that it was encoded")
 			assert.EqualValues(t, -1, r.ContentLength)
@@ -841,6 +842,31 @@ func TestExtractGitPush(t *testing.T) {
 				assert.Equal(t, gzipAhead, len(body)-sent.Len())
 			}
 		}
+	})
+	t.Run("what is left of a gzipped push is thrown away as it was sent", func(t *testing.T) {
+		sent := strings.NewReader(gzipped(t, gitPushBody("create refs/heads/a")+strings.Repeat("0", 64<<20)))
+		size := sent.Len()
+		req := request(http.MethodPost, sent)
+		req.HTTPRequest.Header.Set("Content-Encoding", "gzip")
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		n, err := io.Copy(io.Discard, req.HTTPRequest.Body.(logical.EncodedBody).Encoded())
+		require.NoError(t, err)
+		assert.Zero(t, sent.Len())
+		assert.LessOrEqual(t, n, int64(size))
+	})
+	t.Run("a push that was not gzipped is thrown away whole", func(t *testing.T) {
+		body := gitPushBody("create refs/heads/a") + pack
+		req := request(http.MethodPost, strings.NewReader(body))
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		got, err := io.ReadAll(req.HTTPRequest.Body.(logical.EncodedBody).Encoded())
+		require.NoError(t, err)
+		assert.Equal(t, body, string(got))
+	})
+	t.Run("a push with no length", func(t *testing.T) {
+		req := request(http.MethodPost, strings.NewReader(gitPushBody("create refs/heads/a")))
+		req.HTTPRequest.ContentLength = -1
+		require.NoError(t, extractGitPush(req, &pushingBackend{}))
+		assert.True(t, req.GitPush.Unsized)
 	})
 	t.Run("refused as it stands", func(t *testing.T) {
 		for name, encodings := range map[string][]string{"none named": {""}, "another": {"deflate"}, "two": {"gzip, gzip"}, "two headers": {"gzip", "gzip"}} {
