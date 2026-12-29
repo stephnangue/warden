@@ -66,16 +66,22 @@ podDisruptionBudget:
   # maxUnavailable: 1 (default; tolerates one pod down at a time)
   maxUnavailable: 1
 
-# TLS for the API listener. Warden requires TLS. Either supply a
-# pre-existing Secret via tls.existingSecret, or set tls.certManager.
-# enabled=true to have cert-manager issue and rotate the Secret for
-# you. Exactly one path must be active.
+# TLS for the API listener. Supply a pre-existing Secret via
+# tls.existingSecret, or set tls.certManager.enabled=true to have
+# cert-manager issue and rotate the Secret for you, or set tls.disable=true
+# behind a proxy that terminates TLS. Exactly one path must be active.
 tls:
   # Set true when a TLS-terminating proxy (e.g. Traefik) sits in front of
   # Warden and the listener must serve plaintext HTTP. Renders
   # tls_disable = true, omits the cert/key/CA files, does not mount the TLS
-  # Secret, and probes over HTTP. Mutually exclusive with existingSecret and
-  # certManager. Default false keeps the TLS listener unchanged.
+  # Secret, and probes over HTTP. Mutually exclusive with existingSecret,
+  # certManager and requireClientCert. Default false keeps the TLS listener
+  # unchanged.
+  #
+  # The path from the proxy to Warden must be trusted: requests, and the
+  # credentials in them, cross it unencrypted, and whoever can reach the pods
+  # or the Service can call Warden without the proxy. A NetworkPolicy that
+  # admits only the proxy to port 8400 closes the second.
   disable: false
   existingSecret: ""
   # Field names within the Secret. Defaults match a kubernetes.io/tls
