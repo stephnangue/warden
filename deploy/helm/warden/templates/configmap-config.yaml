@@ -62,6 +62,12 @@ data:
     {{- with $listener.trustedProxies }}
       trusted_proxies         = {{ toJson . }}
     {{- end }}
+    {{- with $listener.trustedProxyClientCertHeader }}
+      trusted_proxy_client_cert_header = {{ . | quote }}
+    {{- end }}
+    {{- with $listener.trustedProxyClientCertFormat }}
+      trusted_proxy_client_cert_format = {{ . | quote }}
+    {{- end }}
     }
 
   {{- if .Values.audit.enabled }}

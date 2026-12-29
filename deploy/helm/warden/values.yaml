@@ -192,10 +192,20 @@ caBundles: []
 
 # Listener options that apply to the API listener.
 listener:
-  # CIDR ranges of the proxies allowed to forward client certificates
-  # (e.g. the Traefik pod CIDR when tls.disable=true). Rendered as
-  # trusted_proxies in the listener block. Empty: none rendered.
+  # CIDR ranges of the proxies in front of Warden (e.g. the Traefik pod CIDR
+  # when tls.disable=true). Warden takes the client's IP address and the
+  # request id from what they forward, and its certificate from the header
+  # named below. List the proxies only, not a range that clients share.
+  # Rendered as trusted_proxies in the listener block. Empty: none rendered.
   trustedProxies: []
+  # The header those proxies forward the client's certificate in, such as
+  # X-Forwarded-Client-Cert or X-SSL-Client-Cert. The proxy must set or remove
+  # it on every request. Needs trustedProxies. Empty: Warden reads no
+  # certificate from a header.
+  trustedProxyClientCertHeader: ""
+  # The header's format: xfcc (Envoy) or urlencoded-pem (nginx). Empty: the
+  # usual one of the two headers above; any other header needs it.
+  trustedProxyClientCertFormat: ""
 
 # Storage backend (PostgreSQL is the only supported backend for HA).
 # For postgres, provide storage.badge with a storage.connectionUrl that holds
