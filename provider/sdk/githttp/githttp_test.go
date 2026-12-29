@@ -2,10 +2,15 @@ package githttp
 
 import (
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
@@ -493,4 +498,727 @@ func TestInitializeMaxBodySize(t *testing.T) {
 		InitializeMaxBodySize(map[string]any{}, state)
 		assert.Equal(t, DefaultMaxBodySize, state["git_max_body_size"])
 	})
+}
+
+// ---- The head of a push ----
+
+const (
+	zeroID = "0000000000000000000000000000000000000000"
+	idA    = "0a53e9ddeaddad63ad106860237bbf53411d11a7"
+	idB    = "441b40d833fdfa93eb2908e52742248faf0ee993"
+	zero64 = zeroID + "000000000000000000000000"
+	id64   = idA + "0123456789abcdef01234567"
+
+	// stockCaps is what git 2.50 sends, with its leading space.
+	stockCaps = " report-status-v2 side-band-64k object-format=sha1 agent=git/2.50.1"
+	optCaps   = " report-status-v2 side-band-64k push-options object-format=sha1 agent=git/2.50.1"
+
+	pack = "PACK\x00\x00\x00\x02 not read 0000"
+)
+
+func pkt(payload string) string { return fmt.Sprintf("%04x%s", len(payload)+4, payload) }
+
+func pkts(payloads ...string) string {
+	var b strings.Builder
+	for _, p := range payloads {
+		b.WriteString(pkt(p))
+	}
+	return b.String()
+}
+
+// signedPush is a push certificate as send-pack.c writes one, with the given
+// lines after its header.
+func signedPush(caps string, lines ...string) string {
+	return pkts("push-cert\x00"+caps,
+		"certificate version 0.1\n", "pusher key 1766000000 +0000\n", "nonce 1-abc\n", "\n") +
+		pkts(lines...)
+}
+
+const (
+	sigStart = "-----BEGIN SSH SIGNATURE-----\n"
+	sigBody  = "U1NIU0lHAAAAAQ==\n"
+	sigEnd   = "-----END SSH SIGNATURE-----\n"
+	certEnd  = "push-cert-end\n"
+)
+
+type pushHeadCase struct {
+	name string
+	head string
+	want logical.GitPushDescriptor // when refused is empty
+	// refused is a part of the message of the refusal.
+	refused string
+}
+
+func pushHeadCases() []pushHeadCase {
+	create := logical.GitRefUpdate{Ref: "refs/heads/agent/x", Old: zeroID, New: idA, Action: logical.GitRefActionCreate}
+	update := logical.GitRefUpdate{Ref: "refs/heads/main", Old: idA, New: idB, Action: logical.GitRefActionUpdate}
+	remove := logical.GitRefUpdate{Ref: "refs/tags/v1", Old: idA, New: zeroID, Action: logical.GitRefActionDelete}
+	line := func(u logical.GitRefUpdate) string { return u.Old + " " + u.New + " " + u.Ref }
+	updates := func(u ...logical.GitRefUpdate) logical.GitPushDescriptor {
+		return logical.GitPushDescriptor{Updates: u, ReportStatus: true, SideBand: true}
+	}
+	signed := func(u ...logical.GitRefUpdate) logical.GitPushDescriptor {
+		d := updates(u...)
+		d.Signed = true
+		return d
+	}
+	with := func(d logical.GitPushDescriptor, options ...logical.GitPushOption) logical.GitPushDescriptor {
+		d.Options = options
+		return d
+	}
+	first := line(create) + "\x00" + stockCaps
+	firstOpt := line(create) + "\x00" + optCaps
+	ref := func(name string) string { return pkt(idA+" "+idB+" "+name+"\x00"+stockCaps) + "0000" }
+	caps := func(list string) string { return pkt(line(create)+"\x00"+list) + "0000" }
+	option := func(o string) string { return pkt(firstOpt) + "0000" + pkt(o) + "0000" }
+
+	const (
+		notUpdate = "not a ref update"
+		badRef    = "ref git does not accept"
+		badLength = "invalid length"
+		badCaps   = "invalid capability list"
+		badOption = "invalid push option"
+		cut       = "ends inside its head"
+	)
+	return []pushHeadCase{
+		{name: "one update", head: pkt(first) + "0000", want: updates(create)},
+		{name: "create, update and delete", head: pkts(first, line(update), line(remove)) + "0000", want: updates(create, update, remove)},
+		{name: "both ids zero is a delete", head: pkt(zeroID+" "+zeroID+" refs/heads/x\x00"+stockCaps) + "0000",
+			want: updates(logical.GitRefUpdate{Ref: "refs/heads/x", Old: zeroID, New: zeroID, Action: logical.GitRefActionDelete})},
+		{name: "SHA-256 ids", head: pkt(zero64+" "+id64+" refs/heads/x\x00"+stockCaps) + "0000",
+			want: updates(logical.GitRefUpdate{Ref: "refs/heads/x", Old: zero64, New: id64, Action: logical.GitRefActionCreate})},
+		{name: "an upper-case length", head: "006B" + idA + " " + idB + " refs/heads/x\x00 atomic\n" + "0000",
+			want: logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{{Ref: "refs/heads/x", Old: idA, New: idB, Action: logical.GitRefActionUpdate}}}},
+		{name: "a packet of git's size", head: caps(" " + strings.Repeat("a", maxPktSize-pktHeaderSize-len(line(create))-2)),
+			want: logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{create}}},
+		{name: "ref names keep their case", head: ref("refs/heads/Main"),
+			want: updates(logical.GitRefUpdate{Ref: "refs/heads/Main", Old: idA, New: idB, Action: logical.GitRefActionUpdate})},
+		{name: "shallow lines", head: pkts("shallow "+idB+"\n", "shallow "+idA, first) + "0000", want: updates(create)},
+		{name: "shallow lines and no update", head: pkt("shallow "+idB+"\n") + "0000"},
+		{name: "the probe", head: "0000"},
+		{name: "no capabilities", head: pkt(line(create)) + "0000", want: logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{create}}},
+		{name: "no leading space in the capabilities", head: caps("report-status side-band-64k"), want: updates(create)},
+		{name: "a capability of another's name", head: caps(" no-report-status side-band push-options-x x=push-options"),
+			want: logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{create}}},
+		{name: "one newline ends a packet", head: pkts(first+"\n", line(update)+"\n") + "0000", want: updates(create, update)},
+		{name: "a name right under refs/, deleted", head: pkt(idA+" "+zeroID+" refs/stash\x00"+stockCaps) + "0000",
+			want: updates(logical.GitRefUpdate{Ref: "refs/stash", Old: idA, New: zeroID, Action: logical.GitRefActionDelete})},
+
+		{name: "push options", head: pkt(firstOpt) + "0000" + pkts("ci.skip", "ci.variable=A=b c", "title=\n") + "0000",
+			want: with(updates(create), logical.GitPushOption{Name: "ci.skip", Known: true},
+				logical.GitPushOption{Name: "ci.variable", Value: "A=b c", Known: true}, logical.GitPushOption{Name: "title", Known: true})},
+		{name: "push options announced, none sent", head: pkt(firstOpt) + "00000000", want: updates(create)},
+		{name: "push options announced with a value", head: caps(" push-options=1") + pkt("ci.skip") + "0000",
+			want: with(logical.GitPushDescriptor{Updates: []logical.GitRefUpdate{create}}, logical.GitPushOption{Name: "ci.skip", Known: true})},
+		{name: "a dot in the value of an option", head: option("title=See the docs. Then merge"),
+			want: with(updates(create), logical.GitPushOption{Name: "title", Value: "See the docs. Then merge", Known: true})},
+
+		{name: "signed", head: signedPush(stockCaps, line(create)+"\n", line(remove)+"\n", sigStart, sigBody, "\n", sigEnd, certEnd) + "0000", want: signed(create, remove)},
+		{name: "signed, with options", head: signedPush(optCaps, line(create)+"\n", "-----BEGIN PGP SIGNATURE-----\n", sigBody, certEnd) + "0000" + pkt("ci.skip") + "0000",
+			want: with(signed(create), logical.GitPushOption{Name: "ci.skip", Known: true})},
+		{name: "signed as a PGP message", head: signedPush(stockCaps, line(create)+"\n", "-----BEGIN PGP MESSAGE-----\n", certEnd) + "0000", want: signed(create)},
+		{name: "signed with X.509", head: signedPush(stockCaps, line(create)+"\n", "-----BEGIN SIGNED MESSAGE-----\n", certEnd) + "0000", want: signed(create)},
+
+		// git takes a packet that starts with "ERR " for an error, and stops.
+		{name: "an error packet for an option", head: option("ERR x"), refused: "error packet"},
+		{name: "an error packet in a certificate", head: signedPush(stockCaps, line(create)+"\n", sigStart, "ERR x\n", certEnd) + "0000", refused: "error packet"},
+
+		// Lengths
+		{name: "an empty body", head: "", refused: cut},
+		{name: "a length of three digits", head: "009", refused: cut},
+		{name: "a length that is not hex", head: "00zz" + first, refused: badLength},
+		{name: "a signed length", head: "+0af" + first, refused: badLength},
+		{name: "0001", head: pkt(first) + "0001", refused: badLength},
+		{name: "0002", head: pkt(first) + "0002", refused: badLength},
+		{name: "0003", head: pkt(first) + "0003", refused: badLength},
+		{name: "an empty packet", head: pkt(first) + "00040000", refused: badLength},
+		{name: "a packet over git's size", head: fmt.Sprintf("%04x", maxPktSize+1) + strings.Repeat("a", maxPktSize), refused: "too long"},
+		{name: "cut inside a packet", head: pkt(first)[:60], refused: cut},
+		{name: "cut before the flush", head: pkt(first), refused: cut},
+		{name: "cut inside the options", head: pkt(firstOpt) + "0000" + pkt("ci.skip"), refused: cut},
+
+		// Updates
+		{name: "one id", head: pkt(idA+" refs/heads/x") + "0000", refused: notUpdate},
+		{name: "a short id", head: pkt(idA[1:]+" "+idB+" refs/heads/x") + "0000", refused: notUpdate},
+		{name: "an id that is not hex", head: pkt("g"+idA[1:]+" "+idB+" refs/heads/x") + "0000", refused: notUpdate},
+		{name: "an upper-case id", head: pkt(strings.ToUpper(idA)+" "+idB+" refs/heads/x") + "0000", refused: notUpdate},
+		{name: "ids of two lengths in one update", head: pkt(idA+" "+id64+" refs/heads/x") + "0000", refused: notUpdate},
+		{name: "ids of two lengths in two updates", head: pkts(first, zero64+" "+id64+" refs/heads/x") + "0000", refused: "two lengths"},
+		{name: "no ref", head: pkt(idA+" "+idB) + "0000", refused: notUpdate},
+		{name: "a newline alone", head: pkt("\n") + "0000", refused: notUpdate},
+		{name: "capabilities on a later line", head: pkts(first, line(update)+"\x00 push-options") + "0000", refused: "capabilities after its first update"},
+		{name: "two newlines at the end", head: pkts(first, line(update)+"\n\n") + "0000", refused: badRef},
+		{name: "a newline before the capabilities", head: pkt(line(create)+"\n\x00"+stockCaps) + "0000", refused: badRef},
+
+		// Ref names
+		{name: "HEAD", head: ref("HEAD"), refused: badRef},
+		{name: "not under refs/", head: ref("heads/x"), refused: badRef},
+		{name: "refs/ in capitals", head: ref("REFS/heads/x"), refused: badRef},
+		{name: "a name right under refs/, moved", head: ref("refs/stash"), refused: badRef},
+		{name: "refs/@", head: pkt(idA+" "+zeroID+" refs/@") + "0000", refused: badRef},
+		{name: "an empty component", head: ref("refs/heads//x"), refused: badRef},
+		{name: "a trailing slash", head: ref("refs/heads/x/"), refused: badRef},
+		{name: "a trailing dot", head: ref("refs/heads/x."), refused: badRef},
+		{name: "a leading dot", head: ref("refs/heads/.x"), refused: badRef},
+		{name: "two dots", head: ref("refs/heads/a..b"), refused: badRef},
+		{name: "a trailing .lock", head: ref("refs/heads/a.lock"), refused: badRef},
+		{name: "a .lock inside", head: ref("refs/heads/a.lock/b"), refused: badRef},
+		{name: "@{", head: ref("refs/heads/a@{1}"), refused: badRef},
+		{name: "a space", head: ref("refs/heads/a b"), refused: badRef},
+		{name: "a colon", head: ref("refs/heads/a:b"), refused: badRef},
+		{name: "a question mark", head: ref("refs/heads/a?b"), refused: badRef},
+		{name: "a bracket", head: ref("refs/heads/a[b"), refused: badRef},
+		{name: "a backslash", head: ref(`refs/heads/a\b`), refused: badRef},
+		{name: "a caret", head: ref("refs/heads/a^b"), refused: badRef},
+		{name: "a tilde", head: ref("refs/heads/a~b"), refused: badRef},
+		{name: "a star", head: ref("refs/heads/*"), refused: badRef},
+		{name: "a control character", head: ref("refs/heads/a\x1bb"), refused: badRef},
+		{name: "a DEL", head: ref("refs/heads/a\x7fb"), refused: badRef},
+
+		// Capabilities
+		{name: "capabilities two spaces apart", head: caps(" report-status  push-options"), refused: badCaps},
+		{name: "capabilities a tab apart", head: caps(" agent=x\tpush-options"), refused: badCaps},
+		{name: "capabilities a newline apart", head: caps(" agent=x\npush-options"), refused: badCaps},
+		{name: "a second NUL", head: caps(" agent=x\x00push-options"), refused: badCaps},
+		{name: "a capability with a DEL", head: caps(" agent=\x7f"), refused: badCaps},
+		{name: "a capability outside ASCII", head: caps(" agent=\u00e9"), refused: badCaps},
+
+		// Shallow lines
+		{name: "a shallow line with a NUL", head: pkts("shallow "+idA+"\x00 push-options", first) + "0000", refused: "invalid shallow"},
+		{name: "a shallow line with more text", head: pkts("shallow "+idA+" x", first) + "0000", refused: "invalid shallow"},
+		{name: "a shallow line after an update", head: pkts(first, "shallow "+idA) + "0000", refused: "invalid shallow"},
+
+		// Push options
+		{name: "an option with a leading space", head: option(" ci.skip"), refused: badOption},
+		{name: "an option with a trailing space", head: option("ci.skip "), refused: badOption},
+		{name: "an option with a space before its dot", head: option("ci .skip"), refused: badOption},
+		{name: "an option with a tab after its dot", head: option("ci.\tskip"), refused: badOption},
+		{name: "an option with a space before its =", head: option("ci.variable =A"), refused: badOption},
+		{name: "an option with a space after its =", head: option("ci.variable= A"), refused: badOption},
+		{name: "an option with a vertical tab at its end", head: option("ci.skip\v"), refused: badOption},
+		{name: "an option with a form feed at its end", head: option("ci.skip\f"), refused: badOption},
+		{name: "an option with a leading dot", head: option(".mr.auto_merge"), refused: badOption},
+		{name: "an option with leading dots and tabs", head: option("..\tmr\t.auto_merge"), refused: badOption},
+		{name: "an option that is not UTF-8", head: option("\xffmr.auto_merge"), refused: badOption},
+		{name: "an option with a NUL", head: option("ci.skip\x00x"), refused: badOption},
+		{name: "an option with a newline", head: option("ci.skip\nx"), refused: badOption},
+		{name: "an option of a newline", head: option("\n"), refused: badOption},
+
+		// Certificates
+		{name: "unsigned updates, then a certificate", head: pkt(line(create)) + signedPush("", line(update)+"\n", sigStart, certEnd) + "0000", refused: "capabilities after its first update"},
+		{name: "unsigned updates, then a bare certificate", head: pkts(first, "push-cert", "v\n", "\n", line(update)+"\n", sigStart, certEnd) + "0000", refused: "both a certificate and unsigned"},
+		{name: "a certificate, then an unsigned update", head: signedPush(stockCaps, line(create)+"\n", sigStart, certEnd) + pkt(line(update)) + "0000", refused: "packet after its certificate"},
+		{name: "two certificates", head: signedPush(stockCaps, line(create)+"\n", sigStart, certEnd) + signedPush("", line(update)+"\n", sigStart, certEnd) + "0000", refused: "packet after its certificate"},
+		{name: "a certificate, then a shallow line", head: signedPush(stockCaps, line(create)+"\n", sigStart, certEnd) + pkt("shallow "+idA) + "0000", refused: "invalid shallow"},
+		{name: "a certificate cut by a flush", head: signedPush(stockCaps, line(create)+"\n", sigStart) + "0000", refused: "ends inside its certificate"},
+		{name: "a certificate line with no newline", head: signedPush(stockCaps, line(create), "\n", sigStart, certEnd) + "0000", refused: "not one line"},
+		{name: "a certificate line with two", head: signedPush(stockCaps, line(create)+"\n"+line(update)+"\n", sigStart, certEnd) + "0000", refused: "not one line"},
+		{name: "a certificate line with a NUL", head: signedPush(stockCaps, line(create)+"\x00\n", sigStart, certEnd) + "0000", refused: "not one line"},
+		{name: "a certificate with no header", head: pkts("push-cert\x00"+stockCaps, "\n", line(create)+"\n", "\n", line(update)+"\n", sigStart, certEnd) + "0000", refused: "no header"},
+		{name: "a certificate that is all header", head: pkts("push-cert\x00"+stockCaps, "v\n", certEnd) + "0000", refused: "no signature"},
+		{name: "a signature in the header", head: pkts("push-cert\x00"+stockCaps, "v\n", sigStart, "\n", line(create)+"\n", certEnd) + "0000", refused: "signature in its header"},
+		{name: "a certificate with no signature", head: signedPush(stockCaps, line(create)+"\n", certEnd) + "0000", refused: "no signature"},
+		{name: "a certificate with no update", head: signedPush(stockCaps, sigStart, sigBody, certEnd) + "0000", refused: "no update"},
+		{name: "an update after the signature starts", head: signedPush(stockCaps, line(create)+"\n", sigStart, line(update)+"\n", certEnd) + "0000", refused: "update after its signature"},
+		{name: "two signatures", head: signedPush(stockCaps, line(create)+"\n", sigStart, sigBody, sigStart, certEnd) + "0000", refused: "two signatures"},
+		{name: "a signature of a kind git does not know", head: signedPush(stockCaps, line(create)+"\n", "-----BEGIN X SIGNATURE-----\n", certEnd) + "0000", refused: notUpdate},
+	}
+}
+
+func TestParsePushHead(t *testing.T) {
+	for _, tc := range pushHeadCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			r := strings.NewReader(tc.head + pack)
+			if tc.refused == "ends inside its head" {
+				r = strings.NewReader(tc.head)
+			}
+			whole := r.Len()
+
+			head, push, err := ParsePushHead(r, MaxPushHeadSize, nil)
+			require.NoError(t, err)
+			require.NotNil(t, push)
+
+			rest, _ := io.ReadAll(r)
+			assert.Equal(t, whole, len(head)+len(rest), "every byte read is given back")
+
+			if tc.refused != "" {
+				require.NotNil(t, push.ParseErr)
+				assert.Equal(t, logical.GitPushParseKindMalformed, push.ParseErr.Kind)
+				assert.Contains(t, push.ParseErr.Msg, tc.refused)
+				assert.Empty(t, push.Updates, "a refused head reports no update")
+				return
+			}
+			require.Nil(t, push.ParseErr)
+			assert.Equal(t, tc.want, *push)
+			assert.Equal(t, tc.head, string(head))
+			assert.Equal(t, pack, string(rest), "the pack is not read")
+			requireGitAgrees(t, tc.head+pack, push, len(head))
+		})
+	}
+}
+
+func TestParsePushHead_Limit(t *testing.T) {
+	line := idA + " " + idB + " refs/heads/x"
+	head := pkt(line+"\x00"+stockCaps) + strings.Repeat(pkt(line), 20) + "0000"
+
+	t.Run("a head of the limit", func(t *testing.T) {
+		_, push, err := ParsePushHead(strings.NewReader(head+pack), len(head), nil)
+		require.NoError(t, err)
+		require.Nil(t, push.ParseErr)
+		assert.Len(t, push.Updates, 21)
+	})
+	// Wherever the limit falls: inside a packet, a length, or the flush.
+	t.Run("a head over the limit", func(t *testing.T) {
+		for limit := range len(head) {
+			r := strings.NewReader(head + pack)
+			got, push, err := ParsePushHead(r, limit, nil)
+			require.NoError(t, err)
+			require.NotNil(t, push.ParseErr, "limit %d", limit)
+			require.Equal(t, logical.GitPushParseKindTooLarge, push.ParseErr.Kind, "limit %d", limit)
+			require.LessOrEqual(t, len(head+pack)-r.Len(), limit, "never reads past the limit")
+			require.LessOrEqual(t, cap(got), max(limit, 0), "never holds more than the limit")
+		}
+	})
+	t.Run("the options count", func(t *testing.T) {
+		head := pkt(line+"\x00"+optCaps) + "0000" + pkt("ci.skip") + "0000"
+		_, push, err := ParsePushHead(strings.NewReader(head), len(head)-1, nil)
+		require.NoError(t, err)
+		require.NotNil(t, push.ParseErr)
+		assert.Equal(t, logical.GitPushParseKindTooLarge, push.ParseErr.Kind)
+	})
+}
+
+func TestParsePushHead_OptionCount(t *testing.T) {
+	head := func(options int) string {
+		return pkt(zeroID+" "+idA+" refs/heads/x\x00"+optCaps) + "0000" + strings.Repeat(pkt("x"), options) + "0000"
+	}
+	_, push, err := ParsePushHead(strings.NewReader(head(maxPushOptions)), MaxPushHeadSize, nil)
+	require.NoError(t, err)
+	require.Nil(t, push.ParseErr)
+	assert.Len(t, push.Options, maxPushOptions)
+
+	_, push, err = ParsePushHead(strings.NewReader(head(maxPushOptions+1)), MaxPushHeadSize, nil)
+	require.NoError(t, err)
+	require.NotNil(t, push.ParseErr)
+	assert.Contains(t, push.ParseErr.Msg, "too many push options")
+}
+
+// A reader that fails is not a malformed push. One that ends early is.
+func TestParsePushHead_ReadError(t *testing.T) {
+	boom := errors.New("boom")
+	head := pkt(zeroID + " " + idA + " refs/heads/x\x00" + stockCaps)
+	for _, sent := range []string{"", "00", head[:50], head} {
+		r := io.MultiReader(strings.NewReader(sent), iotest.ErrReader(boom))
+		got, push, err := ParsePushHead(r, MaxPushHeadSize, nil)
+		assert.ErrorIs(t, err, boom)
+		assert.Nil(t, push)
+		assert.Equal(t, sent, string(got))
+	}
+}
+
+func TestParsePushHead_CanonicalOption(t *testing.T) {
+	canonical := func(option string) (string, string, bool) {
+		if option == "mr.merge=1" {
+			return "merge_request.auto_merge", "1", true
+		}
+		return "ignored", "ignored", false
+	}
+	head := pkt(zeroID+" "+idA+" refs/heads/x\x00"+optCaps) + "0000" + pkts("mr.merge=1", "x.token=secret") + "0000"
+	_, push, err := ParsePushHead(iotest.OneByteReader(strings.NewReader(head)), MaxPushHeadSize, canonical)
+	require.NoError(t, err)
+	require.Nil(t, push.ParseErr)
+	assert.Equal(t, []logical.GitPushOption{
+		{Name: "merge_request.auto_merge", Value: "1", Known: true},
+		{Name: "x.token"},
+	}, push.Options)
+}
+
+// gitPushRead is what git's receive-pack reads from a push.
+type gitPushRead struct {
+	commands []string // "<old> <new> <ref>"
+	options  []string
+	read     int
+
+	signed, report, sideBand bool
+}
+
+// gitReadsPush is receive-pack's own reading of a push, ported line by line from
+// git 2b8f67cf (builtin/receive-pack.c read_head_info, queue_command,
+// queue_commands_from_cert, read_push_options; pkt-line.c; connect.c
+// parse_feature_value; gpg-interface.c parse_signed_buffer). ok is false where
+// git dies. idSize is the object id length of the repository.
+func gitReadsPush(body string, idSize int) (got gitPushRead, ok bool) {
+	type status int
+	const (
+		normal status = iota
+		stop
+		flush
+	)
+	cString := func(s string) string { s, _, _ = strings.Cut(s, "\x00"); return s }
+	read := func(chomp bool) (string, status, bool) {
+		if len(body)-got.read < 4 {
+			return "", stop, false
+		}
+		size, err := strconv.ParseUint(body[got.read:got.read+4], 16, 32)
+		if err != nil {
+			return "", stop, false
+		}
+		got.read += 4
+		switch {
+		case size == 0:
+			return "", flush, true
+		case size < 3:
+			return "", stop, true
+		case size == 3 || size-4 >= 65520 || len(body)-got.read < int(size-4):
+			return "", stop, false
+		}
+		line := body[got.read : got.read+int(size-4)]
+		got.read += len(line)
+		if chomp {
+			line = strings.TrimSuffix(line, "\n")
+		}
+		return line, normal, !strings.HasPrefix(line, "ERR ")
+	}
+	isHex := func(s string) bool { return strings.Trim(s, "0123456789abcdefABCDEF") == "" }
+	queue := func(line string) bool {
+		if len(line) < 2*idSize+2 || !isHex(line[:idSize]) || line[idSize] != ' ' ||
+			!isHex(line[idSize+1:2*idSize+1]) || line[2*idSize+1] != ' ' {
+			return false
+		}
+		got.commands = append(got.commands, line)
+		return true
+	}
+	isSpace := func(c byte) bool { return strings.IndexByte(" \t\n\r", c) >= 0 }
+	hasFeature := func(list, feature string) bool {
+		for from := 0; ; {
+			i := strings.Index(list[from:], feature)
+			if i < 0 {
+				return false
+			}
+			at, end := from+i, from+i+len(feature)
+			if (at == from || isSpace(list[at-1])) && (end == len(list) || isSpace(list[end]) || list[end] == '=') {
+				return true
+			}
+			from = at + 1
+		}
+	}
+
+	var cert strings.Builder
+	useOptions := false
+commands:
+	for {
+		line, st, alive := read(true)
+		if !alive {
+			return got, false
+		}
+		if st != normal {
+			break
+		}
+		if len(line) > 8 && strings.HasPrefix(line, "shallow ") {
+			if id := line[8:]; len(id) < idSize || !isHex(id[:idSize]) {
+				return got, false
+			}
+			continue
+		}
+		command := cString(line)
+		if len(command) < len(line) {
+			list := cString(line[len(command)+1:])
+			useOptions = useOptions || hasFeature(list, "push-options")
+			got.report = got.report || hasFeature(list, "report-status") || hasFeature(list, "report-status-v2")
+			got.sideBand = got.sideBand || hasFeature(list, "side-band-64k")
+		}
+		if command == "push-cert" {
+			got.signed = true
+			for {
+				line, st, alive := read(false)
+				if !alive || st == stop {
+					return got, false
+				}
+				if st == flush {
+					break commands
+				}
+				if cString(line) == "push-cert-end\n" {
+					break
+				}
+				cert.WriteString(cString(line))
+			}
+			continue
+		}
+		if !queue(command) {
+			return got, false
+		}
+	}
+
+	if text := cert.String(); text != "" {
+		_, commands, found := strings.Cut(text, "\n\n")
+		if !found {
+			return got, false
+		}
+		end, at := len(text), 0
+		for line := range strings.Lines(text) {
+			for _, start := range []string{"-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----", "-----BEGIN SSH SIGNATURE-----"} {
+				if strings.HasPrefix(line, start) {
+					end = at
+				}
+			}
+			at += len(line)
+		}
+		if start := len(text) - len(commands); start < end {
+			for line := range strings.Lines(text[start:end]) {
+				if !queue(strings.TrimSuffix(line, "\n")) {
+					return got, false
+				}
+			}
+		}
+	}
+
+	if len(got.commands) > 0 && useOptions {
+		for {
+			line, st, alive := read(true)
+			if !alive {
+				return got, false
+			}
+			if st != normal {
+				break
+			}
+			got.options = append(got.options, cString(line))
+		}
+	}
+	return got, true
+}
+
+// requireGitAgrees checks that git reads an accepted head as Warden did: the
+// same updates, the same options, and the pack from the same byte.
+func requireGitAgrees(t *testing.T, body string, push *logical.GitPushDescriptor, headLen int) {
+	t.Helper()
+	var commands []string
+	for _, u := range push.Updates {
+		commands = append(commands, u.Old+" "+u.New+" "+u.Ref)
+	}
+	idSize := 40
+	if len(push.Updates) > 0 {
+		idSize = len(push.Updates[0].Old)
+	}
+	for _, size := range []int{40, 64} {
+		got, ok := gitReadsPush(body, size)
+		if !ok && len(push.Updates) == 0 && strings.Contains(body[:headLen], "shallow ") {
+			continue // a shallow line of the other id length
+		}
+		if !ok && size == idSize && strings.Contains(body[:headLen], "shallow ") {
+			// The shallow lines and the updates have ids of two lengths: git
+			// stops, whichever its repository has.
+			_, other := gitReadsPush(body, 104-size)
+			require.False(t, other)
+			continue
+		}
+		require.Equal(t, size == idSize || len(push.Updates) == 0, ok, "git with ids of %d", size)
+		if !ok {
+			continue
+		}
+		require.Equal(t, commands, got.commands)
+		require.Equal(t, headLen, got.read)
+		require.Equal(t, got.signed, push.Signed)
+		require.Equal(t, got.report, push.ReportStatus)
+		require.Equal(t, got.sideBand, push.SideBand)
+		require.Len(t, push.Options, len(got.options))
+		for i, option := range got.options {
+			name, value, _ := strings.Cut(option, "=")
+			require.Equal(t, logical.GitPushOption{Name: name, Value: value, Known: true}, push.Options[i])
+		}
+	}
+}
+
+func FuzzParsePushHead(f *testing.F) {
+	for _, tc := range pushHeadCases() {
+		f.Add(tc.head + pack)
+	}
+	f.Fuzz(func(t *testing.T, body string) {
+		const limit = 4096
+		r := strings.NewReader(body)
+		head, push, err := ParsePushHead(r, limit, nil)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(head), limit)
+		require.Equal(t, len(head), len(body)-r.Len())
+		require.Equal(t, body[:len(head)], string(head))
+		if push.ParseErr == nil {
+			requireGitAgrees(t, body, push, len(head))
+		}
+	})
+}
+
+func TestIsRefPattern(t *testing.T) {
+	for pattern, want := range map[string]bool{
+		"*":                       true,
+		"refs/*":                  true,
+		"refs/heads/*":            true,
+		"refs/heads/main":         true,
+		"refs/heads/release/*":    true,
+		"refs/tags/v*":            true,
+		"refs/tags/v1.*":          true,
+		"refs/heads/a.lock*":      true, // a.lock1
+		"refs/heads/caf\u00e9":    true,
+		"refs/heads/@":            true,
+		"":                        false,
+		"main":                    false,
+		"heads/*":                 false,
+		"refs*":                   false,
+		"Refs/heads/main":         false,
+		"refs/heads":              false,
+		"refs/heads/":             false,
+		"refs/heads/release/":     false,
+		"refs/heads/main ":        false,
+		"refs/heads/a.lock":       false,
+		"refs/heads/a.lock/*":     false,
+		"refs/heads//*":           false,
+		"refs/heads/.*":           false,
+		"refs/heads/@{x}":         false,
+		"refs/heads/a@{*":         false,
+		"refs/heads/a*b":          false,
+		"refs/heads/a**":          false,
+		"refs/heads/*/x":          false,
+		"refs/tags/v1..2":         false,
+		"refs/tags/v1..*":         false,
+		"refs/heads/refs/heads/x": true, // a legal, if odd, branch name
+	} {
+		assert.Equal(t, want, IsRefPattern(pattern), "%q", pattern)
+	}
+}
+
+// readPkts reads packets up to a flush, and returns what follows it.
+func readPkts(t *testing.T, s string) (payloads []string, rest string) {
+	t.Helper()
+	for {
+		size, err := strconv.ParseUint(s[:4], 16, 32)
+		require.NoError(t, err)
+		if size == 0 {
+			return payloads, s[4:]
+		}
+		require.LessOrEqual(t, int(size), maxPktSize)
+		payloads = append(payloads, s[4:size])
+		s = s[size:]
+	}
+}
+
+func TestPushStatusReport(t *testing.T) {
+	push := func(sideBand bool, refs ...string) *logical.GitPushDescriptor {
+		d := &logical.GitPushDescriptor{ReportStatus: true, SideBand: sideBand}
+		for _, ref := range refs {
+			d.Updates = append(d.Updates, logical.GitRefUpdate{Ref: ref})
+		}
+		return d
+	}
+
+	t.Run("plain", func(t *testing.T) {
+		body, ok := PushStatusReport(push(false, "refs/heads/a", "refs/tags/v1"), []string{"no", "not applied"})
+		require.True(t, ok)
+		assert.Equal(t, "000eunpack ok\n"+"0017ng refs/heads/a no\n"+"0020ng refs/tags/v1 not applied\n"+"0000", string(body))
+	})
+	t.Run("side-band", func(t *testing.T) {
+		body, ok := PushStatusReport(push(true, "refs/heads/a"), []string{"no"})
+		require.True(t, ok)
+		assert.Equal(t, "002e\x01"+"000eunpack ok\n"+"0017ng refs/heads/a no\n"+"0000"+"0000", string(body))
+	})
+	t.Run("a report of many packets", func(t *testing.T) {
+		var refs, reasons, want []string
+		want = append(want, "unpack ok\n")
+		for i := range 5000 {
+			refs = append(refs, fmt.Sprintf("refs/heads/branch-%d", i))
+			reasons = append(reasons, fmt.Sprintf("reason %d", i))
+			want = append(want, "ng "+refs[i]+" "+reasons[i]+"\n")
+		}
+		body, ok := PushStatusReport(push(true, refs...), reasons)
+		require.True(t, ok)
+		assert.Equal(t, len(body), cap(body), "sized once")
+
+		bands, rest := readPkts(t, string(body))
+		assert.Empty(t, rest)
+		assert.Greater(t, len(bands), 1)
+		var report strings.Builder
+		for _, band := range bands {
+			require.Equal(t, byte(1), band[0])
+			report.WriteString(band[1:])
+		}
+		lines, rest := readPkts(t, report.String())
+		assert.Empty(t, rest)
+		assert.Equal(t, want, lines)
+	})
+	t.Run("a line of one whole packet, and one byte more", func(t *testing.T) {
+		ref := "refs/heads/a"
+		reason := strings.Repeat("r", maxPktSize-4-len("ng "+ref+" \n"))
+		_, ok := PushStatusReport(push(true, ref), []string{reason})
+		assert.True(t, ok)
+		_, ok = PushStatusReport(push(true, ref), []string{reason + "r"})
+		assert.False(t, ok)
+	})
+	t.Run("a reason that would break its line", func(t *testing.T) {
+		for _, reason := range []string{"a\nb", "a\x00b", "a\x1b[2J", "a\x7fb", "a\u009bb", "a\x9bb"} {
+			_, ok := PushStatusReport(push(true, "refs/heads/a"), []string{reason})
+			assert.False(t, ok, "%q", reason)
+		}
+	})
+	t.Run("a client that asked for no report", func(t *testing.T) {
+		quiet := push(true, "refs/heads/a")
+		quiet.ReportStatus = false
+		_, ok := PushStatusReport(quiet, []string{"no"})
+		assert.False(t, ok)
+	})
+	t.Run("a reason for every update", func(t *testing.T) {
+		_, ok := PushStatusReport(push(true, "refs/heads/a", "refs/heads/b"), []string{"no"})
+		assert.False(t, ok)
+	})
+}
+
+func pushHeadOf(updates int) string {
+	var b strings.Builder
+	b.WriteString(pkt(zeroID + " " + idA + " refs/heads/agent/fix-0\x00" + stockCaps))
+	for i := 1; i < updates; i++ {
+		b.WriteString(pkt(fmt.Sprintf("%s %s refs/heads/agent/fix-%d", zeroID, idA, i)))
+	}
+	return b.String() + "0000"
+}
+
+// A push is parsed before its caller is known, so what it can make Warden
+// allocate is pinned: the head, a copy as a string, the updates, the descriptor.
+func TestParsePushHead_Allocations(t *testing.T) {
+	r := strings.NewReader("")
+	head := pushHeadOf(1)
+	assert.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+		r.Reset(head)
+		if _, push, err := ParsePushHead(r, MaxPushHeadSize, nil); err != nil || push.ParseErr != nil {
+			t.Fatal("refused")
+		}
+	}), 4.0)
+
+	// The room for updates is bounded by the size of the head, not by its number
+	// of packets: 5,000 blank lines here.
+	update := zeroID + " " + idA + " refs/heads/x\n"
+	head = signedPush(stockCaps, append([]string{update, sigStart}, strings.Split(strings.Repeat("\n,", 5000)+certEnd, ",")...)...) + "0000"
+	_, push, err := ParsePushHead(strings.NewReader(head), MaxPushHeadSize, nil)
+	require.NoError(t, err)
+	require.Nil(t, push.ParseErr)
+	assert.Len(t, push.Updates, 1)
+	assert.Less(t, cap(push.Updates), 500)
+}
+
+func BenchmarkParsePushHead(b *testing.B) {
+	update := zeroID + " " + idA + " refs/heads/agent/fix"
+	for _, bc := range []struct{ name, head string }{
+		{"1 update", pushHeadOf(1)},
+		{"100 updates", pushHeadOf(100)},
+		{"8000 updates", pushHeadOf(8000)}, // near the limit
+		{"signed", signedPush(stockCaps, update+"\n", sigStart, sigBody, sigEnd, certEnd) + "0000"},
+		{"options", pkt(update+"\x00"+optCaps) + "0000" + pkts("ci.skip", "ci.variable=A=b") + "0000"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			r := strings.NewReader("")
+			b.ReportAllocs()
+			b.SetBytes(int64(len(bc.head)))
+			for b.Loop() {
+				r.Reset(bc.head)
+				if _, push, err := ParsePushHead(r, MaxPushHeadSize, nil); err != nil || push.ParseErr != nil {
+					b.Fatal("refused")
+				}
+			}
+		})
+	}
 }
