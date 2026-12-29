@@ -1084,6 +1084,37 @@ func TestIsRefPattern(t *testing.T) {
 	}
 }
 
+func TestIsPushOptionPattern(t *testing.T) {
+	for pattern, want := range map[string]bool{
+		"*":                           true,
+		"ci.skip":                     true,
+		"merge_request.*":             true,
+		"merge_request.title=a title": true,
+		"merge_request.title=a *":     true,
+		"merge_request.target=v1/*":   true,
+		"ci.variable=A=1":             true,
+		"ci.skip=":                    true,
+		"custom":                      true,
+		"":                            false,
+		"ci.skip ":                    false,
+		" ci.skip":                    false,
+		"ci .skip":                    false,
+		"ci. *":                       false, // "ci. x"
+		"ci.variable= A":              false,
+		".skip":                       false,
+		".*":                          false,
+		"=":                           false,
+		"=x":                          false,
+		"=*":                          false,
+		"ci.*=x":                      false,
+		"ci.**":                       false,
+		"a\nb":                        false,
+		"a\xff":                       false,
+	} {
+		assert.Equal(t, want, IsPushOptionPattern(pattern), "%q", pattern)
+	}
+}
+
 // readPkts reads packets up to a flush, and returns what follows it.
 func readPkts(t *testing.T, s string) (payloads []string, rest string) {
 	t.Helper()

@@ -13,10 +13,11 @@ import (
 
 // pathPolicies returns the paths for policy operations, one set per policy
 // type. CBP policies grant capabilities on paths; MCP policies are purely
-// restrictive tool contracts whose rules are ANDed with the CBP decision.
+// restrictive tool contracts whose rules are ANDed with the CBP decision; git
+// policies say what a git push may do.
 func (b *SystemBackend) pathPolicies() []*framework.Path {
 	var paths []*framework.Path
-	for _, policyType := range []PolicyType{PolicyTypeCBP, PolicyTypeMCP} {
+	for _, policyType := range policyTypes {
 		paths = append(paths, b.policyPaths(policyType)...)
 	}
 
@@ -101,6 +102,11 @@ func policyHelpDescription(policyType PolicyType) string {
 			"the JSON-RPC methods, tool names, resource URIs and prompt names reachable on " +
 			"a path. It never grants access on its own: the request must already be allowed " +
 			"by a capability-based policy."
+	case PolicyTypeGit:
+		return "Create, read, update, and delete git policies. A git policy says which branches, " +
+			"tags and other refs a git push on a path may create, update or delete, and which " +
+			"push options it may carry. It never grants access on its own. Git policies are " +
+			"stored and checked, and not enforced yet."
 	default:
 		return "Create, read, update, and delete capability-based policies."
 	}
@@ -111,6 +117,8 @@ func parsePolicyForType(ns *namespace.Namespace, policyText string, policyType P
 	switch policyType {
 	case PolicyTypeMCP:
 		return ParseMCPPolicy(ns, policyText)
+	case PolicyTypeGit:
+		return ParseGitPolicy(ns, policyText)
 	default:
 		return ParseCBPPolicy(ns, policyText)
 	}
@@ -179,6 +187,7 @@ func (b *SystemBackend) handlePolicyCreate(policyType PolicyType) framework.Oper
 			"name":    name,
 			"message": fmt.Sprintf("Successfully created policy %s", name),
 		}
+		appendWarnings(data, gitPolicyWarnings(policy)...)
 		appendWarnings(data, builtinPolicyWarnings(policy)...)
 		appendWarnings(data, roleFormWarnings(policy)...)
 		return b.respondCreated(data), nil
@@ -260,6 +269,7 @@ func (b *SystemBackend) handlePolicyUpdate(policyType PolicyType) framework.Oper
 			"name":    name,
 			"message": fmt.Sprintf("Successfully updated policy %s", name),
 		}
+		appendWarnings(data, gitPolicyWarnings(policy)...)
 		appendWarnings(data, builtinPolicyWarnings(policy)...)
 		appendWarnings(data, roleFormWarnings(policy)...)
 		return b.respondSuccess(data), nil
