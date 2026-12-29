@@ -147,7 +147,7 @@ curl --cert workload.pem --key workload-key.pem \
 
 A request can also name its role with the `X-Warden-Role` header, or fall back to the provider's `default_role`. A request that names no role is refused with `400` before its SVID is checked (see [How a request selects a role](/identity/roles/#how-a-request-selects-a-role)).
 
-Warden keeps one cached admission per mount and SVID, so an SVID is verified once and reused until it expires or the mount's `token_ttl` runs out, whichever is first. The role is still checked against the groups on every request, so a group or role change applies from the next one. A login against `auth/<mount>/login` runs the same checks and reports what they verified, but returns nothing to present on later requests.
+Warden keeps one cached admission per mount and SVID, so an SVID is verified once and reused until it expires or the mount's `token_ttl` runs out, whichever is first. The role is still checked against the groups on every request, so a group or role change applies from the next one. A login against `auth/<mount>/login` is refused, even with a valid SVID: the workload gets no Warden token, and none is needed.
 
 ## Credential Precedence: JWT-SVID Wins
 

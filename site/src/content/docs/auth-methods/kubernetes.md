@@ -151,7 +151,7 @@ A request can also name its role with the `X-Warden-Role` header, or fall back t
 
 Warden keeps one cached admission per mount and token. The first request with a given token triggers a TokenReview; the requests after it reuse the result until the token expires or the mount's `token_ttl` (default `1h`) runs out, whichever is first. The role is still checked against the groups on every request, so a group or role change applies from the next one.
 
-> **Why no login step for Kubernetes?** The workload's identity — the SA JWT, attested by the kube-apiserver — flows through every call, so each request is independently auditable, and there are no Warden tokens to distribute, rotate or revoke. A login against `auth/<mount>/login` runs the same checks and reports what they verified, but returns nothing to present on later requests.
+> **Why no login step for Kubernetes?** The workload's identity — the SA JWT, attested by the kube-apiserver — flows through every call, so each request is independently auditable, and there are no Warden tokens to distribute, rotate or revoke. A login against `auth/<mount>/login` is refused, even with a valid token.
 
 ## Self-Reviewing Mode (No `token_reviewer_jwt`)
 
