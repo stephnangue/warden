@@ -215,8 +215,8 @@ ref:
 - *"creation / update / deletion of … is not allowed"*: push to a branch name
   your role allows, then open a merge request. The role's `description` may
   give the names; if not, ask the operator. Forcing doesn't help.
-- *"not applied: another ref in this push was refused"*: this ref is allowed.
-  Push it alone.
+- *"not applied because …"*: this ref is allowed, and the reason is that of
+  another one. Push it alone.
 - *"push option … is not allowed"*: push again without that `-o`. The message
   has the option's main name: `-o mr.create` reads as `merge_request.create`.
 - *"push option … is not one this host is known to take"*: check its
