@@ -203,6 +203,9 @@ producing manifests that crash-loop at pod startup.
 {{- if or $cmEnabled .Values.tls.existingSecret -}}
 {{- fail "tls.disable=true renders no TLS listener: unset tls.existingSecret and tls.certManager.enabled" -}}
 {{- end -}}
+{{- if .Values.tls.requireClientCert -}}
+{{- fail "tls.requireClientCert=true needs a TLS listener, and tls.disable=true renders none: unset one of them" -}}
+{{- end -}}
 {{- else -}}
 {{- if and $cmEnabled .Values.tls.existingSecret -}}
 {{- fail "tls.existingSecret and tls.certManager.enabled are mutually exclusive — pick one" -}}
