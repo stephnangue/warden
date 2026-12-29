@@ -296,10 +296,53 @@ type PolicyResults struct {
 	// a log and for nothing else. Never gate on it.
 	MCPClient *MCPClientInfo `json:"mcp_client,omitempty"`
 
+	// GitDecision is what the git policies answered to a git push, allowed or
+	// refused. nil for any other request, and for a push they did not judge.
+	GitDecision *logical.GitDecision `json:"git_decision,omitempty"`
+
+	// GitPush is what a git push asked for, recorded even when the push was
+	// refused before policy was asked. nil for any other request, for a push with
+	// no update, and for one that could not be read.
+	GitPush *GitPush `json:"git_push,omitempty"`
+
 	// Condition carries the path-level CEL condition decision when a condition
 	// was evaluated for a non-MCP request (the MCP per-call condition is
 	// recorded on MCPDecision.Condition instead). nil when none applied.
 	Condition *logical.ConditionResult `json:"condition,omitempty"`
+}
+
+// GitPush is what a git push asked for: the refs it moves and the names of its
+// options.
+type GitPush struct {
+	// Updates are the first of the push's updates, in its order. UpdatesTotal is
+	// how many it has when they are not all here, and 0 otherwise.
+	Updates      []GitRefUpdate `json:"updates,omitempty"`
+	UpdatesTotal int            `json:"updates_total,omitempty"`
+
+	// PushOptions are the names of the first of its options, never a value: one
+	// can hold a secret. PushOptionsTotal is as UpdatesTotal.
+	PushOptions      []string `json:"push_options,omitempty"`
+	PushOptionsTotal int      `json:"push_options_total,omitempty"`
+
+	// Signed says that the updates came in a push certificate. Warden does not
+	// check its signature.
+	Signed bool `json:"signed"`
+}
+
+// GitRefUpdate is one update of a push, and what the git policies answered to
+// it. An update they allowed did not happen if the push was refused.
+type GitRefUpdate struct {
+	Ref    string `json:"ref"`
+	Action string `json:"action"`
+	Old    string `json:"old"`
+	New    string `json:"new"`
+
+	// Decision is "allow" or "deny", and empty when no git policy judged the
+	// push. MatchedRule and PolicyName are the rule that decided, empty when none
+	// matched.
+	Decision    string `json:"decision,omitempty"`
+	MatchedRule string `json:"matched_rule,omitempty"`
+	PolicyName  string `json:"policy_name,omitempty"`
 }
 
 // MCPClientInfo is a client's self-reported identity. Control characters are

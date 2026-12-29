@@ -172,6 +172,7 @@ func buildAuditAuth(auth *logical.Auth, te *logical.TokenEntry) *audit.Auth {
 			if auth.MCPDecision != nil {
 				auditAuth.PolicyResults.MCPDecision = auth.MCPDecision
 			}
+			auditAuth.PolicyResults.GitDecision = auth.GitDecision
 			// Surface the path-level CEL condition decision (non-MCP paths)
 			// so denials carry their reason. Already Sanitized at evaluation.
 			// The condition's referenced inputs (incl. any agent.metadata.*
@@ -291,6 +292,7 @@ func (c *Core) buildRequestAuditEntry(
 	stampProof(entry, req)
 	stampUserAttribution(entry, req)
 	stampMCPClient(entry, req)
+	stampGitPush(entry, req)
 
 	if outerErr != nil {
 		entry.Error = auditErrorText(outerErr)
@@ -431,6 +433,69 @@ func stampMCPClient(entry *audit.LogEntry, req *logical.Request) {
 	}
 }
 
+// stampGitPush records what a git push asked for, with the answer of the
+// entry's own git decision to each update. A no-op for every other request, for a
+// push that could not be read, and for one with no update.
+//
+// Stamped even when the request was refused before policy was asked: a refused
+// push is one an operator wants to see whole. A push with an update never goes
+// through without policy, so the results made for it here rightly say that it
+// was not allowed; one with no update can, which is why it is left out.
+//
+// The entry holds the first maxAuditedNames updates and options, each name cut
+// as cutName does, and no value of an option: one can hold a secret.
+func stampGitPush(entry *audit.LogEntry, req *logical.Request) {
+	if entry == nil || req == nil || req.GitPush == nil {
+		return
+	}
+	push := req.GitPush
+	if push.ParseErr != nil || len(push.Updates) == 0 {
+		return
+	}
+	if entry.Auth == nil {
+		entry.Auth = &audit.Auth{}
+	}
+	if entry.Auth.PolicyResults == nil {
+		entry.Auth.PolicyResults = &audit.PolicyResults{}
+	}
+	var verdicts []logical.GitRefDecision
+	if d := entry.Auth.PolicyResults.GitDecision; d != nil {
+		verdicts = d.Updates
+	}
+
+	g := &audit.GitPush{Signed: push.Signed}
+	updates := push.Updates
+	if len(updates) > maxAuditedNames {
+		g.UpdatesTotal = len(updates)
+		updates = updates[:maxAuditedNames]
+	}
+	g.Updates = make([]audit.GitRefUpdate, len(updates))
+	for i := range updates {
+		u := &updates[i]
+		g.Updates[i] = audit.GitRefUpdate{
+			Ref: cutName(stripCTL(u.Ref)), Action: string(u.Action), Old: u.Old, New: u.New,
+		}
+		if i < len(verdicts) {
+			v := &verdicts[i]
+			g.Updates[i].Decision, g.Updates[i].PolicyName = v.Decision, v.PolicyName
+			g.Updates[i].MatchedRule = stripCTL(v.MatchedRule)
+		}
+	}
+
+	options := push.Options
+	if len(options) > maxAuditedNames {
+		g.PushOptionsTotal = len(options)
+		options = options[:maxAuditedNames]
+	}
+	if len(options) > 0 {
+		g.PushOptions = make([]string, len(options))
+	}
+	for i := range options {
+		g.PushOptions[i] = cutName(stripCTL(options[i].Name))
+	}
+	entry.Auth.PolicyResults.GitPush = g
+}
+
 // buildResponseAuditEntry creates an audit.LogEntry for a response
 func (c *Core) buildResponseAuditEntry(
 	ctx context.Context,
@@ -460,6 +525,7 @@ func (c *Core) buildResponseAuditEntry(
 	stampProof(entry, req)
 	stampUserAttribution(entry, req)
 	stampMCPClient(entry, req)
+	stampGitPush(entry, req)
 
 	// Capture error from multiple sources:
 	// 1. outerErr - errors from request processing (e.g., routing errors)

@@ -102,6 +102,8 @@ const (
 	fPolicyPathForm
 	fPolicyMCPDecision
 	fPolicyMCPClient
+	fPolicyGitDecision
+	fPolicyGitPush
 	fPolicyCondition
 
 	// Assertion. Its claims are a map, and its token is written only as
@@ -221,6 +223,8 @@ var fieldNames = [numFields]string{
 	fPolicyPathForm:         "policy_path_form",
 	fPolicyMCPDecision:      "mcp_decision",
 	fPolicyMCPClient:        "mcp_client",
+	fPolicyGitDecision:      "git_decision",
+	fPolicyGitPush:          "git_push",
 	fPolicyCondition:        "condition",
 
 	fAssertionID:             "id",

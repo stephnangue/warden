@@ -462,6 +462,14 @@ func (e *jsonEncoder) policyResults(p *PolicyResults) {
 		e.strOmit("version", c.Version)
 		e.end()
 	}
+	if d := p.GitDecision; d != nil && !e.omits(fPolicyGitDecision) {
+		e.key(fieldNames[fPolicyGitDecision])
+		e.gitDecision(d)
+	}
+	if g := p.GitPush; g != nil && !e.omits(fPolicyGitPush) {
+		e.key(fieldNames[fPolicyGitPush])
+		e.gitPush(g)
+	}
 	if c := p.Condition; c != nil && !e.omits(fPolicyCondition) {
 		e.key(fieldNames[fPolicyCondition])
 		e.condition(c, &e.red.conditionInputs)
@@ -489,6 +497,66 @@ func (e *jsonEncoder) mcpDecision(d *logical.MCPDecision) {
 		e.key("condition")
 		e.condition(c, nil)
 	}
+	e.end()
+}
+
+func (e *jsonEncoder) gitDecision(d *logical.GitDecision) {
+	e.open()
+	e.str("decision", d.Decision)
+	e.str("rule_type", d.RuleType)
+	e.strOmit("policy_name", d.PolicyName)
+	e.strOmit("matched_rule", d.MatchedRule)
+	e.strOmit("ref", d.Ref)
+	e.strOmit("action", string(d.Action))
+	e.strOmit("push_option", d.PushOption)
+	if c := d.Condition; c != nil {
+		// As for a call's condition, no path reaches its inputs.
+		e.key("condition")
+		e.condition(c, nil)
+	}
+	e.end()
+}
+
+func (e *jsonEncoder) gitPush(g *GitPush) {
+	e.open()
+	if len(g.Updates) > 0 {
+		e.key("updates")
+		e.buf = append(e.buf, '[')
+		for i := range g.Updates {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			u := &g.Updates[i]
+			e.open()
+			e.str("ref", u.Ref)
+			e.str("action", u.Action)
+			e.str("old", u.Old)
+			e.str("new", u.New)
+			e.strOmit("decision", u.Decision)
+			e.strOmit("matched_rule", u.MatchedRule)
+			e.strOmit("policy_name", u.PolicyName)
+			e.end()
+		}
+		e.buf = append(e.buf, ']')
+	}
+	if g.UpdatesTotal != 0 {
+		e.num("updates_total", int64(g.UpdatesTotal))
+	}
+	if len(g.PushOptions) > 0 {
+		e.key("push_options")
+		e.buf = append(e.buf, '[')
+		for i, name := range g.PushOptions {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			e.buf = appendJSONString(e.buf, name)
+		}
+		e.buf = append(e.buf, ']')
+	}
+	if g.PushOptionsTotal != 0 {
+		e.num("push_options_total", int64(g.PushOptionsTotal))
+	}
+	e.flag("signed", g.Signed)
 	e.end()
 }
 
