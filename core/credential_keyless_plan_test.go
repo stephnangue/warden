@@ -315,13 +315,65 @@ func TestPlanKeylessSource_Blockers(t *testing.T) {
 	})
 }
 
-func TestPlanKeylessSource_IssuerWithPath(t *testing.T) {
-	backend, ctx, c := setupTestSystemBackend(t)
-	c.oidcIssuer = newReadyIssuer(t, "https://warden.example.com/oidc")
-	createKeyedAWS(t, c, ctx)
+// Whatever the shape of issuer_url, a plan names the issuer that assertions
+// carry and the key set that the discovery document gives. With a path, it says
+// where the two documents must be served.
+func TestPlanKeylessSource_IssuerAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name, issuerURL, jwksURL string
+		discoveryURL             string // in the note; empty for no note
+	}{
+		{"no path", "https://warden.example.com", "https://warden.example.com/oidc/jwks", ""},
+		{"a port", "https://warden.example.com:8400", "https://warden.example.com:8400/oidc/jwks", ""},
+		{"a final slash", "https://warden.example.com/", "https://warden.example.com/oidc/jwks", ""},
+		{"a path", "https://example.com/warden", "https://example.com/warden/oidc/jwks",
+			"https://example.com/warden/.well-known/openid-configuration"},
+		{"a path and a final slash", "https://example.com/warden/", "https://example.com/warden/oidc/jwks",
+			"https://example.com/warden/.well-known/openid-configuration"},
+		{"a bucket", "https://storage.googleapis.com/acme-warden", "https://storage.googleapis.com/acme-warden/oidc/jwks",
+			"https://storage.googleapis.com/acme-warden/.well-known/openid-configuration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, ctx, c := setupTestSystemBackend(t)
+			c.oidcIssuer = newReadyIssuer(t, tc.issuerURL)
+			createKeyedAWS(t, c, ctx)
+			seedSource(t, c, ctx, &credential.CredSource{
+				Name: "vault-prod", Type: credential.SourceTypeVault,
+				Config: credential.NewConfig(map[string]string{
+					"vault_address": "https://vault.example.com", "auth_method": "approle", "role_id": "r", "secret_id": "s",
+				}),
+			})
 
-	plan := planFromResponse(t, keylessPlanRequest(t, backend, ctx, "source", "aws-prod", nil))
-	assert.Contains(t, strings.Join(plan.Notes, "\n"), "https://warden.example.com/.well-known/openid-configuration")
+			_, spy := published(t, c.oidcIssuer)
+			var discovery struct {
+				Issuer  string `json:"issuer"`
+				JWKSURI string `json:"jwks_uri"`
+			}
+			require.NoError(t, json.Unmarshal(spy.discovery, &discovery))
+			assert.Equal(t, tc.issuerURL, discovery.Issuer)
+			assert.Equal(t, tc.jwksURL, discovery.JWKSURI)
+
+			plan := planFromResponse(t, keylessPlanRequest(t, backend, ctx, "source", "vault-prod", nil))
+			require.NotEmpty(t, plan.Prerequisites)
+			assert.Contains(t, plan.Prerequisites[0].Body, `jwks_url="`+tc.jwksURL+`"`)
+			assert.Contains(t, plan.Prerequisites[0].Body, `bound_issuer="`+tc.issuerURL+`"`)
+
+			aws := planFromResponse(t, keylessPlanRequest(t, backend, ctx, "source", "aws-prod", nil))
+			require.NotEmpty(t, aws.Prerequisites)
+			assert.Contains(t, aws.Prerequisites[0].Body, "--url "+tc.issuerURL+" ")
+
+			for _, notes := range [][]string{plan.Notes, aws.Notes} {
+				all := strings.Join(notes, "\n")
+				if tc.discoveryURL == "" {
+					assert.NotContains(t, all, "has a path")
+					continue
+				}
+				assert.Contains(t, all, "issuer_url "+tc.issuerURL+" has a path")
+				assert.Contains(t, all, tc.discoveryURL)
+				assert.Contains(t, all, tc.jwksURL)
+			}
+		})
+	}
 }
 
 func TestPlanKeylessSpec(t *testing.T) {

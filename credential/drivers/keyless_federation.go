@@ -408,9 +408,9 @@ func (f *VaultDriverFactory) KeylessPrerequisites(keyless credential.Config, spe
 		Title:  "JWT auth method and role",
 		Where:  "Vault",
 		Format: "shell",
-		// jwks_url rather than oidc_discovery_url: the key set is always at the
-		// origin root, while discovery is only found under an issuer URL with
-		// no path.
+		// jwks_url rather than oidc_discovery_url: a server that can't reach the
+		// issuer URL can be given another address for the keys, with
+		// bound_issuer unchanged.
 		Body: fmt.Sprintf("vault auth enable -path=%s jwt   # if not already enabled\n"+
 			"vault write auth/%s/config \\\n  jwks_url=%q \\\n  bound_issuer=%q\n"+
 			"vault write auth/%s/role/%s - <<'EOF'\n%s\nEOF",

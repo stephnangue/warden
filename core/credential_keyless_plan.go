@@ -508,10 +508,9 @@ func (c *Core) trustEnv(ctx context.Context, keyless credential.Config) (env *cr
 	if ns, err := namespace.FromContext(ctx); err == nil {
 		nsID, nsPath = ns.ID, ns.Path
 	}
-	issuerURL := strings.TrimRight(issuer.IssuerURL(), "/")
 	return &credential.TrustEnv{
-		IssuerURL:           issuerURL,
-		JWKSURL:             issuerOrigin(issuerURL) + "/oidc/jwks",
+		IssuerURL:           issuer.IssuerURL(),
+		JWKSURL:             issuer.JWKSURI(),
 		SubjectPrefix:       credential.WardenSubjectPrefix + nsID + ":",
 		EntitySubjectPrefix: credential.EntitySubjectPrefix + nsID + ":",
 		NamespaceID:         nsID,
@@ -519,24 +518,15 @@ func (c *Core) trustEnv(ctx context.Context, keyless credential.Config) (env *cr
 	}, federated
 }
 
-// issuerOrigin returns scheme://host of the issuer URL. Discovery and the key
-// set are served at the origin root, whatever path issuer_url carries.
-func issuerOrigin(issuerURL string) string {
-	u, err := url.Parse(issuerURL)
-	if err != nil || u.Host == "" {
-		return issuerURL
-	}
-	return u.Scheme + "://" + u.Host
-}
-
-// issuerPathNote warns when issuer_url carries a path: upstreams that look for
-// discovery under the issuer URL will not find it, since it is served at the
-// origin root.
+// issuerPathNote says where the issuer's two public documents must be when
+// issuer_url carries a path: upstreams read them under it, and Warden itself
+// serves them at the root of its own address only.
 func issuerPathNote(env *credential.TrustEnv) string {
-	if env == nil || issuerOrigin(env.IssuerURL) == env.IssuerURL {
+	u, err := url.Parse(env.IssuerURL)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
 		return ""
 	}
-	return "issuer_url " + env.IssuerURL + " has a path, but discovery is served at " + issuerOrigin(env.IssuerURL) +
-		"/.well-known/openid-configuration. Upstreams that read discovery under the issuer URL (AWS, Azure, GCP, " +
-		"Kubernetes, Alibaba Cloud) will not find it: set issuer_url without a path, or serve discovery at that path from your proxy."
+	return "issuer_url " + env.IssuerURL + " has a path, and Warden serves its discovery document and key set at the root of " +
+		"its own address only. Check that your publisher or proxy serves them at " +
+		issuerDocumentURL(env.IssuerURL, oidcDiscoveryObjectPath) + " and " + env.JWKSURL + ": upstreams read them there."
 }
