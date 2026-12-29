@@ -1576,16 +1576,15 @@ func propagationFloor(now time.Time, keysets map[string]*algKeyset, publication 
 // fresh next is persisted here before it can ever be promoted, so Warden never signs
 // with a key absent from storage.
 //
+// Only the active node may rotate, and ctx says so: it must end with the node's
+// term. The standby flag can't: it is still set while a promoted node starts its
+// loops, when an overdue rotation is due at once.
+//
 // It fails with errNextKeysUnpublished, and changes nothing, while the next keys
 // aren't published. A failure to publish the fresh ones isn't its own: they are
 // left pending, for the caller to publish.
 func (c *Core) rotateOIDCKey(ctx context.Context, keySource oidcKeySource, issuer *OIDCIssuer, publication *oidcPublication, cacheTTL, grace time.Duration) error {
 	if issuer == nil || !issuer.Ready() {
-		return nil
-	}
-	// Defensive: key provisioning/rotation is single-writer (active node only). The
-	// loop is parented to the active context, but guard against a stepped-down node.
-	if c.standby.Load() {
 		return nil
 	}
 
