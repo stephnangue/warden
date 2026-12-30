@@ -47,8 +47,9 @@ type OIDCIssuer struct {
 	// keys are installed (issuer not ready).
 	keysets map[string]*algKeyset
 
-	// clockSkewLeeway is subtracted from a minted assertion's nbf to tolerate
-	// modest clock skew at the verifier.
+	// clockSkewLeeway is subtracted from a minted assertion's nbf, and from its iat
+	// under AssertionClaims.BackdateIssuedAt, to tolerate modest clock skew at the
+	// verifier.
 	clockSkewLeeway time.Duration
 
 	// assertionTTL is the configured lifetime of a minted assertion.
@@ -144,7 +145,7 @@ func copyKeysets(src map[string]*algKeyset) map[string]*algKeyset {
 	return dst
 }
 
-// defaultClockSkewLeeway backdates nbf so a verifier with a slightly fast clock
+// defaultClockSkewLeeway backdates nbf so a verifier with a slightly slow clock
 // does not reject a freshly minted assertion.
 const defaultClockSkewLeeway = 60 * time.Second
 
@@ -376,10 +377,17 @@ type AssertionClaims struct {
 	// Audience is the `aud` — the upstream the assertion is minted for. Required.
 	Audience string
 	// TTL is the REQUESTED assertion lifetime. Must be positive. The issuer mints
-	// with min(TTL, its own AssertionTTL()), so `exp` = iat + that minimum: a caller
-	// can shorten an assertion but never lengthen it past the issuer's lifetime at
-	// mint time.
+	// with min(TTL, its own AssertionTTL()), so `exp` = the time of the mint + that
+	// minimum: a caller can shorten an assertion but never lengthen it past the
+	// issuer's lifetime at mint time.
 	TTL time.Duration
+	// BackdateIssuedAt dates `iat` back by the clock-skew leeway, as `nbf` always
+	// is; `exp` does not move. It is for an assertion the upstream itself verifies
+	// on every request: some refuse an `iat` ahead of their own clock with no
+	// leeway, so one a few milliseconds behind Warden's would refuse a JWT it is
+	// sent right after signing. A token endpoint keeps the exact time: it may cap
+	// exp - iat, which this lengthens by the leeway.
+	BackdateIssuedAt bool
 	// Alg selects the signing key/algorithm (e.g. RS256, ES256).
 	Alg string
 	// Metadata is the agent's projected login metadata offered to the profile. Under
@@ -422,7 +430,8 @@ type AssertionClaims struct {
 	EntityID string
 	// SpecName, SourceName and Slot name what the assertion is signed for in its
 	// audit entry: the spec and source it is minted for, and the token-exchange
-	// slot it fills ("subject" or "actor"). The JWT does not carry them.
+	// slot it fills ("subject" or "actor"), or "credential" when it fills none.
+	// The JWT does not carry them.
 	SpecName   string
 	SourceName string
 	Slot       string
@@ -503,6 +512,10 @@ func (i *OIDCIssuer) MintIdentityAssertion(ctx context.Context, te *logical.Toke
 	// The time fields and jti are the ISSUER's to compute; the profile only formats
 	// them. That is what lets validateProfileClaims below compare them exactly.
 	now := time.Now()
+	issuedAt := now
+	if c.BackdateIssuedAt {
+		issuedAt = now.Add(-leeway)
+	}
 	identity := identityFromTokenEntry(te)
 	if c.EntityID != "" {
 		// The assertion speaks for the entity: the native principal and mount it
@@ -517,7 +530,7 @@ func (i *OIDCIssuer) MintIdentityAssertion(ctx context.Context, te *logical.Toke
 		Issuer:     issuerURL,
 		Identity:   identity,
 		Audience:   c.Audience,
-		IssuedAt:   now,
+		IssuedAt:   issuedAt,
 		NotBefore:  now.Add(-leeway),
 		ExpiresAt:  now.Add(ttl),
 		JTI:        jti,

@@ -2582,6 +2582,11 @@ type assertionSlot int
 const (
 	assertionSubjectSlot assertionSlot = iota
 	assertionActorSlot
+	// assertionCredentialSlot is a subject assertion that nothing exchanges: on a
+	// warden_assertion source, the upstream receives it as the credential. It is
+	// told apart only when it is signed (slotSignedFor), for its audit entry and
+	// its iat.
+	assertionCredentialSlot
 )
 
 // configKey is the spec-config key that selects the slot's token source.
@@ -2594,10 +2599,31 @@ func (s assertionSlot) configKey() string {
 
 // String is the slot as an assertion's audit entry names it.
 func (s assertionSlot) String() string {
-	if s == assertionActorSlot {
+	switch s {
+	case assertionActorSlot:
 		return "actor"
+	case assertionCredentialSlot:
+		return "credential"
 	}
 	return "subject"
+}
+
+// slotSignedFor returns slot, or assertionCredentialSlot when the source makes an
+// assertion for that slot the credential itself. It reads the source, so it is
+// called when an assertion is signed and never for a request the cache serves, on
+// the mint's own context: the mint can outlive the request that started it.
+func (c *Core) slotSignedFor(ctx context.Context, slot assertionSlot, sourceName string) (assertionSlot, error) {
+	if slot != assertionSubjectSlot {
+		return slot, nil
+	}
+	source, err := c.credConfigStore.GetSource(ctx, sourceName)
+	if err != nil {
+		return slot, fmt.Errorf("failed to load source %q: %w", sourceName, err)
+	}
+	if source.Type == credential.SourceTypeWardenAssertion {
+		return assertionCredentialSlot, nil
+	}
+	return slot, nil
 }
 
 // entityAssertionError returns why a warden_entity slot cannot be minted for te,
@@ -2967,6 +2993,10 @@ func (c *Core) buildAssertionSetup(ctx context.Context, specName string, spec *c
 			if ttl == 0 {
 				ttl = issuer.AssertionTTL()
 			}
+			signedFor, err := c.slotSignedFor(ctx, slot, sourceName)
+			if err != nil {
+				return "", fmt.Errorf("spec %q: %w", specName, err)
+			}
 			return issuer.MintIdentityAssertion(ctx, te, AssertionClaims{
 				Audience:   audience,
 				TTL:        ttl,
@@ -2979,7 +3009,9 @@ func (c *Core) buildAssertionSetup(ctx context.Context, specName string, spec *c
 				EntityID:   agent.EntityID,
 				SpecName:   specName,
 				SourceName: sourceName,
-				Slot:       slot.String(),
+				Slot:       signedFor.String(),
+
+				BackdateIssuedAt: signedFor == assertionCredentialSlot,
 			})
 		},
 	}, nil

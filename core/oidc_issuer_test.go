@@ -1620,6 +1620,40 @@ func mintedLifetime(t *testing.T, iss *OIDCIssuer, requested time.Duration) time
 	return time.Duration(exp-iat) * time.Second
 }
 
+// Only BackdateIssuedAt moves iat, back to nbf, and it leaves exp where the TTL
+// puts it: an assertion must not outlive its key for being dated back.
+func TestMintIdentityAssertion_BackdateIssuedAt(t *testing.T) {
+	iss := newReadyIssuer(t, "https://warden-oidc.example")
+	reg := credential.NewAssertionProfileRegistry()
+	require.NoError(t, profiles.RegisterBuiltinProfiles(reg))
+	for _, name := range reg.ListProfiles() {
+		profile, err := reg.GetByName(name)
+		require.NoError(t, err)
+		for label, backdate := range map[string]bool{"exact": false, "backdated": true} {
+			t.Run(name+"/"+label, func(t *testing.T) {
+				c := profileTestClaims(profile)
+				c.TTL, c.BackdateIssuedAt = 90*time.Second, backdate
+				before := time.Now().Unix()
+				tok, err := iss.MintIdentityAssertion(context.Background(), profileTestTokenEntry(), c)
+				after := time.Now().Unix()
+				require.NoError(t, err)
+
+				claims := decodeAssertionClaims(t, tok)
+				at := func(name string) int64 { return int64(claims[name].(float64)) }
+				signed := at("exp") - 90
+				assert.GreaterOrEqual(t, signed, before, "exp counts from the mint")
+				assert.LessOrEqual(t, signed, after, "exp counts from the mint")
+				assert.Equal(t, signed-60, at("nbf"))
+				if backdate {
+					assert.Equal(t, at("nbf"), at("iat"))
+				} else {
+					assert.Equal(t, signed, at("iat"))
+				}
+			})
+		}
+	}
+}
+
 // TestMinAssertionTTL_CoversClockSkewLeeway is the drift guard for the spec-level
 // assertion_ttl floor. credential.MinAssertionTTL cannot reference the issuer's
 // leeway (credential cannot import core), so this pins the premise it is derived
