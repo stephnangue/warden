@@ -15,9 +15,9 @@ import (
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
 
-// gitlab is the second of the two providers whose credential extractor is
-// selected per request rather than per mount, and github_test.go notes its REST
-// leg had never been driven end to end. It is also the only provider here that
+// gitlab is another of the providers whose credential extractor is selected per
+// request rather than per mount, and github_test.go notes its REST leg had never
+// been driven end to end. It is also the only provider here that
 // mints through a driver calling a real API, so the recording upstream stands in
 // for GitLab itself: the source's gitlab_address and the mount's both point at
 // it, and a handler answers the mint POST.

@@ -23,8 +23,8 @@ Usage: warden policy write <name> <policy_file> [flags]
   "-" as the filename. Use -type to choose which kind of policy to write:
   "cbp" (default) grants capabilities on paths, "mcp" constrains the JSON-RPC
   methods, tools, resources and prompts reachable on a path, "git" constrains
-  the branches, tags and push options of a git push through a github or gitlab
-  provider.
+  the branches, tags and push options of a git push through a github, gitlab or
+  forgejo provider.
 
   Policy names are unique across types: a name already used by a policy of
   another type is rejected.
