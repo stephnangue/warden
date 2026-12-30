@@ -3,7 +3,6 @@ package gitlab
 import (
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
@@ -102,6 +101,14 @@ var gitHooks = githttp.BuildHooks(githttp.Options{
 	CanonicalPushOption: canonicalPushOption,
 })
 
+// stateExternalURL is the mount setting naming the address GitLab writes in its
+// links, its external_url, when Warden reaches GitLab at another gitlab_address.
+// It writes that one in a Link, and the host the request named in a Location.
+const stateExternalURL = "gitlab_external_url"
+
+// links moves the REST URLs GitLab names in Link and Location onto the gateway.
+var links = &httpproxy.LinkRewriter{APIPrefix: "/api/v4/", ExternalURLKey: stateExternalURL}
+
 // Spec defines the GitLab provider configuration for the httpproxy framework.
 var Spec = &httpproxy.ProviderSpec{
 	Name:                 "gitlab",
@@ -120,7 +127,7 @@ var Spec = &httpproxy.ProviderSpec{
 			Type:        framework.TypeBool,
 			Description: "Forward the client's escaping of the API path, so a project, group, file, branch or tag path sent as group%2Fproject reaches GitLab as sent (default true for new mounts)",
 		},
-		stateRewriteLinks: {
+		httpproxy.RewriteLinksKey: {
 			Type:        framework.TypeBool,
 			Description: "Rewrite the GitLab REST URLs in Link and Location headers onto this gateway (default true)",
 		},
@@ -134,47 +141,38 @@ var Spec = &httpproxy.ProviderSpec{
 		},
 	},
 	OnConfigRead: func(state map[string]any) map[string]any {
-		return map[string]any{
+		out := map[string]any{
 			"git_max_body_size":      githttp.ReadMaxBodySize(state),
 			statePreserveEscapedPath: preserveEscapedPath(state),
-			stateRewriteLinks:        rewriteLinksEnabled(state),
-			stateExternalURL:         externalURL(state),
 			stateBlockQuickActions:   blockQuickActions(state),
 		}
+		links.ReadConfig(state, out)
+		return out
 	},
 	OnConfigWrite: func(d *framework.FieldData, state map[string]any) (map[string]any, error) {
 		if err := githttp.WriteMaxBodySize(d, state); err != nil {
 			return nil, err
 		}
-		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks, stateBlockQuickActions} {
+		for _, key := range []string{statePreserveEscapedPath, stateBlockQuickActions} {
 			if v, ok := d.GetOk(key); ok {
 				if b, ok := v.(bool); ok {
 					state[key] = b
 				}
 			}
 		}
-		if v, ok := d.GetOk(stateExternalURL); ok {
-			ext, _ := v.(string)
-			ext = strings.TrimRight(ext, "/")
-			if ext != "" {
-				if err := checkExternalURL(ext); err != nil {
-					return nil, err
-				}
-			}
-			state[stateExternalURL] = ext
+		if err := links.WriteConfig(d, state); err != nil {
+			return nil, err
 		}
 		return state, nil
 	},
 	OnInitialize: func(config map[string]any, state map[string]any) map[string]any {
 		githttp.InitializeMaxBodySize(config, state)
-		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks, stateBlockQuickActions} {
+		for _, key := range []string{statePreserveEscapedPath, stateBlockQuickActions} {
 			if b, ok := httpproxy.ConfigBool(config[key]); ok {
 				state[key] = b
 			}
 		}
-		if ext, ok := config[stateExternalURL].(string); ok {
-			state[stateExternalURL] = strings.TrimRight(ext, "/")
-		}
+		links.InitializeConfig(config, state)
 		return state
 	},
 	// A mount created before preserve_escaped_path existed has no value for it
@@ -192,23 +190,14 @@ var Spec = &httpproxy.ProviderSpec{
 		if !ok || addr == "" {
 			return fmt.Errorf("gitlab_address is required")
 		}
-		for _, key := range []string{statePreserveEscapedPath, stateRewriteLinks, stateBlockQuickActions} {
+		for _, key := range []string{statePreserveEscapedPath, stateBlockQuickActions} {
 			if v, set := conf[key]; set {
 				if _, ok := httpproxy.ConfigBool(v); !ok {
 					return fmt.Errorf("invalid %s %v: must be a boolean", key, v)
 				}
 			}
 		}
-		if v, set := conf[stateExternalURL]; set {
-			ext, ok := v.(string)
-			if !ok {
-				return fmt.Errorf("invalid %s %v: must be a string", stateExternalURL, v)
-			}
-			if ext = strings.TrimRight(ext, "/"); ext != "" {
-				return checkExternalURL(ext)
-			}
-		}
-		return nil
+		return links.ValidateConfig(conf)
 	},
 	ResolveUpstream:          gitHooks.ResolveUpstream,
 	GetAuthRoleFromRequest:   gitHooks.GetAuthRoleFromRequest,
@@ -218,8 +207,8 @@ var Spec = &httpproxy.ProviderSpec{
 	RefuseRequest:            refuseRequest,
 	CheckForm:                checkForm,
 	PreserveEscapedPath:      preserveEscapedPath,
-	RewriteResponse:          rewriteRequested,
-	ModifyResponse:           rewriteLinks,
+	RewriteResponse:          links.Requested,
+	ModifyResponse:           links.Rewrite,
 	RewriteHeadersOnly:       true,
 }
 
