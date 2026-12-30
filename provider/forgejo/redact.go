@@ -7,7 +7,6 @@ import (
 	"strconv"
 
 	"github.com/stephnangue/warden/logical"
-	"github.com/stephnangue/warden/provider/sdk/httpproxy"
 )
 
 const (
@@ -23,7 +22,7 @@ const (
 
 // sendsCredential reports whether r, as it goes to Forgejo, carries a
 // credential. The first request of Git does not.
-func sendsCredential(r *http.Request, _ map[string]any) bool {
+func sendsCredential(r *http.Request) bool {
 	return r.Header.Get("Authorization") != ""
 }
 
@@ -34,7 +33,7 @@ func sendsCredential(r *http.Request, _ map[string]any) bool {
 //
 // A body that can't be checked is replaced: one that is compressed, is too long
 // or breaks off. Every other answer passes untouched and unread.
-func removeCredential(resp *http.Response, _ httpproxy.RewriteContext) error {
+func removeCredential(resp *http.Response) error {
 	if resp.StatusCode != http.StatusUnauthorized || resp.Request.Method == http.MethodHead {
 		return nil
 	}

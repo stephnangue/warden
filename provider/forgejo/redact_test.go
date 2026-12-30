@@ -27,8 +27,13 @@ func TestGateway_CredentialIsRemovedFrom401(t *testing.T) {
 		answer(w)
 	}))
 	defer upstream.Close()
-	b, err := newBackend(t, map[string]any{"forgejo_url": upstream.URL, "auto_auth_path": "auth/jwt/", "tls_skip_verify": true})
-	require.NoError(t, err)
+	// The credential is removed whether or not the mount rewrites links.
+	var mounts []logical.Backend
+	for _, rewrite := range []bool{true, false} {
+		b, err := newBackend(t, map[string]any{"forgejo_url": upstream.URL, "auto_auth_path": "auth/jwt/", "tls_skip_verify": true, "rewrite_links": rewrite})
+		require.NoError(t, err)
+		mounts = append(mounts, b)
+	}
 
 	reply := func(status int, encoding, body string) func(http.ResponseWriter) {
 		return func(w http.ResponseWriter) {
@@ -68,7 +73,8 @@ func TestGateway_CredentialIsRemovedFrom401(t *testing.T) {
 			path, _, _ := strings.Cut(tc.target, "?")
 			// Without an AuditPath the gateway knows no external address for the
 			// mount. The answer is the same.
-			for _, auditPath := range []string{"gateway/" + path, ""} {
+			for i, auditPath := range []string{"gateway/" + path, "", "gateway/" + path, ""} {
+				b := mounts[i/2]
 				r := httptest.NewRequest(tc.method, "/v1/forgejo/gateway/"+tc.target, nil)
 				r.Header.Set("Accept-Encoding", "br")
 				w := httptest.NewRecorder()

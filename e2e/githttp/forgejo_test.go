@@ -4,6 +4,10 @@ package githttp
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,4 +129,47 @@ func TestRealGit_Forgejo(t *testing.T) {
 	out, err := git(dir, "ls-remote", remote)
 	require.Error(t, err, out)
 	assert.Contains(t, out, "400")
+}
+
+// TestRealGit_ForgejoRenamedRepository clones and pushes at the old name of a
+// repository. Forgejo asks for a credential, then answers git's next request with
+// a path that names no host and has lost its .git. Git follows it on the mount,
+// and the push is judged under the new name.
+func TestRealGit_ForgejoRenamedRepository(t *testing.T) {
+	ensureEnv(t)
+	backend, err := url.Parse(realGitUpstream(t))
+	require.NoError(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(backend)
+	forgejo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rest, renamed := strings.CutPrefix(r.URL.RequestURI(), "/acme/old.git/")
+		if renamed && r.Header.Get("Authorization") != "" {
+			w.Header().Set("Location", "/"+h.GitRepo+"/"+rest)
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(forgejo.Close)
+	setupForgejoGit(t, forgejo.URL, fmt.Sprintf(`path "%s/gateway/%s.git/*" {
+  branch "agent/*" {
+    allowed = ["create"]
+  }
+}
+`, forgejoMount, h.GitRepo))
+	h.EnableProtectedResourceMetadata(t, leaderPort)
+	t.Cleanup(func() { h.DisableProtectedResourceMetadata(t, leaderPort) })
+
+	git, mustGit := gitClient(t)
+	// The host is the one Warden's links name: git gives another no password.
+	remote := strings.Replace(h.UserLegResourceURL, "https://", fmt.Sprintf("https://%s:%s@", forgejoRole, h.UserJWT(t)), 1) +
+		"/v1/" + forgejoMount + "/gateway/acme/old.git"
+	dir := filepath.Join(t.TempDir(), "clone")
+	mustGit(t.TempDir(), "clone", "--quiet", remote, dir)
+	commitRandom(t, mustGit, dir, 10)
+	mustGit(dir, "push", "--quiet", "origin", "HEAD:refs/heads/agent/x")
+	assert.Contains(t, mustGit(dir, "ls-remote", "origin"), mustGit(dir, "rev-parse", "HEAD")+"\trefs/heads/agent/x")
+
+	out, err := git(dir, "push", "origin", "HEAD:refs/heads/main")
+	require.Error(t, err, out)
+	assert.Contains(t, out, "(Warden git policy: update of branch main is not allowed)")
 }
