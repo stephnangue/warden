@@ -250,7 +250,8 @@ type ProviderSpec struct {
 	// RewriteHeadersOnly says ModifyResponse rewrites headers only (paging
 	// Link headers, a Location), so the body is not asked for uncompressed and
 	// the client keeps its compression. The hook must then leave the body as
-	// it is: it may still be compressed.
+	// it is, since it may still be compressed, or check Content-Encoding first,
+	// as one that reads the body of a rare error does.
 	RewriteHeadersOnly bool
 
 	// GetAuthRoleFromRequest optionally extracts the auth role from request

@@ -103,7 +103,7 @@ var otherHeaders = []string{
 	"accept", "api-key", "authorization", "connection", "content-encoding", "content-length", "content-type",
 	"cookie", "date", "dpop", "forwarded", "host", "keep-alive", "link", "location", "mcp-method", "mcp-name",
 	"mcp-protocol-version", "private-token", "proxy-authorization", "proxy-connection", "smithy-protocol",
-	"te", "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-query-mode", "x-api-key",
+	"sudo", "te", "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-query-mode", "x-api-key",
 	"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "x-request-id", "x-vault-token",
 }
 
