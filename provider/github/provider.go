@@ -1,8 +1,6 @@
 package github
 
 import (
-	"net/http"
-
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/logical"
@@ -16,63 +14,6 @@ const DefaultGitHubURL = "https://api.github.com"
 // DefaultAPIVersion is the default GitHub REST API version
 const DefaultAPIVersion = "2022-11-28"
 
-// extractTokens resolves the two principals on a GitHub gateway request.
-//
-// Agent channels, in the provider's existing order: X-Warden-Token, then
-// Authorization: Bearer, then the HTTP Basic password (Git smart-HTTP carries
-// the agent JWT that way, with the role in the Basic username).
-//
-// On a protected-resource mount an agent presented out of band —
-// X-Warden-Agent-Token or a trusted client certificate — frees BOTH remaining
-// slots for the user: the Bearer and the Basic password. See
-// githttp.UserCredential.
-//
-// Off the user leg the Basic password is ALWAYS the agent, even under a client
-// certificate. An explicitly-presented credential beats an ambient one: a
-// service-mesh sidecar puts a cert on nearly every request, and letting that
-// suppress a JWT the client deliberately placed in the password slot would
-// mis-attribute the workload to the sidecar — the same hazard that orders
-// X-Warden-Agent-Token ahead of the cert in the shared rule. This is also
-// exactly the pre-0.20 behaviour, so no request that worked before changes.
-//
-// The certificate only takes over as the agent on a protected-resource mount,
-// where it is presented deliberately to free the password slot for the user.
-//
-// Extraction matrix. "-" means nothing extracted; an empty agent under a
-// client certificate means the certificate authenticates the agent
-// downstream. Off the user leg there is never a user.
-// "eyJp" stands for a JWT-shaped secret, "x" for the placeholder git
-// requires when the client has no token for the password slot.
-//
-//	request carries                            agent(off)  agent(on)  user(on)
-//	Authorization: Bearer u                    u           u          -
-//	X-Warden-Token: w + Bearer u               w           w          -
-//	X-Warden-Agent-Token: a + Bearer u         u           a          u
-//	client cert + Bearer u                     u           -          u
-//	client cert only                           -           -          -
-//	Basic role:eyJp (JWT)                      eyJp        eyJp       -
-//	Basic role:eyJp + client cert              eyJp        -          eyJp
-//	Basic role:x (placeholder)                 x           x          -
-//	Basic role:x + client cert                 x           -          -
-//	X-Warden-Agent-Token: a + Basic role:eyJp  eyJp        a          eyJp
-func extractTokens(r *http.Request, userLeg bool) (agent, user string) {
-	// X-Warden-Token is the operator credential and never opens the user leg.
-	// See logical.ExtractTokensDefault.
-	if token := r.Header.Get(logical.HeaderWardenToken); token != "" {
-		return token, ""
-	}
-	if a, ok := logical.AgentOutOfBand(r, userLeg); ok {
-		return a, githttp.UserCredential(r)
-	}
-	if token := logical.StripBearer(r.Header.Get("Authorization")); token != "" {
-		return token, ""
-	}
-	if _, pwd, ok := r.BasicAuth(); ok && pwd != "" {
-		return pwd, ""
-	}
-	return "", ""
-}
-
 // Spec defines the GitHub provider configuration for the httpproxy framework.
 var Spec = &httpproxy.ProviderSpec{
 	Name:               "github",
@@ -83,7 +24,7 @@ var Spec = &httpproxy.ProviderSpec{
 	UserAgent:          "warden-github-proxy",
 	HelpText:           githubBackendHelp,
 	ExtractCredentials: httpproxy.TypedTokenExtractor(credential.TypeGitHubToken, "token", "Authorization", "token "),
-	ExtractToken:       extractTokens,
+	ExtractToken:       githttp.ExtractTokens,
 	DefaultAccept:      "application/vnd.github+json",
 	ExtraConfigFields: map[string]*framework.FieldSchema{
 		"api_version": {
