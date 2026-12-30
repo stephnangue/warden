@@ -331,6 +331,62 @@ curl -s "$WARDEN_ADDR/v1/bank-api/role/teller/gateway/accounts/me" \
 { "account": "teller-bot", "balance": 1000 }
 ```
 
+## Check the agent's roles from LangChain (optional)
+
+Which roles can `teller-bot` use? LangChain's `get_tools()` tells you which tools
+the [discovery server](/concepts/discovery-and-skills/) offers. Call one of them,
+`list_roles`, to see what this agent can do. You can run the check without a model.
+
+In the admin terminal, create a fresh directory and save this as `roles.py` in it.
+Passing a full tool call to `ainvoke` keeps the structured result on the returned
+message, so you can read the role names without parsing the display text.
+
+```python
+import asyncio
+import os
+
+from langchain_mcp_adapters.client import MultiServerMCPClient
+
+
+async def main():
+    client = MultiServerMCPClient({
+        "warden": {
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:8400/v1/sys/mcp",
+            "headers": {"Authorization": f"Bearer {os.environ['AGENT']}"},
+        }
+    })
+    tools = await client.get_tools()
+    roles = next(tool for tool in tools if tool.name == "list_roles")
+    result = await roles.ainvoke({
+        "type": "tool_call", "name": roles.name, "id": "roles", "args": {}
+    })
+    if result.status == "error":
+        raise RuntimeError("Warden refused the role lookup")
+    data = result.artifact["structured_content"]
+    names = sorted(role["name"] for role in data["roles"])
+    print(", ".join(names) or "(no roles)")
+
+
+asyncio.run(main())
+```
+
+Set up [uv](https://docs.astral.sh/uv/) with Python 3.10 or later. The JWT from step 1
+lasts an hour, so mint a new one, then run the check:
+
+```bash
+uv venv
+uv pip install langchain-mcp-adapters==0.3.2
+AGENT=$(warden dev jwt agent teller-bot)
+AGENT="$AGENT" .venv/bin/python roles.py
+```
+
+It prints `teller`, the one role the `tellers` group grants. Suspend the agent again in
+Ada's terminal, with the command from step 7, and repeat only the last command. The script
+prints `(no roles)`. An empty list alone can't tell you why: the bank request in step 7
+returns `403` and names the suspension. After you reactivate the agent, the script prints
+`teller` again.
+
 ## What you did
 
 - **Observed** an unregistered agent: admitted under `observe`, its roles from virtual
