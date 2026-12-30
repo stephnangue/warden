@@ -2184,7 +2184,8 @@ const authMethodOIDCFederation = "oidc_federation"
 // Not every keyless source federates: ibm, ovh, scaleway and cloudflare have no
 // assertion grant to exchange against, so they remove their stored secret by
 // chaining instead and are gated by the secret_spec rules rather than by this
-// predicate.
+// predicate. Nor does warden_assertion, which presents the assertion to the
+// upstream itself: its factory refuses a rotation_period.
 //
 // This is narrower than "holds no secret", which also describes a chained source
 // or spec (secret_spec), whose secret lives in the spec it references. Those are
@@ -2531,6 +2532,7 @@ func (s *CredentialConfigStore) validateSecretSpecRef(ctx context.Context, ref s
 // that was valid when made.
 //
 //   - It must not itself set secret_spec, nor its source: chaining is one hop.
+//   - It must yield a secret, which a warden_assertion spec does not.
 //   - It must be minted as the session-pinned caller.
 //
 // An on_behalf_of spec needs no exception: it requires subject_token_source
@@ -2542,6 +2544,9 @@ func secretSpecRefRules(ref string, refSpec *credential.CredSpec, refSource *cre
 	}
 	if refSource.Config.Get(credential.ConfigSecretSpec) != "" {
 		return logical.ErrBadRequestf("secret_spec %q's source must not set secret_spec (chaining is limited to one hop)", ref)
+	}
+	if refSource.Type == credential.SourceTypeWardenAssertion {
+		return logical.ErrBadRequestf("secret_spec %q is on a warden_assertion source: what it yields is a JWT for one upstream, not a secret to mint from", ref)
 	}
 
 	// The referenced secret-spec must be minted as the requesting caller with a

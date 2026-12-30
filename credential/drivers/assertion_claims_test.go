@@ -156,6 +156,13 @@ func TestDeriveAssertionAudience(t *testing.T) {
 			wantOK:     false,
 		},
 		{
+			// The upstream receives the JWT itself: only the spec may say for whom.
+			name:       "warden_assertion derives nothing, whatever its source holds",
+			sourceType: credential.SourceTypeWardenAssertion,
+			sourceCfg:  map[string]string{"auth_method": "oidc_federation", "audience": "https://billing.example.com"},
+			wantOK:     false,
+		},
+		{
 			name:       "unknown source type derives nothing",
 			sourceType: credential.SourceTypeGitHub,
 			sourceCfg:  map[string]string{"auth_method": "oidc_federation", "audience": "x"},
@@ -381,6 +388,12 @@ func TestDeriveAssertionResource(t *testing.T) {
 			name:       "openai without service account omits",
 			sourceType: credential.SourceTypeOpenAI,
 			specCfg:    map[string]string{},
+			wantOK:     false,
+		},
+		{
+			name:       "warden_assertion omits",
+			sourceType: credential.SourceTypeWardenAssertion,
+			specCfg:    map[string]string{"assertion_audience": "https://billing.example.com"},
 			wantOK:     false,
 		},
 		{

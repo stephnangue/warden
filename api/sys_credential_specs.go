@@ -54,6 +54,11 @@ type CredentialSpecInfo struct {
 	// their values are the rotation's, not the ones written. Nil when there
 	// are none.
 	RotationManaged []string `json:"rotation_managed,omitempty"`
+	// Trust is what the upstream of a warden_assertion spec has to check in the
+	// JWT it is handed: issuer, jwks_uri, audience, subject_prefix and
+	// role_prefix. Nil for a spec on any other source, and while the OIDC issuer
+	// is off.
+	Trust map[string]string `json:"trust,omitempty"`
 }
 
 // UpdateCredentialSpecInput represents the input for updating a credential spec
@@ -208,6 +213,7 @@ func (c *Sys) GetCredentialSpecWithContext(ctx context.Context, name string) (*C
 	}
 	spec.StoredSecrets = parseStringList(resource.Data["stored_secrets"])
 	spec.RotationManaged = parseStringList(resource.Data["rotation_managed"])
+	spec.Trust = parseConfigMap(resource.Data["trust"])
 
 	return spec, nil
 }

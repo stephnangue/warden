@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -242,13 +243,79 @@ func validateOpenAISpec(config credential.Config) error {
 	return nil
 }
 
+// wardenAssertionSpecKeys are the keys a warden_assertion spec takes. Another one
+// would look like it shaped the JWT or the request while doing nothing, or store
+// a secret nothing reads, so it is refused at the write rather than ignored.
+var wardenAssertionSpecKeys = []string{
+	credential.ConfigSubjectTokenSource,
+	credential.ConfigActorTokenSource, // "none" only
+	credential.ConfigAssertionAudience,
+	credential.ConfigAssertionResource,
+	credential.ConfigAssertionMetadataClaims,
+	credential.ConfigAssertionProfile,
+	credential.ConfigAssertionAlgorithm,
+	credential.ConfigAssertionTTL,
+}
+
+// wardenAssertionForeignSpecKeys are the refused keys with more to say than that
+// they are not read.
+var wardenAssertionForeignSpecKeys = []struct{ key, why string }{
+	{"audience", "is not read on a warden_assertion spec: set '" + credential.ConfigAssertionAudience + "'"},
+	{"resources", "is not read on a warden_assertion spec: set '" + credential.ConfigAssertionResource + "' to name a resource in the JWT"},
+	{"scope", "is not read on a warden_assertion spec: the upstream decides what the JWT's subject may do"},
+	{"scopes", "is not read on a warden_assertion spec: the upstream decides what the JWT's subject may do"},
+	{credential.ConfigAssertionUserClaims, "is not available for a warden_assertion source: the JWT names the agent"},
+	{credential.ConfigSecretSpec, "is not available for a warden_assertion source: it holds no secret to fetch"},
+}
+
+// validateWardenAssertionSpec checks a spec whose signed JWT is the credential.
+// The upstream receives the JWT itself, so it must be one Warden signs, minted
+// for an audience the spec names: nothing on the source could supply one.
+func validateWardenAssertionSpec(config credential.Config) error {
+	switch src := config.Get(credential.ConfigSubjectTokenSource); {
+	case credential.MintsWardenAssertion(src):
+	case src == "":
+		return fmt.Errorf("'%s' is required for a warden_assertion source: set it to '%s' or '%s'",
+			credential.ConfigSubjectTokenSource, credential.SourceWardenIdentity, credential.SourceWardenEntity)
+	default:
+		return fmt.Errorf("'%s' must be '%s' or '%s' for a warden_assertion source, got %q: the upstream is handed a JWT Warden signs, never the caller's own token",
+			credential.ConfigSubjectTokenSource, credential.SourceWardenIdentity, credential.SourceWardenEntity, src)
+	}
+
+	if config.Get(credential.ConfigAssertionAudience) == "" {
+		return fmt.Errorf("'%s' is required for a warden_assertion source: the upstream receives the JWT itself, so name the one audience only that upstream accepts",
+			credential.ConfigAssertionAudience)
+	}
+	if src := config.Get(credential.ConfigActorTokenSource); src != "" && src != credential.SourceNone {
+		return fmt.Errorf("'%s' is not available for a warden_assertion source: nothing is exchanged, so there is no actor token",
+			credential.ConfigActorTokenSource)
+	}
+	for _, k := range wardenAssertionForeignSpecKeys {
+		if config.Get(k.key) != "" {
+			return fmt.Errorf("'%s' %s", k.key, k.why)
+		}
+	}
+	var unread []string
+	for key, value := range config.All() {
+		if value != "" && !slices.Contains(wardenAssertionSpecKeys, key) {
+			unread = append(unread, key)
+		}
+	}
+	if len(unread) != 0 {
+		slices.Sort(unread)
+		return fmt.Errorf("a warden_assertion spec does not read %s: it takes %s only",
+			strings.Join(unread, ", "), strings.Join(wardenAssertionSpecKeys, ", "))
+	}
+	return nil
+}
+
 // ValidateConfig validates the Config for an OAuth bearer token credential spec.
 func (t *OAuthBearerTokenCredType) ValidateConfig(config credential.Config, sourceType string) error {
 	switch sourceType {
-	case credential.SourceTypeOAuth2, credential.SourceTypeVault, credential.SourceTypeIBM, credential.SourceTypeTokenExchange, credential.SourceTypeAnthropic, credential.SourceTypeOpenAI:
+	case credential.SourceTypeOAuth2, credential.SourceTypeVault, credential.SourceTypeIBM, credential.SourceTypeTokenExchange, credential.SourceTypeAnthropic, credential.SourceTypeOpenAI, credential.SourceTypeWardenAssertion:
 		// Supported
 	default:
-		return fmt.Errorf("oauth_bearer_token credentials require an oauth2, vault, ibm, token_exchange, anthropic, or openai source, got: %s", sourceType)
+		return fmt.Errorf("oauth_bearer_token credentials require an oauth2, vault, ibm, token_exchange, anthropic, openai, or warden_assertion source, got: %s", sourceType)
 	}
 
 	schema := t.ConfigSchema()
@@ -294,6 +361,10 @@ func (t *OAuthBearerTokenCredType) ValidateConfig(config credential.Config, sour
 		}
 	case credential.SourceTypeOpenAI:
 		if err := validateOpenAISpec(config); err != nil {
+			return err
+		}
+	case credential.SourceTypeWardenAssertion:
+		if err := validateWardenAssertionSpec(config); err != nil {
 			return err
 		}
 	}

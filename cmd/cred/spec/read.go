@@ -57,6 +57,9 @@ func runRead(cmd *cobra.Command, args []string) error {
 		}
 		data["config"] = cfg
 	}
+	if len(sp.Trust) > 0 {
+		data["trust"] = sp.Trust
+	}
 
 	return helpers.RenderMap(data, func() {
 		headers := []string{"Key", "Value"}
@@ -78,17 +81,26 @@ func runRead(cmd *cobra.Command, args []string) error {
 		if len(sp.RotationManaged) > 0 {
 			rows = append(rows, []any{"Rotation Managed", strings.Join(sp.RotationManaged, ", ")})
 		}
-		if len(sp.Config) > 0 {
-			rows = append(rows, []any{"Config", ""})
-			keys := make([]string, 0, len(sp.Config))
-			for k := range sp.Config {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				rows = append(rows, []any{fmt.Sprintf("  %s", k), sp.Config[k]})
-			}
-		}
+		rows = appendSection(rows, "Config", sp.Config)
+		rows = appendSection(rows, "Trust (for the upstream to check)", sp.Trust)
 		helpers.PrintTable(headers, rows)
 	})
+}
+
+// appendSection adds a title row and one indented row per entry of values, in
+// key order, or nothing when there are none.
+func appendSection(rows [][]any, title string, values map[string]string) [][]any {
+	if len(values) == 0 {
+		return rows
+	}
+	rows = append(rows, []any{title, ""})
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		rows = append(rows, []any{"  " + k, values[k]})
+	}
+	return rows
 }

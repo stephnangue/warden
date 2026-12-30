@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
 	oidcmethod "github.com/stephnangue/warden/auth/method/oidc"
 	"github.com/stephnangue/warden/credential"
+	"github.com/stephnangue/warden/credential/profiles"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/helper/opaque"
 	"github.com/stephnangue/warden/internal/namespace"
@@ -750,6 +752,89 @@ func TestSystemBackend_HandleCredentialSpec_AssertionTTLWarning(t *testing.T) {
 	upWarnings, ok := upResp.Data["warnings"].([]string)
 	require.True(t, ok, "update must carry the warning too")
 	assert.Contains(t, upWarnings[0], "3h0m0s exceeds")
+}
+
+// Writing a warden_assertion spec says what its upstream has to check beside the
+// issuer and the audience, and reading it returns the same values; with the issuer
+// off, the write says requests will fail and the read has no trust to return.
+func TestSystemBackend_HandleCredentialSpec_WardenAssertionTrust(t *testing.T) {
+	const issuerURL, audience = "https://warden-oidc.example", "https://forge.example.com/warden"
+	backend, ctx, core := setupTestSystemBackend(t)
+	require.NoError(t, core.credConfigStore.CreateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion}))
+	schema := backend.pathCredentials()[2].Fields
+
+	write := func(t *testing.T, op logical.Operation, name string, config map[string]interface{}) string {
+		t.Helper()
+		raw := map[string]interface{}{"name": name, "config": config}
+		handle := backend.handleCredentialSpecUpdate
+		if op == logical.CreateOperation {
+			raw["type"], raw["source"] = credential.TypeOAuthBearerToken, "signed"
+			handle = backend.handleCredentialSpecCreate
+		}
+		resp, err := handle(ctx, createTestRequest(op, "cred/specs/"+name, raw), createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.NoError(t, resp.Err)
+		warnings, _ := resp.Data["warnings"].([]string)
+		require.Len(t, warnings, 1)
+		return warnings[0]
+	}
+	read := func(t *testing.T, name string) map[string]any {
+		t.Helper()
+		raw := map[string]interface{}{"name": name}
+		resp, err := backend.handleCredentialSpecRead(ctx, createTestRequest(logical.ReadOperation, "cred/specs/"+name, raw), createFieldData(schema, raw))
+		require.NoError(t, err)
+		require.NoError(t, resp.Err)
+		return resp.Data
+	}
+	config := func(subject, profile string) map[string]interface{} {
+		cfg := map[string]interface{}{
+			credential.ConfigSubjectTokenSource: subject,
+			credential.ConfigAssertionAudience:  audience,
+		}
+		if profile != "" {
+			cfg[credential.ConfigAssertionProfile] = profile
+		}
+		return cfg
+	}
+
+	assert.Contains(t, write(t, logical.CreateOperation, "early", config(credential.SourceWardenIdentity, "")), "the OIDC issuer is not enabled")
+	assert.NotContains(t, read(t, "early"), "trust")
+
+	core.oidcIssuer = newReadyIssuer(t, issuerURL)
+	assert.Contains(t, write(t, logical.UpdateOperation, "early", config(credential.SourceWardenIdentity, "")), "receives the JWT itself")
+
+	for _, tc := range []struct {
+		name, subject, profile, subjectPrefix, rolePrefix string
+	}{
+		{"native", credential.SourceWardenIdentity, "", "wid:root:", "root/"},
+		{"entity", credential.SourceWardenEntity, "", "wfe:root:", "root/"},
+		{"minimal", credential.SourceWardenIdentity, profiles.MinimalProfileName, "wid:root:", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warning := write(t, logical.CreateOperation, tc.name, config(tc.subject, tc.profile))
+			assert.Contains(t, warning, strconv.Quote(tc.subjectPrefix))
+			want := map[string]string{"issuer": issuerURL, "jwks_uri": issuerURL + "/oidc/jwks", "audience": audience, "subject_prefix": tc.subjectPrefix}
+			if tc.rolePrefix != "" {
+				want["role_prefix"] = tc.rolePrefix
+				assert.Contains(t, warning, "warden_role")
+			} else {
+				assert.NotContains(t, warning, "warden_role", "the minimal profile renders no role")
+			}
+			assert.Equal(t, want, read(t, tc.name)["trust"])
+		})
+	}
+
+	// A spec that exchanges the JWT for something else has no such trust to show.
+	require.NoError(t, core.credConfigStore.CreateSource(ctx, &credential.CredSource{Name: "aws-fed", Type: credential.SourceTypeAWS,
+		Config: credential.NewConfig(map[string]string{"auth_method": "oidc_federation", "region": "us-east-1"})}))
+	require.NoError(t, core.credConfigStore.CreateSpec(ctx, &credential.CredSpec{Name: "aws", Type: "aws_access_keys", Source: "aws-fed",
+		Config: credential.NewConfig(map[string]string{
+			credential.ConfigSubjectTokenSource: credential.SourceWardenIdentity,
+			credential.ConfigAssertionAudience:  "sts.amazonaws.com",
+			"mint_method":                       "sts_assume_role",
+			"role_arn":                          "arn:aws:iam::123456789012:role/OrdersReader",
+		})}))
+	assert.NotContains(t, read(t, "aws"), "trust")
 }
 
 func TestCore_AssertionTTLWarnings(t *testing.T) {

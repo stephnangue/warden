@@ -47,6 +47,9 @@ const (
 	SourceTypeAnthropic     = "anthropic"
 	SourceTypeCloudflare    = "cloudflare"
 	SourceTypeOpenAI        = "openai"
+	// SourceTypeWardenAssertion hands the upstream the JWT Warden signs, exchanged
+	// for nothing.
+	SourceTypeWardenAssertion = "warden_assertion"
 )
 
 // Category constants for credential categorization

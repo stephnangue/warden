@@ -13,6 +13,7 @@ import (
 
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/credential/drivers"
+	"github.com/stephnangue/warden/credential/profiles"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logger"
@@ -938,6 +939,7 @@ func (b *SystemBackend) handleCredentialSpecCreate(ctx context.Context, req *log
 		"message":         fmt.Sprintf("Successfully created credential spec %s", name),
 	}
 	appendWarnings(data, b.core.assertionTTLWarnings(spec.Config)...)
+	appendWarnings(data, b.core.assertionCredentialWarnings(ctx, spec)...)
 	appendWarnings(data, b.core.actingUserWarnings(ctx, spec.Config)...)
 	appendWarnings(data, keylessWarnings...)
 	b.core.logKeylessWarnings(keylessKindSpec, name, keylessWarnings)
@@ -973,6 +975,76 @@ func (c *Core) assertionTTLWarnings(config credential.Config) []string {
 		credential.ConfigAssertionTTL, requested, ceiling, ceiling)}
 }
 
+// assertionTrust returns what the upstream of a warden_assertion spec has to
+// check in the JWT it is handed, or nil for a spec on any other source and while
+// the issuer is off. One issuer signs for every namespace and an audience is no
+// secret, so the issuer and the audience alone don't say whose agent is calling:
+// the subject's prefix or the role does. jwks_uri is for an upstream that is given
+// the address of the public keys and does not discover it from the issuer.
+func (c *Core) assertionTrust(ctx context.Context, spec *credential.CredSpec) (map[string]string, error) {
+	yields, err := c.yieldsAssertion(ctx, spec)
+	if err != nil || !yields {
+		return nil, err
+	}
+	env, _ := c.trustEnv(ctx, spec.Config)
+	if env == nil {
+		return nil, nil
+	}
+	subject := env.SubjectPrefix
+	if credential.SpecAssertsEntity(spec.Config) {
+		subject = env.EntitySubjectPrefix
+	}
+	trust := map[string]string{
+		"issuer":         env.IssuerURL,
+		"jwks_uri":       env.JWKSURL,
+		"audience":       spec.Config.Get(credential.ConfigAssertionAudience),
+		"subject_prefix": subject,
+	}
+	// The minimal profile renders no warden_role to check.
+	if credential.AssertionProfileName(spec.Config) != profiles.MinimalProfileName {
+		trust["role_prefix"] = env.NamespaceID + "/"
+	}
+	return trust, nil
+}
+
+// yieldsAssertion reports whether spec is on a warden_assertion source.
+func (c *Core) yieldsAssertion(ctx context.Context, spec *credential.CredSpec) (bool, error) {
+	// Such a spec always mints one, so any other spec is told apart without a read.
+	if !credential.SpecMintsWardenAssertion(spec.Config) {
+		return false, nil
+	}
+	source, err := c.credConfigStore.GetSource(ctx, spec.Source)
+	if err != nil {
+		return false, err
+	}
+	return source.Type == credential.SourceTypeWardenAssertion, nil
+}
+
+// assertionCredentialWarnings says, when a warden_assertion spec is written, what
+// its upstream has to check (assertionTrust), or that no request can succeed yet
+// because the issuer is off. The spec is stored either way, so that objects can
+// be written in any order. It returns nothing for a spec on any other source.
+func (c *Core) assertionCredentialWarnings(ctx context.Context, spec *credential.CredSpec) []string {
+	yields, err := c.yieldsAssertion(ctx, spec)
+	if err != nil || !yields {
+		return nil
+	}
+	if issuer := c.OIDCIssuer(); issuer == nil || !issuer.Ready() {
+		return []string{fmt.Sprintf("the OIDC issuer is not enabled: requests on spec %q fail until it is (warden oidc-issuer configure)", spec.Name)}
+	}
+	trust, err := c.assertionTrust(ctx, spec)
+	if err != nil || trust == nil {
+		return nil
+	}
+	check := fmt.Sprintf("that sub starts with %q", trust["subject_prefix"])
+	if role := trust["role_prefix"]; role != "" {
+		check = fmt.Sprintf("that warden_role is %q or %s", role+"<role>", check)
+	}
+	return []string{fmt.Sprintf(
+		"the upstream of spec %q receives the JWT itself: besides issuer %q and audience %q, it must check %s, since agents of other namespaces can present the same issuer and audience",
+		spec.Name, trust["issuer"], trust["audience"], check)}
+}
+
 // handleCredentialSpecRead handles GET /sys/cred/specs/{name}
 func (b *SystemBackend) handleCredentialSpecRead(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
 	name := d.Get("name").(string)
@@ -994,7 +1066,7 @@ func (b *SystemBackend) handleCredentialSpecRead(ctx context.Context, req *logic
 	// Mask sensitive config fields
 	maskedConfig := b.maskSpecConfig(spec.Type, spec.Config.Map())
 
-	return b.respondSuccess(withRotationManaged(withStoredSecrets(map[string]any{
+	data := map[string]any{
 		"name":            spec.Name,
 		"type":            spec.Type,
 		"source":          spec.Source,
@@ -1003,7 +1075,16 @@ func (b *SystemBackend) handleCredentialSpecRead(ctx context.Context, req *logic
 		"max_ttl":         int64(spec.MaxTTL.Seconds()),
 		"rotation_period": int64(spec.RotationPeriod.Seconds()),
 		"connected":       b.specIsConnected(spec),
-	}, b.core.specStoredSecrets(spec.Type, spec.Config)), spec.Config, rotationManaged)), nil
+	}
+	trust, err := b.core.assertionTrust(ctx, spec)
+	if err != nil {
+		return logical.ErrorResponse(err), nil
+	}
+	if trust != nil {
+		data["trust"] = trust
+	}
+	return b.respondSuccess(withRotationManaged(withStoredSecrets(data,
+		b.core.specStoredSecrets(spec.Type, spec.Config)), spec.Config, rotationManaged)), nil
 }
 
 // handleCredentialSpecUpdate handles PUT /sys/cred/specs/{name}
@@ -1158,6 +1239,7 @@ func (b *SystemBackend) handleCredentialSpecUpdate(ctx context.Context, req *log
 		"message": fmt.Sprintf("Successfully updated credential spec %s", name),
 	}
 	appendWarnings(data, b.core.assertionTTLWarnings(updatedSpec.Config)...)
+	appendWarnings(data, b.core.assertionCredentialWarnings(ctx, updatedSpec)...)
 	appendWarnings(data, b.core.actingUserWarnings(ctx, updatedSpec.Config)...)
 	appendWarnings(data, keylessWarnings...)
 	b.core.logKeylessWarnings(keylessKindSpec, name, keylessWarnings)

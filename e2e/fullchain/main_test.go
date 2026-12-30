@@ -56,7 +56,7 @@ var allEnvs = []h.ProviderEnv{
 	atlassianEnv, honeycombEnv, grafanaEnv,
 	prometheusEnv, prometheusBasicEnv,
 	scalewayEnv, cloudflareEnv,
-	vaultEnv,
+	vaultEnv, restSignedEnv,
 }
 
 var (
