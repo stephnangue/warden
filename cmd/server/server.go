@@ -66,6 +66,7 @@ import (
 	"github.com/stephnangue/warden/provider/datadog"
 	"github.com/stephnangue/warden/provider/dynatrace"
 	"github.com/stephnangue/warden/provider/elastic"
+	"github.com/stephnangue/warden/provider/forgejo"
 	"github.com/stephnangue/warden/provider/gcp"
 	"github.com/stephnangue/warden/provider/github"
 	"github.com/stephnangue/warden/provider/gitlab"
@@ -191,6 +192,7 @@ Usage: warden server [options]
 		"datadog":       datadog.Factory,
 		"dynatrace":     dynatrace.Factory,
 		"elastic":       elastic.Factory,
+		"forgejo":       forgejo.Factory,
 		"kubernetes":    kubernetes.Factory,
 		"gcp":           gcp.Factory,
 		"grafana":       grafana.Factory,
@@ -230,6 +232,7 @@ Usage: warden server [options]
 		"ansible_tower": ansible_tower.Skill(),
 		"atlassian":     atlassian.Skill(),
 		"aws":           aws.Skill(),
+		"forgejo":       forgejo.Skill(),
 		"github":        github.Skill(),
 		"gitlab":        gitlab.Skill(),
 		"gws":           gws.Skill(),

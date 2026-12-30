@@ -1477,9 +1477,9 @@ func (c *Core) handleNonLoginRequest(ctx context.Context, req *logical.Request) 
 	// No provider produces this combination today. Unreachability rests on the
 	// spec hooks rather than the interfaces: httpproxy's shared backend
 	// implements both TransparentModeProvider and MCPPolicyEnforced, and only
-	// github and gitlab set IsUnauthenticatedRequest while only mcp sets
-	// ShouldEnforceMCPPolicy. One future spec setting both makes this live, so
-	// it fails closed and loudly rather than passing traffic silently.
+	// forgejo, github and gitlab set IsUnauthenticatedRequest while only mcp
+	// sets ShouldEnforceMCPPolicy. One future spec setting both makes this live,
+	// so it fails closed and loudly rather than passing traffic silently.
 	if req.StreamUnauthenticated && mcpDescriptorPopulated(req) {
 		// Logged because this branch firing means one specific thing — a
 		// provider spec now sets both IsUnauthenticatedRequest and

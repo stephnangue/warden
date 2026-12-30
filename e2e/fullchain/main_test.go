@@ -57,6 +57,7 @@ var allEnvs = []h.ProviderEnv{
 	prometheusEnv, prometheusBasicEnv,
 	scalewayEnv, cloudflareEnv,
 	vaultEnv, restSignedEnv,
+	forgejoEnv, forgejoTokenEnv,
 }
 
 var (
