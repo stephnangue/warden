@@ -113,8 +113,17 @@ may not allow: then open a new pull request, with another topic.
   (`pulls/<n>/update?style=rebase`) and, for an administrator, deleting a user.
 - **An attachment is a form**: `curl -F attachment=@log.txt` to
   `issues/<n>/assets?name=log.txt`.
-- **Paging**: raise `page` yourself, on the same `<gateway-url>`. The `Link`
-  header names Forgejo's own address, not Warden's: don't follow it.
+- **Paging**: follow the `Link` header's `next` as it is. It points back at
+  Warden. If it names Forgejo's own host instead, don't follow it: raise `page`
+  yourself, on the same `<gateway-url>`.
+- **A `301` or `307`** means the owner or the repository was renamed. Its
+  `Location` points back at Warden: follow it with the same method and body, and
+  use the new name from then on. If it is a path without `/gateway/`, put that
+  path after `<gateway-url>` instead. A `403` there means your role was given
+  the old name only: ask the operator.
+- **Git stops at `expected flush after ref listing` or a `301`**: the repository
+  was renamed, and git doesn't follow that with a credential helper. Read the
+  new name with a `GET` of `api/v1/repos/<owner>/<repo>`, and put it in the remote.
 - **A `401` is Warden's when its body has `errors`**: your JWT expired, so
   refresh it and retry. It is Forgejo's when its body has a `message`: Forgejo
   refused the role's credential. Retry once, then ask the operator.

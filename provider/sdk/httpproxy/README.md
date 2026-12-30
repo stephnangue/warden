@@ -511,7 +511,7 @@ type RewriteContext struct {
 - A hook that replaces the body must also fix `ContentLength`, `Content-Length` and `Transfer-Encoding` — see `provider/msgraph/links.go`.
 - On a response the policy layer prunes with an MCP list filter, the filter runs instead of `ModifyResponse`.
 
-For an upstream that names its own API in `Link` and `Location` headers, `LinkRewriter` is both hooks, with the two mount settings they take: `rewrite_links`, and the address the upstream writes when it isn't the one Warden reaches. `provider/gitlab` uses it.
+For an upstream that names its own API in `Link` and `Location` headers, `LinkRewriter` is both hooks, with the two mount settings they take: `rewrite_links`, and the address the upstream writes when it isn't the one Warden reaches. `provider/gitlab` uses it. Set `RootRelative` for an upstream that redirects to a path without a host, as `provider/forgejo` does.
 
 ## MCP providers
 
