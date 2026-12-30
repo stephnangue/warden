@@ -525,3 +525,41 @@ func TestDevice_LogAssertion(t *testing.T) {
 		})
 	}
 }
+
+// A JWT that is itself the credential has one hash on a device: the response it
+// served writes it as the credential's data, equal to its own entry's token_hmac.
+func TestDevice_SignedCredentialHashesAsItsAssertion(t *testing.T) {
+	conf, err := mapToFileDeviceConfig(map[string]any{"hmac_key": "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	format, _ := jsonFormatFor(conf)
+	ctx, sink := context.Background(), &keepingSink{}
+	dev := NewDevice("file/", format, sink, &DeviceConfig{Name: "file/", Enabled: true})
+	if err := dev.LogAssertion(ctx, gatewayAssertionEntry()); err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.LogResponse(ctx, &LogEntry{Response: &Response{Credential: &Credential{Data: map[string]string{"api_key": goldenJWT}}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var signed, served struct {
+		Assertion struct {
+			TokenHMAC string `json:"token_hmac"`
+		} `json:"assertion"`
+		Response struct {
+			Credential struct {
+				Data map[string]string `json:"data"`
+			} `json:"credential"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal([]byte(sink.entries[0]), &signed); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(sink.entries[1]), &served); err != nil {
+		t.Fatal(err)
+	}
+	if got := served.Response.Credential.Data["api_key"]; got == "" || got == goldenJWT || got != signed.Assertion.TokenHMAC {
+		t.Errorf("api_key hashed as %q, token_hmac %q", got, signed.Assertion.TokenHMAC)
+	}
+}

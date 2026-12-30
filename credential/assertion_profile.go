@@ -243,7 +243,8 @@ type AssertionRequest struct {
 	// Audience is the `aud` — the upstream the assertion is minted for.
 	Audience string
 	// IssuedAt, NotBefore and ExpiresAt are issuer-computed. NotBefore already
-	// carries the issuer's clock-skew leeway. Emit them as int64 Unix seconds.
+	// carries the issuer's clock-skew leeway, and so does IssuedAt when the
+	// assertion is itself the credential. Emit them as int64 Unix seconds.
 	IssuedAt  time.Time
 	NotBefore time.Time
 	ExpiresAt time.Time

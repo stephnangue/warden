@@ -6146,7 +6146,9 @@ func TestMintSpecForRequest_RecordsTheAssertionsItSigns(t *testing.T) {
 	sent := driver.exchanged()
 	require.Len(t, sent, 1)
 	assert.Equal(t, sent[0], opaque.Reveal(e.Assertion.Token), "the upstream receives the JWT recorded")
-	assert.Equal(t, decodeAssertionClaims(t, sent[0])["jti"], e.Assertion.ID)
+	claims := decodeAssertionClaims(t, sent[0])
+	assert.Equal(t, claims["jti"], e.Assertion.ID)
+	assert.Equal(t, claims["nbf"].(float64)+defaultClockSkewLeeway.Seconds(), claims["iat"], "a JWT to exchange keeps the time it was signed")
 
 	for name, refusal := range map[string]*assertionAudit{
 		"no device enabled": {ok: false},
@@ -6482,13 +6484,19 @@ func TestMintSpecForRequest_WardenAssertion(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "wid:root:auth_jwt_1:agent-7", claims["sub"])
 		assert.Equal(t, "root/reader", claims["warden_role"])
+		assert.Equal(t, claims["nbf"], claims["iat"], "an upstream whose clock is behind accepts it")
 		assert.Greater(t, cred.LeaseTTL, time.Duration(0))
 		assert.LessOrEqual(t, cred.LeaseTTL, defaultAssertionTTL, "never served past its exp")
 
 		again, err := mint(c, ctx)
 		require.NoError(t, err)
 		assert.Same(t, cred, again)
-		assert.Len(t, rec.recorded(), 1, "the second request signs nothing")
+		entries := rec.recorded()
+		require.Len(t, entries, 1, "the second request signs nothing")
+		assert.Equal(t, "credential", entries[0].Assertion.Slot, "it is exchanged for nothing")
+		assert.Equal(t, "signed", entries[0].Assertion.SourceName)
+		assert.Equal(t, cred.Data["api_key"], opaque.Reveal(entries[0].Assertion.Token), "the upstream receives the JWT recorded")
+		assert.Equal(t, []string{entries[0].Assertion.ID}, cred.AssertionIDs, "the request names it")
 	})
 
 	t.Run("another is signed once the lease ends", func(t *testing.T) {

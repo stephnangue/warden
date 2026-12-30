@@ -422,8 +422,9 @@ type Assertion struct {
 	SpecName   string `json:"spec_name,omitempty"`
 	SourceName string `json:"source_name,omitempty"`
 
-	// Slot is the token-exchange slot an identity assertion fills: subject
-	// or actor.
+	// Slot is the token-exchange slot an identity assertion fills: subject or
+	// actor. It is credential when the assertion is exchanged for nothing: the
+	// upstream receives it as the credential.
 	Slot string `json:"slot,omitempty"`
 
 	// Profile is the assertion profile that shaped an identity assertion's

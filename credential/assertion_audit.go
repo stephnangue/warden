@@ -86,7 +86,8 @@ type SignedAssertion struct {
 	SourceName string
 
 	// Slot is the token-exchange slot an identity assertion fills ("subject"
-	// or "actor"), and Profile the assertion profile that shaped its claims.
+	// or "actor"), or "credential" when it is exchanged for nothing and is itself
+	// the credential, and Profile the assertion profile that shaped its claims.
 	Slot    string
 	Profile string
 
