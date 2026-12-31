@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/stephnangue/warden/framework"
-	"github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/provider/sdk/githttp"
 	"github.com/stephnangue/warden/provider/sdk/httpproxy"
 )
@@ -81,12 +80,14 @@ var Spec = &httpproxy.ProviderSpec{
 	IsUnauthenticatedRequest: gitHooks.IsUnauthenticatedRequest,
 	GitPush:                  gitHooks.GitPush,
 	RenderGatewayError:       githttp.RenderGatewayError,
-	RefuseRequest: func(req *logical.Request, _ string, _ map[string]any) (int, error) {
-		if status, err := githttp.CheckPushPath(req.HTTPRequest); err != nil {
-			return status, err
-		}
-		return githttp.CheckRequestType(req.HTTPRequest)
-	},
+	RefuseRequest:            refuseRequest,
+	CheckForm:                checkForm,
+	// removeCredential needs no external address, and reads the body of a 401
+	// only, so the others keep their compression.
+	RewriteResponse:      sendsCredential,
+	ModifyResponse:       removeCredential,
+	RewriteWithoutPrefix: true,
+	RewriteHeadersOnly:   true,
 }
 
 // Factory creates a new Forgejo provider backend.
@@ -122,6 +123,21 @@ into .git/config:
 The role can also be named by the X-Warden-Role header, by the path
 (/forgejo/role/{role}/gateway/...) or by default_role. Precedence:
 X-Warden-Role > path role > Basic Auth username > default_role.
+
+Nothing else is served: no web page, download, package registry or Git LFS.
+
+A write to the API is sent as JSON, with no query. The exceptions:
+- marking notifications read, testing a webhook, updating a pull request's
+  branch and deleting a user as an administrator take their fields in the
+  query, with no body;
+- an attachment of an issue, a comment or a release is sent as
+  multipart/form-data, with its name in the query.
+
+JSON fields are written as Forgejo's API documents them, case included. A
+policy condition does not see the body of a DELETE.
+
+Not available, since Warden supplies the credential: Sudo, a token in the
+query, and creating or deleting access tokens and SSH keys.
 
 A git policy can allow the push options Forgejo reads: topic, title,
 description, force-push, repo.private and repo.template. Any other is refused.

@@ -22,7 +22,10 @@ import (
 func newBackend(t *testing.T, config map[string]any) (logical.Backend, error) {
 	t.Helper()
 	gl, _ := logger.NewGatedLogger(&logger.Config{Level: logger.ErrorLevel, Format: logger.DefaultFormat}, logger.GatedWriterConfig{InitialState: logger.GateOpen})
-	return Factory(t.Context(), &logical.BackendConfig{StorageView: &sdklogical.InmemStorage{}, Logger: gl, Config: config})
+	return Factory(t.Context(), &logical.BackendConfig{
+		StorageView: &sdklogical.InmemStorage{}, Logger: gl, Config: config,
+		ExternalBaseURL: func(context.Context) string { return "https://warden.example.com" },
+	})
 }
 
 func TestSpec_Config(t *testing.T) {
@@ -99,6 +102,9 @@ func TestGateway_ClientCredentialsAreNotForwarded(t *testing.T) {
 		"acme/widgets.git/info/refs": "Basic d2FyZGVuOnNlY3JldA==",
 	} {
 		r := httptest.NewRequest("GET", "/v1/forgejo/gateway/"+path, nil)
+		if strings.HasSuffix(path, "/info/refs") {
+			r.URL.RawQuery = "service=git-upload-pack"
+		}
 		r.Header.Set("Authorization", "Bearer client")
 		r.Header.Set("Accept-Language", "fr")
 		for _, name := range own {
