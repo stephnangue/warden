@@ -17,6 +17,7 @@ import (
 	"github.com/stephnangue/warden/provider/datadog"
 	"github.com/stephnangue/warden/provider/dynatrace"
 	"github.com/stephnangue/warden/provider/elastic"
+	"github.com/stephnangue/warden/provider/forgejo"
 	"github.com/stephnangue/warden/provider/github"
 	"github.com/stephnangue/warden/provider/gitlab"
 	"github.com/stephnangue/warden/provider/grafana"
@@ -54,6 +55,7 @@ func TestRegisteredProviderSpecsValid(t *testing.T) {
 		"datadog":       datadog.Spec,
 		"dynatrace":     dynatrace.Spec,
 		"elastic":       elastic.Spec,
+		"forgejo":       forgejo.Spec,
 		"github":        github.Spec,
 		"gitlab":        gitlab.Spec,
 		"gws":           gws.Spec,

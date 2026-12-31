@@ -20,11 +20,11 @@ import (
 	h "github.com/stephnangue/warden/e2e/helpers"
 )
 
-// github and gitlab are the two providers whose credential extractor is selected
-// per request rather than per mount: git smart-HTTP paths get a Basic credential
-// built for git, and every other path falls back to the mount's REST extractor.
-// github is the one the seed set carries; gitlab's REST leg is equally untested
-// end to end and belongs with the rest of that provider's coverage.
+// github, gitlab and forgejo are the providers whose credential extractor is
+// selected per request rather than per mount: git smart-HTTP paths get a Basic
+// credential built for git, and every other path falls back to the mount's REST
+// extractor. github is the one the seed set carries; gitlab's REST leg is equally
+// untested end to end and belongs with the rest of that provider's coverage.
 //
 // e2e/githttp covers github's git half in depth — passthrough, minting,
 // attribution, the placeholder-password rule and a real clone — but every one of

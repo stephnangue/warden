@@ -1484,5 +1484,5 @@ func TestProviders_GitPushesAreJudged(t *testing.T) {
 		}
 	}
 	slices.Sort(carryGit)
-	assert.Equal(t, []string{"github", "gitlab"}, carryGit)
+	assert.Equal(t, []string{"forgejo", "github", "gitlab"}, carryGit)
 }

@@ -383,6 +383,41 @@ path "gitlab/gateway/api/v4/projects/42/repository/files/*" {
   condition    = "request.operation == 'read' || request.data.branch.startsWith('agent/')"
 }
 `
+	// It writes issues and pull requests, which move no branch.
+	gitCookbookForgejo = `
+path "forgejo/gateway/api/v1/user"                        { capabilities = ["read"] }
+path "forgejo/gateway/api/v1/repos/acme/widgets"          { capabilities = ["read"] }
+path "forgejo/gateway/api/v1/repos/acme/widgets/*"        { capabilities = ["read"] }
+path "forgejo/gateway/api/v1/repos/acme/widgets/issues"   { capabilities = ["read", "create"] }
+path "forgejo/gateway/api/v1/repos/acme/widgets/issues/*" { capabilities = ["read", "create", "patch"] }
+path "forgejo/gateway/api/v1/repos/acme/widgets/pulls"    { capabilities = ["read", "create"] }
+path "forgejo/gateway/acme/widgets.git/info/refs"         { capabilities = ["read"] }
+path "forgejo/gateway/acme/widgets.git/git-upload-pack"   { capabilities = ["create"] }
+path "forgejo/gateway/acme/widgets.git/git-receive-pack"  { capabilities = ["create"] }
+`
+	// Forgejo writes a file to new_branch if the request has one, and otherwise to
+	// branch. Policy does not see the body of a DELETE, so a file is not deleted
+	// this way.
+	gitCookbookForgejoWrites = `
+path "forgejo/gateway/api/v1/repos/acme/widgets/branches" {
+  capabilities = ["read", "create"]
+  condition    = "request.operation == 'read' || request.data.new_branch_name.startsWith('agent/')"
+}
+
+path "forgejo/gateway/api/v1/repos/acme/widgets/branches/agent/*" {
+  capabilities = ["read", "delete"]
+}
+
+path "forgejo/gateway/api/v1/repos/acme/widgets/contents" {
+  capabilities = ["read", "create"]
+  condition    = "request.operation == 'read' || (has(request.data.new_branch) ? request.data.new_branch : request.data.branch).startsWith('agent/')"
+}
+
+path "forgejo/gateway/api/v1/repos/acme/widgets/contents/*" {
+  capabilities = ["read", "create", "update"]
+  condition    = "request.operation == 'read' || (has(request.data.new_branch) ? request.data.new_branch : request.data.branch).startsWith('agent/')"
+}
+`
 )
 
 // apiRefWrites are the requests that move a ref through each host's API.
@@ -421,6 +456,30 @@ var apiRefWrites = map[string][]string{
 		"create gitlab/gateway/api/v4/projects/42/releases",
 		"create gitlab/gateway/api/graphql",
 	},
+	gitCookbookForgejo: {
+		"create forgejo/gateway/api/v1/repos/acme/widgets/branches",
+		"patch forgejo/gateway/api/v1/repos/acme/widgets/branches/main",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/branches/main",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/tags",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/tags/v1",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/contents",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/contents/README.md",
+		"update forgejo/gateway/api/v1/repos/acme/widgets/contents/README.md",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/contents/README.md",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/diffpatch",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/pulls/7/merge",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/pulls/7/update",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/releases",
+		"patch forgejo/gateway/api/v1/repos/acme/widgets/releases/1",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/releases/1",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/releases/tags/v1",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/sync_fork",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/sync_fork/main",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/mirror-sync",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/git/notes/abc",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/git/notes/abc",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/actions/workflows/ci.yml/dispatches",
+	},
 }
 
 func TestGitCookbook_API(t *testing.T) {
@@ -448,6 +507,14 @@ func TestGitCookbook_API(t *testing.T) {
 		"read gitlab/gateway/api/v4/projects/42/merge_requests/7":   gitCookbookGitLab,
 		"read github/gateway/repos/acme/widgets/contents/README":    gitCookbookGitHub + gitCookbookGitHubWrites,
 		"read gitlab/gateway/api/v4/projects/42/repository/files/a": gitCookbookGitLab + gitCookbookGitLabWrites,
+
+		"read forgejo/gateway/acme/widgets.git/info/refs":                    gitCookbookForgejo,
+		"create forgejo/gateway/acme/widgets.git/git-upload-pack":            gitCookbookForgejo,
+		"read forgejo/gateway/api/v1/repos/acme/widgets/pulls/7":             gitCookbookForgejo,
+		"create forgejo/gateway/api/v1/repos/acme/widgets/pulls":             gitCookbookForgejo,
+		"create forgejo/gateway/api/v1/repos/acme/widgets/issues/7/comments": gitCookbookForgejo,
+		"read forgejo/gateway/api/v1/repos/acme/widgets/contents/README.md":  gitCookbookForgejo + gitCookbookForgejoWrites,
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/branches/agent/x":  gitCookbookForgejo + gitCookbookForgejoWrites,
 	} {
 		assert.True(t, allows(t, rules, request, nil), request)
 	}
@@ -464,6 +531,10 @@ func TestGitCookbook_API(t *testing.T) {
 		{gitCookbookGitLab + gitCookbookGitLabWrites, "create gitlab/gateway/api/v4/projects/42/repository/files/a", "branch", ""},
 		{gitCookbookGitLab + gitCookbookGitLabWrites, "update gitlab/gateway/api/v4/projects/42/repository/files/a", "branch", ""},
 		{gitCookbookGitLab + gitCookbookGitLabWrites, "delete gitlab/gateway/api/v4/projects/42/repository/files/a", "branch", ""},
+		{gitCookbookForgejo + gitCookbookForgejoWrites, "create forgejo/gateway/api/v1/repos/acme/widgets/branches", "new_branch_name", ""},
+		{gitCookbookForgejo + gitCookbookForgejoWrites, "create forgejo/gateway/api/v1/repos/acme/widgets/contents", "branch", ""},
+		{gitCookbookForgejo + gitCookbookForgejoWrites, "create forgejo/gateway/api/v1/repos/acme/widgets/contents/a", "branch", ""},
+		{gitCookbookForgejo + gitCookbookForgejoWrites, "update forgejo/gateway/api/v1/repos/acme/widgets/contents/a", "new_branch", ""},
 	} {
 		assert.True(t, allows(t, tc.rules, tc.request, map[string]any{tc.field: tc.prefix + "agent/x"}), tc.request)
 		for _, value := range []any{"main", tc.prefix + "main", "", 1, []any{"agent/x"}} {
@@ -480,11 +551,35 @@ func TestGitCookbook_API(t *testing.T) {
 	} {
 		assert.Equal(t, want, allows(t, gitCookbookGitHub+gitCookbookGitHubWrites, request, nil), request)
 	}
+
+	// Forgejo: the branch written to is the one judged, whatever the other field says.
+	const update = "update forgejo/gateway/api/v1/repos/acme/widgets/contents/README.md"
+	for _, tc := range []struct {
+		branch, newBranch any
+		want              bool
+	}{
+		{"main", "agent/x", true},
+		{"agent/x", "main", false},
+		{"agent/x", "", false}, // Forgejo would write to agent/x: refused all the same
+		{"agent/x", nil, false},
+	} {
+		data := map[string]any{"branch": tc.branch, "new_branch": tc.newBranch}
+		assert.Equal(t, tc.want, allows(t, gitCookbookForgejo+gitCookbookForgejoWrites, update, data), "%v", data)
+	}
+	for _, request := range []string{
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/contents/README.md",
+		"delete forgejo/gateway/api/v1/repos/acme/widgets/branches/main",
+		"patch forgejo/gateway/api/v1/repos/acme/widgets/branches/agent/x",
+		"create forgejo/gateway/api/v1/repos/acme/widgets/pulls/7/merge",
+	} {
+		assert.False(t, allows(t, gitCookbookForgejo+gitCookbookForgejoWrites, request, nil), request)
+	}
 }
 
 // The git policies the guide publishes, each with pushes it takes and refuses.
 func TestGitCookbook_Push(t *testing.T) {
 	const github, gitlab = "github/gateway/acme/widgets.git/git-receive-pack", "gitlab/gateway/team/app.git/git-receive-pack"
+	const forgejo = "forgejo/gateway/acme/widgets.git/git-receive-pack"
 	const agents = `
 path "github/gateway/acme/*" {
   branch "agent/*" {
@@ -524,6 +619,41 @@ path "github/gateway/acme/widgets.git/*" {
   }
 }
 `
+	// A push to refs/for/<branch> opens a pull request on that branch, or updates
+	// the one with the same topic. One to refs/pull/<n>/head moves a pull request
+	// that exists.
+	const forgejoDev = `
+path "forgejo/gateway/acme/widgets.git/*" {
+  branch "agent/*" {
+    allowed = ["create", "update"]
+  }
+  ref "refs/for/main" {
+    allowed = ["create"]
+  }
+  ref "refs/for/main/*" {
+    allowed = ["create"]
+  }
+  push_options {
+    allowed = ["topic", "title", "description"]
+  }
+}
+`
+	const forgejoFloor = `
+path "forgejo/gateway/*" {
+  ref "refs/pull/*" {
+    denied = ["create", "update", "delete"]
+  }
+  push_options {
+    denied = ["repo.*", "force-push"]
+  }
+}
+`
+	const forgejoEverything = `
+path "forgejo/gateway/*" {
+  ref "*" { allowed = ["create", "update", "delete"] }
+  push_options { allowed = ["*"] }
+}
+`
 	for name, tc := range map[string]struct {
 		path          string
 		policies      []string
@@ -545,6 +675,13 @@ path "github/gateway/acme/widgets.git/*" {
 		"everything": {github, []string{everything},
 			[]string{"create refs/heads/x", "delete refs/heads/main", "update refs/tags/v1", "create refs/notes/x", "-o anything=1"},
 			[]string{"-o ?unknown"}},
+		"agents open pull requests by pushing": {forgejo, []string{forgejoFloor, forgejoDev},
+			[]string{"create refs/heads/agent/x", "update refs/heads/agent/x", "create refs/for/main", "create refs/for/main/topic", "-o topic=x", "-o title=T"},
+			[]string{"update refs/heads/main", "delete refs/heads/agent/x", "create refs/for/release", "create refs/for/main2", "create refs/tags/v1",
+				"update refs/pull/7/head", "create refs/heads/for/main", "-o force-push=false", "-o repo.private=false", "-o ?unknown"}},
+		"the Forgejo floor under every other policy": {forgejo, []string{forgejoFloor, forgejoEverything},
+			[]string{"update refs/heads/main", "create refs/for/main", "-o topic=x"},
+			[]string{"create refs/pull/7/head", "update refs/pull/7/head", "delete refs/pull/7/head", "-o force-push=false", "-o repo.template=true"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cbp, now := mustGitCBP(t, tc.policies...), time.Now()
