@@ -164,6 +164,63 @@ func isRESTFilePath(apiPath string) bool {
 	return isRESTPath(apiPath) && strings.Count(strings.TrimSuffix(apiPath, "/"), "/") > 3
 }
 
+// ExtractTokens resolves the two principals on a request to a Git host's
+// gateway, REST or Git. It is the httpproxy.ProviderSpec ExtractToken hook of a
+// host with no credential header of its own.
+//
+// Agent channels, in order: X-Warden-Token, then Authorization: Bearer, then
+// the HTTP Basic password (Git smart-HTTP carries the agent JWT that way, with
+// the role in the Basic username).
+//
+// On a protected-resource mount an agent presented out of band —
+// X-Warden-Agent-Token or a trusted client certificate — frees BOTH remaining
+// slots for the user: the Bearer and the Basic password. See UserCredential.
+//
+// Off the user leg the Basic password is ALWAYS the agent, even under a client
+// certificate. An explicitly-presented credential beats an ambient one: a
+// service-mesh sidecar puts a cert on nearly every request, and letting that
+// suppress a JWT the client deliberately placed in the password slot would
+// mis-attribute the workload to the sidecar — the same hazard that orders
+// X-Warden-Agent-Token ahead of the cert in the shared rule.
+//
+// The certificate only takes over as the agent on a protected-resource mount,
+// where it is presented deliberately to free the password slot for the user.
+//
+// Extraction matrix. "-" means nothing extracted; an empty agent under a
+// client certificate means the certificate authenticates the agent
+// downstream. Off the user leg there is never a user.
+// "eyJp" stands for a JWT-shaped secret, "x" for the placeholder git
+// requires when the client has no token for the password slot.
+//
+//	request carries                            agent(off)  agent(on)  user(on)
+//	Authorization: Bearer u                    u           u          -
+//	X-Warden-Token: w + Bearer u               w           w          -
+//	X-Warden-Agent-Token: a + Bearer u         u           a          u
+//	client cert + Bearer u                     u           -          u
+//	client cert only                           -           -          -
+//	Basic role:eyJp (JWT)                      eyJp        eyJp       -
+//	Basic role:eyJp + client cert              eyJp        -          eyJp
+//	Basic role:x (placeholder)                 x           x          -
+//	Basic role:x + client cert                 x           -          -
+//	X-Warden-Agent-Token: a + Basic role:eyJp  eyJp        a          eyJp
+func ExtractTokens(r *http.Request, userLeg bool) (agent, user string) {
+	// X-Warden-Token is the operator credential and never opens the user leg.
+	// See logical.ExtractTokensDefault.
+	if token := r.Header.Get(logical.HeaderWardenToken); token != "" {
+		return token, ""
+	}
+	if a, ok := logical.AgentOutOfBand(r, userLeg); ok {
+		return a, UserCredential(r)
+	}
+	if token := logical.StripBearer(r.Header.Get("Authorization")); token != "" {
+		return token, ""
+	}
+	if _, pwd, ok := r.BasicAuth(); ok && pwd != "" {
+		return pwd, ""
+	}
+	return "", ""
+}
+
 // UserCredential returns the user principal's credential from a git
 // smart-HTTP request whose agent already arrived out of band (a trusted client
 // certificate or X-Warden-Agent-Token). Both of the slots git can carry a

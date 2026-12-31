@@ -7,6 +7,11 @@ import (
 	"github.com/stephnangue/warden/listener"
 )
 
+// extractTokens is the extractor the mount uses.
+func extractTokens(r *http.Request, userLeg bool) (agent, user string) {
+	return Spec.ExtractToken(r, userLeg)
+}
+
 // extractToken adapts the two-principal extractor to the single-return shape
 // the pre-0.20 tests were written against. Every assertion made through it is a
 // byte-identity regression test: with userLeg false the agent must resolve

@@ -1,6 +1,7 @@
 package githttp
 
 import (
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	sdklogical "github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/framework"
+	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stephnangue/warden/provider/sdk/httpproxy"
 	"github.com/stretchr/testify/assert"
@@ -181,6 +183,52 @@ func TestPathAfterGateway(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, pathAfterGateway(tc.in))
+		})
+	}
+}
+
+// TestExtractTokens is the matrix of ExtractTokens' comment, row by row.
+func TestExtractTokens(t *testing.T) {
+	const jwt = "eyJ.a.b"
+	for _, tc := range []struct {
+		name, warden, agentToken, bearer, password string
+		cert                                       bool
+		agentOff, agentOn, userOn                  string
+	}{
+		{name: "Bearer", bearer: "u", agentOff: "u", agentOn: "u"},
+		{name: "Warden token and Bearer", warden: "w", bearer: "u", agentOff: "w", agentOn: "w"},
+		{name: "agent token and Bearer", agentToken: "a", bearer: "u", agentOff: "u", agentOn: "a", userOn: "u"},
+		{name: "certificate and Bearer", cert: true, bearer: "u", agentOff: "u", userOn: "u"},
+		{name: "certificate only", cert: true},
+		{name: "JWT password", password: jwt, agentOff: jwt, agentOn: jwt},
+		{name: "certificate and JWT password", cert: true, password: jwt, agentOff: jwt, userOn: jwt},
+		{name: "placeholder password", password: "x", agentOff: "x", agentOn: "x"},
+		{name: "certificate and placeholder password", cert: true, password: "x", agentOff: "x"},
+		{name: "agent token and JWT password", agentToken: "a", password: jwt, agentOff: jwt, agentOn: "a", userOn: jwt},
+		{name: "nothing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/v1/github/gateway/owner/repo.git/info/refs", nil)
+			if tc.password != "" {
+				r.SetBasicAuth("role", tc.password)
+			}
+			for header, value := range map[string]string{
+				"X-Warden-Token": tc.warden, "X-Warden-Agent-Token": tc.agentToken,
+			} {
+				if value != "" {
+					r.Header.Set(header, value)
+				}
+			}
+			if tc.bearer != "" {
+				r.Header.Set("Authorization", "Bearer "+tc.bearer)
+			}
+			if tc.cert {
+				r = r.WithContext(listener.WithForwardedClientCert(r.Context(), &x509.Certificate{}))
+			}
+			agent, user := ExtractTokens(r, false)
+			assert.Equal(t, [2]string{tc.agentOff, ""}, [2]string{agent, user}, "user leg off")
+			agent, user = ExtractTokens(r, true)
+			assert.Equal(t, [2]string{tc.agentOn, tc.userOn}, [2]string{agent, user}, "user leg on")
 		})
 	}
 }
