@@ -28,6 +28,12 @@ type LinkRewriter struct {
 	// link's host from its own settings, whatever host the request named. Empty,
 	// the setting's default, means the address Warden reaches.
 	ExternalURLKey string
+
+	// RootRelative also moves a Location that names no host, only a path such as
+	// /api/v1/repos/acme/new-name, for an upstream that redirects so. Unmoved, the
+	// client would look for the path on Warden itself. Any path of the upstream is
+	// moved, not the API's alone: the gateway judges it like any other request.
+	RootRelative bool
 }
 
 // Enabled reports whether the mount rewrites links.
@@ -133,7 +139,8 @@ func (l *LinkRewriter) Requested(r *http.Request, state map[string]any) bool {
 // upstream this request went to, and the mount's ExternalURLKey when set. The
 // path the upstream is served under is part of either address, so it drops out.
 // Everything else passes byte for byte: other origins (object storage, a CDN),
-// the query, the parameters, the other links.
+// the query, the parameters, the other links. With RootRelative, a Location
+// without a host is moved too.
 //
 // It fails open, link by link: a value it cannot scan is left as the upstream
 // wrote it, which is never worse than not rewriting. The body is never read, so
@@ -174,7 +181,11 @@ func (l *LinkRewriter) Rewrite(resp *http.Response, rc RewriteContext) error {
 		}
 	}
 	if loc := resp.Header.Get("Location"); loc != "" {
-		if moved, ok := l.onGateway(loc, bases, rc.Prefix); ok {
+		moved, ok := l.onGateway(loc, bases, rc.Prefix)
+		if !ok && l.RootRelative {
+			moved, ok = rootOnGateway(loc, bases, rc.Prefix)
+		}
+		if ok {
 			resp.Header.Set("Location", moved)
 		}
 	}
@@ -214,6 +225,22 @@ func (l *LinkRewriter) onGateway(target string, bases []upstreamBase, prefix str
 			continue
 		}
 		return prefix + rest[len(base.path):], true
+	}
+	return "", false
+}
+
+// rootOnGateway returns target moved onto prefix when it is a path without a
+// host: not //host/path, nor /\host/path, which clients read as the same. The
+// path the upstream is served under drops out. The external address is the last
+// of bases and is tried first, since the upstream writes its own.
+func rootOnGateway(target string, bases []upstreamBase, prefix string) (string, bool) {
+	if target[0] != '/' || (len(target) > 1 && (target[1] == '/' || target[1] == '\\')) {
+		return "", false
+	}
+	for i := len(bases) - 1; i >= 0; i-- {
+		if rest, ok := strings.CutPrefix(target, bases[i].path); ok && strings.HasPrefix(rest, "/") {
+			return prefix + rest, true
+		}
 	}
 	return "", false
 }

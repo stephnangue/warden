@@ -117,6 +117,49 @@ func TestLinkRewriter_Rewrite(t *testing.T) {
 	})
 }
 
+// A Location without a host is moved for the upstream that asks for it, whatever
+// path it names, and one that only looks like a path is not.
+func TestLinkRewriter_RootRelativeLocation(t *testing.T) {
+	const direct, served = "https://git.example.com", "https://example.com/forge/"
+	for _, tc := range []struct {
+		name, base, external, location, want string
+	}{
+		{"API", direct, "", "/api/v1/repos/acme/new?page=2", linkPrefix + "/api/v1/repos/acme/new?page=2"},
+		{"outside the API", direct, "", "/acme/new.git/info/refs?service=git-upload-pack", linkPrefix + "/acme/new.git/info/refs?service=git-upload-pack"},
+		{"escaping is kept", direct, "", "/api/v1/repos/acme/a%2Fb", linkPrefix + "/api/v1/repos/acme/a%2Fb"},
+		{"root", direct, "", "/", linkPrefix + "/"},
+		{"served under a path", served, "", "/forge/api/v1/user", linkPrefix + "/api/v1/user"},
+		{"beside that path", served, "", "/forgery/api/v1/user", "/forgery/api/v1/user"},
+		{"that path itself", served, "", "/forge", "/forge"},
+		{"external address under a path", "http://10.0.0.5:3000", served, "/forge/api/v1/user", linkPrefix + "/api/v1/user"},
+		{"external address at the root", "http://10.0.0.5:3000/forge", direct, "/forge/api/v1/user", linkPrefix + "/forge/api/v1/user"},
+		{"another host", direct, "", "//other.example.com/api/v1/user", "//other.example.com/api/v1/user"},
+		{"another host, backslash", direct, "", `/\other.example.com/api/v1/user`, `/\other.example.com/api/v1/user`},
+		{"relative to the request", direct, "", "new/issues", "new/issues"},
+		{"with a host, API", direct, "", direct + "/api/v1/user", linkPrefix + "/api/v1/user"},
+		{"with a host, outside the API", direct, "", direct + "/acme/new", direct + "/acme/new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := RewriteContext{Prefix: linkPrefix, UpstreamBase: tc.base, State: map[string]any{"x_external_url": tc.external}}
+			moved := func(root bool) string {
+				l := &LinkRewriter{APIPrefix: "/api/v1/", ExternalURLKey: "x_external_url", RootRelative: root}
+				resp := &http.Response{Header: http.Header{"Location": {tc.location}}}
+				assert.NoError(t, l.Rewrite(resp, rc))
+				return resp.Header.Get("Location")
+			}
+			assert.Equal(t, tc.want, moved(true))
+			if tc.location[0] == '/' {
+				assert.Equal(t, tc.location, moved(false), "left alone unless asked for")
+			}
+		})
+	}
+
+	l := &LinkRewriter{APIPrefix: "/api/v1/", ExternalURLKey: "x_external_url", RootRelative: true}
+	resp := &http.Response{Header: http.Header{"Location": {"//other.example.com/x"}}}
+	rc := RewriteContext{Prefix: linkPrefix, UpstreamBase: direct}
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = l.Rewrite(resp, rc) }))
+}
+
 func TestLinkRewriter_CheckExternalURL(t *testing.T) {
 	for _, ok := range []string{"https://gitlab.example.com", "http://localhost:8929", "https://forge.example.com/gitlab", "HTTPS://GitLab.example.com"} {
 		assert.NoError(t, testLinks.checkExternalURL(ok), ok)

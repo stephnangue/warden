@@ -67,6 +67,25 @@ func TestSpec_Config(t *testing.T) {
 	got = config(logical.ReadOperation, nil).Data
 	assert.Equal(t, "https://forge.example.com", got["forgejo_url"])
 	assert.EqualValues(t, int64(5<<20), got["git_max_body_size"])
+	assert.Equal(t, true, got["rewrite_links"], "on unless turned off")
+	assert.Equal(t, "", got["forgejo_external_url"])
+
+	resp = config(logical.UpdateOperation, map[string]any{"rewrite_links": false, "forgejo_external_url": "https://git.example.com/forge/"})
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	got = config(logical.ReadOperation, nil).Data
+	assert.Equal(t, false, got["rewrite_links"])
+	assert.Equal(t, "https://git.example.com/forge", got["forgejo_external_url"])
+	for bad, want := range map[string]string{
+		"https://git.example.com/api/v1/": "forgejo_external_url is the address of Forgejo itself, without /api/v1",
+		"git.example.com":                 "forgejo_external_url must be an http or https URL",
+	} {
+		resp = config(logical.UpdateOperation, map[string]any{"rewrite_links": true, "forgejo_external_url": bad})
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, bad)
+		assert.ErrorContains(t, resp.Err, want)
+		assert.Equal(t, false, config(logical.ReadOperation, nil).Data["rewrite_links"], "a refused write changes nothing")
+		_, err = newBackend(t, map[string]any{"forgejo_url": "https://git.example.com", "auto_auth_path": "auth/jwt/", "forgejo_external_url": bad})
+		assert.ErrorContains(t, err, want)
+	}
 }
 
 // The mount takes its two principals as githttp.ExtractTokens does: a

@@ -246,6 +246,70 @@ func TestForgejo_OnlyWardensCredential(t *testing.T) {
 	h.AssertChain(t, upstream, status, body, h.ChainWant{Status: 400})
 }
 
+// TestForgejo_LinksAreFollowedThroughTheGateway pages a listing, and writes to a
+// renamed repository. Forgejo names its own address in the first and a path
+// without a host in the second: the caller finds both on Warden, and the request
+// that follows is judged and sent with Warden's credential like any other.
+func TestForgejo_LinksAreFollowedThroughTheGateway(t *testing.T) {
+	ensureEnv(t)
+	const issues = "/api/v1/repos/acme/widgets/issues"
+	upstream.SetHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/acme/old/"):
+			w.Header().Set("Location", strings.Replace(r.URL.RequestURI(), "/acme/old/", "/acme/widgets/", 1))
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case r.URL.Query().Get("page") == "":
+			w.Header().Set("Link", "<"+upstream.URL+issues+"?page=2>; rel=\"next\"")
+		}
+	})
+	// The links go onto Warden's external base, the protected-resource
+	// resource_url.
+	h.EnableProtectedResourceMetadata(t, leaderPort)
+	t.Cleanup(func() { h.DisableProtectedResourceMetadata(t, leaderPort) })
+
+	opts := forgejoOpts(t, forgejoEnv)
+	for _, tc := range []struct {
+		name, method, path, body string
+		status                   int
+		header, before, after    string // around the URL to follow
+		follow                   string // what Forgejo then receives
+	}{
+		{"paging", "GET", issues, "", 200, "Link", "<", `>; rel="next"`, issues + "?page=2"},
+		{"a write to a renamed repository", "POST", "/api/v1/repos/acme/old/issues/7/comments", `{"body":"hi"}`,
+			307, "Location", "", "", "/api/v1/repos/acme/widgets/issues/7/comments"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, port := range []int{leaderPort, h.GetStandbyPort(t)} {
+				upstream.Reset()
+				o := opts
+				o.Method, o.Path, o.Body = tc.method, strings.TrimPrefix(tc.path, "/"), tc.body
+				status, body, header := h.ChainRequest(t, port, forgejoEnv, o)
+				h.AssertChain(t, upstream, status, body, h.ChainWant{Status: tc.status, UpstreamCalls: 1})
+				sent := upstream.Last(t).RequestURI
+
+				got := header.Get(tc.header)
+				target := strings.TrimSuffix(strings.TrimPrefix(got, tc.before), tc.after)
+				uri, onWarden := strings.CutPrefix(target, h.UserLegResourceURL)
+				if !onWarden || !strings.HasSuffix(uri, "/gateway"+tc.follow) {
+					t.Fatalf("%s to %s: %s = %q, want %s on the gateway", tc.method, sent, tc.header, got, tc.follow)
+				}
+
+				upstream.Reset()
+				o.Path, o.RequestURI = "", uri
+				status, body, _ = h.ChainRequest(t, port, forgejoEnv, o)
+				h.AssertChain(t, upstream, status, body, h.ChainWant{Status: 200, UpstreamCalls: 1})
+				last := upstream.Last(t)
+				if last.RequestURI != tc.follow {
+					t.Errorf("Forgejo received %q, want %q", last.RequestURI, tc.follow)
+				}
+				if auth := last.Header.Get("Authorization"); !strings.HasPrefix(auth, "Bearer ") || strings.Contains(auth, o.Bearer) {
+					t.Error("the request that followed did not carry Warden's credential")
+				}
+			}
+		})
+	}
+}
+
 // TestForgejo_RefusedCredentialIsNotRepeated answers a 401 as Forgejo's API
 // does, with the credential it was sent in the message: the caller gets the
 // reason and not the credential.
