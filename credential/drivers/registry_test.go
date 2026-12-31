@@ -40,6 +40,7 @@ func TestRegisterBuiltinDrivers(t *testing.T) {
 		credential.SourceTypeAnthropic,
 		credential.SourceTypeCloudflare,
 		credential.SourceTypeOpenAI,
+		credential.SourceTypeWardenAssertion,
 	}
 	for _, typeName := range expectedTypes {
 		factory, err := registry.GetFactory(typeName)

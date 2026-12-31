@@ -54,21 +54,21 @@ func TestOAuthBearerTokenCredType_ValidateConfig(t *testing.T) {
 			config:     map[string]string{},
 			sourceType: credential.SourceTypeLocal,
 			wantErr:    true,
-			errMsg:     "require an oauth2, vault, ibm, token_exchange, anthropic, or openai source",
+			errMsg:     "require an oauth2, vault, ibm, token_exchange, anthropic, openai, or warden_assertion source",
 		},
 		{
 			name:       "unsupported source type - aws",
 			config:     map[string]string{},
 			sourceType: credential.SourceTypeAWS,
 			wantErr:    true,
-			errMsg:     "require an oauth2, vault, ibm, token_exchange, anthropic, or openai source",
+			errMsg:     "require an oauth2, vault, ibm, token_exchange, anthropic, openai, or warden_assertion source",
 		},
 		{
 			name:       "unsupported source type - static apikey",
 			config:     map[string]string{},
 			sourceType: credential.SourceTypeAPIKey,
 			wantErr:    true,
-			errMsg:     "require an oauth2, vault, ibm, token_exchange, anthropic, or openai source",
+			errMsg:     "require an oauth2, vault, ibm, token_exchange, anthropic, openai, or warden_assertion source",
 		},
 		{
 			name:       "token_exchange source - agent_identity subject",
@@ -359,6 +359,66 @@ func TestOAuthBearerTokenCredType_ValidateConfig(t *testing.T) {
 			wantErr:    true,
 			errMsg:     "'federation_rule_id' is an anthropic key",
 		},
+	}
+
+	// warden_assertion: a valid spec, then one key changed at a time.
+	for _, tc := range []struct {
+		name, key, value string
+		errMsg           string // empty => accepted
+	}{
+		{name: "minimal"},
+		{name: "entity subject", key: credential.ConfigSubjectTokenSource, value: credential.SourceWardenEntity},
+		{name: "resource claim", key: credential.ConfigAssertionResource, value: "billing"},
+		{name: "actor none", key: credential.ConfigActorTokenSource, value: credential.SourceNone},
+		{name: "no subject", key: credential.ConfigSubjectTokenSource, value: "",
+			errMsg: "'subject_token_source' is required for a warden_assertion source: set it to 'warden_identity' or 'warden_entity'"},
+		{name: "subject none", key: credential.ConfigSubjectTokenSource, value: credential.SourceNone,
+			errMsg: `got "none": the upstream is handed a JWT Warden signs, never the caller's own token`},
+		{name: "agent's own token", key: credential.ConfigSubjectTokenSource, value: credential.SourceAgentIdentity,
+			errMsg: `got "agent_identity": the upstream is handed a JWT Warden signs, never the caller's own token`},
+		{name: "user's own token", key: credential.ConfigSubjectTokenSource, value: credential.SourceUserIdentity,
+			errMsg: `got "user_identity"`},
+		{name: "no audience", key: credential.ConfigAssertionAudience, value: "",
+			errMsg: "'assertion_audience' is required for a warden_assertion source"},
+		{name: "user claims", key: credential.ConfigAssertionUserClaims, value: "sub",
+			errMsg: "'assertion_user_claims' is not available for a warden_assertion source: the JWT names the agent"},
+		{name: "actor", key: credential.ConfigActorTokenSource, value: credential.SourceWardenIdentity,
+			errMsg: "'actor_token_source' is not available for a warden_assertion source"},
+		{name: "secret_spec", key: credential.ConfigSecretSpec, value: "x",
+			errMsg: "'secret_spec' is not available for a warden_assertion source"},
+		{name: "audience", key: "audience", value: "x",
+			errMsg: "'audience' is not read on a warden_assertion spec: set 'assertion_audience'"},
+		{name: "resources", key: "resources", value: "https://api.example.com",
+			errMsg: "'resources' is not read on a warden_assertion spec"},
+		{name: "scope", key: "scope", value: "read",
+			errMsg: "'scope' is not read on a warden_assertion spec"},
+		{name: "scopes", key: "scopes", value: "read",
+			errMsg: "'scopes' is not read on a warden_assertion spec"},
+		{name: "metadata claims", key: credential.ConfigAssertionMetadataClaims, value: "team"},
+		{name: "ttl", key: credential.ConfigAssertionTTL, value: "2m"},
+		{name: "algorithm", key: credential.ConfigAssertionAlgorithm, value: "ES256"},
+		{name: "a cleared key", key: "client_secret", value: ""},
+		{name: "a secret", key: "client_secret", value: "x",
+			errMsg: "a warden_assertion spec does not read client_secret: it takes subject_token_source,"},
+		{name: "another flow", key: "auth_method", value: "authorization_code",
+			errMsg: "a warden_assertion spec does not read auth_method"},
+		{name: "a key of no source", key: "assertion_audiences", value: "x",
+			errMsg: "a warden_assertion spec does not read assertion_audiences"},
+	} {
+		config := map[string]string{
+			credential.ConfigSubjectTokenSource: credential.SourceWardenIdentity,
+			credential.ConfigAssertionAudience:  "https://billing.example.com",
+		}
+		if tc.key != "" {
+			config[tc.key] = tc.value
+		}
+		tests = append(tests, struct {
+			name       string
+			config     map[string]string
+			sourceType string
+			wantErr    bool
+			errMsg     string
+		}{"warden_assertion source - " + tc.name, config, credential.SourceTypeWardenAssertion, tc.errMsg != "", tc.errMsg})
 	}
 
 	for _, tt := range tests {

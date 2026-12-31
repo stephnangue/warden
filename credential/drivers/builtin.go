@@ -104,5 +104,10 @@ func RegisterBuiltinDrivers(registry *credential.DriverRegistry) error {
 		return err
 	}
 
+	// Register Warden assertion driver factory (the signed JWT is the credential)
+	if err := registry.RegisterFactory(&WardenAssertionDriverFactory{}); err != nil {
+		return err
+	}
+
 	return nil
 }

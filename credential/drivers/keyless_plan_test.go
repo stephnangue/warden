@@ -88,6 +88,8 @@ var noSourceSecret = map[string]bool{
 	credential.SourceTypeAnthropic:  true,
 	credential.SourceTypeCloudflare: true,
 	credential.SourceTypeOpenAI:     true,
+
+	credential.SourceTypeWardenAssertion: true,
 }
 
 func TestKeylessPlanners_Completeness(t *testing.T) {

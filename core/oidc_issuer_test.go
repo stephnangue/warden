@@ -66,7 +66,7 @@ func persistRS256(ctx context.Context, storage sdklogical.Storage, active, next 
 }
 
 // mustGen generates a signing key for alg or fails the test.
-func mustGen(t *testing.T, alg string) *signingKey {
+func mustGen(t testing.TB, alg string) *signingKey {
 	t.Helper()
 	k, err := generateSigningKey(alg)
 	if err != nil {
@@ -129,7 +129,7 @@ func newReadyIssuer(t *testing.T, issuerURL string) *OIDCIssuer {
 }
 
 // newReadyIssuerWithGate is newReadyIssuer, handing what it signs to gate.
-func newReadyIssuerWithGate(t *testing.T, issuerURL string, gate *credential.AssertionGate) *OIDCIssuer {
+func newReadyIssuerWithGate(t testing.TB, issuerURL string, gate *credential.AssertionGate) *OIDCIssuer {
 	t.Helper()
 	iss := NewOIDCIssuer(issuerURL, gate)
 	iss.RestoreKeys(map[string]*algKeyset{

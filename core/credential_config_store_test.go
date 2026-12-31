@@ -3913,6 +3913,114 @@ func TestCredentialConfigStore_OpenAISpec(t *testing.T) {
 		"a new openai spec gets no create-time assertion profile")
 }
 
+// wardenAssertionSpec is a valid warden_assertion spec with overrides applied; an
+// override set to "" removes the key.
+func wardenAssertionSpec(name string, overrides map[string]string) *credential.CredSpec {
+	cfg := map[string]string{
+		credential.ConfigSubjectTokenSource: credential.SourceWardenIdentity,
+		credential.ConfigAssertionAudience:  "https://forge.example.com/warden",
+	}
+	applyConfigOverrides(cfg, overrides)
+	return &credential.CredSpec{Name: name, Type: credential.TypeOAuthBearerToken, Source: "signed", Config: credential.NewConfig(cfg)}
+}
+
+// A warden_assertion source takes no config and no rotation_period.
+func TestCredentialConfigStore_WardenAssertionSource(t *testing.T) {
+	store, ctx := createTestCore(t).credConfigStore, rootCtx()
+
+	err := store.CreateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion,
+		Config: credential.NewConfig(map[string]string{"audience": "https://forge.example.com"})})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "a warden_assertion source takes no config")
+
+	err = store.CreateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion, RotationPeriod: 24 * time.Hour})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "it holds no secret to rotate")
+
+	require.NoError(t, store.CreateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion}))
+	err = store.UpdateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion,
+		Config: credential.NewConfig(map[string]string{"audience": "https://forge.example.com"})})
+	require.Error(t, err, "nor does an update give it one")
+	assert.Contains(t, err.Error(), "a warden_assertion source takes no config")
+}
+
+// The rules a warden_assertion spec carries hold through the store, and none of
+// its specs can stand as another's secret_spec.
+func TestCredentialConfigStore_WardenAssertionSpec(t *testing.T) {
+	store, ctx := createTestCore(t).credConfigStore, rootCtx()
+	store.core.assertionProfileRegistry = credential.NewAssertionProfileRegistry()
+	require.NoError(t, profiles.RegisterBuiltinProfiles(store.core.assertionProfileRegistry))
+	require.NoError(t, store.CreateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion}))
+
+	rotated := wardenAssertionSpec("rotated", nil)
+	rotated.RotationPeriod = 24 * time.Hour
+	tests := []struct {
+		name     string
+		spec     *credential.CredSpec
+		errorMsg string // empty => expect success
+	}{
+		{name: "native identity", spec: wardenAssertionSpec("native", nil)},
+		{name: "entity", spec: wardenAssertionSpec("entity",
+			map[string]string{credential.ConfigSubjectTokenSource: credential.SourceWardenEntity})},
+		{name: "minimal profile", spec: wardenAssertionSpec("minimal",
+			map[string]string{credential.ConfigAssertionProfile: profiles.MinimalProfileName})},
+		{name: "no audience", spec: wardenAssertionSpec("no-aud",
+			map[string]string{credential.ConfigAssertionAudience: ""}), errorMsg: credential.ConfigAssertionAudience},
+		{name: "the caller's own token", spec: wardenAssertionSpec("own",
+			map[string]string{credential.ConfigSubjectTokenSource: credential.SourceAgentIdentity}), errorMsg: "for a warden_assertion source"},
+		{name: "the aws profile", spec: wardenAssertionSpec("aws",
+			map[string]string{credential.ConfigAssertionProfile: profiles.AWSProfileName}), errorMsg: "requires a source of type"},
+		{name: "rotation_period", spec: rotated, errorMsg: "rotation"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := store.CreateSpec(ctx, tt.spec)
+			if tt.errorMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errorMsg)
+		})
+	}
+
+	// A valid spec can't be updated into one that would be refused at create.
+	for key, value := range map[string]string{
+		credential.ConfigAssertionAudience:   "",
+		credential.ConfigAssertionUserClaims: "sub",
+		credential.ConfigSubjectTokenSource:  credential.SourceAgentIdentity,
+		"client_secret":                      "x",
+	} {
+		t.Run("update of "+key, func(t *testing.T) {
+			err := store.UpdateSpec(ctx, wardenAssertionSpec("native", map[string]string{key: value}))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), key)
+			stored, err := store.GetSpec(ctx, "native")
+			require.NoError(t, err)
+			assert.Equal(t, wardenAssertionSpec("native", nil).Config.Map(), stored.Config.Map())
+		})
+	}
+
+	t.Run("not a secret_spec of a spec", func(t *testing.T) {
+		require.NoError(t, store.CreateSource(ctx, &credential.CredSource{Name: "keys", Type: credential.SourceTypeAPIKey}))
+		err := store.CreateSpec(ctx, &credential.CredSpec{Name: "chained", Type: credential.TypeAPIKey, Source: "keys",
+			Config: credential.NewConfig(map[string]string{credential.ConfigSecretSpec: "native"})})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not a secret to mint from")
+		assertBadRequest(t, err)
+	})
+
+	t.Run("not a secret_spec of a source", func(t *testing.T) {
+		err := store.CreateSource(ctx, &credential.CredSource{Name: "chained", Type: credential.SourceTypeOAuth2,
+			Config: credential.NewConfig(map[string]string{
+				"token_url": "https://idp.example.com/token", "client_id": "warden", credential.ConfigSecretSpec: "native",
+			})})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not a secret to mint from")
+		assertBadRequest(t, err)
+	})
+}
+
 // assertBadRequest asserts the error carries HTTP 400, so an operator's bad value
 // is reported as their mistake rather than as a server fault.
 func assertBadRequest(t *testing.T, err error) {

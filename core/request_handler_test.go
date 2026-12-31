@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/cap/jwt"
 	"github.com/stephnangue/warden/audit"
 	jwtmethod "github.com/stephnangue/warden/auth/method/jwt"
 	"github.com/stephnangue/warden/config"
@@ -6099,7 +6100,7 @@ func assertionMintEnv(t *testing.T, rec *assertionAudit) (*Core, context.Context
 // signsAssertions gives c an issuer that records what it signs through c's
 // audit manager, as the server wires it, and a spec of the given name that
 // exchanges the agent's warden_identity assertion through the returned driver.
-func signsAssertions(t *testing.T, c *Core, ctx context.Context, spec string) *subjectDriver {
+func signsAssertions(t testing.TB, c *Core, ctx context.Context, spec string) *subjectDriver {
 	t.Helper()
 	c.oidcIssuer = newReadyIssuerWithGate(t, "https://warden-oidc.example", credential.NewAssertionGate(c, c.logger))
 	driver := &subjectDriver{}
@@ -6434,6 +6435,117 @@ func TestMintSpecForRequest_ActsForUser_UserLeg(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, first.User.TokenEntry.ID, remapped.User.TokenEntry.ID, "so the cache key is the same")
 			assert.Equal(t, "for warden", remapped.Credential.Data["token"])
+		})
+	}
+}
+
+// wardenAssertionEnv is a core whose issuer records through rec, with a
+// warden_assertion spec named "signed".
+func wardenAssertionEnv(t testing.TB, iss func(*credential.AssertionGate) *OIDCIssuer, rec *assertionAudit) (*Core, context.Context) {
+	t.Helper()
+	c, ctx := createTestCore(t), rootCtx()
+	c.auditManager = rec
+	if iss != nil {
+		c.oidcIssuer = iss(credential.NewAssertionGate(c, c.logger))
+	}
+	require.NoError(t, c.credConfigStore.CreateSource(ctx, &credential.CredSource{Name: "signed", Type: credential.SourceTypeWardenAssertion}))
+	require.NoError(t, c.credConfigStore.CreateSpec(ctx, wardenAssertionSpec("signed", nil)))
+	return c, ctx
+}
+
+// The credential of a warden_assertion spec is the JWT itself: it verifies against
+// the published keys for the spec's audience, one signature serves every request
+// until its lease ends, and the next request then gets another.
+func TestMintSpecForRequest_WardenAssertion(t *testing.T) {
+	const issuerURL = "https://warden-oidc.example"
+	ready := func(gate *credential.AssertionGate) *OIDCIssuer { return newReadyIssuerWithGate(t, issuerURL, gate) }
+	origin := &audit.LogEntry{Request: &audit.Request{ID: "req-1"}}
+	mint := func(c *Core, ctx context.Context) (*credential.Credential, error) {
+		req := requestWith("s.x", nil)
+		err := c.mintSpecForRequest(ctx, req, assertionAgent(), "signed", origin)
+		return req.Credential, err
+	}
+
+	t.Run("verifies and is reused", func(t *testing.T) {
+		rec := &assertionAudit{ok: true}
+		c, ctx := wardenAssertionEnv(t, ready, rec)
+		cred, err := mint(c, ctx)
+		require.NoError(t, err)
+
+		keySet, err := jwt.NewJSONWebKeySet(ctx, serveJWKS(t, c.oidcIssuer).URL, "")
+		require.NoError(t, err)
+		validator, err := jwt.NewValidator(keySet)
+		require.NoError(t, err)
+		claims, err := validator.Validate(ctx, cred.Data["api_key"], jwt.Expected{
+			Issuer: issuerURL, Audiences: []string{"https://forge.example.com/warden"}, SigningAlgorithms: []jwt.Alg{jwt.RS256},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "wid:root:auth_jwt_1:agent-7", claims["sub"])
+		assert.Equal(t, "root/reader", claims["warden_role"])
+		assert.Greater(t, cred.LeaseTTL, time.Duration(0))
+		assert.LessOrEqual(t, cred.LeaseTTL, defaultAssertionTTL, "never served past its exp")
+
+		again, err := mint(c, ctx)
+		require.NoError(t, err)
+		assert.Same(t, cred, again)
+		assert.Len(t, rec.recorded(), 1, "the second request signs nothing")
+	})
+
+	t.Run("another is signed once the lease ends", func(t *testing.T) {
+		rec := &assertionAudit{ok: true}
+		c, ctx := wardenAssertionEnv(t, ready, rec)
+		first, err := mint(c, ctx)
+		require.NoError(t, err)
+		first.IssuedAt = first.IssuedAt.Add(-2 * defaultAssertionTTL)
+		require.True(t, first.IsExpired(), "precondition")
+
+		second, err := mint(c, ctx)
+		require.NoError(t, err)
+		assert.NotEqual(t, decodeAssertionClaims(t, first.Data["api_key"])["jti"], decodeAssertionClaims(t, second.Data["api_key"])["jti"])
+		assert.Len(t, rec.recorded(), 2)
+	})
+
+	t.Run("a burst signs once", func(t *testing.T) {
+		rec := &assertionAudit{ok: true}
+		c, ctx := wardenAssertionEnv(t, ready, rec)
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := mint(c, ctx)
+				assert.NoError(t, err)
+			}()
+		}
+		wg.Wait()
+		assert.Len(t, rec.recorded(), 1)
+	})
+
+	t.Run("no issuer, no credential", func(t *testing.T) {
+		rec := &assertionAudit{ok: true}
+		c, ctx := wardenAssertionEnv(t, nil, rec)
+		cred, err := mint(c, ctx)
+		require.Error(t, err)
+		assert.Nil(t, cred)
+		assert.Empty(t, rec.recorded())
+	})
+}
+
+// BenchmarkMintSpecForRequest_AssertionHit is a request served from the cache, for
+// a spec whose JWT is the credential and for one that exchanges it: the first
+// must cost no more than the second.
+func BenchmarkMintSpecForRequest_AssertionHit(b *testing.B) {
+	c, ctx := wardenAssertionEnv(b, nil, &assertionAudit{ok: true})
+	signsAssertions(b, c, ctx, "exchanged")
+	origin := &audit.LogEntry{Request: &audit.Request{ID: "req-1"}}
+	req, te := requestWith("s.x", nil), assertionAgent()
+	for _, spec := range []string{"signed", "exchanged"} {
+		b.Run(spec, func(b *testing.B) {
+			require.NoError(b, c.mintSpecForRequest(ctx, req, te, spec, origin))
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = c.mintSpecForRequest(ctx, req, te, spec, origin)
+			}
 		})
 	}
 }

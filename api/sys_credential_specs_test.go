@@ -72,7 +72,7 @@ func TestSys_CreateCredentialSpec_NilInput(t *testing.T) {
 func TestSys_GetCredentialSpec(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"data":{"name":"my-spec","type":"kv","source":"my-src","config":{"key":"val"},"min_ttl":60,"max_ttl":120,"rotation_period":300,"rotation_managed":["client_secret"]}}`))
+		w.Write([]byte(`{"data":{"name":"my-spec","type":"kv","source":"my-src","config":{"key":"val"},"min_ttl":60,"max_ttl":120,"rotation_period":300,"rotation_managed":["client_secret"],"trust":{"issuer":"https://warden.example.com","role_prefix":"root/"}}}`))
 	}))
 	defer server.Close()
 
@@ -83,6 +83,9 @@ func TestSys_GetCredentialSpec(t *testing.T) {
 	out, err := client.Sys().GetCredentialSpec("my-spec")
 	if err != nil {
 		t.Fatalf("GetCredentialSpec failed: %v", err)
+	}
+	if len(out.Trust) != 2 || out.Trust["issuer"] != "https://warden.example.com" || out.Trust["role_prefix"] != "root/" {
+		t.Errorf("unexpected trust: %v", out.Trust)
 	}
 	if out.Name != "my-spec" {
 		t.Errorf("expected my-spec, got %s", out.Name)
