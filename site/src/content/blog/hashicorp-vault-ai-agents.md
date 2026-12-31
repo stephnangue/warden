@@ -161,6 +161,8 @@ Token Vault](https://auth0.com/docs/secure/tokens/token-vault) and [Amazon Bedro
 Identity](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/identity-outbound-credential-provider.html)
 do it for OAuth: they keep the refresh token and return an access token.
 
+<p align="center"><img alt="Minting broker: the agent asks the broker and receives a short-lived credential. It then calls the service directly with that credential, and the broker does not see the call." src="/images/blog/warden-blog-hashicorp-vault-ai-agents-broker-1-minting.svg" width="770"></p>
+
 A short life is only half of what this broker can offer. Some services also let it narrow each
 credential as it is issued. A GitHub App can ask for
 [a token that lasts one hour](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
@@ -182,6 +184,8 @@ next to the agent, opens the connection to the service, logs in, and hands over 
 is ready to use. [CyberArk Secretless
 Broker](https://github.com/cyberark/secretless-broker) does this for databases: the application
 connects to a local port with no password.
+
+<p align="center"><img alt="Connection broker: the broker gets the credential from the vault and logs in to the database. The agent sends its queries through the broker without a password, and the broker passes them on. The broker sees the traffic, but not usually its meaning." src="/images/blog/warden-blog-hashicorp-vault-ai-agents-broker-2-connection.svg" width="770"></p>
 
 It works because a database connection starts with a login. The broker performs that part itself,
 and then passes the traffic back and forth. Google's Cloud SQL Auth Proxy can do the same with
@@ -207,6 +211,8 @@ result. The service checks the signature with the matching public key. `ssh-agen
 example that most engineers have used. Vault's transit engine and the cloud key management
 services do the same.
 
+<p align="center"><img alt="Signing broker: the agent sends a digest to the broker, which signs it and returns the signature without releasing the key. The agent then calls the service with the signature, and the broker does not see the call." src="/images/blog/warden-blog-hashicorp-vault-ai-agents-broker-3-signing.svg" width="770"></p>
+
 This is the strongest protection for the key itself. But a signature is often requested over a
 short digest, which says nothing about what is being approved.
 [AWS KMS](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html), for example, needs a
@@ -227,6 +233,8 @@ certificate. It also works only for services that accept signatures.
 request without a credential, or with a placeholder. The proxy adds the real one and forwards
 the request. The agent never holds a credential for the service, not even a short-lived one,
 and the broker sees every call.
+
+<p align="center"><img alt="Injecting proxy: the agent sends its request with its identity to the proxy. The proxy gets the credential from the vault, adds it, and forwards the request to the service. The agent holds nothing, and the broker sees each call." src="/images/blog/warden-blog-hashicorp-vault-ai-agents-broker-4-injecting-proxy.svg" width="770"></p>
 
 It comes in two shapes. A **forward proxy** catches the agent's outgoing traffic, so the agent's
 code needs no change, but the proxy has to open the encrypted connection and the agent's machine
@@ -257,6 +265,8 @@ It calls a tool, often on an MCP server, and the tool holds the credential. Hash
 pattern](https://developer.hashicorp.com/validated-patterns/vault/ai-agent-identity-with-hashicorp-vault)
 with Vault: the MCP server gets database credentials from Vault and runs the query, and the
 agent only sees the result.
+
+<p align="center"><img alt="Tool broker: the agent calls the refund_order tool. The tool gets the credential from the vault, calls the service itself, and returns only the result to the agent. The agent holds nothing, and the broker sees each call as a tool call." src="/images/blog/warden-blog-hashicorp-vault-ai-agents-broker-5-tool.svg" width="770"></p>
 
 The agent sees a name, a description and a list of arguments. The rest is the tool's own code:
 which address to call, with which credential, and what to check first. The
