@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"encoding/base64"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -257,7 +258,7 @@ func TestSpec_WiringSanity(t *testing.T) {
 func TestSpec_Settings(t *testing.T) {
 	state := Spec.OnInitialize(map[string]any{"preserve_escaped_path": "true", "rewrite_links": "false"}, map[string]any{})
 	assert.True(t, preserveEscapedPath(state), "mount-time string")
-	assert.False(t, rewriteLinksEnabled(state), "mount-time string")
+	assert.False(t, links.Enabled(state), "mount-time string")
 
 	state = Spec.OnInitialize(map[string]any{"preserve_escaped_path": false}, map[string]any{})
 	assert.False(t, preserveEscapedPath(state), "stored bool")
@@ -265,15 +266,14 @@ func TestSpec_Settings(t *testing.T) {
 	assert.False(t, preserveEscapedPath(map[string]any{}), "a mount created before the setting keeps the decoded path")
 	assert.True(t, preserveEscapedPath(Spec.OnFirstConfig(map[string]any{})), "a new mount keeps escaped paths")
 	assert.False(t, preserveEscapedPath(Spec.OnFirstConfig(map[string]any{"preserve_escaped_path": false})), "mount-time config wins")
-	assert.True(t, rewriteLinksEnabled(map[string]any{}), "links are rewritten by default")
+	assert.Equal(t, true, Spec.OnConfigRead(map[string]any{})["rewrite_links"], "links are rewritten by default")
 
 	require.Error(t, Spec.ValidateExtraConfig(map[string]any{"gitlab_address": "https://gitlab.example.com", "rewrite_links": "maybe"}))
 
 	// gitlab_external_url: empty by default, a trailing slash dropped, checked
 	// at mount time and on a config write.
-	assert.Empty(t, externalURL(map[string]any{}))
+	assert.Equal(t, "", Spec.OnConfigRead(map[string]any{})["gitlab_external_url"])
 	state = Spec.OnInitialize(map[string]any{"gitlab_external_url": "https://gitlab.example.com/"}, map[string]any{})
-	assert.Equal(t, "https://gitlab.example.com", externalURL(state))
 	assert.Equal(t, "https://gitlab.example.com", Spec.OnConfigRead(state)["gitlab_external_url"])
 	addr := map[string]any{"gitlab_address": "http://10.0.0.5:8929"}
 	for value, valid := range map[any]bool{"https://gitlab.example.com": true, "": true, "gitlab.example.com": false, "https://gitlab.example.com?a=1": false, true: false} {
@@ -288,12 +288,32 @@ func TestSpec_Settings(t *testing.T) {
 	}
 	state, err := write(map[string]any{"gitlab_external_url": "https://forge.example.com/gitlab/"})
 	require.NoError(t, err)
-	assert.Equal(t, "https://forge.example.com/gitlab", externalURL(state))
+	assert.Equal(t, "https://forge.example.com/gitlab", links.ExternalURL(state))
 	state, err = write(map[string]any{"gitlab_external_url": ""})
 	require.NoError(t, err)
-	assert.Empty(t, externalURL(state), "written empty, it clears")
+	assert.Equal(t, map[string]any{"gitlab_external_url": ""}, state, "written empty, it clears")
 	_, err = write(map[string]any{"gitlab_external_url": "ftp://gitlab.example.com"})
 	assert.Error(t, err)
+	state, err = write(map[string]any{"rewrite_links": false})
+	require.NoError(t, err)
+	assert.Equal(t, false, Spec.OnConfigRead(state)["rewrite_links"])
+}
+
+// TestSpec_Links: the mount moves GitLab's REST links, under either address, and
+// is wired to do so without reading the body.
+func TestSpec_Links(t *testing.T) {
+	const prefix = "https://warden.example.com/v1/gitlab/role/reviewer/gateway"
+	assert.True(t, Spec.RewriteHeadersOnly)
+	assert.True(t, Spec.RewriteResponse(httptest.NewRequest("GET", "/", nil), map[string]any{}))
+	resp := &http.Response{Header: http.Header{
+		"Link":     {`<https://gitlab.example.com/api/v4/projects?page=2>; rel="next"`},
+		"Location": {"http://10.0.0.5:8929/api/v4/projects/42"},
+	}}
+	require.NoError(t, Spec.ModifyResponse(resp, httpproxy.RewriteContext{
+		Prefix: prefix, UpstreamBase: "http://10.0.0.5:8929", State: map[string]any{"gitlab_external_url": "https://gitlab.example.com"},
+	}))
+	assert.Equal(t, `<`+prefix+`/api/v4/projects?page=2>; rel="next"`, resp.Header.Get("Link"))
+	assert.Equal(t, prefix+"/api/v4/projects/42", resp.Header.Get("Location"))
 }
 
 // TestRefuseRequest_GraphQLShape: GraphQL is one POST, with no query string, of
