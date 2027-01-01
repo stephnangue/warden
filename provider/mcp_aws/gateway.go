@@ -69,10 +69,12 @@ func (b *mcpAWSBackend) handleGateway(ctx context.Context, req *logical.Request)
 	// by design and takes listen_timeout; everything else, a batch and the
 	// session-closing DELETE included, takes the unary timeout. Giving the
 	// whole mount the subscription's ceiling instead would let any hung call
-	// hold its goroutine and both connections just as long.
+	// hold its goroutine and both connections just as long. Reaching
+	// listen_timeout is how such a stream ends, hence OpenEnded.
 	timeout := snap.timeout
 	if httpproxy.OpensNotificationStream(req) && snap.listenTimeout > 0 {
 		timeout = snap.listenTimeout
+		req.OpenEnded = true
 	}
 
 	// Apply the timeout BEFORE reading the body so a slow client upload

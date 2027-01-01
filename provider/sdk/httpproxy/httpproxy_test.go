@@ -2013,16 +2013,18 @@ func selectTimeoutProbe(t *testing.T, spec *ProviderSpec) (*proxyBackend, *time.
 	return pb, &seen
 }
 
-func gatewayCall(pb *proxyBackend, calls ...string) {
+func gatewayCall(pb *proxyBackend, calls ...string) *logical.Request {
 	desc := &logical.MCPRequestDescriptor{}
 	for i, m := range calls {
 		desc.Calls = append(desc.Calls, logical.MCPCall{Method: m, BatchIndex: i})
 	}
-	pb.handleGateway(context.Background(), &logical.Request{
+	req := &logical.Request{
 		HTTPRequest:    httptest.NewRequest("POST", "/v1/test/gateway/", nil),
 		ResponseWriter: httptest.NewRecorder(),
 		MCPDescriptor:  desc,
-	})
+	}
+	pb.handleGateway(context.Background(), req)
+	return req
 }
 
 func TestHandleGateway_SelectTimeout_ListenTakesTheLongerDeadline(t *testing.T) {
@@ -2031,10 +2033,11 @@ func TestHandleGateway_SelectTimeout_ListenTakesTheLongerDeadline(t *testing.T) 
 	pb, seen := selectTimeoutProbe(t, spec)
 	pb.extraState = map[string]any{ListenTimeoutKey: time.Hour}
 
-	gatewayCall(pb, "subscriptions/listen")
+	req := gatewayCall(pb, "subscriptions/listen")
 
 	assert.Greater(t, *seen, 55*time.Minute,
 		"a subscriptions/listen stream must answer to listen_timeout, not the unary ceiling")
+	assert.True(t, req.OpenEnded, "listen_timeout is how the stream ends")
 }
 
 // This is the row that fails if the shape-aware deadline is ever collapsed
@@ -2046,10 +2049,11 @@ func TestHandleGateway_SelectTimeout_UnaryKeepsTheMountTimeout(t *testing.T) {
 	pb, seen := selectTimeoutProbe(t, spec)
 	pb.extraState = map[string]any{ListenTimeoutKey: time.Hour}
 
-	gatewayCall(pb, "tools/call")
+	req := gatewayCall(pb, "tools/call")
 
 	assert.Greater(t, *seen, 20*time.Second)
 	assert.LessOrEqual(t, *seen, 30*time.Second)
+	assert.False(t, req.OpenEnded, "a call cut by the timeout has lost its result")
 }
 
 // A batch is not characterised by one of its elements, and the body-less
@@ -2068,9 +2072,10 @@ func TestHandleGateway_SelectTimeout_BatchAndSentinelKeepTheMountTimeout(t *test
 			pb, seen := selectTimeoutProbe(t, spec)
 			pb.extraState = map[string]any{ListenTimeoutKey: time.Hour}
 
-			gatewayCall(pb, tc.calls...)
+			req := gatewayCall(pb, tc.calls...)
 
 			assert.LessOrEqual(t, *seen, 30*time.Second)
+			assert.False(t, req.OpenEnded)
 		})
 	}
 }

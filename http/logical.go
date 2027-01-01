@@ -40,6 +40,7 @@ func handleLogical(c *core.Core, log *logger.GatedLogger, forwarder *standbyForw
 
 		// Send the logical request to the core for processing
 		resp, err := c.HandleRequest(r.Context(), req)
+		abortIfInterrupted(req)
 		if err != nil {
 			// Standby race: node transitioned to standby mid-request.
 			// Forward to the active node via the same reverse proxy used
@@ -91,6 +92,24 @@ func handleLogical(c *core.Core, log *logger.GatedLogger, forwarder *standbyForw
 		// Write the logical response back to the HTTP response
 		writeLogicalResponse(w, resp)
 	})
+}
+
+// abortIfInterrupted ends the response core marked as interrupted: the server
+// closes the connection, or resets the HTTP/2 stream, and the client does not
+// take a short body for a whole one.
+//
+// What was written is flushed first. The server drops what it still buffers when
+// a handler aborts, the status included, and a client that gets no answer at all
+// may send its request again. With no status written there is nothing to flush,
+// and flushing would send a 200.
+func abortIfInterrupted(req *logical.Request) {
+	if !req.Interrupted {
+		return
+	}
+	if w, ok := req.ResponseWriter.(*logical.StatusRecordingWriter); ok && w.StatusCode() != 0 {
+		_ = http.NewResponseController(w).Flush()
+	}
+	panic(http.ErrAbortHandler)
 }
 
 // buildLogicalRequest creates a logical.Request from an HTTP request.

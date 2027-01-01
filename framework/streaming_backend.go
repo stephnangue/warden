@@ -499,17 +499,18 @@ func (b *StreamingBackend) handleStreaming(ctx context.Context, req *logical.Req
 		Schema: path.Fields,
 	}
 
-	// Execute the streaming handler with the full logical.Request
-	err := path.Handler(ctx, req, fd)
-
 	// Auto-capture upstream URL for audit logging.
 	// All providers rewrite req.HTTPRequest.URL to the upstream target before proxying,
-	// so we can reliably derive it here as a safety net.
-	if req.UpstreamURL == "" && req.HTTPRequest != nil && req.HTTPRequest.URL != nil {
-		req.UpstreamURL = auditURL(req.HTTPRequest.URL)
-	}
+	// so we can reliably derive it here as a safety net. Deferred, because a
+	// handler that cannot finish its response panics with http.ErrAbortHandler.
+	defer func() {
+		if req.UpstreamURL == "" && req.HTTPRequest != nil && req.HTTPRequest.URL != nil {
+			req.UpstreamURL = auditURL(req.HTTPRequest.URL)
+		}
+	}()
 
-	return err
+	// Execute the streaming handler with the full logical.Request
+	return path.Handler(ctx, req, fd)
 }
 
 // redactedQueryValue replaces each query value in an audited URL, already in

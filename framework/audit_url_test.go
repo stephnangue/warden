@@ -2,6 +2,7 @@ package framework
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
@@ -64,5 +65,15 @@ func TestStreamingBackend_CapturesRedactedUpstreamURL(t *testing.T) {
 	}
 	_, err := sb.HandleRequest(context.Background(), req)
 	require.NoError(t, err)
+	assert.Equal(t, "https://upstream.example.com/v1/messages?key=%5Bredacted%5D", req.UpstreamURL)
+
+	// A handler that could not finish its response panics; the URL is kept.
+	forward := sb.StreamingPaths[1].Handler
+	sb.StreamingPaths[1].Handler = func(ctx context.Context, req *logical.Request, fd *FieldData) error {
+		_ = forward(ctx, req, fd)
+		panic(http.ErrAbortHandler)
+	}
+	req.UpstreamURL = ""
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() { _, _ = sb.HandleRequest(context.Background(), req) })
 	assert.Equal(t, "https://upstream.example.com/v1/messages?key=%5Bredacted%5D", req.UpstreamURL)
 }

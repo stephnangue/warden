@@ -1056,8 +1056,72 @@ func (c *Core) logAliasUnderivedOnce(accessor, mountPoint, source string) {
 		logger.String("alias_name_source", source))
 }
 
-func (c *Core) doRouting(ctx context.Context, req *logical.Request) (*logical.Response, error) {
+func (c *Core) doRouting(ctx context.Context, req *logical.Request) (resp *logical.Response, err error) {
+	if req.Streamed {
+		defer c.recoverAbortedStream(ctx, req, &resp, &err)
+	}
 	return c.router.Route(ctx, req)
+}
+
+// What cut a streamed response, in the server log.
+const (
+	streamCutByClient   = "client"
+	streamCutByTimeout  = "timeout"
+	streamCutByUpstream = "upstream"
+)
+
+// recoverAbortedStream is deferred around the backend of a streamed request. A
+// backend that has started a response and cannot finish it panics with
+// http.ErrAbortHandler, as httputil.ReverseProxy does when copying the body
+// fails. That panic alone is stopped here: the request goes on as a streamed
+// one, and the HTTP layer aborts the response once core is done with it. Any
+// other panic goes on unchanged.
+//
+// A response with no end of its own ends at its time limit, so that is not an
+// interruption.
+func (c *Core) recoverAbortedStream(ctx context.Context, req *logical.Request, resp **logical.Response, err *error) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if r != http.ErrAbortHandler {
+		panic(r)
+	}
+	*resp, *err = &logical.Response{Streamed: true}, nil
+
+	cause := streamInterruptCause(ctx, req)
+	if req.OpenEnded && cause == streamCutByTimeout {
+		return
+	}
+	req.Interrupted = true
+
+	log := c.logger.Warn
+	if cause == streamCutByClient {
+		log = c.logger.Debug
+	}
+	log("streamed response interrupted",
+		logger.String("cause", cause),
+		logger.String("mount", req.MountPoint),
+		logger.String("path", req.AuditPath),
+		logger.String("request_id", req.RequestID))
+}
+
+// streamInterruptCause says what most likely cut a streamed response. It is a
+// best effort: a client that stops reading, for one, can be seen as a timeout.
+//
+// ctx is the context the request came with, which the HTTP server cancels when
+// the client goes away. The request's own context is the one the backend
+// forwarded with. The backend cancels it on return, whatever happened, so only
+// its deadline says anything.
+func streamInterruptCause(ctx context.Context, req *logical.Request) string {
+	switch {
+	case ctx.Err() != nil:
+		return streamCutByClient
+	case req.HTTPRequest != nil && errors.Is(req.HTTPRequest.Context().Err(), context.DeadlineExceeded):
+		return streamCutByTimeout
+	default:
+		return streamCutByUpstream
+	}
 }
 
 // readGatewayPath reads the path of a streaming request the way the gateway

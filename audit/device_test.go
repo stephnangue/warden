@@ -85,6 +85,42 @@ func TestDeviceLogResponse(t *testing.T) {
 	}
 }
 
+// The response of a client that has left is written with its request's context
+// cancelled: a device writes the entry all the same.
+func TestDevice_LogsWithACancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, buffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffered=%v", buffered), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			var sink Sink
+			sink, err := NewFileSink(FileSinkConfig{Path: path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if buffered {
+				if sink, err = NewBufferedSink(BufferedSinkConfig{Sink: sink}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dev := NewDevice("test", NewJSONFormat(), sink, &DeviceConfig{Name: "test", Enabled: true})
+			if err := dev.LogResponse(ctx, &LogEntry{Request: &Request{ID: "req-1"}, Response: &Response{StatusCode: 200}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := dev.Close(); err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(content), `"req-1"`); got != 1 {
+				t.Errorf("%d entries written, want 1: %s", got, content)
+			}
+		})
+	}
+}
+
 func TestDeviceLogResponseDisabled(t *testing.T) {
 	tmpDir := t.TempDir()
 	sink, _ := NewFileSink(FileSinkConfig{Path: filepath.Join(tmpDir, "audit.log")})

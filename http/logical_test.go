@@ -4,6 +4,11 @@
 package http
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -982,4 +987,79 @@ func TestErrorBody_GatheredErrorsRenderAsMessages(t *testing.T) {
 			assert.Equal(t, []string{"first", "second"}, body.Errors)
 		})
 	}
+}
+
+// The client of an interrupted response gets what was written, its status
+// included, then an error, however short the response was.
+func TestAbortIfInterrupted(t *testing.T) {
+	assert.NotPanics(t, func() { abortIfInterrupted(&logical.Request{}) })
+
+	for _, h2 := range []bool{false, true} {
+		get := func(t *testing.T, write func(w http.ResponseWriter)) (*http.Response, error) {
+			s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				srw := logical.NewStatusRecordingWriter(w)
+				write(srw)
+				abortIfInterrupted(&logical.Request{Interrupted: true, ResponseWriter: srw})
+			}))
+			s.Config.ErrorLog = log.New(io.Discard, "", 0)
+			s.EnableHTTP2 = h2
+			s.StartTLS()
+			t.Cleanup(s.Close)
+			return s.Client().Get(s.URL)
+		}
+		t.Run(fmt.Sprintf("a short body, http2=%v", h2), func(t *testing.T) {
+			resp, err := get(t, func(w http.ResponseWriter) {
+				w.Header().Set("Content-Length", "100000")
+				_, _ = io.WriteString(w, "partial")
+			})
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, h2, resp.ProtoMajor == 2)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			assert.Error(t, err)
+			assert.Equal(t, "partial", string(body))
+		})
+		t.Run(fmt.Sprintf("nothing written, http2=%v", h2), func(t *testing.T) {
+			_, err := get(t, func(http.ResponseWriter) {})
+			assert.Error(t, err, "no status is made up")
+		})
+	}
+}
+
+// Once a response has started, nothing else may be written to it: the abort
+// comes before handleLogical looks at what core returned.
+func TestHandleLogical_AbortsBeforeItAnswers(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "logical.go", nil, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	calls := func(s ast.Stmt, name string) (found bool) {
+		ast.Inspect(s, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				switch fn := call.Fun.(type) {
+				case *ast.Ident:
+					found = found || fn.Name == name
+				case *ast.SelectorExpr:
+					found = found || fn.Sel.Name == name
+				}
+			}
+			return true
+		})
+		return found
+	}
+	var checked int
+	ast.Inspect(file, func(n ast.Node) bool {
+		block, ok := n.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+		for i, s := range block.List {
+			if _, ok := s.(*ast.AssignStmt); ok && calls(s, "HandleRequest") {
+				checked++
+				require.Less(t, i+1, len(block.List))
+				assert.True(t, calls(block.List[i+1], "abortIfInterrupted"))
+			}
+		}
+		return true
+	})
+	assert.Equal(t, 1, checked)
 }
