@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/stephnangue/warden/framework"
-	"github.com/stephnangue/warden/internal/namespace"
 	"github.com/stephnangue/warden/logical"
 )
 
@@ -74,9 +73,6 @@ func (b *proxyBackend) rewritePrefix(ctx context.Context, req *logical.Request) 
 	}
 	// Through the gateway segment, as the client wrote it.
 	gateway := req.AuditPath[:len(req.AuditPath)-len(tail)+len("gateway")]
-	nsPath := ""
-	if ns, err := namespace.FromContext(ctx); err == nil && ns != nil {
-		nsPath = ns.Path
-	}
-	return base + "/v1/" + nsPath + req.MountPoint + gateway
+	// The router hands a backend its mount point with the namespace already in it.
+	return base + "/v1/" + req.MountPoint + gateway
 }
