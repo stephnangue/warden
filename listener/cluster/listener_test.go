@@ -419,6 +419,10 @@ func TestClusterListener_ForwardedRequest(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s|%s|%s|%s", middleware.GetReqID(r.Context()), listener.ClientIP(r),
 			r.Header.Get(listener.ForwardedRequestIDHeader), r.Header.Get("X-Request-Id"))
+		if r.URL.Path == "/v1/aws/cut" {
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}
 	})
 	addr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
 	ln, err := NewClusterListener(ClusterListenerConfig{
@@ -472,6 +476,13 @@ func TestClusterListener_ForwardedRequest(t *testing.T) {
 	got = forward(nil)
 	assert.NotEmpty(t, got[0], "a request without an id must be given one")
 	assert.Equal(t, "127.0.0.1", got[1], "without X-Forwarded-For, the connection's address")
+
+	// A response cut short here is one for the forwarding node too.
+	resp, err := client.Get(fmt.Sprintf("https://%s/v1/aws/cut", addr))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	_, err = io.ReadAll(resp.Body)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
 // A forwarded certificate counts as coming from a handshake only when the

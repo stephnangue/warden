@@ -3,13 +3,16 @@
 package githttp
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stephnangue/warden/audit"
 	h "github.com/stephnangue/warden/e2e/helpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -164,6 +167,72 @@ func TestGitPerUserAttribution(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 	}
 	t.Error("no audit entry attributed the clone to the user — the user principal never reached the mint path")
+}
+
+// TestGitCutResponseIsInterrupted covers an upstream that stops in the middle
+// of a response. The client gets what the upstream sent and then an error, on
+// the leader and through a standby, never a short body that reads as a whole
+// one. The upstream is asked once, and the leader audits the one response.
+func TestGitCutResponseIsInterrupted(t *testing.T) {
+	ensureEnv(t)
+
+	headers := certHeaders(t)
+	headers["Authorization"] = basicAuth(h.GitAgentCertRole, h.UserJWT(t))
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		Timeout:   30 * time.Second,
+	}
+	get := func(t *testing.T, port int, repo string) (string, error) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/v1/%s/gateway/%s.git/info/refs?service=git-upload-pack",
+			h.NodeURL(port), h.GitMount, repo), nil)
+		require.NoError(t, err)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err, "the status reaches the client, however short the response")
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+		return string(body), err
+	}
+	responses := func(repo string) (out []audit.LogEntry) {
+		for _, e := range h.ReadAuditEntries(t, h.NodeNumberForPort(leaderPort), repo+".git/info/refs") {
+			if e.Type == "response" {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+
+	for name, port := range map[string]int{"leader": leaderPort, "standby": h.GetStandbyPort(t)} {
+		for _, repo := range []string{h.GitCutRepo, h.GitCutSizedRepo} {
+			t.Run(name+" "+repo, func(t *testing.T) {
+				// The next request goes on a connection that is already open, as
+				// most do.
+				_, err := get(t, port, h.GitRepo)
+				require.NoError(t, err, "a whole response still reads as one")
+				upstream.Reset()
+				before := len(responses(repo))
+
+				body, err := get(t, port, repo)
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.Equal(t, h.GitCutBody, body)
+				assert.Len(t, upstream.Requests(), 1)
+
+				var entries []audit.LogEntry
+				require.Eventually(t, func() bool {
+					entries = responses(repo)
+					return len(entries) > before
+				}, 10*time.Second, 200*time.Millisecond)
+				require.Len(t, entries, before+1)
+				last := entries[len(entries)-1]
+				assert.Equal(t, http.StatusOK, last.Response.StatusCode)
+				assert.Contains(t, last.Response.UpstreamURL, repo+".git")
+			})
+		}
+	}
 }
 
 // TestGitHeaderAgentProbeIsChallenged covers the shape with no passthrough: an

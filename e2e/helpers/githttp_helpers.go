@@ -62,6 +62,12 @@ const (
 
 	// GitRepo is the repository path served by both upstreams.
 	GitRepo = "acme/widgets"
+
+	// The recording upstream cuts its responses for these repositories after
+	// GitCutBody: one in chunks, and one that said it would be longer.
+	GitCutRepo      = "acme/cut"
+	GitCutSizedRepo = "acme/cut-sized"
+	GitCutBody      = "001e# service"
 )
 
 // GitUpstreamRequest is one request the recording upstream received.
@@ -111,6 +117,15 @@ func StartGitUpstream(t *testing.T) *GitUpstream {
 		}
 
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		sized := strings.HasPrefix(r.URL.Path, "/"+GitCutSizedRepo+".git/")
+		if sized || strings.HasPrefix(r.URL.Path, "/"+GitCutRepo+".git/") {
+			if sized {
+				w.Header().Set("Content-Length", "100000")
+			}
+			_, _ = io.WriteString(w, GitCutBody)
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}
 		w.WriteHeader(http.StatusOK)
 		// Enough of a packet stream that a client can tell it was served rather
 		// than refused; the tests assert on status and recorded headers, not on

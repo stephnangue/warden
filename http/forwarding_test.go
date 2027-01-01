@@ -27,6 +27,7 @@ import (
 	"github.com/go-chi/chi/middleware"
 	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logger"
+	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -789,6 +790,58 @@ func BenchmarkForwardingHop(b *testing.B) {
 			}
 		}
 	}
+}
+
+// The active node cuts a response short: the standby's client gets what the
+// active node sent, then an error, and the request is sent to the active node
+// once.
+func TestServeForwarded_CutResponse(t *testing.T) {
+	identity := benchClusterIdentity(t)
+	for name, length := range map[string]string{"chunked": "", "short, with a length": "100000"} {
+		t.Run(name, func(t *testing.T) {
+			var served atomic.Int64
+			addr, _ := benchActiveNode(t, identity, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/warm" {
+					return
+				}
+				served.Add(1)
+				if length != "" {
+					w.Header().Set("Content-Length", length)
+				}
+				srw := logical.NewStatusRecordingWriter(w)
+				_, _ = io.WriteString(srw, "partial")
+				abortIfInterrupted(&logical.Request{Interrupted: true, ResponseWriter: srw})
+			}))
+			log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+			proxy := newStandbyForwarder(log, identity, defaultForwardingTimeout).getProxy("https://"+addr, "https://"+addr)
+			require.NotNil(t, proxy)
+			proxy.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
+			standby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serveForwarded(proxy, w, r)
+			}))
+			defer standby.Close()
+
+			// A GET that gets no answer on a reused connection is sent again by
+			// Go's client, so both hops have one to reuse.
+			warm, err := standby.Client().Get(standby.URL + "/v1/warm")
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, warm.Body)
+			require.NoError(t, warm.Body.Close())
+
+			resp, err := standby.Client().Get(standby.URL + "/v1/gitlab/gateway/x")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			assert.Equal(t, "partial", string(body))
+			assert.EqualValues(t, 1, served.Load())
+		})
+	}
+
+	assert.PanicsWithValue(t, "boom", func() {
+		serveForwarded(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") }), httptest.NewRecorder(), nil)
+	}, "any other panic goes on unchanged")
 }
 
 // hopCounts are the connections the active node accepted, and the full

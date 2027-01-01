@@ -902,6 +902,67 @@ func TestApiListener_ClearedDeadlineSurvivesSlowHandler(t *testing.T) {
 	assert.Equal(t, "in time", string(body))
 }
 
+// A response its handler does not finish never reads as a whole one, over
+// HTTP/1.1 and HTTP/2, whether the handler aborts it or panics with another
+// value. Over HTTP/2 the connection's other requests go on.
+func TestApiListener_UnfinishedResponseIsCut(t *testing.T) {
+	log, _ := logger.NewGatedLogger(logger.DefaultConfig(), logger.GatedWriterConfig{})
+	cert, caPool := loadTestServerCert(t)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/whole" {
+			_, _ = io.WriteString(w, "whole")
+			return
+		}
+		if r.URL.Path == "/length" {
+			w.Header().Set("Content-Length", "100")
+		}
+		_, _ = io.WriteString(w, "partial")
+		_ = http.NewResponseController(w).Flush()
+		if r.URL.Path == "/panic" {
+			panic("boom")
+		}
+		panic(http.ErrAbortHandler)
+	})
+
+	for _, h2 := range []bool{false, true} {
+		cfg := ApiListenerConfig{Logger: log, Address: fmt.Sprintf("127.0.0.1:%d", getFreePort(t)), TLSDisable: !h2}
+		scheme, client := "http", &http.Client{Timeout: 5 * time.Second}
+		if h2 {
+			cfg.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+			scheme = "https"
+			client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: caPool}, ForceAttemptHTTP2: true}
+		}
+		ln, err := NewApiListener(cfg, handler)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go ln.Start(ctx)
+		defer ln.Stop()
+		waitForListener(t, cfg.Address)
+
+		for _, path := range []string{"/chunked", "/length", "/panic", "/whole"} {
+			t.Run(fmt.Sprintf("http2=%v%s", h2, path), func(t *testing.T) {
+				resp, err := client.Get(scheme + "://" + cfg.Address + path)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				assert.Equal(t, h2, resp.ProtoMajor == 2)
+				body, err := io.ReadAll(resp.Body)
+				if path == "/whole" {
+					require.NoError(t, err)
+					assert.Equal(t, "whole", string(body))
+					return
+				}
+				assert.Equal(t, "partial", string(body))
+				if h2 {
+					assert.ErrorContains(t, err, "INTERNAL_ERROR")
+				} else {
+					assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				}
+			})
+		}
+	}
+}
+
 // waitForListener blocks until addr accepts a TCP connection, so a test does
 // not race the listener goroutine's bind.
 func waitForListener(t *testing.T, addr string) {

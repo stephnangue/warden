@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/go-chi/chi/middleware"
 	"github.com/stephnangue/warden/listener"
 	"github.com/stephnangue/warden/logger"
 )
@@ -92,9 +91,12 @@ func NewApiListener(cfg ApiListenerConfig, httpHandler http.Handler) (*ApiListen
 		return nil, fmt.Errorf("listener config: %w", err)
 	}
 
-	var handler http.Handler = httpHandler
-	handler = trustedForwardingMiddleware(proxies, certs)(handler)
-	handler = middleware.Recoverer(handler)
+	// No recovery middleware: the server recovers a handler's panic itself. It
+	// closes the connection, or resets the HTTP/2 stream, so the client never
+	// takes the response of a handler that did not finish for a whole one. A
+	// response is aborted that way on purpose, with http.ErrAbortHandler, the one
+	// panic the server does not log.
+	handler := trustedForwardingMiddleware(proxies, certs)(httpHandler)
 
 	readTimeout := cfg.ReadTimeout
 	if readTimeout == 0 {
