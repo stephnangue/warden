@@ -2638,7 +2638,10 @@ func TestRewritePrefix(t *testing.T) {
 		{root, "role/m365/gateway-prod/v1.0", ""},
 	}
 	for _, tc := range cases {
-		got := pb.rewritePrefix(tc.ctx, &logical.Request{MountPoint: "msgraph/", AuditPath: tc.auditPath})
+		ns, err := namespace.FromContext(tc.ctx)
+		require.NoError(t, err)
+		// As the router sets it: the mount point carries the namespace.
+		got := pb.rewritePrefix(tc.ctx, &logical.Request{MountPoint: ns.Path + "msgraph/", AuditPath: tc.auditPath})
 		assert.Equal(t, tc.want, got, tc.auditPath)
 	}
 
