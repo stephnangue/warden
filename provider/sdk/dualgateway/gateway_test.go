@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/logical"
+	"github.com/stephnangue/warden/provider/sdk/sigv4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -481,6 +482,52 @@ func TestHandleS3Request_RefusesUndecodableAWSChunkedBody(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "Failed to decode aws-chunked request body")
 	assert.False(t, forwarded, "the request was forwarded")
+}
+
+// --- object keys ---
+
+// An object store rebuilds the signed path from the key it decodes, escaping
+// every byte but letters, digits and "-._~/". The path that leaves the gateway
+// has that escaping, however the client wrote the key, or the store answers
+// SignatureDoesNotMatch.
+func TestHandleS3Request_ObjectKeyEscaping(t *testing.T) {
+	signer := func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true }
+	// The path as the client sends it, and as the store signs it.
+	for sent, want := range map[string]string{
+		// As the SDKs escape a key.
+		"dt%3D2026-01-01/part-0.parquet":   "dt%3D2026-01-01/part-0.parquet",
+		"a%3Db%2Bc%26d%3Ae%40f%2Cg%3Bh%24": "a%3Db%2Bc%26d%3Ae%40f%2Cg%3Bh%24",
+		"a%20b/100%25/%C3%A9%281%29":       "a%20b/100%25/%C3%A9%281%29",
+		"plain-key_1.0~x":                  "plain-key_1.0~x",
+		// As other clients may.
+		"dt=2026-01-01/a+b&c:d@e,f;g$": "dt%3D2026-01-01/a%2Bb%26c%3Ad%40e%2Cf%3Bg%24",
+		"a%2Fb%3dc%41":                 "a/b%3DcA",
+	} {
+		t.Run(sent, func(t *testing.T) {
+			var got string
+			signed := false
+			b := createBackend(t, headerAuthSpec)
+			b.SetTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				got = r.URL.EscapedPath()
+				store := r.Clone(r.Context())
+				store.URL.RawPath = "/bucket/" + want
+				var err error
+				signed, err = sigv4.VerifyIncomingSignature(b.Logger, []func(*v4.SignerOptions){signer}, store, nil,
+					aws.Credentials{AccessKeyID: "AK", SecretAccessKey: "SK"}, "s3", "fr-par")
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, err
+			}))
+
+			r := httptest.NewRequest("GET", "https://warden.test/gateway/bucket/"+sent, nil)
+			require.NoError(t, v4.NewSigner(signer).SignHTTP(context.Background(), aws.Credentials{AccessKeyID: "role", SecretAccessKey: "role"},
+				r, sigv4.ComputePayloadHash(nil), "s3", "fr-par", time.Now()))
+			rec := httptest.NewRecorder()
+			b.handleGateway(context.Background(), s3Request(rec, r))
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Equal(t, "/bucket/"+want, got)
+			assert.True(t, signed, "the store computes another signature")
+		})
+	}
 }
 
 // s3Request is r as core hands it to the gateway, with the store's keys.
