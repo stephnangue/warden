@@ -3,6 +3,7 @@ package upstream
 import (
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -226,6 +227,91 @@ func TestGatewaysForwardFromReviewedSites(t *testing.T) {
 			t.Errorf("forwardSites says %q removes the hop-by-hop headers for %q, but it does not call upstream.StripHopByHop", stripper, site)
 		}
 	}
+}
+
+// normalizers are sigv4.NormalizeRequest and the functions that return its
+// result as their own.
+var normalizers = map[string]bool{
+	"github.com/stephnangue/warden/provider/sdk/sigv4.NormalizeRequest":         true,
+	"(*github.com/stephnangue/warden/provider/aws.awsBackend).normalizeRequest": true,
+}
+
+// TestNormalizeRequestErrorStopsTheRequest guards what a gateway does with a
+// body that does not decode: it returns, and forwards nothing. Each call to one
+// of normalizers must be followed at once by an "if err != nil" that returns,
+// unless one of normalizers returns the call itself. Assigning the error is not
+// enough: the gateways reuse one err variable, so the compiler does not notice
+// that it is never read.
+func TestNormalizeRequestErrorStopsTheRequest(t *testing.T) {
+	calls, handled := map[string]bool{}, map[string]bool{}
+	for _, sf := range sourceFiles(t, "./provider/...") {
+		info := sf.pkg.TypesInfo
+		normalizes := func(expr ast.Expr) bool {
+			call, ok := expr.(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			f := calledFunc(info, call.Fun)
+			return f != nil && normalizers[f.FullName()]
+		}
+		at := func(n ast.Node) string { return sf.pkg.Fset.Position(n.Pos()).String() }
+		for _, decl := range sf.file.Decls {
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					if normalizes(n) {
+						calls[at(n)] = true
+					}
+				case *ast.ReturnStmt:
+					if fn, ok := decl.(*ast.FuncDecl); ok && len(n.Results) == 1 && normalizes(n.Results[0]) {
+						if f, ok := info.Defs[fn.Name].(*types.Func); ok && normalizers[f.FullName()] {
+							handled[at(n.Results[0])] = true
+						}
+					}
+				case *ast.BlockStmt:
+					for i, stmt := range n.List[:max(len(n.List)-1, 0)] {
+						assign, ok := stmt.(*ast.AssignStmt)
+						if !ok || len(assign.Rhs) != 1 || !normalizes(assign.Rhs[0]) {
+							continue
+						}
+						if returnsOn(n.List[i+1], assign.Lhs[len(assign.Lhs)-1]) {
+							handled[at(assign.Rhs[0])] = true
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(calls) < 5 {
+		t.Fatalf("found %d calls; the guard is checking the wrong functions", len(calls))
+	}
+	for call := range calls {
+		if !handled[call] {
+			t.Errorf("%s: a body that does not decode must not be forwarded; follow the call with an \"if err != nil\" that answers 400 and returns", call)
+		}
+	}
+}
+
+// returnsOn reports whether stmt is "if err != nil { ...; return }" for the
+// variable err. An "if err := f(); err != nil" tests another err.
+func returnsOn(stmt ast.Stmt, err ast.Expr) bool {
+	name, ok := err.(*ast.Ident)
+	check, isIf := stmt.(*ast.IfStmt)
+	if !ok || !isIf || check.Init != nil || len(check.Body.List) == 0 {
+		return false
+	}
+	cond, ok := check.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.NEQ {
+		return false
+	}
+	x, ok := cond.X.(*ast.Ident)
+	y, isNil := cond.Y.(*ast.Ident)
+	if !ok || !isNil || x.Name != name.Name || y.Name != "nil" {
+		return false
+	}
+	_, returns := check.Body.List[len(check.Body.List)-1].(*ast.ReturnStmt)
+	return returns
 }
 
 // sourceFile is a non-test Go file of a loaded package.

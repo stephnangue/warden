@@ -25,11 +25,6 @@ import (
 	"github.com/stephnangue/warden/provider/sdk/upstream"
 )
 
-// maxChunkSize caps individual chunk allocation when decoding aws-chunked bodies
-// to prevent denial-of-service via a malicious chunk header. AWS SDKs use chunks
-// up to ~1MB; 10MB per chunk is generous.
-const maxChunkSize = 10 << 20 // 10MB
-
 var (
 	// AuthRegex parses the SigV4 Authorization header into access_key_id, date, region, service.
 	// The region and service are the client's, and gateways build the
@@ -127,19 +122,26 @@ func RestoreRequestBody(r *http.Request, bodyBytes []byte) {
 
 // NormalizeRequest prepares a request for re-signing by decoding aws-chunked
 // bodies, stripping trailer-related headers, and removing hop-by-hop/proxy
-// headers that would break the signature. Returns the (possibly decoded) body bytes.
-func NormalizeRequest(log *logger.GatedLogger, r *http.Request, bodyBytes []byte) []byte {
+// headers that would break the signature. It returns the body to forward, which
+// shares bodyBytes' memory.
+//
+// It fails when the body is declared aws-chunked and does not decode. The
+// request and bodyBytes are then as they arrived, the reason is logged, and the
+// caller answers 400 without forwarding: the encoding's framing would otherwise
+// be taken for data.
+func NormalizeRequest(log *logger.GatedLogger, r *http.Request, bodyBytes []byte) ([]byte, error) {
 	// Decode aws-chunked body
 	if IsAWSChunked(r) {
-		decoded, err := DecodeAWSChunkedBody(bodyBytes)
+		decoded, err := DecodeAWSChunkedBody(bodyBytes, r.Header.Get("X-Amz-Decoded-Content-Length"))
 		if err != nil {
-			log.Warn("failed to decode aws-chunked body, using original",
+			log.Warn("refused an aws-chunked body that does not decode",
 				logger.Err(err),
+				logger.Int("body_bytes", len(bodyBytes)),
 				logger.String("request_id", middleware.GetReqID(r.Context())),
 			)
-		} else {
-			bodyBytes = decoded
+			return nil, fmt.Errorf("aws-chunked body does not decode: %w", err)
 		}
+		bodyBytes = decoded
 		RemoveAWSChunkedEncoding(r)
 		r.Header.Del("X-Amz-Decoded-Content-Length")
 		r.Header.Del("X-Amz-Content-Sha256")
@@ -182,7 +184,7 @@ func NormalizeRequest(log *logger.GatedLogger, r *http.Request, bodyBytes []byte
 		)
 	}
 
-	return bodyBytes
+	return bodyBytes, nil
 }
 
 // ResignRequest re-signs the request with the given credentials.
@@ -367,65 +369,139 @@ func VerifyIncomingSignature(
 	return match, nil
 }
 
-// IsAWSChunked returns true if the request uses aws-chunked content encoding.
+// IsAWSChunked reports whether the request body is aws-chunked: Content-Encoding
+// names it, on any of its lines and in any case, or X-Amz-Content-Sha256
+// declares a chunked payload, which some clients send without the encoding. A
+// signed event stream (STREAMING-AWS4-HMAC-SHA256-EVENTS) has another framing
+// and is not one.
 func IsAWSChunked(r *http.Request) bool {
-	return strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked")
-}
-
-// DecodeAWSChunkedBody decodes an aws-chunked encoded body into plain bytes.
-func DecodeAWSChunkedBody(data []byte) ([]byte, error) {
-	var decoded bytes.Buffer
-	buf := bytes.NewBuffer(data)
-
-	for {
-		line, err := buf.ReadString('\n')
-		if err != nil {
-			if err == io.EOF && line == "" {
-				break
+	for _, line := range r.Header.Values("Content-Encoding") {
+		for _, encoding := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(encoding), "aws-chunked") {
+				return true
 			}
-			if err == io.EOF {
-				break
-			}
-			return nil, fmt.Errorf("error reading chunk header: %w", err)
-		}
-
-		line = strings.TrimRight(line, "\r\n")
-
-		sizeStr := line
-		if idx := strings.IndexByte(line, ';'); idx >= 0 {
-			sizeStr = line[:idx]
-		}
-
-		var chunkSize int64
-		if _, err := fmt.Sscanf(sizeStr, "%x", &chunkSize); err != nil {
-			return nil, fmt.Errorf("invalid chunk size %q: %w", sizeStr, err)
-		}
-
-		if chunkSize == 0 {
-			break
-		}
-
-		if chunkSize < 0 || chunkSize > maxChunkSize {
-			return nil, fmt.Errorf("chunk size %d exceeds maximum allowed (%d bytes)", chunkSize, maxChunkSize)
-		}
-
-		chunk := make([]byte, chunkSize)
-		if _, err := io.ReadFull(buf, chunk); err != nil {
-			return nil, fmt.Errorf("error reading chunk data: %w", err)
-		}
-		decoded.Write(chunk)
-
-		if _, err := buf.ReadString('\n'); err != nil && err != io.EOF {
-			return nil, fmt.Errorf("error reading chunk trailer: %w", err)
 		}
 	}
-
-	return decoded.Bytes(), nil
+	payload := r.Header.Get("X-Amz-Content-Sha256")
+	return strings.HasPrefix(payload, "STREAMING-") && strings.Contains(payload, "-PAYLOAD")
 }
 
-// RemoveAWSChunkedEncoding removes "aws-chunked" from the Content-Encoding header.
+// DecodeAWSChunkedBody decodes an aws-chunked body in place: the result shares
+// data's memory, and data must not be used afterwards.
+//
+// All of data must be the encoding: chunks, the zero-size chunk that ends them,
+// and the trailer. declaredLength is the request's X-Amz-Decoded-Content-Length;
+// unless empty, it must be the length of the result. Anything else is an error,
+// and data is then unchanged. An empty body decodes to an empty one.
+func DecodeAWSChunkedBody(data []byte, declaredLength string) ([]byte, error) {
+	// The first pass only checks, so that a refused body is left as it was.
+	n, err := walkAWSChunked(data, false)
+	if err != nil {
+		return nil, err
+	}
+	if declaredLength != "" {
+		if declared, err := strconv.ParseInt(declaredLength, 10, 64); err != nil || declared != int64(n) {
+			return nil, fmt.Errorf("decodes to %d bytes, X-Amz-Decoded-Content-Length is %.20q", n, declaredLength)
+		}
+	}
+	if _, err := walkAWSChunked(data, true); err != nil {
+		return nil, err
+	}
+	return data[:n], nil
+}
+
+// walkAWSChunked checks that data is an aws-chunked body and returns its decoded
+// length. With compact set, it also moves the chunks' data together at the start
+// of data. A chunk has no size limit of its own: some clients send the whole
+// body as one. It has to fit in what is left of data.
+func walkAWSChunked(data []byte, compact bool) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	pos, decoded := 0, 0
+	for {
+		eol := bytes.Index(data[pos:], crlf)
+		if eol < 0 {
+			return 0, errors.New("the body ends before the zero-size chunk")
+		}
+		// A signature may follow the size: "<size>;chunk-signature=<hex>".
+		field, _, _ := bytes.Cut(data[pos:pos+eol], []byte{';'})
+		size, ok := parseChunkSize(field)
+		if !ok {
+			return 0, fmt.Errorf("invalid chunk size %.20q", field)
+		}
+		pos += eol + len(crlf)
+		if size == 0 {
+			return decoded, checkAWSChunkedTrailer(data[pos:])
+		}
+		if size > int64(len(data)-pos-len(crlf)) {
+			return 0, fmt.Errorf("a chunk of %d bytes does not fit in the %d left", size, len(data)-pos)
+		}
+		end := pos + int(size)
+		if !bytes.HasPrefix(data[end:], crlf) {
+			return 0, errors.New("a chunk's data is not followed by CRLF")
+		}
+		if compact {
+			copy(data[decoded:], data[pos:end])
+		}
+		decoded += int(size)
+		pos = end + len(crlf)
+	}
+}
+
+var crlf = []byte("\r\n")
+
+// parseChunkSize reads a chunk size: hex digits only, few enough not to
+// overflow.
+func parseChunkSize(field []byte) (int64, bool) {
+	if len(field) == 0 || len(field) > 15 {
+		return 0, false
+	}
+	var size int64
+	for _, c := range field {
+		switch {
+		case c >= '0' && c <= '9':
+			c -= '0'
+		case c >= 'a' && c <= 'f':
+			c -= 'a' - 10
+		case c >= 'A' && c <= 'F':
+			c -= 'A' - 10
+		default:
+			return 0, false
+		}
+		size = size<<4 | int64(c)
+	}
+	return size, true
+}
+
+// checkAWSChunkedTrailer checks what follows the zero-size chunk: "name:value"
+// lines closed by an empty line, or nothing. Clients differ here. Some end the
+// lines with a bare LF and add empty ones, and some send no closing line when
+// they have no trailer.
+func checkAWSChunkedTrailer(rest []byte) error {
+	closed := true
+	for len(rest) > 0 {
+		line, after, ended := bytes.Cut(rest, []byte{'\n'})
+		if !ended {
+			return errors.New("the body ends inside a trailer line")
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		closed = len(line) == 0
+		if !closed && bytes.IndexByte(line, ':') < 1 {
+			return errors.New("malformed trailer line")
+		}
+		rest = after
+	}
+	if !closed {
+		return errors.New("the trailer is not closed by an empty line")
+	}
+	return nil
+}
+
+// RemoveAWSChunkedEncoding removes "aws-chunked" from the Content-Encoding
+// header and keeps the other encodings, on whichever lines they came.
 func RemoveAWSChunkedEncoding(r *http.Request) {
-	ce := r.Header.Get("Content-Encoding")
+	ce := strings.Join(r.Header.Values("Content-Encoding"), ",")
 	if ce == "" {
 		return
 	}

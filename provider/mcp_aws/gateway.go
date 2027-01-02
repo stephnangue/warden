@@ -119,7 +119,11 @@ func (b *mcpAWSBackend) handleGateway(ctx context.Context, req *logical.Request)
 
 	rewriteUpstreamURL(r, snap.upstreamURL)
 
-	bodyBytes = sigv4.NormalizeRequest(b.Logger, r, bodyBytes)
+	bodyBytes, err = sigv4.NormalizeRequest(b.Logger, r, bodyBytes)
+	if err != nil {
+		http.Error(w, "Failed to decode aws-chunked request body", http.StatusBadRequest)
+		return
+	}
 
 	service, _ := serviceAndRegion(snap.upstreamURL)
 	if err := sigv4.ResignRequest(ctx, b.signer, r, creds, service, snap.region, bodyBytes); err != nil {

@@ -256,6 +256,22 @@ func TestHandleGateway_WrongCredentialType(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code, "wrong credential type is a programmer error, must surface as 500")
 }
 
+// A body declared aws-chunked that does not decode is refused, and nothing is
+// forwarded.
+func TestHandleGateway_RefusesUndecodableAWSChunkedBody(t *testing.T) {
+	srv, capRec := newCapturingUpstream(t)
+	defer srv.Close()
+	b := setupBackend(t)
+	configureBackendForUpstream(t, b, srv)
+
+	req, rec := makeMCPRequest("/gateway/", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, stsCredential())
+	req.HTTPRequest.Header.Set("Content-Encoding", "aws-chunked")
+	b.handleGateway(context.Background(), req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Empty(t, capRec.snapshot().method, "the request was forwarded")
+}
+
 // --- AgentCore service name routing ---
 
 // redirectTransport rewrites every outbound request to target a local test

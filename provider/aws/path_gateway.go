@@ -250,7 +250,11 @@ func (b *awsBackend) processRequest(ctx context.Context, req *logical.Request) (
 	}
 
 	// Step 11: Normalize request (decode aws-chunked, strip hop-by-hop/proxy headers)
-	bodyBytes = b.normalizeRequest(req.HTTPRequest, bodyBytes)
+	bodyBytes, err = b.normalizeRequest(req.HTTPRequest, bodyBytes)
+	if err != nil {
+		writeAWSError(req.ResponseWriter, req, http.StatusBadRequest, codesBadRequest, "Failed to decode aws-chunked request body")
+		return nil, nil, err
+	}
 
 	// Step 12: Re-sign the request with valid credentials
 	clientAuth := req.HTTPRequest.Header.Get("Authorization")

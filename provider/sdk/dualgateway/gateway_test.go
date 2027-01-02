@@ -1,16 +1,24 @@
 package dualgateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stephnangue/warden/credential"
 	"github.com/stephnangue/warden/logical"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // --- extractAPIPath ---
@@ -406,6 +414,81 @@ func TestS3EndpointWithState(t *testing.T) {
 	}
 	state := map[string]any{"account_id": "abc123"}
 	assert.Equal(t, "abc123.r2.cloudflarestorage.com", spec.S3Endpoint(state, "auto"))
+}
+
+// --- aws-chunked uploads ---
+
+// The Go S3 client uploads an object over TLS as one aws-chunked chunk. The
+// object store receives the object, above 10 MiB too.
+func TestHandleS3Request_ClientUploadArrivesIntact(t *testing.T) {
+	var received []byte
+	b := createBackendWithConfig(t, headerAuthSpec, map[string]any{"max_body_size": int64(32 << 20)})
+	b.SetTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		received, _ = io.ReadAll(r.Body)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": {`"x"`}}, Body: http.NoBody}, nil
+	}))
+	var payload string
+	front := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload = r.Header.Get("X-Amz-Content-Sha256")
+		b.handleGateway(r.Context(), s3Request(w, r))
+	}))
+	defer front.Close()
+	client := s3.New(s3.Options{
+		Region:                     "fr-par",
+		BaseEndpoint:               aws.String(front.URL + "/gateway"),
+		UsePathStyle:               true,
+		RetryMaxAttempts:           1,
+		HTTPClient:                 front.Client(),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenSupported,
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{AccessKeyID: "role", SecretAccessKey: "role"}, nil
+		}),
+	})
+
+	for _, size := range []int{1 << 10, 9 << 20, 12 << 20} {
+		object := make([]byte, size)
+		_, _ = rand.Read(object)
+		_, err := client.PutObject(context.Background(), &s3.PutObjectInput{
+			Bucket: aws.String("bucket"), Key: aws.String("key"), Body: bytes.NewReader(object),
+		})
+		require.NoError(t, err)
+		require.Equal(t, "STREAMING-UNSIGNED-PAYLOAD-TRAILER", payload, "the client did not send the encoding under test")
+		assert.True(t, bytes.Equal(object, received), "%d bytes sent, %d received", size, len(received))
+	}
+}
+
+// An aws-chunked upload that does not decode is refused, and nothing is
+// forwarded.
+func TestHandleS3Request_RefusesUndecodableAWSChunkedBody(t *testing.T) {
+	forwarded := false
+	b := createBackend(t, headerAuthSpec)
+	b.SetTransport(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		forwarded = true
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+	}))
+
+	r := httptest.NewRequest("PUT", "https://warden.test/gateway/bucket/key", strings.NewReader("5\r\nhello\r\n"))
+	r.Header.Set("Content-Encoding", "aws-chunked")
+	const payload = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+	r.Header.Set("X-Amz-Content-Sha256", payload)
+	signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
+	require.NoError(t, signer.SignHTTP(context.Background(), aws.Credentials{AccessKeyID: "role", SecretAccessKey: "role"},
+		r, payload, "s3", "fr-par", time.Now()))
+
+	rec := httptest.NewRecorder()
+	b.handleGateway(context.Background(), s3Request(rec, r))
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Failed to decode aws-chunked request body")
+	assert.False(t, forwarded, "the request was forwarded")
+}
+
+// s3Request is r as core hands it to the gateway, with the store's keys.
+func s3Request(w http.ResponseWriter, r *http.Request) *logical.Request {
+	return &logical.Request{HTTPRequest: r, ResponseWriter: w, Credential: &credential.Credential{
+		Type: "test_keys",
+		Data: map[string]string{"access_key": "AK", "secret_key": "SK"},
+	}}
 }
 
 // --- RewriteAPITarget hook ---
