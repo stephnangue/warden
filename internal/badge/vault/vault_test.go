@@ -28,10 +28,14 @@ import (
 
 const testAudience = "https://vault.example.com:8200"
 
+// tokenExpiry is read once, so that two calls of platformToken with the same n
+// give the same token.
+var tokenExpiry = time.Now().Add(time.Hour).Unix()
+
 // platformToken is a token as the platform's file holds one; n tells one from
 // another.
 func platformToken(n int) string {
-	payload, _ := json.Marshal(map[string]any{"aud": testAudience, "exp": time.Now().Add(time.Hour).Unix(), "n": n})
+	payload, _ := json.Marshal(map[string]any{"aud": testAudience, "exp": tokenExpiry, "n": n})
 	enc := base64.RawURLEncoding
 	return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString(payload) + ".c2ln"
 }
