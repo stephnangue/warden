@@ -12,6 +12,7 @@ import (
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/aws/smithy-go/encoding/httpbinding"
 	"github.com/stephnangue/warden/framework"
 	"github.com/stephnangue/warden/helper/copybuf"
 	"github.com/stephnangue/warden/logger"
@@ -339,7 +340,11 @@ func (b *dualgatewayBackend) handleS3Request(ctx context.Context, req *logical.R
 	req.HTTPRequest.URL.Scheme = "https"
 	req.HTTPRequest.URL.Host = targetHost
 	req.HTTPRequest.URL.Path = apiPath
-	req.HTTPRequest.URL.RawPath = ""
+	// The store computes the signature over the decoded key, with every byte
+	// escaped but letters, digits and "-._~/". net/url leaves more of them as
+	// they are ("=", "+", ":"), so that escaping is set here. It is made from the
+	// path the request was authorized on, not taken from the client.
+	req.HTTPRequest.URL.RawPath = httpbinding.EscapePath(apiPath, false)
 	req.HTTPRequest.Host = targetHost
 	req.HTTPRequest.RequestURI = ""
 
