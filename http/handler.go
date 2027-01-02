@@ -611,7 +611,7 @@ func forwardToActive(c *core.Core, forwarder *standbyForwarder, w http.ResponseW
 					)
 				}
 			}
-			proxy.ServeHTTP(w, r)
+			serveForwarded(proxy, w, r)
 			metrics.MeasureSince([]string{"ha", "forward", "duration"}, start)
 			metrics.IncrCounter([]string{"ha", "forward", "success"}, 1)
 			return
@@ -620,6 +620,24 @@ func forwardToActive(c *core.Core, forwarder *standbyForwarder, w http.ResponseW
 
 	metrics.IncrCounter([]string{"ha", "forward", "redirect"}, 1)
 	respondStandby(w, r, leaderAddr)
+}
+
+// serveForwarded has proxy answer r. When the active node cuts its response
+// short, proxy aborts this one, always after the status is written. What the
+// active node sent is then flushed before the abort goes on, for the reason
+// abortIfInterrupted gives.
+func serveForwarded(proxy http.Handler, w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		e := recover()
+		if e == nil {
+			return
+		}
+		if e == http.ErrAbortHandler {
+			_ = http.NewResponseController(w).Flush()
+		}
+		panic(e)
+	}()
+	proxy.ServeHTTP(w, r)
 }
 
 // respondStandby issues a 307 Temporary Redirect to the active leader node.
