@@ -3,6 +3,7 @@ package sigv4
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -313,6 +314,23 @@ func TestIsAWSChunked(t *testing.T) {
 		r.Header.Set("Content-Encoding", "gzip")
 		assert.False(t, IsAWSChunked(r))
 	})
+
+	for name, tc := range map[string]struct {
+		header http.Header
+		want   bool
+	}{
+		"another case":          {http.Header{"Content-Encoding": {"AWS-Chunked"}}, true},
+		"on the second line":    {http.Header{"Content-Encoding": {"gzip", "aws-chunked"}}, true},
+		"part of another name":  {http.Header{"Content-Encoding": {"x-aws-chunked-v2"}}, false},
+		"payload header alone":  {http.Header{"X-Amz-Content-Sha256": {"STREAMING-AWS4-HMAC-SHA256-PAYLOAD"}}, true},
+		"payload with trailer":  {http.Header{"X-Amz-Content-Sha256": {"STREAMING-UNSIGNED-PAYLOAD-TRAILER"}}, true},
+		"signed event stream":   {http.Header{"X-Amz-Content-Sha256": {"STREAMING-AWS4-HMAC-SHA256-EVENTS"}}, false},
+		"unsigned plain upload": {http.Header{"X-Amz-Content-Sha256": {"UNSIGNED-PAYLOAD"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsAWSChunked(&http.Request{Header: tc.header}))
+		})
+	}
 }
 
 // --- DecodeAWSChunkedBody ---
@@ -320,37 +338,146 @@ func TestIsAWSChunked(t *testing.T) {
 func TestDecodeAWSChunkedBody(t *testing.T) {
 	t.Run("single chunk", func(t *testing.T) {
 		body := []byte("5;chunk-signature=aaa\r\nhello\r\n0;chunk-signature=bbb\r\n\r\n")
-		decoded, err := DecodeAWSChunkedBody(body)
+		decoded, err := DecodeAWSChunkedBody(body, "")
 		require.NoError(t, err)
 		assert.Equal(t, "hello", string(decoded))
 	})
 
 	t.Run("multiple chunks", func(t *testing.T) {
 		body := []byte("5;chunk-signature=aaa\r\nhello\r\n6;chunk-signature=bbb\r\n world\r\n0;chunk-signature=ccc\r\n\r\n")
-		decoded, err := DecodeAWSChunkedBody(body)
+		decoded, err := DecodeAWSChunkedBody(body, "")
 		require.NoError(t, err)
 		assert.Equal(t, "hello world", string(decoded))
 	})
 
 	t.Run("empty body - zero chunk", func(t *testing.T) {
 		body := []byte("0;chunk-signature=aaa\r\n\r\n")
-		decoded, err := DecodeAWSChunkedBody(body)
+		decoded, err := DecodeAWSChunkedBody(body, "")
 		require.NoError(t, err)
 		assert.Empty(t, decoded)
 	})
 
 	t.Run("invalid hex size", func(t *testing.T) {
 		body := []byte("ZZ;chunk-signature=aaa\r\ndata\r\n")
-		_, err := DecodeAWSChunkedBody(body)
+		_, err := DecodeAWSChunkedBody(body, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid chunk size")
 	})
 
 	t.Run("truncated data", func(t *testing.T) {
 		body := []byte("a;chunk-signature=aaa\r\nshort\r\n")
-		_, err := DecodeAWSChunkedBody(body)
+		_, err := DecodeAWSChunkedBody(body, "")
 		require.Error(t, err)
 	})
+
+	// Some clients send an object of known length as one chunk, whatever its
+	// size.
+	t.Run("one chunk of 12 MiB", func(t *testing.T) {
+		object := bytes.Repeat([]byte("0123456789abcdef"), 12<<16)
+		body := append([]byte("c00000\r\n"), object...)
+		body = append(body, "\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"...)
+		decoded, err := DecodeAWSChunkedBody(body, "12582912")
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(object, decoded))
+	})
+}
+
+// The bodies clients send, by how each one writes the encoding.
+func TestDecodeAWSChunkedBody_ClientShapes(t *testing.T) {
+	sig := strings.Repeat("ab", 32)
+	for name, body := range map[string]string{
+		"unsigned with a trailer (Go, Python, JavaScript, Java)": "5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n",
+		"unsigned, no trailer (Python)":                          "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+		"unsigned, nothing after the last chunk (JavaScript)":    "5\r\nhello\r\n6\r\n world\r\n0\r\n",
+		"uppercase size, one chunk (AWS CRT)":                    "B\r\nhello world\r\n0\r\nx-amz-checksum-crc32c:AAAAAA==\r\n\r\n",
+		"signed (Java, minio-go)":                                "5;chunk-signature=" + sig + "\r\nhello\r\n6;chunk-signature=" + sig + "\r\n world\r\n0;chunk-signature=" + sig + "\r\n\r\n",
+		"signed with a trailer (Java)":                           "b;chunk-signature=" + sig + "\r\nhello world\r\n0;chunk-signature=" + sig + "\r\nx-amz-checksum-crc32:AAAAAA==\r\nx-amz-trailer-signature:" + sig + "\r\n\r\n",
+		"signed with a trailer (minio-go)":                       "b;chunk-signature=" + sig + "\r\nhello world\r\n0;chunk-signature=" + sig + "\r\nx-amz-checksum-crc32c:AAAAAA==\n\r\nx-amz-trailer-signature:" + sig + "\r\n\r\n",
+		"unsigned with a trailer (minio-go)":                     "b\r\nhello world\r\n0\r\nx-amz-checksum-crc32c:AAAAAA==\n\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoded, err := DecodeAWSChunkedBody([]byte(body), "11")
+			require.NoError(t, err)
+			assert.Equal(t, "hello world", string(decoded))
+		})
+	}
+}
+
+// A body that is not the whole of an aws-chunked encoding is refused, and left
+// as it was.
+func TestDecodeAWSChunkedBody_Refuses(t *testing.T) {
+	for name, tc := range map[string]struct{ body, declared, err string }{
+		"no zero-size chunk":            {"5\r\nhello\r\n", "", "ends before the zero-size chunk"},
+		"cut in a size line":            {"5\r\nhello\r\n5", "", "ends before the zero-size chunk"},
+		"cut after a chunk's data":      {"5\r\nhello", "", "does not fit"},
+		"cut in a chunk's data":         {"5\r\nhel", "", "does not fit"},
+		"chunk larger than the body":    {"fffffffffffffff\r\nhello\r\n0\r\n\r\n", "", "does not fit"},
+		"size too long":                 {"0000000000000005\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"empty size":                    {"\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"no size before the signature":  {";chunk-signature=ab\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"0x prefix":                     {"0x5\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"plus sign":                     {"+5\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"minus sign":                    {"-5\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"space before the size":         {" 5\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"characters after the size":     {"5zz\r\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"size line ended by LF":         {"5\nhello\r\n0\r\n\r\n", "", "invalid chunk size"},
+		"bytes after a chunk's data":    {"5\r\nhelloMORE\r\n0\r\n\r\n", "", "not followed by CRLF"},
+		"chunk data ended by LF":        {"5\r\nhello\n0\r\n\r\n", "", "not followed by CRLF"},
+		"bytes after the trailer":       {"5\r\nhello\r\n0\r\n\r\nMORE", "", "ends inside a trailer line"},
+		"a line after the trailer":      {"5\r\nhello\r\n0\r\n\r\nMORE\r\n\r\n", "", "malformed trailer line"},
+		"trailer line without a name":   {"5\r\nhello\r\n0\r\n:AAAAAA==\r\n\r\n", "", "malformed trailer line"},
+		"cut in the trailer":            {"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AA", "", "ends inside a trailer line"},
+		"trailer not closed":            {"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n", "", "not closed"},
+		"plain body":                    {"hello world", "", "ends before the zero-size chunk"},
+		"shorter than declared":         {"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", "12", "decodes to 11 bytes"},
+		"longer than declared":          {"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", "5", "decodes to 11 bytes"},
+		"declared length not a number":  {"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", "eleven", "decodes to 11 bytes"},
+		"empty body, length declared":   {"", "5", "decodes to 0 bytes"},
+		"later chunk is the broken one": {"5\r\nhello\r\n5\r\nworld\r\n5\r\nhel", "", "does not fit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := []byte(tc.body)
+			decoded, err := DecodeAWSChunkedBody(data, tc.declared)
+			require.ErrorContains(t, err, tc.err)
+			assert.Nil(t, decoded)
+			assert.Equal(t, tc.body, string(data), "a refused body was modified")
+		})
+	}
+}
+
+// Decoding rewrites the body in place, so it allocates nothing however many
+// chunks there are.
+func TestDecodeAWSChunkedBody_AllocatesNothing(t *testing.T) {
+	encoded := []byte(strings.Repeat("400\r\n"+strings.Repeat("x", 1024)+"\r\n", 64) + "0\r\n\r\n")
+	data := make([]byte, len(encoded))
+	allocs := testing.AllocsPerRun(20, func() {
+		copy(data, encoded)
+		if decoded, err := DecodeAWSChunkedBody(data, "65536"); err != nil || len(decoded) != 65536 {
+			t.Fatalf("decoded %d bytes, %v", len(decoded), err)
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
+// BenchmarkDecodeAWSChunkedBody decodes an 8 MiB object. The copy that restores
+// the encoded body each time is part of the time, not of the allocations.
+func BenchmarkDecodeAWSChunkedBody(b *testing.B) {
+	const object = 8 << 20
+	for name, chunk := range map[string]int{"one chunk": object, "64 KiB chunks": 64 << 10} {
+		b.Run(name, func(b *testing.B) {
+			encoded := bytes.Repeat(fmt.Appendf(nil, "%x\r\n%s\r\n", chunk, bytes.Repeat([]byte{'x'}, chunk)), object/chunk)
+			encoded = append(encoded, "0\r\n\r\n"...)
+			data := make([]byte, len(encoded))
+			b.ReportAllocs()
+			b.SetBytes(object)
+			for b.Loop() {
+				copy(data, encoded)
+				if _, err := DecodeAWSChunkedBody(data, "8388608"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // --- RemoveAWSChunkedEncoding ---
@@ -374,6 +501,14 @@ func TestRemoveAWSChunkedEncoding(t *testing.T) {
 		r, _ := http.NewRequest("PUT", "/", nil)
 		RemoveAWSChunkedEncoding(r)
 		assert.Empty(t, r.Header.Get("Content-Encoding"))
+	})
+
+	t.Run("gzip on another line", func(t *testing.T) {
+		for _, lines := range [][]string{{"aws-chunked", "gzip"}, {"gzip", "aws-chunked"}} {
+			r := &http.Request{Header: http.Header{"Content-Encoding": lines}}
+			RemoveAWSChunkedEncoding(r)
+			assert.Equal(t, []string{"gzip"}, r.Header.Values("Content-Encoding"), "from %q", lines)
+		}
 	})
 }
 
@@ -435,6 +570,29 @@ func TestNormalizeRequest(t *testing.T) {
 		assert.Empty(t, r.Header.Get("X-Amz-Trailer"))
 		assert.Empty(t, r.Header.Get("X-Amz-Sdk-Checksum-Algorithm"))
 		assert.Empty(t, r.Header.Get("X-Amz-Checksum-Crc32"))
+	})
+
+	t.Run("refuses an aws-chunked body that does not decode", func(t *testing.T) {
+		for name, tc := range map[string]struct{ body, declared string }{
+			"cut":                     {"5\r\nhello\r\n", "5"},
+			"not the length declared": {"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", "999"},
+		} {
+			r, _ := http.NewRequest("PUT", "/", nil)
+			r.Header.Set("Content-Encoding", "aws-chunked")
+			r.Header.Set("X-Amz-Decoded-Content-Length", tc.declared)
+			r.Header.Set("X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+			r.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+			r.Header.Set("Connection", "keep-alive")
+			header := r.Header.Clone()
+			data := []byte(tc.body)
+
+			got, err := NormalizeRequest(log, r, data)
+
+			require.Error(t, err, name)
+			assert.Nil(t, got, name)
+			assert.Equal(t, header, r.Header, "%s: a refused request's headers were modified", name)
+			assert.Equal(t, tc.body, string(data), "%s: a refused request's body was modified", name)
+		}
 	})
 }
 
@@ -545,7 +703,8 @@ func TestForwardDirect_ConnectionCannotDropTheSignature(t *testing.T) {
 	r.RequestURI = ""
 	r.Header["Connection"] = []string{"Authorization, X-Amz-Date", "X-Amz-Content-Sha256, X-Amz-Security-Token, X-Second-Line"}
 	r.Header.Set("X-Second-Line", "client")
-	body := NormalizeRequest(log, r, []byte{})
+	body, err := NormalizeRequest(log, r, []byte{})
+	require.NoError(t, err)
 	creds := aws.Credentials{AccessKeyID: "AKIDWARDEN", SecretAccessKey: "secret", SessionToken: "session"}
 	require.NoError(t, ResignRequest(context.Background(), v4.NewSigner(), r, creds, "s3", "us-east-1", body))
 	signed := r.Header.Clone()

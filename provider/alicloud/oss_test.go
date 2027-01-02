@@ -2,6 +2,7 @@ package alicloud
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -136,6 +137,46 @@ func TestHandleOSS_JWTTransparent_ForwardsSigned(t *testing.T) {
 	b.handleGateway(context.Background(), req)
 
 	assert.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+}
+
+// An aws-chunked upload reaches OSS decoded. One that does not decode is
+// refused, and nothing is forwarded.
+func TestHandleOSS_AWSChunkedUpload(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body     string
+		status   int
+		upstream []string
+	}{
+		"whole": {"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", http.StatusOK, []string{"hello world"}},
+		"cut":   {"5\r\nhello\r\n6\r\n world\r\n", http.StatusBadRequest, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var received []string
+			b := setupBackend(t)
+			b.SetTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(r.Body)
+				received = append(received, string(body))
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+			}))
+
+			r := signOSSRequest(t, "PUT", "https://oss-cn-hangzhou.aliyuncs.com/my-bucket/key", tc.body, "role-reader", "role-reader", "", "cn-hangzhou")
+			// Not among the signed headers, so added after signing.
+			r.Header.Set("Content-Encoding", "aws-chunked")
+
+			rec := httptest.NewRecorder()
+			b.handleGateway(context.Background(), &logical.Request{
+				HTTPRequest:    r,
+				ResponseWriter: rec,
+				Credential: &credential.Credential{
+					Type: credential.TypeAlicloudKeys,
+					Data: map[string]string{"access_key_id": "LTAI-real-id", "access_key_secret": "real-secret"},
+				},
+			})
+
+			assert.Equal(t, tc.status, rec.Code, "body: %s", rec.Body.String())
+			assert.Equal(t, tc.upstream, received)
+		})
+	}
 }
 
 func TestHandleOSS_SignatureMismatch(t *testing.T) {

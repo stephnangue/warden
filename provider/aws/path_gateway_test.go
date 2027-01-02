@@ -379,7 +379,8 @@ func TestAwsBackend_NormalizeRequest_HopByHopHeaders(t *testing.T) {
 	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 ...")
 
 	body := []byte("test body")
-	result := b.normalizeRequest(req, body)
+	result, err := b.normalizeRequest(req, body)
+	require.NoError(t, err)
 
 	// Body should pass through unchanged (no aws-chunked)
 	if string(result) != "test body" {
@@ -458,7 +459,8 @@ func TestAwsBackend_NormalizeRequest_AWSChunked(t *testing.T) {
 	// aws-chunked encoded body for "hello"
 	chunkedBody := []byte("5;chunk-signature=abc\r\nhello\r\n0;chunk-signature=def\r\n\r\n")
 
-	result := b.normalizeRequest(req, chunkedBody)
+	result, err := b.normalizeRequest(req, chunkedBody)
+	require.NoError(t, err)
 
 	// Body should be decoded
 	if string(result) != "hello" {
@@ -751,6 +753,56 @@ func TestIsAWSTarget(t *testing.T) {
 		require.NoError(t, err)
 		host := strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://")
 		assert.Equal(t, want, isAWSTarget(target, host), raw)
+	}
+}
+
+// An aws-chunked upload reaches AWS decoded, whatever the size of its chunk.
+// One that does not decode is refused as S3 refuses a request, and nothing is
+// forwarded.
+func TestHandleGateway_AWSChunkedUpload(t *testing.T) {
+	object := strings.Repeat("0123456789abcdef", 12<<16) // 12 MiB
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"one chunk of 12 MiB", "c00000\r\n" + object + "\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n", http.StatusOK},
+		{"no zero-size chunk", "c00000\r\n" + object + "\r\n", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []byte
+			forwarded := false
+			b := newGatewayBackend(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				forwarded = true
+				got, _ = io.ReadAll(r.Body)
+				return upstreamOK(r)
+			}))
+			b.SetMaxBodySize(32 << 20)
+
+			r := httptest.NewRequest(http.MethodPut, "http://warden.test/v1/aws/gateway/bucket/key", strings.NewReader(tc.body))
+			r.Header.Set("Content-Encoding", "aws-chunked")
+			r.Header.Set("X-Amz-Decoded-Content-Length", "12582912")
+			r.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32")
+			const payload = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+			r.Header.Set("X-Amz-Content-Sha256", payload)
+			creds := awssdk.Credentials{AccessKeyID: "gw-role", SecretAccessKey: gatewayJWT, SessionToken: gatewayJWT}
+			signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
+			require.NoError(t, signer.SignHTTP(context.Background(), creds, r, payload, "s3", "us-east-1", time.Now()))
+
+			rec := httptest.NewRecorder()
+			b.handleGateway(context.Background(), &logical.Request{
+				Path: "gateway/bucket/key", HTTPRequest: r, ResponseWriter: rec,
+				RequestID: "rid-chunked", Credential: gatewayCredential(),
+			})
+
+			require.Equal(t, tc.status, rec.Code, "body: %s", rec.Body.String())
+			if tc.status == http.StatusOK {
+				assert.True(t, string(got) == object, "AWS received %d bytes, not the object", len(got))
+				return
+			}
+			assert.False(t, forwarded, "the request was forwarded")
+			assert.Equal(t, "application/xml", rec.Header().Get("Content-Type"))
+			assert.Contains(t, rec.Body.String(), "Failed to decode aws-chunked request body")
+		})
 	}
 }
 

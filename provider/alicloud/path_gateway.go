@@ -332,7 +332,11 @@ func (b *alicloudBackend) handleOSSRequest(ctx context.Context, req *logical.Req
 
 	// Step 7: Strip client security token and normalize for re-signing
 	req.HTTPRequest.Header.Del("X-Amz-Security-Token")
-	bodyBytes = sigv4.NormalizeRequest(b.Logger, req.HTTPRequest, bodyBytes)
+	bodyBytes, err = sigv4.NormalizeRequest(b.Logger, req.HTTPRequest, bodyBytes)
+	if err != nil {
+		http.Error(req.ResponseWriter, "Failed to decode aws-chunked request body", http.StatusBadRequest)
+		return
+	}
 
 	// Step 8: Re-sign with real Alicloud OSS credentials
 	realAWSCreds := awssdk.Credentials{

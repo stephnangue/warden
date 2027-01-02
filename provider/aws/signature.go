@@ -12,8 +12,8 @@ import (
 // normalizeRequest prepares a request for re-signing by decoding aws-chunked
 // bodies, stripping trailer-related headers, and removing hop-by-hop/proxy
 // headers that would break the AWS signature. Returns the (possibly decoded)
-// body bytes to forward.
-func (b *awsBackend) normalizeRequest(r *http.Request, bodyBytes []byte) []byte {
+// body bytes to forward, or an error when the request must not be forwarded.
+func (b *awsBackend) normalizeRequest(r *http.Request, bodyBytes []byte) ([]byte, error) {
 	return sigv4.NormalizeRequest(b.Logger, r, bodyBytes)
 }
 

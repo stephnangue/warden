@@ -733,28 +733,28 @@ func TestPaths(t *testing.T) {
 
 func TestDecodeAWSChunkedBody_MultipleChunks(t *testing.T) {
 	body := []byte("5;chunk-signature=aaa\r\nhello\r\n6;chunk-signature=bbb\r\n world\r\n0;chunk-signature=ccc\r\n\r\n")
-	decoded, err := sigv4.DecodeAWSChunkedBody(body)
+	decoded, err := sigv4.DecodeAWSChunkedBody(body, "")
 	require.NoError(t, err)
 	assert.Equal(t, "hello world", string(decoded))
 }
 
 func TestDecodeAWSChunkedBody_InvalidHexSize(t *testing.T) {
 	body := []byte("ZZ;chunk-signature=aaa\r\ndata\r\n")
-	_, err := sigv4.DecodeAWSChunkedBody(body)
+	_, err := sigv4.DecodeAWSChunkedBody(body, "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid chunk size")
 }
 
 func TestDecodeAWSChunkedBody_Empty(t *testing.T) {
 	body := []byte("0;chunk-signature=aaa\r\n\r\n")
-	decoded, err := sigv4.DecodeAWSChunkedBody(body)
+	decoded, err := sigv4.DecodeAWSChunkedBody(body, "")
 	require.NoError(t, err)
 	assert.Empty(t, decoded)
 }
 
 func TestDecodeAWSChunkedBody_TruncatedData(t *testing.T) {
 	body := []byte("a;chunk-signature=aaa\r\nshort\r\n")
-	_, err := sigv4.DecodeAWSChunkedBody(body)
+	_, err := sigv4.DecodeAWSChunkedBody(body, "")
 	assert.Error(t, err)
 }
 

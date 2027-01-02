@@ -361,7 +361,11 @@ func (b *dualgatewayBackend) handleS3Request(ctx context.Context, req *logical.R
 	// here: ResignRequest replaces it outright.
 	stripInboundCredentials(req.HTTPRequest.Header)
 
-	bodyBytes = sigv4.NormalizeRequest(b.Logger, req.HTTPRequest, bodyBytes)
+	bodyBytes, err = sigv4.NormalizeRequest(b.Logger, req.HTTPRequest, bodyBytes)
+	if err != nil {
+		http.Error(req.ResponseWriter, "Failed to decode aws-chunked request body", http.StatusBadRequest)
+		return
+	}
 
 	// Step 8: Re-sign with real provider credentials
 	if err := sigv4.ResignRequest(ctx, b.s3Signer, req.HTTPRequest, realCreds, "s3", region, bodyBytes); err != nil {
