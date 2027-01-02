@@ -64,6 +64,7 @@ func (b *proxyBackend) handleGateway(ctx context.Context, req *logical.Request) 
 	if b.spec.SelectTimeout != nil {
 		if d := b.spec.SelectTimeout(req, state); d > 0 {
 			timeout = d
+			req.OpenEnded = true
 		}
 	}
 

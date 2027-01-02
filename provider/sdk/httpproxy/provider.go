@@ -315,6 +315,10 @@ type ProviderSpec struct {
 	// mount's timeout, from whatever the gateway already knows about the
 	// request — for MCP providers, the parsed method on req.MCPDescriptor.
 	//
+	// It is for a response with no end of its own: a request it picks a deadline
+	// for is marked open-ended (logical.Request.OpenEnded), so that reaching the
+	// deadline ends the response normally instead of interrupting it.
+	//
 	// Return 0 for "use the mount timeout"; that is also the behaviour when
 	// the hook is unset, so a provider that does not set it is untouched.
 	// state is the backend's extraState, handed off under the same read-lock

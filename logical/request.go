@@ -232,6 +232,17 @@ type Request struct {
 	// Set by streaming handlers before forwarding the request to the upstream service.
 	UpstreamURL string `json:"-"`
 
+	// Interrupted says that the backend started a streamed response and could not
+	// finish it. Core sets it; the HTTP layer then ends the response as an
+	// interrupted one, so the client does not take a short body for a whole one.
+	Interrupted bool `json:"-"`
+
+	// OpenEnded marks a request whose response has no end of its own, such as a
+	// stream of notifications. The time limit its backend sets is how that
+	// response ends, so passing it does not interrupt the response. The backend
+	// sets it, and leaves the context with that limit on HTTPRequest.
+	OpenEnded bool `json:"-"`
+
 	// MCPDescriptor is populated by the core handler when the routed
 	// backend opts into MCPPolicyEnforced and accepts the request for
 	// MCP body-based policy enforcement. Nil for all other requests.

@@ -426,6 +426,7 @@ func TestHandleGateway_ListenTakesTheListenTimeout(t *testing.T) {
 
 	assert.Greater(t, remainingDeadline(t, req), 55*time.Minute,
 		"a subscriptions/listen stream must answer to listen_timeout, not the unary ceiling")
+	assert.True(t, req.OpenEnded, "listen_timeout is how the stream ends")
 }
 
 func TestHandleGateway_UnaryKeepsTheMountTimeout(t *testing.T) {
@@ -457,6 +458,7 @@ func TestHandleGateway_UnaryKeepsTheMountTimeout(t *testing.T) {
 			b.handleGateway(context.Background(), req)
 
 			assert.LessOrEqual(t, remainingDeadline(t, req), 30*time.Second)
+			assert.False(t, req.OpenEnded)
 		})
 	}
 }

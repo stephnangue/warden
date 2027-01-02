@@ -735,6 +735,25 @@ func BenchmarkReadGatewayPath(b *testing.B) {
 	}
 }
 
+func BenchmarkDoRouting(b *testing.B) {
+	c := createTestCore(b)
+	require.NoError(b, c.router.Mount("gw/", &mockUnauthPathBackend{}, &MountEntry{
+		Path: "gw/", Type: "fake", Class: mountClassProvider, UUID: "gw-uuid", Accessor: "gw-acc",
+		NamespaceID: namespace.RootNamespaceID, namespace: namespace.RootNamespace,
+	}, &mockBarrierView{prefix: "provider/gw-uuid/"}))
+	ctx := rootCtx()
+	for name, streamed := range map[string]bool{"streamed": true, "not streamed": false} {
+		b.Run(name, func(b *testing.B) {
+			req := &logical.Request{Streamed: streamed}
+			b.ReportAllocs()
+			for b.Loop() {
+				req.Path = "gw/gateway/x"
+				_, _ = c.doRouting(ctx, req)
+			}
+		})
+	}
+}
+
 // X-Warden-Provider names a mount of the request's own namespace. One naming a
 // mount of a child namespace is told how to name it, and is not authenticated;
 // the same mount named through its namespace is served.
